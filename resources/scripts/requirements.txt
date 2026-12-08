@@ -1,0 +1,12 @@
+# Core runtime dependencies (runs simulation, CSV replay, and QA engine)
+numpy>=1.24.0
+
+# Real PaXini hardware support (install when connecting USB communication board):
+# pip install pyserial
+# pip install git+https://github.com/Jingyi-Z/paxini-sdk.git
+
+# Optional ML & visualization add-ons for hackathon dashboard:
+# scikit-learn>=1.4.0
+# rerun-sdk>=0.18.0
+# streamlit>=1.35.0
+# pytest>=8.0.0
