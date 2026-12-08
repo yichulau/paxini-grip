@@ -25,6 +25,7 @@ paxini-grip/
     ├── 04_system_architecture_and_pipeline.md # Hardware rigs, software pipeline & data schemas
     ├── 05_hackathon_demo_and_pitch_guide.md   # Physical bread samples, live demo script & judge Q&A
     ├── 06_industrial_bakery_qa_optical_vs_tactile.md # Factory deployment: optical vs tactile, HACCP, SPC & PLC
+    ├── 07_transcript_deep_analysis_and_dec20_plan.md # PaXini tutorial analysis, SKU order & Dec 20 / CES plan
     ├── sensor_registry.json                   # All 12 PaXini PX-6AX GEN3 variants & point counts
     └── scripts/
         ├── requirements.txt                   # Python dependencies
