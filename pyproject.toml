@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paxini-grip"
+version = "0.1.0"
+description = "In-house Python SDK and Bread QA toolkit for PaXini PX-6AX GEN3 multidimensional tactile sensors"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24.0",
+    "pyserial>=3.5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+viz = ["rerun-sdk>=0.18.0"]
+
+[project.scripts]
+paxini-grip = "paxini_grip.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["paxini_grip*"]

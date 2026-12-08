@@ -684,7 +684,7 @@ def iter_csv_frames(csv_path: Path) -> Iterator[TactileFrame]:
 
 
 # ---------------------------------------------------------------------------
-# Live PaXini Hardware Sources (via Jingyi-Z/paxini-sdk)
+# Live PaXini Hardware Sources (Powered by our in-house paxini_grip SDK)
 # ---------------------------------------------------------------------------
 
 
@@ -694,35 +694,33 @@ def iter_high_speed_frames(
     duration_s: Optional[float] = None,
     module_name: Optional[str] = None,
 ) -> Iterator[TactileFrame]:
-    """Stream live frames from PaXini High-Speed Communication Board."""
+    """Stream live frames from PaXini High-Speed Communication Board via paxini_grip."""
     try:
-        from paxini_sdk import HighSpeedHandBoard  # type: ignore
+        from paxini_grip import HighSpeedBoard
     except ImportError as exc:
         raise RuntimeError(
-            "paxini-sdk is not installed. Install it via:\n"
-            "  pip install git+https://github.com/Jingyi-Z/paxini-sdk.git"
+            "paxini_grip is not installed. Run `pip install -e .` from the repo root."
         ) from exc
 
-    t_start = time.monotonic()
-    with HighSpeedHandBoard(port) as hand:
+    with HighSpeedBoard(port, auto_track_tare=True) as hand:
         if calibrate:
             hand.calibrate()
-        for raw_frame in hand.stream_auto_push(duration=duration_s):
-            res_map = raw_frame.resultant_forces_newtons
-            dist_map = raw_frame.distributed_forces_newtons
-            if not res_map:
+        for hframe in hand.stream(duration_s=duration_s):
+            if not hframe.modules:
                 continue
-            key = module_name if (module_name and module_name in res_map) else next(iter(res_map))
-            fx, fy, fz = res_map[key]
-            pts = dist_map.get(key, [])
-            grid = np.array(pts, dtype=np.float32) if pts else np.zeros((0, 3), dtype=np.float32)
+            mod = (
+                hframe.modules[module_name]
+                if (module_name and module_name in hframe.modules)
+                else hframe.first_module()
+            )
+            variant = mod.sensor_spec.sensor_model if mod.sensor_spec else f"PaXini-HS-{mod.module_name}({mod.n_points}pts)"
             yield TactileFrame(
-                timestamp_s=time.monotonic() - t_start,
-                fx=float(fx),
-                fy=float(fy),
-                fz=float(fz),
-                distributed=grid,
-                sensor_variant=f"PaXini-HS-{key}({len(pts)}pts)",
+                timestamp_s=hframe.timestamp_s,
+                fx=mod.fx,
+                fy=mod.fy,
+                fz=mod.fz,
+                distributed=mod.distributed,
+                sensor_variant=variant,
             )
 
 
@@ -732,33 +730,27 @@ def iter_serial_converter_frames(
     calibrate: bool = True,
     duration_s: Optional[float] = None,
 ) -> Iterator[TactileFrame]:
-    """Poll live frames from PaXini Single-Channel Serial Converter Board."""
+    """Poll live frames from PaXini Single-Channel Serial Converter Board via paxini_grip."""
     try:
-        from paxini_sdk import SingleSensorBoard  # type: ignore
+        from paxini_grip import SerialBoard
     except ImportError as exc:
         raise RuntimeError(
-            "paxini-sdk is not installed. Install it via:\n"
-            "  pip install git+https://github.com/Jingyi-Z/paxini-sdk.git"
+            "paxini_grip is not installed. Run `pip install -e .` from the repo root."
         ) from exc
 
-    t_start = time.monotonic()
-    with SingleSensorBoard(port, sensor=sensor_part_code) as board:
+    with SerialBoard(port, sensor=sensor_part_code, auto_track_tare=True) as board:
         if calibrate:
             board.calibrate()
-        while True:
-            elapsed = time.monotonic() - t_start
-            if duration_s is not None and elapsed >= duration_s:
-                break
-            rx, ry, rz = board.read_resultant_force()
-            pts = board.read_distributed_force()
-            grid = np.array([(p.fx * 0.1, p.fy * 0.1, p.fz * 0.1) for p in pts], dtype=np.float32)
+        for hframe in board.stream(duration_s=duration_s):
+            mod = hframe.first_module()
+            variant = mod.sensor_spec.sensor_model if mod.sensor_spec else sensor_part_code
             yield TactileFrame(
-                timestamp_s=elapsed,
-                fx=round(rx * 0.1, 3),
-                fy=round(ry * 0.1, 3),
-                fz=round(rz * 0.1, 3),
-                distributed=grid,
-                sensor_variant=sensor_part_code,
+                timestamp_s=hframe.timestamp_s,
+                fx=mod.fx,
+                fy=mod.fy,
+                fz=mod.fz,
+                distributed=mod.distributed,
+                sensor_variant=variant,
             )
 
 
