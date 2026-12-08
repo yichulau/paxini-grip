@@ -24,6 +24,7 @@ paxini-grip/
     ├── 03_bread_qa_science_and_metrics.md     # Bakery TPA science, feature math & grading rubric
     ├── 04_system_architecture_and_pipeline.md # Hardware rigs, software pipeline & data schemas
     ├── 05_hackathon_demo_and_pitch_guide.md   # Physical bread samples, live demo script & judge Q&A
+    ├── 06_industrial_bakery_qa_optical_vs_tactile.md # Factory deployment: optical vs tactile, HACCP, SPC & PLC
     ├── sensor_registry.json                   # All 12 PaXini PX-6AX GEN3 variants & point counts
     └── scripts/
         ├── requirements.txt                   # Python dependencies
