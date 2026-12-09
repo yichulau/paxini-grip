@@ -50,6 +50,10 @@ Other commands: `paxini-grip features <recording.csv>`, `paxini-grip predict --r
 
 The mock sensor runs a simple bread simulator (`host/paxini_grip/bread_model.py`). It uses power-law crumb elasticity, viscoelastic relaxation, time-dependent spring-back, second-cycle softening, crust fractures and dough proofing. It's followed by the real sensor's limits: 0.1 N quantisation, uint8 Fz, about 80 Hz with jitter, and 52 taxels. Its numbers are **illustrative**. Retrain on real data before you claim anything.
 
+![Mock TPA curves and taxel map](docs/img/mock_curves.png)
+
+*Mock output (`python scripts/plot_mock_examples.py`): TPA curves for fresh, day-old and stale bread, and one fingertip's 52-taxel map.*
+
 ## Hardware setup
 1. **Build the rig.** See [hardware/mechanical.md](hardware/mechanical.md), [hardware/bom.md](hardware/bom.md) and [hardware/pinmap.md](hardware/pinmap.md). The wiring diagram is in [hardware/wiring.svg](hardware/wiring.svg).
 2. **Flash the firmware:** `cd firmware && pio run -e esp32dev -t upload`, then `pio device monitor -b 115200` and type `HOME`.

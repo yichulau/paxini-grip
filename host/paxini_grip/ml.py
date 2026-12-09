@@ -82,6 +82,7 @@ def train(df: pd.DataFrame, seed: int = 0, cv: int = 5) -> Dict:
     from sklearn.model_selection import StratifiedKFold, cross_val_predict
 
     if "freshness" not in df.columns:
+        df = df[df["age_h"].notna()]  # real data: rows without a known age can't be labelled
         df = df.assign(freshness=[freshness_from_age(a) for a in df["age_h"]])
     X = df[FEATURES].to_numpy(dtype=float)
     bundle: Dict = {"features": FEATURES, "metrics": {}}
