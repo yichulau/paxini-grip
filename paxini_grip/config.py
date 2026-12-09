@@ -38,3 +38,17 @@ def freshness_from_age(age_h: float) -> str:
     if age_h < 48:
         return "day_old"
     return "stale"
+
+
+# ---- Pass / fail thresholds (ASSUMPTION — calibrate on day 2 with baker ratings) ----
+# Values are mean Fz per fingertip unless noted. Tune via the dashboard sidebar later.
+PASS_FAIL = {
+    "firmness": {"metric": "firm_f25", "lo": 0.2, "hi": 4.0, "unit": "N"},          # soft..firm crumb
+    "stickiness": {"metric": "stick_peak_pull_n", "lo": 0.05, "hi": 1.5, "unit": "N"},  # pull-off
+    "grip": {"metric": "grip_pressure_kpa", "lo": 0.5, "hi": 15.0, "unit": "kPa"},  # soft handling
+    "poke": {"metric": "poke_springback", "lo": 0.25, "hi": 0.60, "unit": ""},      # proof band
+}
+
+# Contact area assumption for one capped fingertip (food-safe flat cap ~15 mm dia).
+# P = F/A. Without cap the dome area is smaller — measure and update.
+FINGERTIP_AREA_M2 = 1.77e-4  # pi*(0.0075 m)^2 ≈ 1.77 cm²

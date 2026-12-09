@@ -9,7 +9,8 @@
 // Protocol (115200 baud, '\n'-terminated, case-insensitive) — see
 // firmware/PROTOCOL.md for the full spec:
 //   HOME | MOVE <mm> <mm_s> | PRESS <depth> <mm_s> <hold_s>
-//   TPA <depth> <mm_s> <pause_s> | POKE [depth mm_s hold_s] | POS? | STOP
+//   TPA <depth> <mm_s> <pause_s> | POKE [depth mm_s hold_s]
+//   STICK [depth mm_s hold_s] | POS? | STOP
 //   SET <key> <value> | GET | ZERO | ENABLE | DISABLE | VER? | HELP
 // Output lines:
 //   P,<t_ms>,<pos_mm>,<phase>,<seg>   position stream while active
@@ -335,7 +336,7 @@ void handleLine(char *line) {
   if (!strcmp(cmd, "VER?")) { Serial.print(F("VER ")); Serial.println(FW_VERSION); return; }
   if (!strcmp(cmd, "GET")) { printSettings(); return; }
   if (!strcmp(cmd, "HELP")) {
-    Serial.println(F("CMDS HOME|MOVE mm mm_s|PRESS depth mm_s hold_s|TPA depth mm_s pause_s|POKE [depth mm_s hold_s]|POS?|STOP|SET key val|GET|ZERO|ENABLE|DISABLE|VER?"));
+    Serial.println(F("CMDS HOME|MOVE mm mm_s|PRESS depth mm_s hold_s|TPA depth mm_s pause_s|POKE [depth mm_s hold_s]|STICK [depth mm_s hold_s]|POS?|STOP|SET key val|GET|ZERO|ENABLE|DISABLE|VER?"));
     return;
   }
   if (!strcmp(cmd, "SET")) { handleSet(a1, a2); return; }
@@ -366,16 +367,30 @@ void handleLine(char *line) {
     float target = atof(a1), v = a2 ? atof(a2) : 5.0f;
     if (v <= 0 || !targetOk(target, why)) { Serial.print(F("ERR ")); Serial.println(why ? why : "bad speed"); return; }
     addMove(target, v, 'M');
-  } else if (!strcmp(cmd, "PRESS") || !strcmp(cmd, "POKE")) {
+  } else if (!strcmp(cmd, "PRESS") || !strcmp(cmd, "POKE") || !strcmp(cmd, "STICK")) {
     bool poke = !strcmp(cmd, "POKE");
-    float d = a1 ? atof(a1) : (poke ? POKE_DEPTH_MM : -1);
-    float v = a2 ? atof(a2) : (poke ? POKE_SPEED_MM_S : 1.0f);
-    float hold = a3 ? atof(a3) : (poke ? POKE_HOLD_S : 0.0f);
-    if (d <= 0 || v <= 0 || hold < 0) { Serial.print(F("ERR ")); Serial.println(poke ? "POKE [depth mm_s hold_s]" : "PRESS <depth_mm> <mm_s> <hold_s>"); return; }
+    bool stick = !strcmp(cmd, "STICK");
+    float d = a1 ? atof(a1) : (stick ? STICK_DEPTH_MM : poke ? POKE_DEPTH_MM : -1);
+    float v = a2 ? atof(a2) : (stick ? STICK_SPEED_MM_S : poke ? POKE_SPEED_MM_S : 1.0f);
+    float hold = a3 ? atof(a3) : (stick ? STICK_HOLD_S : poke ? POKE_HOLD_S : 0.0f);
+    if (d <= 0 || v <= 0 || hold < 0) {
+      Serial.print(F("ERR "));
+      Serial.println(stick ? "STICK [depth mm_s hold_s]" : poke ? "POKE [depth mm_s hold_s]" : "PRESS <depth_mm> <mm_s> <hold_s>");
+      return;
+    }
     if (!targetOk(start + d, why)) { Serial.print(F("ERR ")); Serial.println(why); return; }
     addMove(start + d, v, 'D');
     if (hold > 0) addDwell(hold, 'W');
-    addMove(start, poke ? POKE_RETRACT_MM_S : v, 'U');  // poke retracts slowly to follow spring-back
+    // STICK/POKE retract slowly so the host can score adhesion / spring-back on the upstroke.
+    // STICK: after a short hold, retract at least STICK_RETRACT_MM (4 mm) toward home at 0.5 mm/s,
+    // then finish to the start height (Chen-Hoseney-style pull-off window).
+    float up_v = stick ? STICK_RETRACT_MM_S : poke ? POKE_RETRACT_MM_S : v;
+    if (stick) {
+      float mid = start + d - STICK_RETRACT_MM;
+      if (mid < 0) mid = 0;
+      if (mid < start + d - 0.05f) addMove(mid, up_v, 'U');
+    }
+    addMove(start, up_v, 'U');
   } else if (!strcmp(cmd, "TPA")) {
     if (!a1 || !a2) { Serial.println(F("ERR TPA <depth_mm> <mm_s> <pause_s>")); return; }
     float d = atof(a1), v = atof(a2), pause = a3 ? atof(a3) : 5.0f;

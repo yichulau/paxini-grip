@@ -1,44 +1,16 @@
-%% Paxini-Grip wiring (Mermaid). Rendered equivalent: wiring.svg / wiring.png (from wiring.dot)
 flowchart LR
-  MAINS[Mains 220 V AC] --> PSU["12 V 5 A / 24 V 3 A PSU"]
-  PSU -- "+V" --> ESTOP{{"E-STOP (NC, mushroom)"}}
-  ESTOP -- "+V (cut on stop)" --> VM
-  PSU -- GND --> DGND
-  PSU -. "+V (optional)" .-> BUCK["LM2596 buck → 5 V"]
-  BUCK -. "5 V only if not USB-powered" .-> VIN
-  PSU -- "common GND" --> EGND
-
-  subgraph DRV["TMC2209 / A4988 driver"]
-    VM[VM] --- CAP["100 µF across VM–GND"]
-    DGND[GND]
-    VIO["VIO (3.3 V)"]
-    STEP[STEP]
-    DIR[DIR]
-    EN["EN (LOW = on)"]
-    MS["MS1+MS2 → VIO = 1/16 µstep"]
-  end
-
-  subgraph ESP["ESP32 DevKit V1"]
-    G25[GPIO25] --> STEP
-    G26[GPIO26] --> DIR
-    G27[GPIO27] --> EN
-    V33[3V3] --> VIO
-    G32["GPIO32 HOME (pull-up)"]
-    G33["GPIO33 ESTOP (pull-up)"]
-    G2[GPIO2 LED]
-    VIN["VIN 5 V"]
-    EGND[GND]
-    USB1[USB]
-  end
-
-  DRV -- "A1 A2 / B1 B2" --> MOTOR["NEMA17 + T8 lead screw (8 mm/rev) slide"]
-  HOME["Home switch, NO, top"] -- "to GND" --> G32
-  ESTOP -. "2nd NC contact to GND (open = stop)" .-> G33
-  G2 --> LED["LED + 330 Ω"]
-
-  USB1 <-- "USB serial 115200" --> HUB["Powered USB hub"]
-  PXB["Paxini High-Speed Communication Board PXSR-STDOTO4B"] <-- "USB 921600" --> HUB
-  HUB <--> PC["PC: paxini-grip host"]
-  S0["Fingertip 0 (left) DP-S2015-Elite"] <--> PXB
-  S1["Fingertip 1 (centre)"] <--> PXB
-  S2["Fingertip 2 (right)"] <--> PXB
+  PC[PC host] --> HUB[Powered USB hub]
+  HUB --> ESP[ESP32 DevKit]
+  HUB --> PX1[Paxini GEN4 board 1]
+  HUB --> PX2[Paxini GEN4 board 2]
+  HUB --> PX3[Paxini GEN4 board 3]
+  PX1 --> T0[Fingertip 0]
+  PX2 --> T1[Fingertip 1]
+  PX3 --> T2[Fingertip 2]
+  PSU[12V 5A PSU] --> ESTOP[E-stop NC]
+  ESTOP --> DRV[TMC2209 VM]
+  ESP -->|STEP DIR EN 3V3 GND| DRV
+  DRV --> MOT[NEMA17]
+  ESP -->|GPIO32| HOME[Home KW12]
+  ESP -->|GPIO33| ESTOPSENSE[E-stop sense NC]
+  PSU -.->|GND common| ESP

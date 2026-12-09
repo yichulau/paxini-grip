@@ -1,5 +1,9 @@
 # Pin map
 
+> GEN4 change: **none on the rig side.** Pins below drive the stepper only.
+> Paxini GEN4 boards talk to the PC over USB (or UART→USB); they are **not** wired to the ESP32.
+> See [img/wiring_gen4.png](img/wiring_gen4.png) and [shopping_list.md](shopping_list.md).
+
 Pins are set per environment in `firmware/platformio.ini` (`-D PIN_...`). Change them there if you rewire.
 
 ## ESP32 DevKit V1 (default env `esp32dev`)

@@ -21,6 +21,7 @@ import numpy as np
 import streamlit as st
 
 from paxini_grip import features as feat
+from paxini_grip.features import pass_fail
 from paxini_grip import ml
 from paxini_grip.bread_model import BREAD_TYPE_FACTOR, SampleSpec
 from paxini_grip.logging_io import SampleMeta, append_panel_row
@@ -38,7 +39,7 @@ ARGS, _ = ap.parse_known_args(sys.argv[1:])
 set_generation(ARGS.sensor_gen)
 
 st.set_page_config(page_title="Paxini-Grip bread QA", layout="wide")
-st.title("Paxini-Grip · tactile bread QA")
+st.title("Paxini-Grip · tactile texture analyzer")
 _P = active_profile()
 st.caption(f"3 × Paxini GEN{_P.gen} DP-S2015-Elite fingertips ({_P.n_taxels} taxels each) on a motorised press"
            + ("  ·  GEN4 mode is EXPERIMENTAL (UART protocol unverified)" if _P.gen == 4 else ""))
@@ -263,7 +264,17 @@ try:
         replay_df(tpa, "TPA")
         show(tpa, "TPA double press")
         show_metrics(feats, pred)
-        status.success("Panel done" + ("" if bundle else f" · no model at {model_path} — run `paxini-grip train`"))
+        # panel-level pass/fail if firmness/stickiness/grip features present
+        pf_bits = []
+        for tname in ("firmness", "stickiness", "grip", "poke"):
+            # panel_features is flat; stickiness/grip only if those tests ran
+            keys = [k for k in feats if k.startswith(tname[:5]) or k.startswith({"firmness":"firm","stickiness":"stick","grip":"grip","poke":"poke"}[tname])]
+            if keys:
+                pf = pass_fail(tname, feats)
+                if pf["status"] != "n/a":
+                    pf_bits.append(f"{tname}: {pf['status']}")
+        extra = (" · " + ", ".join(pf_bits)) if pf_bits else ""
+        status.success("Panel done" + extra + ("" if bundle else f" · no model at {model_path} — run `paxini-grip train`"))
         st.session_state.last = (tpa, "TPA double press", feats, pred, None)
     elif "last" in st.session_state:
         df, title, feats, pred, test = st.session_state.last

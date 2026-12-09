@@ -54,3 +54,40 @@ def test_poke_proof_call(run_mock, proof, expected):
 def test_count_drops():
     f = np.array([0, 0.2, 0.4, 0.1, 0.3, 0.5, 0.5, 0.2, 0.6])
     assert len(count_drops(f, 0.2)) == 2
+
+
+def test_stickiness_features_detect_pull():
+    import numpy as np
+    import pandas as pd
+    from paxini_grip.features import stickiness_features, pass_fail
+
+    n = 40
+    t = np.linspace(0, 2, n)
+    # down positive Fz, up goes tensile (negative)
+    phase = ["D"] * 10 + ["W"] * 5 + ["U"] * 25
+    fz = np.array([0.3] * 10 + [0.35] * 5 + list(np.linspace(-0.05, -0.4, 10)) + list(np.linspace(-0.4, 0.0, 15)))
+    pos = np.array([1 + 0.05 * i for i in range(15)] + [1.75 - 0.05 * i for i in range(25)])
+    df = pd.DataFrame({
+        "t_s": t, "pos_mm": pos, "phase": phase, "seg": [0] * 15 + [1] * 25,
+        "fz_mean": fz, "fz_sum": fz * 3,
+        "s0_fz": fz, "s1_fz": fz, "s2_fz": fz,
+        "s0_fx": np.zeros(n), "s0_fy": np.zeros(n),
+        "s1_fx": np.zeros(n), "s1_fy": np.zeros(n),
+        "s2_fx": np.zeros(n), "s2_fy": np.zeros(n),
+    })
+    for i in range(3):
+        for j in range(52):
+            df[f"s{i}_tax{j:02d}"] = 0.0
+    feats = stickiness_features(df, 25.0)
+    assert feats["stick_has_tension"] == 1.0
+    assert feats["stick_peak_pull_n"] == pytest.approx(0.4, abs=0.05)
+    pf = pass_fail("stickiness", feats)
+    assert pf["status"] in ("pass", "fail")
+    assert pf["metric"] == "stick_peak_pull_n"
+
+
+def test_pass_fail_firmness_band():
+    from paxini_grip.features import pass_fail
+    assert pass_fail("firmness", {"firm_f25": 1.2})["status"] == "pass"
+    assert pass_fail("firmness", {"firm_f25": 9.0})["status"] == "fail"
+    assert pass_fail("tpa", {})["status"] == "n/a"

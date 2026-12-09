@@ -13,7 +13,7 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
-from .config import CONTACT_THRESHOLD_N, FIRMNESS_STRAIN
+from .config import CONTACT_THRESHOLD_N, FIRMNESS_STRAIN, FINGERTIP_AREA_M2, PASS_FAIL
 from .sync import n_sensors, taxel_matrix
 from .taxels import pad_center, taxel_xy
 
@@ -220,6 +220,91 @@ def proof_call(springback: float) -> str:
     return "over-proofed"
 
 
+def stickiness_features(df: pd.DataFrame, thickness_mm: float) -> Dict[str, float]:
+    """Chen-Hoseney-style pull-off on the upstroke.
+
+    Peak stickiness = most negative (tensile) mean Fz during retract, reported as a positive
+    pull-off force. Adhesion work = area of tensile force vs distance while Fz < -trigger.
+
+    IMPORTANT — Paxini tensile sensing (see docs/gen4_notes.md / hardware/mechanical.md):
+    * GEN4 **resultant** Fz is signed int16 (0.05 N/LSB); pressing is negative on the wire and
+      we flip it so pressing is positive in this package. Tensile/pull therefore appears as
+      **negative Fz** here — detectable on the resultant.
+    * Per-taxel Fz is **uint8** (compression only). Stickiness uses resultant Fz, not taxels.
+    * Needs a food-safe flat/silicone cap so the dough can wet the contact face. Bare domes often
+      release without a measurable pull.
+    """
+    out = {"stick_peak_pull_n": NAN, "stick_work_nj": NAN, "stick_contact_n": NAN,
+           "stick_has_tension": 0.0}
+    if len(df) < 5:
+        return out
+    d = df[df["phase"] == "D"]
+    u = df[df["phase"] == "U"]
+    w = df[df["phase"] == "W"]
+    if len(d):
+        out["stick_contact_n"] = float(d["fz_mean"].max())
+    if not len(u):
+        return out
+    fz = u["fz_mean"].to_numpy()
+    pos = u["pos_mm"].to_numpy()
+    # tensile = negative Fz after our sign convention
+    pull = -fz  # positive when pulling
+    out["stick_peak_pull_n"] = float(max(0.0, pull.max()))
+    out["stick_has_tension"] = 1.0 if (fz < -0.05).any() else 0.0
+    # adhesion work ≈ ∫ max(pull,0) dx  (N·mm = mJ)
+    mask = pull > 0.05
+    if mask.any() and len(pos) > 1:
+        dx = np.diff(pos, prepend=pos[0])
+        # retract: pos decreases → use |dx|
+        out["stick_work_nj"] = float(np.sum(np.clip(pull, 0, None) * np.abs(dx)))  # N·mm
+    return out
+
+
+def grip_features(df: pd.DataFrame, thickness_mm: float) -> Dict[str, float]:
+    """3-fingertip squeeze / soft-gripper handling metrics (same motion as uniformity)."""
+    base = uniformity_features(df, thickness_mm)
+    out = {k.replace("unif_", "grip_"): v for k, v in base.items() if k.startswith("unif_")}
+    # also keep firmness-style F25 from the shared press
+    out.update({k: v for k, v in base.items() if k.startswith("firm_") or k.startswith("unif_")})
+    f = out.get("grip_force_mean", out.get("unif_force_mean", NAN))
+    if f == f and FINGERTIP_AREA_M2 > 0:
+        # mean pressure over one fingertip area, kPa
+        out["grip_pressure_kpa"] = float(f / FINGERTIP_AREA_M2 / 1000.0)
+    else:
+        out["grip_pressure_kpa"] = NAN
+    # peak shear from Fx/Fy if columns exist
+    S = n_sensors(df)
+    shears = []
+    hold = df[df["phase"] == "W"]
+    if len(hold) < 3:
+        hold = df[df["fz_mean"] >= df["fz_mean"].quantile(0.9)]
+    for i in range(S):
+        if f"s{i}_fx" in hold.columns:
+            shears.append(float(np.hypot(hold[f"s{i}_fx"].mean(), hold[f"s{i}_fy"].mean())))
+    out["grip_shear_mean_n"] = float(np.mean(shears)) if shears else NAN
+    return out
+
+
+def pass_fail(test: str, feats: Dict[str, float]) -> Dict[str, object]:
+    """Band check against PASS_FAIL thresholds. Returns {status, metric, value, lo, hi, reason}."""
+    spec = PASS_FAIL.get(test)
+    if not spec:
+        return {"status": "n/a", "metric": None, "value": None, "lo": None, "hi": None,
+                "reason": f"no pass/fail band for {test!r}"}
+    key, lo, hi = spec["metric"], spec["lo"], spec["hi"]
+    val = feats.get(key)
+    if val is None or val != val:
+        return {"status": "fail", "metric": key, "value": val, "lo": lo, "hi": hi,
+                "reason": f"{key} missing"}
+    if test == "stickiness" and not feats.get("stick_has_tension"):
+        return {"status": "fail", "metric": key, "value": float(val), "lo": lo, "hi": hi,
+                "reason": "no tensile Fz on retract — check food-safe cap / GEN4 resultant sign"}
+    ok = lo <= float(val) <= hi
+    return {"status": "pass" if ok else "fail", "metric": key, "value": float(val),
+            "lo": lo, "hi": hi, "unit": spec.get("unit", ""),
+            "reason": "in band" if ok else f"{key}={val:.3f} outside [{lo}, {hi}]"}
+
+
 def poke_features(df: pd.DataFrame, thickness_mm: float) -> Dict[str, float]:
     d, w, u = _seg(df, 0), _seg(df, 1), _seg(df, 2)
     out = {"poke_peak_n": NAN, "poke_relax_pct": NAN, "poke_springback": NAN, "poke_depth_mm": NAN}
@@ -246,6 +331,8 @@ EXTRACTORS = {
     "uniformity": uniformity_features,
     "crust": crust_features,
     "poke": poke_features,
+    "stickiness": stickiness_features,
+    "grip": grip_features,
 }
 
 

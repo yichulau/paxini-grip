@@ -165,6 +165,13 @@ paxini-grip dashboard --mock                       # http://localhost:8501
 
 See [resources/README.md](resources/README.md) for the complete hackathon playbook.
 
+## Full design & shopping list
+
+Complete mechanical/electrical design for the 3-fingertip GEN4 press, with assembly
+drawings and a Taobao shopping list (≈ ¥320–580 excl. Paxini parts):
+[hardware/shopping_list.md](hardware/shopping_list.md) · [hardware/mechanical.md](hardware/mechanical.md) ·
+[hardware/img/](hardware/img/). **No robot arm required** — see [docs/why_not_a_robot_arm.md](docs/why_not_a_robot_arm.md) (SO-ARM101 costs ~3–7× this whole station).
+
 ## GEN4 sensors (experimental) — `feat/gen4-support`
 
 The hardware we received is **PX6AX GEN4**. GEN3 remains the verified path; GEN4 is wired in behind a switch and a

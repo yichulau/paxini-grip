@@ -68,3 +68,22 @@ A fingertip has about 1/6 of the contact area of a 36 mm AACC plate, and Fz is r
 * Room temperature and time since slicing recorded in notes. Test slices within 10 min of cutting, because they dry out.
 * Re-zero the sensors every 30 min, or after any bump or cover change.
 * Each spot is pressed only once per test. The panel moves to a fresh spot between TPA and relaxation.
+
+## 7. Dough stickiness (Chen–Hoseney style pull-off) — `run stickiness`
+* **Reference idea:** a probe presses dough, then retracts. **Peak stickiness** = peak pull-off force; **adhesion work** = area under the tensile curve. Published parameters (Chen–Hoseney): contact force 0.4 N, trigger 0.05 N, contact 0.1 s, speed 0.5 mm/s, retract 4 mm.
+* **Ours (position-controlled approximation):** `STICK` — shallow press (~2 mm + pre-travel) at 0.5 mm/s, hold 0.1 s, retract ≥4 mm at 0.5 mm/s then return to start. Host scores `stick_peak_pull_n` (peak tensile |Fz|) and `stick_work_nj` (N·mm).
+* **Can Paxini sense pull?**
+  * **GEN4 resultant Fx/Fy/Fz:** yes in principle — signed int16 @ 0.05 N/LSB; after our sign flip, **pressing = positive Fz**, so **pull/adhesion = negative Fz**. Flagged in features as `stick_has_tension`.
+  * **Per-taxel Fz:** **no** — uint8 compression-only. Stickiness uses the **resultant**, not the taxel map.
+  * **GEN3 resultant:** Fx/Fy int8, Fz **uint8** → compression-only on the wire. Stickiness on GEN3 needs a workaround (host-side inference from loss-of-contact) or an HX711 under a sticky fixture — **not recommended**; use GEN4.
+* **Food-safe flat/silicone cap is required** so the dough can wet a flat face; bare domes often release with no measurable pull.
+* Pass/fail band (ASSUMPTION): `stick_peak_pull_n` in 0.05–1.5 N — tune with bakers.
+
+## 8. Three-fingertip grip / squeeze — `run grip`
+* Same motion as crumb uniformity (25 % press, 1 s hold). Scored as soft-gripper handling for fragile bakery items: mean force, **pressure P = F/A** (`grip_pressure_kpa`), sensor CV, peak shear Fx/Fy.
+* Example from the write-up: 2 N over 4 cm² = 5 kPa. Our default area is one ~15 mm flat cap (≈1.77 cm²) — **measure your cap and set `FINGERTIP_AREA_M2`**.
+* Pass/fail band (ASSUMPTION): 0.5–15 kPa.
+
+## Pass / fail
+* Dashboard and `features.pass_fail(test, feats)` compare the key metric to `config.PASS_FAIL` bands.
+* Status is **pass** / **fail** / **n/a**. Thresholds are starting guesses — calibrate on day 2 against baker ratings.

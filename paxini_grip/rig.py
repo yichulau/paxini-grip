@@ -18,6 +18,9 @@ from .config import RIG_BAUD, RIG_STREAM_HZ
 
 POKE_DEFAULTS = (10.0, 5.0, 2.0)  # depth mm, speed mm/s, hold s (firmware config.h)
 POKE_RETRACT_MM_S = 0.5  # slow retract so the fingertip can follow the dough spring-back
+STICK_DEFAULTS = (2.0, 0.5, 0.1)  # Chen-Hoseney-style approx (depth, mm/s, hold s)
+STICK_RETRACT_MM = 4.0
+STICK_RETRACT_MM_S = 0.5
 
 
 class RigError(RuntimeError):
@@ -70,17 +73,23 @@ def plan_command(line: str, start_mm: float, cfg: RigSettings, homed: bool) -> T
         target, v = args[0], (args[1] if len(args) > 1 else 5.0)
         check(target)
         return cmd, [Segment("move", target, v, phase="M")]
-    if cmd in ("PRESS", "POKE"):
+    if cmd in ("PRESS", "POKE", "STICK"):
         poke = cmd == "POKE"
-        defaults = list(POKE_DEFAULTS) if poke else [-1.0, 1.0, 0.0]  # firmware defaults
+        stick = cmd == "STICK"
+        defaults = list(STICK_DEFAULTS if stick else POKE_DEFAULTS if poke else [-1.0, 1.0, 0.0])
         d, v, hold = (args + defaults[len(args):])[:3]
         if d <= 0 or v <= 0 or hold < 0:
-            raise RigError("bad PRESS/POKE args")
+            raise RigError("bad PRESS/POKE/STICK args")
         check(start_mm + d)
         segs = [Segment("move", start_mm + d, v, phase="D")]
         if hold > 0:
             segs.append(Segment("dwell", dwell_s=hold, phase="W"))
-        segs.append(Segment("move", start_mm, POKE_RETRACT_MM_S if poke else v, phase="U"))
+        up_v = STICK_RETRACT_MM_S if stick else POKE_RETRACT_MM_S if poke else v
+        if stick:
+            mid = max(0.0, start_mm + d - STICK_RETRACT_MM)
+            if mid < start_mm + d - 0.05:
+                segs.append(Segment("move", mid, up_v, phase="U"))
+        segs.append(Segment("move", start_mm, up_v, phase="U"))
         return cmd, segs
     if cmd == "TPA":
         if len(args) < 2:
@@ -368,7 +377,7 @@ class FakeFirmwareSerial:
             r.home()
             self._emit(f"P,{int(r.t*1000)+self.t_ms0},{r.pos:.4f},M,0")
             self._emit("DONE HOME")
-        elif cmd in ("MOVE", "PRESS", "TPA", "POKE"):
+        elif cmd in ("MOVE", "PRESS", "TPA", "POKE", "STICK"):
             try:
                 samples = r.execute(line)
             except RigError as e:

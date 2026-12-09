@@ -1,4 +1,4 @@
-"""The six bread/dough tests, expressed as rig commands.
+"""Bread/dough tests expressed as rig commands (firmness, TPA, stickiness, grip, …).
 
 Depths are measured from the probe's start position, which ``Session.prepare``
 puts ``pre_travel`` mm above the detected surface. See docs/test_protocols.md.
@@ -34,8 +34,18 @@ PROTOCOLS: Dict[str, Protocol] = {
         lambda h, pre: f"PRESS {pre + FIRMNESS_STRAIN * h + 0.5:.3f} {TEST_SPEED_MM_S} {RELAX_HOLD_S}"),
     "uniformity": Protocol(
         "uniformity", "Crumb uniformity (3 spots + taxel map)",
-        "Compress to 25 %, hold 1 s; spread of force across the 3 fingertips and across each 52-taxel map.",
+        "Compress to 25 %, hold 1 s; spread of force across the 3 fingertips and across each taxel map.",
         lambda h, pre: f"PRESS {pre + FIRMNESS_STRAIN * h + 0.5:.3f} {TEST_SPEED_MM_S} 1"),
+    "grip": Protocol(
+        "grip", "3-fingertip grip / squeeze",
+        "Same 25 % press as uniformity, scored as soft-gripper handling: mean pressure P=F/A, "
+        "sensor CV, peak shear. Use food-safe caps. Pass/fail uses grip thresholds.",
+        lambda h, pre: f"PRESS {pre + FIRMNESS_STRAIN * h + 0.5:.3f} {TEST_SPEED_MM_S} 1"),
+    "stickiness": Protocol(
+        "stickiness", "Dough stickiness (Chen-Hoseney style pull-off)",
+        "Shallow press, 0.1 s hold, 4 mm retract at 0.5 mm/s; peak pull-off Fz and adhesion work. "
+        "Needs tensile Fz (GEN4 resultant is signed — see docs).",
+        lambda h, pre: f"STICK {pre + 2.0:.3f} 0.5 0.1"),
     "crust": Protocol(
         "crust", "Crust crispness (force-drop count)",
         "Slow 0.5 mm/s press 6 mm into the crust; count sudden force drops (fractures).",
@@ -47,3 +57,5 @@ PROTOCOLS: Dict[str, Protocol] = {
 }
 
 PANEL = ["tpa", "relaxation"]  # standard per-sample panel used for ML features
+# Demo panel that covers the write-up's three QA pillars + pass/fail:
+QA_PANEL = ["firmness", "stickiness", "grip"]
