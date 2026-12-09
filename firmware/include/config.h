@@ -1,0 +1,52 @@
+// Press-rig configuration defaults. Pins are normally set per-env in
+// platformio.ini; these #ifndef fallbacks keep the sketch buildable anywhere.
+#pragma once
+
+#ifndef PIN_STEP
+#define PIN_STEP 25
+#endif
+#ifndef PIN_DIR
+#define PIN_DIR 26
+#endif
+#ifndef PIN_EN
+#define PIN_EN 27
+#endif
+#ifndef PIN_HOME
+#define PIN_HOME 32          // limit switch, NO contact to GND, internal pull-up
+#endif
+#ifndef PIN_ESTOP
+#define PIN_ESTOP -1         // -1 = no E-stop input. NC contact to GND; open = STOP
+#endif
+#ifndef PIN_LED
+#define PIN_LED -1           // -1 = no status LED
+#endif
+
+// ---- Mechanics -------------------------------------------------------------
+// NEMA17 1.8 deg = 200 full steps/rev. T8 lead screw: 8 mm/rev (4-start, 2 mm pitch).
+#define FULL_STEPS_PER_REV 200
+#define LEAD_MM_PER_REV    8.0f
+#ifndef DEFAULT_MICROSTEPS
+#define DEFAULT_MICROSTEPS 16
+#endif
+
+// ---- Motion defaults (all runtime-adjustable via SET) -------------------------
+#define DEFAULT_MAX_TRAVEL_MM   80.0f   // soft limit below home
+#define DEFAULT_ACCEL_MM_S2     200.0f  // high accel -> near-constant test speed
+#define DEFAULT_MAX_SPEED_MM_S  20.0f
+#define HOME_FAST_MM_S          8.0f
+#define HOME_SLOW_MM_S          1.0f
+#define HOME_BACKOFF_MM         2.0f
+#define HOME_MAX_SEEK_MM        (DEFAULT_MAX_TRAVEL_MM + 20.0f)
+
+// POKE defaults: digital "baker's finger poke" on dough
+#define POKE_DEPTH_MM   10.0f
+#define POKE_SPEED_MM_S 5.0f
+#define POKE_HOLD_S     2.0f
+#define POKE_RETRACT_MM_S 0.5f  // slow retract: fingertip follows the dough spring-back
+
+#define DEFAULT_STREAM_HZ 100   // position stream rate while active
+#define SERIAL_BAUD 115200
+#define FW_VERSION "paxini-grip-rig 0.1.0"
+
+// Direction convention: +mm = probe moves DOWN into the sample, 0 = home (top).
+// If your motor runs the wrong way, SET invert_dir 1 (or swap one coil pair).
