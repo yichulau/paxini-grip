@@ -66,12 +66,17 @@ MODULE_NAMES: Tuple[str, ...] = (
     "Palm-5", "Palm-6", "Palm-7", "Palm-8",
 )
 
-# Single-Channel Serial Converter Board (fin_master) function codes & 32-bit addresses
+# Single-Channel Serial Converter Board (GEN3 fin_master) & GEN4 UART protocol
 FIN_FC_CALIBRATE = 0x79
 FIN_FC_FORCE = 0x7B  # OR with 0x80 -> 0xFB for read
 FIN_ADDR_CALIBRATE = 0x00000003
-FIN_ADDR_RESULTANT = 0x000003F0
-FIN_ADDR_DISTRIBUTED = 0x0000040E
+FIN_ADDR_RESULTANT = 0x000003F0       # GEN3: 3 bytes (int8, int8, uint8) @ 0.1 N/LSB
+FIN_ADDR_DISTRIBUTED = 0x0000040E     # GEN3 & GEN4: 1038 (n_points * 3 bytes) @ 0.1 N/LSB
+
+# Official PX6AX GEN4 UART Application Area (User Manual §4.5.2)
+GEN4_ADDR_RESULTANT = 20050           # 0x00004E52: 6 bytes (3 x int16/uint16 LE) @ 0.05 N/LSB
+GEN4_RESULTANT_SCALE_N = 0.05         # Example from manual: Fz=20 -> 20 * 0.05 N = 1.0 N
+GEN4_DEFAULT_DEVICE_IDS = (0x03, 0x01, 0x02)  # DP=3, CP/MC=1, IP=2
 
 FIN_STATUS_NAMES: Dict[int, str] = {
     0x00: "ERR_SUC",
@@ -112,14 +117,36 @@ def _signed_i8(b: int) -> int:
 
 
 def decode_resultant_6bytes(buf: bytes) -> Tuple[int, int, int]:
-    """Decode High-Speed 6-byte module resultant force into raw (Fx, Fy, Fz) LSB counts."""
+    """Decode GEN3 High-Speed 6-byte module resultant force into raw (Fx, Fy, Fz) LSB counts."""
     if len(buf) < 6:
         raise FrameError(f"Expected 6 bytes for resultant force, got {len(buf)}")
     return _signed_i8(buf[0]), _signed_i8(buf[2]), int(buf[4])
 
 
+def decode_gen4_resultant_6bytes(buf: bytes, scale: float = GEN4_RESULTANT_SCALE_N) -> Tuple[float, float, float]:
+    """Decode GEN4 6-byte resultant force at addr 20050-20055 into (Fx, Fy, Fz) Newtons.
+
+    Official GEN4 manual §4.5.2:
+      - Fx (20050-20051): signed 16-bit LE (-200..+200) -> ±10.0 N
+      - Fy (20052-20053): signed 16-bit LE (-200..+200) -> ±10.0 N
+      - Fz (20054-20055): 16-bit LE (0..500; if negative per footnote *2, inverted to positive) -> 0..25.0 N
+      - Scale: 0.05 N / LSB
+    """
+    if len(buf) < 6:
+        raise FrameError(f"Expected 6 bytes for GEN4 resultant force, got {len(buf)}")
+    fx_raw = int.from_bytes(buf[0:2], "little", signed=True)
+    fy_raw = int.from_bytes(buf[2:4], "little", signed=True)
+    fz_signed = int.from_bytes(buf[4:6], "little", signed=True)
+    fz_mag = abs(fz_signed) if fz_signed < 0 else fz_signed
+    return (
+        round(fx_raw * scale, 3),
+        round(fy_raw * scale, 3),
+        round(fz_mag * scale, 3),
+    )
+
+
 def decode_force_3bytes(buf: bytes) -> Tuple[int, int, int]:
-    """Decode 3-byte force vector (fin_master resultant or 1 distributed taxel) into raw LSB counts."""
+    """Decode 3-byte force vector (GEN3 fin_master resultant or 1 distributed taxel) into raw LSB counts."""
     if len(buf) < 3:
         raise FrameError(f"Expected 3 bytes for force triple, got {len(buf)}")
     return _signed_i8(buf[0]), _signed_i8(buf[1]), int(buf[2])

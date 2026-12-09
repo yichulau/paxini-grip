@@ -218,3 +218,55 @@ def test_mock_board_and_csv_recorder_roundtrip(tmp_path: Path) -> None:
     replayed = list(replay_csv(out_csv))
     assert len(replayed) == 60
     assert replayed[50].first_module().fz == pytest.approx(frames[50].modules["Thumb-Tip"].fz, abs=1e-2)
+
+
+def test_gen4_official_manual_uart_frames_and_resultant_decode() -> None:
+    from paxini_grip import (
+        GEN4_ADDR_RESULTANT,
+        Gen4SerialBoard,
+        decode_gen4_resultant_6bytes,
+    )
+
+    # Exact byte-for-byte examples from PX6AX_GEN4_Tactile_Sensor_User_Manual.pdf §4.3.3 (p.21)
+    assert build_fin_request(FIN_FC_FORCE, FIN_ADDR_DISTRIBUTED, read=True, data_len=32, device_id=1).hex().upper() == "55AA09000100FB0E0400002000CA"
+    assert build_fin_request(FIN_FC_FORCE, FIN_ADDR_DISTRIBUTED, read=True, data_len=32, device_id=2).hex().upper() == "55AA09000200FB0E0400002000C9"
+    assert build_fin_request(FIN_FC_FORCE, FIN_ADDR_DISTRIBUTED, read=True, data_len=32, device_id=3).hex().upper() == "55AA09000300FB0E0400002000C8"
+
+    # Official manual §4.5.2 (p.24): Fz=20 -> 20 * 0.05 N = 1.0 N; Fx=-40 -> -2.0 N; Fy=+10 -> +0.5 N
+    raw6 = (-40).to_bytes(2, "little", signed=True) + (10).to_bytes(2, "little", signed=True) + (20).to_bytes(2, "little", signed=True)
+    assert decode_gen4_resultant_6bytes(raw6) == (-2.0, 0.5, 1.0)
+    # Also verify negative-direction Fz inversion per manual footnote *2
+    raw6_neg_fz = (0).to_bytes(2, "little", signed=True) + (0).to_bytes(2, "little", signed=True) + (-36).to_bytes(2, "little", signed=True)
+    assert decode_gen4_resultant_6bytes(raw6_neg_fz) == (0.0, 0.0, 1.8)
+
+    # Verify GEN4 registry lookup
+    spec = lookup_sensor("PX6AX-GEN4-DP-S2015-Elite", generation="GEN4")
+    assert spec.n_points == 85
+    assert spec.default_device_id == 3
+
+    # Full Gen4SerialBoard mock handshake with device_id=3 auto-probe
+    def responder(req: bytes) -> bytes:
+        dev = req[4]
+        fc = req[6]
+        addr = int.from_bytes(req[7:11], "little")
+        if dev != 3:
+            return b""
+        if fc == FIN_FC_CALIBRATE:
+            return _make_fin_resp(fc, addr, b"", status=0x00, dev_id=3)
+        if addr == GEN4_ADDR_RESULTANT:
+            return _make_fin_resp(fc, addr, raw6, status=0x00, dev_id=3)
+        if addr == FIN_ADDR_DISTRIBUTED:
+            return _make_fin_resp(fc, addr, bytes([0, 0, 5] * 85), status=0x00, dev_id=3)
+        return b""
+
+    transport = InMemoryTransport(responder=responder)
+    with Gen4SerialBoard("MOCK", sensor="PX6AX-GEN4-DP-S2015-Elite", transport=transport) as board:
+        assert board.probe_device_id() == 3
+        board.calibrate()
+        frame = board.read_once()
+
+    mod = frame.first_module()
+    assert mod.module_name == "GEN4-ID3"
+    assert (mod.fx, mod.fy, mod.fz) == (-2.0, 0.5, 1.0)
+    assert mod.distributed.shape == (85, 3)
+    assert float(mod.distributed[0, 2]) == pytest.approx(0.5, abs=1e-4)

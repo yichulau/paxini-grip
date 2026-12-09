@@ -26,6 +26,8 @@ from .protocol import (
     FIN_FC_CALIBRATE,
     FIN_FC_FORCE,
     FIN_STATUS_NAMES,
+    GEN4_ADDR_RESULTANT,
+    GEN4_DEFAULT_DEVICE_IDS,
     HS_FC_READ,
     HS_FC_WRITE,
     MODULE_NAMES,
@@ -42,6 +44,7 @@ from .protocol import (
     counts_to_newtons,
     decode_distributed_array,
     decode_force_3bytes,
+    decode_gen4_resultant_6bytes,
     parse_active_modules,
     parse_auto_push,
     parse_fin_response,
@@ -355,6 +358,85 @@ class SerialBoard:
                 break
             seq += 1
             yield self.read_once(timestamp_s=elapsed, seq=seq, apply_tare=apply_tare)
+
+
+# ---- PX6AX GEN4 UART Driver (Official Manual §4.3 & §4.5) ------------------
+
+
+class Gen4SerialBoard(SerialBoard):
+    """Driver for PaXini PX6AX GEN4 sensors over UART (921600 8N1).
+
+    Follows official ``PX6AX_GEN4_Tactile_Sensor_User_Manual.pdf`` §4.3 & §4.5:
+      - Resultant force: 6 bytes at addr 20050 (0x00004E52), 16-bit LE, **0.05 N / LSB**
+      - Distributed grid: ``n_points * 3`` bytes at addr 1038 (0x0000040E), 8-bit, 0.1 N / LSB
+      - Zero calibration: write ``0x01`` to addr 3 via FC ``0x79``
+      - Default UART device address: ``0x03`` (DP fingertip), ``0x02`` (IP pad), ``0x01`` (CP/MC)
+    """
+
+    def __init__(
+        self,
+        port: str,
+        *,
+        sensor: str = "PX6AX-GEN4-DP-S2015-Elite",
+        n_points: Optional[int] = None,
+        device_id: Optional[int] = None,
+        baudrate: int = DEFAULT_BAUDRATE,
+        response_timeout: float = 0.5,
+        transport: Optional[BaseTransport] = None,
+        auto_track_tare: bool = False,
+    ) -> None:
+        spec = lookup_sensor(sensor, generation="GEN4") if sensor else None
+        resolved_id = device_id if device_id is not None else (spec.default_device_id if spec else 0x03)
+        resolved_pts = int(n_points) if n_points is not None else (spec.n_points if spec else 85)
+        super().__init__(
+            port,
+            sensor="",
+            n_points=resolved_pts,
+            device_id=resolved_id,
+            baudrate=baudrate,
+            response_timeout=response_timeout,
+            transport=transport,
+            auto_track_tare=auto_track_tare,
+        )
+        self.spec = spec
+
+    def probe_device_id(self, candidates: Tuple[int, ...] = (0x03, 0x01, 0x02, 0x04, 0x05, 0x06)) -> int:
+        """Scan UART device addresses until a GEN4 sensor answers addr 20050 cleanly."""
+        orig_id = self.device_id
+        for cid in candidates:
+            self.device_id = cid
+            try:
+                self.transport.reset_input()
+                raw = self._read_region(GEN4_ADDR_RESULTANT, 6)
+                if len(raw) == 6:
+                    return cid
+            except Exception:
+                continue
+        self.device_id = orig_id
+        raise DeviceError(f"No GEN4 sensor responded on device IDs {candidates}")
+
+    def read_once(self, *, timestamp_s: float = 0.0, seq: int = 1, apply_tare: bool = True) -> HandFrame:
+        res_bytes = self._read_region(GEN4_ADDR_RESULTANT, 6)
+        dist_bytes = self._read_region(FIN_ADDR_DISTRIBUTED, self.n_points * 3)
+        res_n = decode_gen4_resultant_6bytes(res_bytes)
+        dist_n = decode_distributed_array(dist_bytes, self.n_points)
+        mod_name = f"GEN4-ID{self.device_id}"
+        if apply_tare:
+            res_n, dist_n = self.tare.apply(mod_name, res_n, dist_n, auto_track=self.auto_track_tare)
+        return HandFrame(
+            timestamp_s=round(timestamp_s, 4),
+            seq=seq,
+            modules={
+                mod_name: ModuleReading(
+                    module_name=mod_name,
+                    fx=res_n[0],
+                    fy=res_n[1],
+                    fz=res_n[2],
+                    distributed=dist_n,
+                    sensor_spec=self.spec,
+                )
+            },
+        )
 
 
 # ---- Built-in Mock Bread Board (Zero-Hardware Dev & Demo) ------------------

@@ -754,6 +754,39 @@ def iter_serial_converter_frames(
             )
 
 
+def iter_gen4_frames(
+    port: str,
+    sensor_model: str = "PX6AX-GEN4-DP-S2015-Elite",
+    device_id: Optional[int] = None,
+    calibrate: bool = True,
+    duration_s: Optional[float] = None,
+) -> Iterator[TactileFrame]:
+    """Poll live frames from a PaXini PX6AX GEN4 sensor over UART via paxini_grip."""
+    try:
+        from paxini_grip import Gen4SerialBoard
+    except ImportError as exc:
+        raise RuntimeError(
+            "paxini_grip is not installed. Run `pip install -e .` from the repo root."
+        ) from exc
+
+    with Gen4SerialBoard(port, sensor=sensor_model, device_id=device_id, auto_track_tare=True) as board:
+        if device_id is None:
+            board.probe_device_id()
+        if calibrate:
+            board.calibrate()
+        for hframe in board.stream(duration_s=duration_s):
+            mod = hframe.first_module()
+            variant = mod.sensor_spec.sensor_model if mod.sensor_spec else sensor_model
+            yield TactileFrame(
+                timestamp_s=hframe.timestamp_s,
+                fx=mod.fx,
+                fy=mod.fy,
+                fz=mod.fz,
+                distributed=mod.distributed,
+                sensor_variant=variant,
+            )
+
+
 # ---------------------------------------------------------------------------
 # CLI & Pretty Reporting
 # ---------------------------------------------------------------------------
@@ -771,13 +804,14 @@ def print_result(res: BreadQAResult) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="PaXini Tactile Bread QA Engine")
-    parser.add_argument("--mode", choices=["sim", "csv", "high-speed", "serial"], default="sim")
+    parser = argparse.ArgumentParser(description="PaXini Tactile Bread QA Engine (GEN3 + GEN4)")
+    parser.add_argument("--mode", choices=["sim", "csv", "gen4", "high-speed", "serial"], default="sim")
     parser.add_argument("--bread-type", default="white_loaf", help="Bread profile key in bread_qa_profiles.json")
     parser.add_argument("--condition", default="fresh_optimal", help="Sim condition (fresh_optimal, stale_hard, underbaked_soggy, overbaked_brittle, hollow_uneven, day_old)")
     parser.add_argument("--demo-all", action="store_true", help="Run simulated QA across all 6 bread conditions")
     parser.add_argument("--port", default="/dev/ttyUSB0", help="Serial port for PaXini board")
-    parser.add_argument("--sensor", default="PXSR-STDDP03G", help="Vendor part code for Serial Converter Board")
+    parser.add_argument("--sensor", default="PX6AX-GEN4-DP-S2015-Elite", help="Sensor model or vendor part code")
+    parser.add_argument("--device-id", type=int, default=None, help="Optional GEN4 UART device ID (auto-probed if omitted)")
     parser.add_argument("--calibrate", action="store_true", help="Zero-calibrate PaXini sensor before streaming")
     parser.add_argument("--duration", type=float, default=None, help="Optional live capture duration in seconds")
     parser.add_argument("--csv", type=Path, default=None, help="Input CSV path for --mode csv")
@@ -815,6 +849,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.csv is None:
                 parser.error("--csv is required when --mode csv")
             stream = iter_csv_frames(args.csv)
+        elif args.mode == "gen4":
+            stream = iter_gen4_frames(
+                args.port,
+                sensor_model=args.sensor,
+                device_id=args.device_id,
+                calibrate=args.calibrate,
+                duration_s=args.duration,
+            )
         elif args.mode == "high-speed":
             stream = iter_high_speed_frames(args.port, calibrate=args.calibrate, duration_s=args.duration)
         else:
