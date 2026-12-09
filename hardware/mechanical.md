@@ -92,5 +92,4 @@ NEMA17 + T8 screw + 2× MGN12H 200 mm rails + printed/coupler supports. Same mon
 | Pass/fail | dashboard | `config.PASS_FAIL` bands |
 
 ### Paxini tensile / pull force — design flag
-GEN4 **resultant** is signed → pull-off is measurable as negative Fz after our sign convention. "
-"Taxel Fz is uint8 → compression only. Confirm on day one with a sticky silicone pad and `run stickiness --mock` first, then hardware.
+GEN4 **resultant** is signed → pull-off is measurable as negative Fz after our sign convention. Taxel Fz is uint8 → compression only. The mock bread model is compression-only, so `run stickiness --mock` always reports "no tension"; confirm on hardware with a capped fingertip on a sticky dough or silicone pad.
