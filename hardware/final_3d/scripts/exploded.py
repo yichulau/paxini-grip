@@ -1,0 +1,28 @@
+from annotate import Annot
+cam = (0, 0, 150, 64, 0, 150, 1500)
+a = Annot("../renders/_expl_raw.png", cam, pad=(0, 0, 0, 200))
+a.title("Paxini-Grip FINAL rig: exploded view", "Parts pulled apart along their assembly axes  ·  press head stack (top → bottom): board 1 · aluminium strip · VHB · 2 tips · caps")
+px = True
+a.callout((756, 292), (560, 200), "Home switch\n(optional)", size=28, pixel=px)
+a.callout((1028, 422), (1500, 230), "NEMA17 + T8 slide module\n(100 mm stroke) + NEMA17 motor", size=28, pixel=px)
+a.callout((935, 974), (420, 560), "2020 upright 300 mm\n+ corner brackets", size=28, pixel=px)
+a.callout((1064, 919), (420, 800), "Carriage\n(front plate)", size=28, pixel=px)
+a.callout((738, 1151), (420, 1040), "12 V 5 A PSU", size=28, pixel=px)
+a.callout((640, 1685), (420, 1640), "Handheld baker probe\n(board 3)", size=28, pixel=px)
+a.callout((1027, 1478), (760, 1560), "E-stop", size=28, pixel=px)
+# press head stack, right side
+R = 2360
+a.callout((1328, 832), (R, 560), "Board 1 (GEN4 PXSR-STDOTO4B)*", size=28, align="right", pixel=px)
+a.callout((1348, 983), (R, 700), "Aluminium strip 100 × 20 × 3 mm", size=28, align="right", pixel=px)
+a.callout((1308, 1101), (R, 840), "3M VHB tape 2.3 mm (under strip)", size=28, align="right", pixel=px)
+a.callout((1384, 1188), (R, 980), "2 GEN4 fingertips*, 30 mm pitch", size=28, align="right", pixel=px)
+a.callout((1290, 1065), (420, 1250), "ESP32 + TMC2209\n+ expansion board", size=26, pixel=px)
+a.callout((1418, 1300), (760, 1330), "Food-safe\nsilicone caps", size=26, pixel=px)
+a.callout((1900, 1120), (2360, 1150), "Spare: board 2 + 2 tips", size=28, align="right", pixel=px)
+a.callout((1800, 1275), (2360, 1290), "4-port powered USB hub", size=28, align="right", pixel=px)
+a.callout((1475, 1301), (R, 1400), "Base plate 200 × 200 × 6 mm", size=28, align="right", pixel=px)
+a.callout((1507, 1426), (R, 1520), "Two 2020 feet, 200 mm", size=28, align="right", pixel=px)
+a.callout((1168, 1346), (900, 1700), "Bread slice 25 mm", size=28, align="center", pixel=px)
+a.callout((1206, 1539), (1350, 1760), "Food-safe cutting-board platform", size=28, align="center", pixel=px)
+a.footer("* ASSUMED dimensions: fingertip 15.4 × 20.4 × 9 mm (S2015 envelope), board 42 × 42 × 9 mm, slide-module envelope. Measure the real parts.", size=22)
+a.save("../renders/exploded_view.png")

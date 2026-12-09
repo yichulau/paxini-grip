@@ -1,0 +1,16 @@
+from annotate import Annot
+cam = (0, -10, 0, 0, 0, 180, 1100)
+a = Annot("../renders/_top_raw.png", cam, ortho=True, pad=(0, 30, 300, 40))
+a.title("Top view / layout (looking down, front edge at bottom)",
+        "Base 200 × 200 mm. Handheld probe and spare board 2 sit beside the rig.")
+a.callout((58, -67, 40), (60, 420), "12 V PSU\n(rear-left)", size=28)
+a.callout((-48, -80, 30), (1800, 380), "ESP32 + TMC2209\nexpansion board (rear-right)", size=28)
+a.callout((76, 79, 60), (330, 1450), "E-stop\n(front-left)", size=28)
+a.callout((-83, 66, 40), (2060, 1330), "USB hub", size=28)
+a.callout((-6, 26, 90), (2200, 1180), "Press head: strip +\n2 tips over the slice", size=28)
+a.callout((156, 30, 22), (60, 950), "Handheld baker\nprobe (board 3)", size=28)
+a.callout((-150, -10, 9), (1800, 650), "Spare: board 2\n+ 2 tips", size=28)
+a.dim((-100, 100, 0), (100, 100, 0), "200 mm", offset=(0, 200), size=26)
+a.dim((-100, -100, 0), (-100, 100, 0), "200 mm", offset=(640, 0), size=26)
+a.footer("Footprint: base 200 × 200 mm; about 370 × 265 mm including the handheld probe and spare on the sides. ASSUMED sizes marked in the design sheet.", size=22)
+a.save("../renders/top_layout.png")
