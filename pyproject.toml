@@ -1,24 +1,40 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "paxini-grip"
 version = "0.1.0"
-description = "In-house Python SDK and Bread QA toolkit for PaXini PX-6AX GEN3 multidimensional tactile sensors"
+description = "In-house Python SDK and Bread QA toolkit for PaXini PX-6AX GEN3 tactile sensors, with a motorised press rig"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 dependencies = [
+    # in-house SDK
     "numpy>=1.24.0",
     "pyserial>=3.5",
+    # press-rig QA layer
+    "pandas>=1.5",
+    "scikit-learn>=1.2",
+    "joblib>=1.2",
+    "matplotlib>=3.5",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0.0"]
+# Community SDK (MIT, https://github.com/Jingyi-Z/paxini-sdk); optional alternative
+# hardware backend for the press-rig reader (`--sensor-backend paxini-sdk`).
+paxini-sdk = ["paxini-sdk>=0.1.0"]
+parquet = ["pyarrow>=10"]
+dashboard = ["streamlit>=1.30"]
 viz = ["rerun-sdk>=0.18.0"]
+dev = ["pytest>=8.0.0", "paxini-sdk>=0.1.0", "pyarrow>=10", "streamlit>=1.30"]
 
 [project.scripts]
 paxini-grip = "paxini_grip.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["paxini_grip*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "resources/scripts"]

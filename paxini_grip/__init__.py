@@ -1,4 +1,14 @@
-"""paxini_grip — In-house Python SDK for PaXini PX-6AX GEN3 Tactile Sensors."""
+"""paxini_grip — In-house Python SDK for PaXini PX-6AX GEN3 Tactile Sensors,
+plus the press-rig bread QA toolkit.
+
+SDK layer (zero third-party SDK deps): protocol, transport, boards, tare,
+registry, recorder, cli (``list``/``sensors``/``smoke``/``record``).
+
+Press-rig QA layer (imported on demand, needs pandas/scikit-learn):
+config, taxels, bread_model (simulator), sensor (readers for paxini-sdk *or*
+the in-house SDK, plus mock), rig (press-rig serial control + mock), sync,
+logging_io, qa_protocols, features, ml, session, dashboard.
+"""
 
 from .boards import HandFrame, HighSpeedBoard, MockBreadBoard, ModuleReading, SerialBoard
 from .exceptions import (

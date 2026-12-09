@@ -1,0 +1,431 @@
+"""Tactile sensor readers for the press rig.
+
+Two interchangeable hardware backends feed the same ``SensorBatch`` format:
+
+* ``backend="paxini-sdk"`` -> ``PaxiniSensorReader`` (community paxini-sdk,
+  verified on PXSR-STDOTO4B + DP-S2015-Elite hardware by its author)
+* ``backend="inhouse"``    -> ``InhouseSensorReader`` (this repo's own GEN3 SDK:
+  ``paxini_grip.boards.HighSpeedBoard`` / ``SerialBoard``)
+* ``backend="auto"``       -> paxini-sdk if installed, else in-house
+
+Details:
+
+* ``PaxiniSensorReader`` — real hardware via paxini-sdk
+  (https://github.com/Jingyi-Z/paxini-sdk, ``pip install paxini-sdk``).
+  Default backend is the High-Speed Communication Board (PXSR-STDOTO4B)
+  using ``HighSpeedHandBoard.stream_auto_push()``; a ``serial-converter``
+  backend polls one ``SingleSensorBoard`` per port instead.
+* ``MockSensorReader`` — runs ``BreadModel`` against the ``MockRig``
+  trajectory so the whole pipeline works without hardware.
+
+paxini-sdk API used (verified against paxini-sdk 0.1.0 source):
+  HighSpeedHandBoard(port, baudrate=921600).open()/.close()
+  .read_version() -> str
+  .calibrate()                     zero baseline at current load (no auto-push running)
+  .read_auto_push_config() -> AutoPushConfig(active_modules=[idx...], point_counts={idx: n})
+  .stream_auto_push(config=..., duration=None) -> Iterator[AutoPushFrame]
+  AutoPushFrame.resultant_forces_newtons   {module_name: (fx, fy, fz)}  N
+  AutoPushFrame.distributed_forces_newtons {module_name: [(fx, fy, fz), ...]}  N
+  paxini_sdk.registers.MODULE_NAMES[idx] -> e.g. "Index-Tip"
+  SingleSensorBoard(port, sensor="PXSR-STDDP03G").calibrate()
+  .read_resultant_force() -> (fx, fy, fz) counts; .read_distributed_force() -> [DistributedPoint(fx, fy, fz)] counts
+"""
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Deque, List, Optional, Sequence
+
+import numpy as np
+
+from .bread_model import BreadModel, frame_times
+from .config import FORCE_LSB_N, N_SENSORS, N_TAXELS, SENSOR_BAUD, SENSOR_PART_CODE
+
+
+@dataclass
+class SensorBatch:
+    """A block of frames. Shapes: t (n,), fx/fy/fz (n, S), taxels_fz (n, S, 52)."""
+
+    t: np.ndarray
+    fx: np.ndarray
+    fy: np.ndarray
+    fz: np.ndarray
+    taxels_fz: np.ndarray
+    modules: List[str] = field(default_factory=list)
+
+    @property
+    def n_sensors(self) -> int:
+        return self.fz.shape[1]
+
+    def __len__(self) -> int:
+        return len(self.t)
+
+    @staticmethod
+    def empty(n_sensors: int, modules=None) -> "SensorBatch":
+        z = np.zeros((0, n_sensors))
+        return SensorBatch(np.zeros(0), z, z.copy(), z.copy(), np.zeros((0, n_sensors, N_TAXELS)), list(modules or []))
+
+    @staticmethod
+    def from_rows(rows: Sequence[tuple], modules: List[str]) -> "SensorBatch":
+        if not rows:
+            return SensorBatch.empty(len(modules), modules)
+        t = np.array([r[0] for r in rows])
+        res = np.stack([r[1] for r in rows])          # (n, S, 3)
+        tax = np.stack([r[2] for r in rows])          # (n, S, 52)
+        return SensorBatch(t, res[:, :, 0], res[:, :, 1], res[:, :, 2], tax, list(modules))
+
+
+def frame_to_row(frame, modules: Sequence[str], t: Optional[float] = None) -> tuple:
+    """Convert a paxini-sdk ``AutoPushFrame`` into (t, resultant (S,3), taxel_fz (S,52))."""
+    res = frame.resultant_forces_newtons
+    dist = frame.distributed_forces_newtons
+    r = np.full((len(modules), 3), np.nan)
+    tx = np.full((len(modules), N_TAXELS), np.nan)
+    for i, name in enumerate(modules):
+        if name in res:
+            r[i] = res[name]
+        pts = dist.get(name)
+        if pts:
+            fz = np.array([p[2] for p in pts[:N_TAXELS]], dtype=float)
+            tx[i, : len(fz)] = fz
+    return (time.monotonic() if t is None else t, r, tx)
+
+
+class _ThreadedReader:
+    """Shared ring-buffer/capture machinery for hardware readers."""
+
+    def __init__(self):
+        self.modules: List[str] = []
+        self._ring: Deque[tuple] = deque(maxlen=2000)
+        self._capture: Optional[list] = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.error: Optional[BaseException] = None
+
+    def _push(self, row: tuple):
+        with self._lock:
+            self._ring.append(row)
+            if self._capture is not None:
+                self._capture.append(row)
+
+    def start_capture(self):
+        with self._lock:
+            self._capture = []
+
+    def stop_capture(self) -> SensorBatch:
+        with self._lock:
+            rows, self._capture = self._capture or [], None
+        return SensorBatch.from_rows(rows, self.modules)
+
+    def latest(self, seconds: float = 2.0) -> SensorBatch:
+        now = time.monotonic()
+        with self._lock:
+            rows = [r for r in self._ring if r[0] >= now - seconds]
+        return SensorBatch.from_rows(rows, self.modules)
+
+    def read_static_fz(self, duration: float = 0.15) -> np.ndarray:
+        time.sleep(duration)
+        b = self.latest(duration)
+        if len(b) == 0:
+            raise RuntimeError("no sensor frames received" + (f": {self.error}" if self.error else ""))
+        return np.nanmean(b.fz, axis=0)
+
+    def rate_hz(self) -> float:
+        b = self.latest(2.0)
+        return (len(b) - 1) / (b.t[-1] - b.t[0]) if len(b) > 2 else 0.0
+
+    def _start_thread(self, target):
+        self._stop.clear()
+        self._thread = threading.Thread(target=target, daemon=True)
+        self._thread.start()
+
+    def _join(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+
+class PaxiniSensorReader(_ThreadedReader):
+    """Real Paxini fingertips through the High-Speed Communication Board.
+
+    ASSUMPTION: the three fingertips are plugged into three module slots of the
+    PXSR-STDOTO4B and show up as active modules. Pass ``modules=[...]`` with
+    the names from ``paxini_sdk.registers.MODULE_NAMES`` to pin the order
+    (sensor 0/1/2 = left/centre/right on the probe head); otherwise the first
+    ``n_sensors`` active modules are used in board order.
+    """
+
+    def __init__(self, port: str, modules: Optional[List[str]] = None, n_sensors: int = N_SENSORS,
+                 calibrate: bool = True, baud: int = SENSOR_BAUD):
+        super().__init__()
+        self.port, self.req_modules, self.n_sensors = port, modules, n_sensors
+        self.do_calibrate, self.baud = calibrate, baud
+        self.board = None
+        self.version = ""
+        self.config = None
+
+    def open(self) -> "PaxiniSensorReader":
+        from paxini_sdk import HighSpeedHandBoard
+        from paxini_sdk import registers
+
+        self.board = HighSpeedHandBoard(self.port, self.baud)
+        self.board.open()
+        self.version = self.board.read_version()
+        if self.do_calibrate:
+            self.board.calibrate()  # probe must be in free air
+        self.config = self.board.read_auto_push_config()
+        active = [registers.MODULE_NAMES[m] for m in self.config.active_modules]
+        if self.req_modules:
+            missing = [m for m in self.req_modules if m not in active]
+            if missing:
+                raise RuntimeError(f"modules {missing} not active; board reports {active}")
+            self.modules = list(self.req_modules)
+        else:
+            if not active:
+                raise RuntimeError("High-Speed board reports no active modules (check sensor cables)")
+            self.modules = active[: self.n_sensors]
+        self._start_thread(self._run)
+        return self
+
+    def _run(self):
+        gen = self.board.stream_auto_push(config=self.config)
+        try:
+            for frame in gen:
+                if self._stop.is_set():
+                    break
+                self._push(frame_to_row(frame, self.modules))
+        except BaseException as e:  # surface errors to the UI instead of dying silently
+            self.error = e
+        finally:
+            gen.close()  # runs the SDK's disable_auto_push()
+
+    def recalibrate(self):
+        """Stop streaming, re-zero (probe in free air!), restart."""
+        self._join()
+        self.board.calibrate()
+        self._start_thread(self._run)
+
+    def close(self):
+        self._join()
+        if self.board:
+            self.board.close()
+
+
+class SerialConverterReader(_ThreadedReader):
+    """Fallback: one Serial Converter Board per fingertip, polled round-robin."""
+
+    def __init__(self, ports: Sequence[str], calibrate: bool = True, baud: int = SENSOR_BAUD):
+        super().__init__()
+        self.ports, self.do_calibrate, self.baud = list(ports), calibrate, baud
+        self.boards = []
+
+    def open(self):
+        from paxini_sdk import SingleSensorBoard
+
+        for p in self.ports:
+            b = SingleSensorBoard(p, self.baud, sensor=SENSOR_PART_CODE)
+            b.open()
+            if self.do_calibrate:
+                b.calibrate()
+            self.boards.append(b)
+        self.modules = [f"port:{p}" for p in self.ports]
+        self._start_thread(self._run)
+        return self
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                r = np.zeros((len(self.boards), 3))
+                tx = np.full((len(self.boards), N_TAXELS), np.nan)
+                for i, b in enumerate(self.boards):
+                    r[i] = np.array(b.read_resultant_force(), float) * FORCE_LSB_N
+                    pts = b.read_distributed_force()
+                    tx[i, : len(pts)] = [p.fz * FORCE_LSB_N for p in pts[:N_TAXELS]]
+                self._push((time.monotonic(), r, tx))
+        except BaseException as e:
+            self.error = e
+
+    def close(self):
+        self._join()
+        for b in self.boards:
+            b.close()
+
+
+class InhouseSensorReader(_ThreadedReader):
+    """Real fingertips through this repo's in-house SDK (``paxini_grip.boards``).
+
+    Uses ``HighSpeedBoard.read_layout()`` / ``.calibrate()`` / ``.stream()``
+    (yielding ``HandFrame`` with ``ModuleReading(fx, fy, fz, distributed)`` in N),
+    or ``SerialBoard`` (one per port) when ``board="serial"``. Optional host-side
+    software tare via ``HighSpeedBoard.capture_software_tare()``.
+    """
+
+    def __init__(self, port, modules: Optional[List[str]] = None, n_sensors: int = N_SENSORS,
+                 calibrate: bool = True, board: str = "high-speed", software_tare: bool = False,
+                 baud: int = SENSOR_BAUD):
+        super().__init__()
+        self.ports = [port] if isinstance(port, str) else list(port)
+        self.req_modules, self.n_sensors = modules, n_sensors
+        self.do_calibrate, self.board_kind = calibrate, board
+        self.software_tare, self.baud = software_tare, baud
+        self.boards: list = []
+        self.version = ""
+
+    def open(self) -> "InhouseSensorReader":
+        from .boards import HighSpeedBoard, SerialBoard
+        from .protocol import MODULE_NAMES
+
+        if self.board_kind == "serial":
+            for p in self.ports:
+                b = SerialBoard(p, baudrate=self.baud, sensor=SENSOR_PART_CODE)
+                b.open()
+                if self.do_calibrate:
+                    b.calibrate()
+                self.boards.append(b)
+            self.modules = [f"port:{p}" for p in self.ports]
+            self._start_thread(self._run_serial)
+            return self
+        b = HighSpeedBoard(self.ports[0], self.baud)
+        b.open()
+        self.boards = [b]
+        self.version = b.read_version()
+        if self.do_calibrate:
+            b.calibrate()  # probe must be in free air
+        layout = b.read_layout()
+        active = [MODULE_NAMES[m] for m in layout.active_modules]
+        if self.req_modules:
+            missing = [m for m in self.req_modules if m not in active]
+            if missing:
+                raise RuntimeError(f"modules {missing} not active; board reports {active}")
+            self.modules = list(self.req_modules)
+        else:
+            if not active:
+                raise RuntimeError("High-Speed board reports no active modules (check sensor cables)")
+            self.modules = active[: self.n_sensors]
+        if self.software_tare:
+            b.capture_software_tare()
+        self._start_thread(self._run_hs)
+        return self
+
+    def _hand_frame_row(self, frame) -> tuple:
+        r = np.full((len(self.modules), 3), np.nan)
+        tx = np.full((len(self.modules), N_TAXELS), np.nan)
+        for i, name in enumerate(self.modules):
+            m = frame.modules.get(name)
+            if m is None:
+                continue
+            r[i] = (m.fx, m.fy, m.fz)
+            if m.n_points:
+                fz = np.asarray(m.distributed[:N_TAXELS, 2], dtype=float)
+                tx[i, : len(fz)] = fz
+        return (time.monotonic(), r, tx)
+
+    def _run_hs(self):
+        from .exceptions import PaxiniError
+
+        board = self.boards[0]
+        while not self._stop.is_set():
+            gen = board.stream()
+            try:
+                for frame in gen:
+                    if self._stop.is_set():
+                        break
+                    self._push(self._hand_frame_row(frame))
+            except PaxiniError as e:  # bad frame / timeout: note it and restart the stream
+                self.error = e
+            except BaseException as e:
+                self.error = e
+                break
+            finally:
+                gen.close()  # runs disable_auto_push()
+
+    def _run_serial(self):
+        try:
+            while not self._stop.is_set():
+                rows = [b.read_once() for b in self.boards]
+                r = np.array([[f.first_module().fx, f.first_module().fy, f.first_module().fz] for f in rows])
+                tx = np.full((len(rows), N_TAXELS), np.nan)
+                for i, f in enumerate(rows):
+                    d = f.first_module().distributed
+                    tx[i, : min(len(d), N_TAXELS)] = d[:N_TAXELS, 2]
+                self._push((time.monotonic(), r, tx))
+        except BaseException as e:
+            self.error = e
+
+    def recalibrate(self):
+        self._join()
+        for b in self.boards:
+            b.calibrate()
+        self._start_thread(self._run_serial if self.board_kind == "serial" else self._run_hs)
+
+    def close(self):
+        self._join()
+        for b in self.boards:
+            b.close()
+
+
+def paxini_sdk_available() -> bool:
+    try:
+        import paxini_sdk  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def open_sensor_reader(port: str, backend: str = "auto", modules: Optional[List[str]] = None,
+                       calibrate: bool = True, n_sensors: int = N_SENSORS):
+    """Open a hardware reader. backend: auto | paxini-sdk | inhouse."""
+    if backend == "auto":
+        backend = "paxini-sdk" if paxini_sdk_available() else "inhouse"
+    if backend == "paxini-sdk":
+        return PaxiniSensorReader(port, modules=modules, n_sensors=n_sensors, calibrate=calibrate).open()
+    if backend == "inhouse":
+        return InhouseSensorReader(port, modules=modules, n_sensors=n_sensors, calibrate=calibrate).open()
+    raise ValueError(f"unknown sensor backend {backend!r}")
+
+
+class MockSensorReader:
+    """Simulated fingertips. Needs the ``MockRig`` (for depth) and a ``BreadModel``."""
+
+    def __init__(self, rig, model: BreadModel, hz: float = 80.0, quantize: bool = True):
+        self.rig, self.model, self.hz, self.quantize = rig, model, hz, quantize
+        self.modules = [f"mock-{i}" for i in range(model.n)]
+        self._t0: Optional[float] = None
+        self._rng = np.random.default_rng(None if model.spec.seed is None else model.spec.seed + 1)
+        self.error = None
+
+    def open(self):
+        return self
+
+    def close(self):
+        pass
+
+    def set_model(self, model: BreadModel):
+        self.model = model
+
+    def start_capture(self):
+        self._t0 = self.rig.t
+
+    def stop_capture(self) -> SensorBatch:
+        t0, t1 = self._t0 if self._t0 is not None else self.rig.t, self.rig.t
+        self._t0 = None
+        if t1 <= t0:
+            return SensorBatch.empty(self.model.n, self.modules)
+        t = frame_times(t0, t1, self._rng, self.hz)
+        tt, pp = self.rig.trajectory(t0, t1)
+        pos = np.interp(t, tt, pp)
+        o = self.model.simulate(t, pos, quantize=self.quantize)
+        return SensorBatch(t, o["fx"], o["fy"], o["fz"], o["taxels_fz"], self.modules)
+
+    def read_static_fz(self, duration: float = 0.15) -> np.ndarray:
+        f = self.model.static_fz(self.rig.position())
+        f = f + self._rng.normal(0, 0.03, size=f.shape) * (f > 0.02)
+        return np.round(f / FORCE_LSB_N) * FORCE_LSB_N if self.quantize else f
+
+    def rate_hz(self) -> float:
+        return self.hz
