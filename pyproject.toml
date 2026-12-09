@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paxini-grip"
+version = "0.1.0"
+description = "Bread quality assurance with Paxini GEN3 tactile fingertips and a motorised press rig"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dependencies = [
+    "paxini-sdk>=0.1.0",   # community SDK, https://github.com/Jingyi-Z/paxini-sdk (MIT)
+    "pyserial>=3.5",
+    "numpy>=1.22",
+    "pandas>=1.5",
+    "scikit-learn>=1.2",
+    "joblib>=1.2",
+    "matplotlib>=3.5",
+]
+
+[project.optional-dependencies]
+parquet = ["pyarrow>=10"]
+dashboard = ["streamlit>=1.30"]
+dev = ["pytest>=7", "pyarrow>=10", "streamlit>=1.30"]
+
+[project.scripts]
+paxini-grip = "paxini_grip.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["host"]
+
+[tool.setuptools.package-data]
+paxini_grip = ["*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

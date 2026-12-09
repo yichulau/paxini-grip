@@ -1,0 +1,286 @@
+"""`paxini-grip` command line. Run `paxini-grip -h` for the list.
+
+Every command that touches hardware has a --mock flag that swaps in the
+simulated rig + sensors, so the full workflow runs on any laptop.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+from typing import Optional
+
+from . import features as feat
+from . import ml
+from .bread_model import SampleSpec
+from .logging_io import SampleMeta, append_panel_row, load_recording
+from .protocols import PROTOCOLS
+from .session import Session, panel_features
+
+DEFAULT_MODEL = "models/baseline.joblib"
+
+
+def _add_sample_args(p: argparse.ArgumentParser):
+    g = p.add_argument_group("sample metadata")
+    g.add_argument("--sample-id", default="S0001")
+    g.add_argument("--bread-type", default="white_sandwich")
+    g.add_argument("--age-h", type=float, default=None, help="hours since baking (also drives the mock sample)")
+    g.add_argument("--rating", type=int, default=None, help="baker firmness rating 1 (very soft) .. 5 (very firm)")
+    g.add_argument("--notes", default="")
+    g.add_argument("--product", choices=["bread", "dough"], default="bread")
+    g.add_argument("--side", choices=["crumb", "crust"], default="crumb")
+    g.add_argument("--thickness", type=float, default=25.0, help="sample thickness, mm")
+    g.add_argument("--location", default="")
+    g.add_argument("--operator", default="")
+    h = p.add_argument_group("hardware")
+    h.add_argument("--mock", action="store_true", help="simulated rig + sensors")
+    h.add_argument("--rig-port", help="press-rig serial port (ESP32/Uno)")
+    h.add_argument("--sensor-port", help="Paxini High-Speed Communication Board port")
+    h.add_argument("--modules", help="comma list of board module names, e.g. Thumb-Tip,Index-Tip,Middle-Tip")
+    h.add_argument("--no-calibrate", action="store_true", help="skip sensor zeroing at start")
+    h.add_argument("--surface-hint", type=float, default=None, help="approx. surface position (mm) to speed up approach")
+    m = p.add_argument_group("mock sample (only with --mock)")
+    m.add_argument("--mock-uniformity", type=float, default=0.8)
+    m.add_argument("--mock-proof", choices=["under", "proper", "over"], default="proper")
+    m.add_argument("--seed", type=int, default=None)
+    p.add_argument("--out", default="data/sessions", help="output folder for recordings")
+    p.add_argument("--no-save", action="store_true")
+    p.add_argument("--model", default=DEFAULT_MODEL)
+
+
+def _meta(a) -> SampleMeta:
+    return SampleMeta(sample_id=a.sample_id, bread_type=a.bread_type, age_h=a.age_h, baker_rating=a.rating,
+                      notes=a.notes, product=a.product, side=a.side, thickness_mm=a.thickness,
+                      location=a.location, operator=a.operator, source="mock" if a.mock else "hardware")
+
+
+def build_session(a) -> Session:
+    kw = dict(out_dir=a.out, save=not a.no_save, surface_hint_mm=a.surface_hint)
+    if a.mock:
+        spec = SampleSpec(sample_id=a.sample_id, product=a.product, bread_type=a.bread_type,
+                          age_h=a.age_h if a.age_h is not None else 4.0, thickness_mm=a.thickness,
+                          uniformity=a.mock_uniformity, crust=a.side == "crust", proof=a.mock_proof, seed=a.seed)
+        return Session.mock(spec, **kw)
+    if not (a.rig_port and a.sensor_port):
+        sys.exit("hardware mode needs --rig-port and --sensor-port (or use --mock)")
+    from .rig import SerialRig
+    from .sensor import PaxiniSensorReader
+
+    modules = a.modules.split(",") if a.modules else None
+    sensor = PaxiniSensorReader(a.sensor_port, modules=modules, calibrate=not a.no_calibrate).open()
+    print(f"Paxini board {sensor.version}; modules {sensor.modules}")
+    rig = SerialRig(a.rig_port)
+    print("Homing rig ...")
+    rig.home()
+    return Session(rig, sensor, **kw)
+
+
+def _try_predict(model_path: str, feats: dict) -> Optional[dict]:
+    if not Path(model_path).exists():
+        return None
+    return ml.predict(ml.load(model_path), feats)
+
+
+def _print(obj):
+    print(json.dumps(obj, indent=2, default=lambda x: str(x)))
+
+
+def cmd_run(a):
+    sess = build_session(a)
+    try:
+        res = sess.run_test(a.test, _meta(a))
+    finally:
+        sess.close()
+    print(f"{PROTOCOLS[a.test].title}: rig command `{res.command}`, {len(res.df)} frames")
+    _print({k: round(v, 4) if isinstance(v, float) else v for k, v in res.features.items()})
+    if a.test == "poke":
+        print("proof call:", feat.proof_call(res.features["poke_springback"]))
+    for k, p in res.paths.items():
+        print(f"saved {k}: {p}")
+
+
+def cmd_panel(a):
+    sess = build_session(a)
+    meta = _meta(a)
+    between = None if a.mock else (lambda t: input(f"Move the sample to a fresh spot for '{t}' and press Enter "))
+    try:
+        results = sess.run_panel(meta, between=between)
+    finally:
+        sess.close()
+    feats = panel_features(results)
+    pred = _try_predict(a.model, feats)
+    _print({k: round(feats[k], 4) for k in ml.FEATURES if k in feats})
+    if pred:
+        print("prediction:")
+        _print(pred)
+    else:
+        print(f"(no model at {a.model}; run `paxini-grip train` to get predictions)")
+    if not a.no_save:
+        print("panel row ->", append_panel_row(a.out, meta, feats, pred))
+
+
+def cmd_features(a):
+    for p in a.paths:
+        df, meta, test = load_recording(p)
+        print(f"{p} [{test}] sample={meta.sample_id}")
+        _print(feat.extract(test, df, meta.thickness_mm))
+
+
+def cmd_mock_dataset(a):
+    df = ml.generate_mock_dataset(a.n, seed=a.seed, progress=True)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(a.out, index=False)
+    print(f"wrote {len(df)} rows -> {a.out}")
+    print(df.groupby("freshness")[["tpa_f25", "tpa_springiness", "tpa_cohesiveness", "relax_pct"]].mean().round(3))
+
+
+def cmd_train(a):
+    import pandas as pd
+
+    df = pd.read_csv(a.data)
+    bundle = ml.train(df, seed=a.seed)
+    ml.save(bundle, a.out)
+    for name, m in bundle["metrics"].items():
+        extra = f", within±1 {m['within_one']:.3f}" if m.get("within_one") is not None else ""
+        if "cv_accuracy" in m:
+            print(f"{name}: {m['n']} samples, CV accuracy {m['cv_accuracy']:.3f}{extra}")
+            print(f"  labels {m['labels']}  confusion {m['confusion']}")
+        top = list(m["importances"].items())[:4]
+        print("  top features:", ", ".join(f"{k} {v:.2f}" for k, v in top))
+    print(f"model -> {a.out}")
+
+
+def cmd_predict(a):
+    bundle = ml.load(a.model)
+    if a.features_json:
+        feats = json.loads(Path(a.features_json).read_text())
+    else:
+        feats = {}
+        for p in a.recordings:
+            df, meta, test = load_recording(p)
+            feats.update(feat.extract(test, df, meta.thickness_mm))
+    missing = [f for f in bundle["features"] if f not in feats]
+    if missing:
+        print(f"warning: missing features {missing} (imputed). Pass both TPA and relaxation recordings.", file=sys.stderr)
+    _print(ml.predict(bundle, feats))
+
+
+def cmd_dashboard(a):
+    app = Path(__file__).with_name("dashboard.py")
+    cmd = [sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "true",
+           "--server.port", str(a.port), "--"]
+    if a.mock:
+        cmd.append("--mock")
+    sys.exit(subprocess.call(cmd))
+
+
+def cmd_ports(a):
+    from paxini_sdk import list_serial_ports
+
+    for p in list_serial_ports():
+        print(p)
+
+
+def cmd_rig(a):
+    from .rig import FakeFirmwareSerial, SerialRig
+
+    rig = SerialRig(ser=FakeFirmwareSerial()) if a.fake else SerialRig(a.port)
+    lines = a.commands or iter(lambda: input("rig> "), "quit")
+    for line in lines:
+        if not line.strip():
+            continue
+        verb = line.split()[0].upper()
+        if verb in ("HOME", "MOVE", "PRESS", "TPA", "POKE"):
+            s = rig.execute(line, timeout=180)
+            print(f"{len(s)} samples; end pos {s[-1].pos_mm:.3f} mm" if s else "done")
+        else:
+            print(rig.command(line))
+    rig.close()
+
+
+def cmd_demo(a):
+    """Everything, mock, in one go: dataset -> model -> 3 samples -> predictions."""
+    out = Path(a.out)
+    print("1/3 simulating mock dataset ...")
+    df = ml.generate_mock_dataset(a.n, seed=0)
+    out.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out / "mock_features.csv", index=False)
+    print("2/3 training baseline ...")
+    bundle = ml.train(df)
+    ml.save(bundle, out / "baseline.joblib")
+    print(f"   freshness CV acc {bundle['metrics']['freshness']['cv_accuracy']:.2f}, "
+          f"grade CV acc {bundle['metrics']['grade']['cv_accuracy']:.2f}")
+    print("3/3 testing three unseen loaves ...")
+    for sid, age in (("demo-fresh", 3), ("demo-dayold", 32), ("demo-stale", 80)):
+        spec = SampleSpec(sample_id=sid, age_h=age, seed=zlib.crc32(sid.encode()) % 1000)
+        sess = Session.mock(spec, out_dir=out / "sessions")
+        meta = SampleMeta(sample_id=sid, age_h=age, source="mock")
+        feats = panel_features(sess.run_panel(meta))
+        p = ml.predict(bundle, feats)
+        print(f"   {sid:12s} age {age:3d} h  F25 {feats['tpa_f25']:.2f} N  -> {p['freshness']:8s} "
+              f"(p={p['freshness_proba'][p['freshness']]:.2f}), grade {p.get('grade')}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="paxini-grip", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("run", help="run one test on one sample")
+    p.add_argument("test", choices=list(PROTOCOLS))
+    _add_sample_args(p)
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("panel", help="standard panel (TPA + relaxation) + prediction")
+    _add_sample_args(p)
+    p.set_defaults(func=cmd_panel)
+
+    p = sub.add_parser("features", help="re-extract features from saved recordings")
+    p.add_argument("paths", nargs="+")
+    p.set_defaults(func=cmd_features)
+
+    p = sub.add_parser("mock-dataset", help="simulate a labelled training set")
+    p.add_argument("--n", type=int, default=300)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out", default="data/mock/mock_features.csv")
+    p.set_defaults(func=cmd_mock_dataset)
+
+    p = sub.add_parser("train", help="train freshness + grade models")
+    p.add_argument("--data", default="data/mock/mock_features.csv")
+    p.add_argument("--out", default=DEFAULT_MODEL)
+    p.add_argument("--seed", type=int, default=0)
+    p.set_defaults(func=cmd_train)
+
+    p = sub.add_parser("predict", help="predict from recordings or a features JSON")
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--recordings", nargs="*", default=[])
+    p.add_argument("--features-json")
+    p.set_defaults(func=cmd_predict)
+
+    p = sub.add_parser("dashboard", help="launch the Streamlit dashboard")
+    p.add_argument("--mock", action="store_true")
+    p.add_argument("--port", type=int, default=8501)
+    p.set_defaults(func=cmd_dashboard)
+
+    p = sub.add_parser("ports", help="list serial ports")
+    p.set_defaults(func=cmd_ports)
+
+    p = sub.add_parser("rig", help="send raw commands to the press rig")
+    p.add_argument("--port")
+    p.add_argument("--fake", action="store_true", help="talk to the built-in fake firmware")
+    p.add_argument("commands", nargs="*")
+    p.set_defaults(func=cmd_rig)
+
+    p = sub.add_parser("demo", help="mock end-to-end: dataset, train, predict 3 loaves")
+    p.add_argument("--n", type=int, default=150)
+    p.add_argument("--out", default="data/demo")
+    p.set_defaults(func=cmd_demo)
+
+    a = ap.parse_args(argv)
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()
