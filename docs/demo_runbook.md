@@ -68,3 +68,7 @@ Rig, PSU and mains lead, E-stop, laptop + charger, powered USB hub, **2 spare US
 | Dec 15–17 | Bakers' CSVs in. `paxini-grip train --data data/sessions/features_panel.csv`. Polish the dashboard |
 | Dec 18 | Full rehearsal ×3. Fix only what breaks |
 | Dec 19 | Record the backup video. Pack the kit. Bake or buy the demo bread |
+
+## Sensor generation
+
+The sensors we received are **GEN4**. Before the first real run read `docs/gen4_notes.md` and do its day-one checklist (`paxini-grip sniff`), then add `--sensor-gen 4 --sensor-board serial --sensor-port P1,P2,P3` to the commands above. GEN4 over UART is unverified; the mock (`--mock --sensor-gen 4`) is not.

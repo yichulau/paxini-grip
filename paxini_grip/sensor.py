@@ -41,12 +41,16 @@ from typing import Deque, List, Optional, Sequence
 import numpy as np
 
 from .bread_model import BreadModel, frame_times
-from .config import FORCE_LSB_N, N_SENSORS, N_TAXELS, SENSOR_BAUD, SENSOR_PART_CODE
+from .config import FORCE_LSB_N, N_SENSORS, SENSOR_BAUD, SENSOR_PART_CODE
+from .gen import active_profile, get_profile
 
 
 @dataclass
 class SensorBatch:
-    """A block of frames. Shapes: t (n,), fx/fy/fz (n, S), taxels_fz (n, S, 52)."""
+    """A block of frames. Shapes: t (n,), fx/fy/fz (n, S), taxels_fz (n, S, n_taxels).
+
+    ``n_taxels`` is 52 for the GEN3 DP-S2015-Elite and 85 for the GEN4 one (see :mod:`paxini_grip.gen`).
+    """
 
     t: np.ndarray
     fx: np.ndarray
@@ -63,9 +67,10 @@ class SensorBatch:
         return len(self.t)
 
     @staticmethod
-    def empty(n_sensors: int, modules=None) -> "SensorBatch":
+    def empty(n_sensors: int, modules=None, n_taxels: Optional[int] = None) -> "SensorBatch":
         z = np.zeros((0, n_sensors))
-        return SensorBatch(np.zeros(0), z, z.copy(), z.copy(), np.zeros((0, n_sensors, N_TAXELS)), list(modules or []))
+        nt = active_profile().n_taxels if n_taxels is None else n_taxels
+        return SensorBatch(np.zeros(0), z, z.copy(), z.copy(), np.zeros((0, n_sensors, nt)), list(modules or []))
 
     @staticmethod
     def from_rows(rows: Sequence[tuple], modules: List[str]) -> "SensorBatch":
@@ -78,17 +83,18 @@ class SensorBatch:
 
 
 def frame_to_row(frame, modules: Sequence[str], t: Optional[float] = None) -> tuple:
-    """Convert a paxini-sdk ``AutoPushFrame`` into (t, resultant (S,3), taxel_fz (S,52))."""
+    """Convert a paxini-sdk ``AutoPushFrame`` into (t, resultant (S,3), taxel_fz (S,n_taxels))."""
     res = frame.resultant_forces_newtons
     dist = frame.distributed_forces_newtons
+    n_tax = active_profile().n_taxels
     r = np.full((len(modules), 3), np.nan)
-    tx = np.full((len(modules), N_TAXELS), np.nan)
+    tx = np.full((len(modules), n_tax), np.nan)
     for i, name in enumerate(modules):
         if name in res:
             r[i] = res[name]
         pts = dist.get(name)
         if pts:
-            fz = np.array([p[2] for p in pts[:N_TAXELS]], dtype=float)
+            fz = np.array([p[2] for p in pts[:n_tax]], dtype=float)
             tx[i, : len(fz)] = fz
     return (time.monotonic() if t is None else t, r, tx)
 
@@ -240,11 +246,12 @@ class SerialConverterReader(_ThreadedReader):
         try:
             while not self._stop.is_set():
                 r = np.zeros((len(self.boards), 3))
-                tx = np.full((len(self.boards), N_TAXELS), np.nan)
+                n_tax = active_profile().n_taxels
+                tx = np.full((len(self.boards), n_tax), np.nan)
                 for i, b in enumerate(self.boards):
                     r[i] = np.array(b.read_resultant_force(), float) * FORCE_LSB_N
                     pts = b.read_distributed_force()
-                    tx[i, : len(pts)] = [p.fz * FORCE_LSB_N for p in pts[:N_TAXELS]]
+                    tx[i, : len(pts)] = [p.fz * FORCE_LSB_N for p in pts[:n_tax]]
                 self._push((time.monotonic(), r, tx))
         except BaseException as e:
             self.error = e
@@ -265,9 +272,13 @@ class InhouseSensorReader(_ThreadedReader):
     """
 
     def __init__(self, port, modules: Optional[List[str]] = None, n_sensors: int = N_SENSORS,
-                 calibrate: bool = True, board: str = "high-speed", software_tare: bool = False,
-                 baud: int = SENSOR_BAUD):
+                 calibrate: bool = True, board: Optional[str] = None, software_tare: bool = False,
+                 baud: Optional[int] = None, generation: Optional[int] = None):
         super().__init__()
+        self.prof = active_profile() if generation is None else get_profile(generation)
+        # GEN4: the High-Speed board's GEN4 firmware is undocumented, so default to the request/response board
+        board = board or ("serial" if self.prof.gen == 4 else "high-speed")
+        baud = baud or self.prof.baud
         self.ports = [port] if isinstance(port, str) else list(port)
         self.req_modules, self.n_sensors = modules, n_sensors
         self.do_calibrate, self.board_kind = calibrate, board
@@ -281,7 +292,8 @@ class InhouseSensorReader(_ThreadedReader):
 
         if self.board_kind == "serial":
             for p in self.ports:
-                b = SerialBoard(p, baudrate=self.baud, sensor=SENSOR_PART_CODE)
+                b = SerialBoard(p, baudrate=self.baud, sensor=self.prof.part_code or self.prof.model,
+                                generation=self.prof.gen)
                 b.open()
                 if self.do_calibrate:
                     b.calibrate()
@@ -313,14 +325,15 @@ class InhouseSensorReader(_ThreadedReader):
 
     def _hand_frame_row(self, frame) -> tuple:
         r = np.full((len(self.modules), 3), np.nan)
-        tx = np.full((len(self.modules), N_TAXELS), np.nan)
+        n_tax = self.prof.n_taxels
+        tx = np.full((len(self.modules), n_tax), np.nan)
         for i, name in enumerate(self.modules):
             m = frame.modules.get(name)
             if m is None:
                 continue
             r[i] = (m.fx, m.fy, m.fz)
             if m.n_points:
-                fz = np.asarray(m.distributed[:N_TAXELS, 2], dtype=float)
+                fz = np.asarray(m.distributed[:n_tax, 2], dtype=float)
                 tx[i, : len(fz)] = fz
         return (time.monotonic(), r, tx)
 
@@ -348,10 +361,11 @@ class InhouseSensorReader(_ThreadedReader):
             while not self._stop.is_set():
                 rows = [b.read_once() for b in self.boards]
                 r = np.array([[f.first_module().fx, f.first_module().fy, f.first_module().fz] for f in rows])
-                tx = np.full((len(rows), N_TAXELS), np.nan)
+                n_tax = self.prof.n_taxels
+                tx = np.full((len(rows), n_tax), np.nan)
                 for i, f in enumerate(rows):
                     d = f.first_module().distributed
-                    tx[i, : min(len(d), N_TAXELS)] = d[:N_TAXELS, 2]
+                    tx[i, : min(len(d), n_tax)] = d[:n_tax, 2]
                 self._push((time.monotonic(), r, tx))
         except BaseException as e:
             self.error = e
@@ -378,14 +392,27 @@ def paxini_sdk_available() -> bool:
 
 
 def open_sensor_reader(port: str, backend: str = "auto", modules: Optional[List[str]] = None,
-                       calibrate: bool = True, n_sensors: int = N_SENSORS):
-    """Open a hardware reader. backend: auto | paxini-sdk | inhouse."""
+                       calibrate: bool = True, n_sensors: int = N_SENSORS, gen: Optional[int] = None,
+                       board: Optional[str] = None, baud: Optional[int] = None):
+    """Open a hardware reader. backend: auto | paxini-sdk | inhouse.
+
+    ``gen`` (3 or 4, default = the active generation) selects the sensor generation. GEN4 is only supported by
+    the in-house backend (paxini-sdk is GEN3-only) and defaults to ``board="serial"`` (one request/response
+    board per fingertip; pass several ports comma-separated). The GEN4 UART link is UNVERIFIED, run
+    ``paxini-grip sniff`` first.
+    """
+    prof = active_profile() if gen is None else get_profile(gen)
     if backend == "auto":
-        backend = "paxini-sdk" if paxini_sdk_available() else "inhouse"
+        backend = "paxini-sdk" if (prof.gen == 3 and paxini_sdk_available()) else "inhouse"
     if backend == "paxini-sdk":
-        return PaxiniSensorReader(port, modules=modules, n_sensors=n_sensors, calibrate=calibrate).open()
+        if prof.gen != 3:
+            raise ValueError("paxini-sdk supports GEN3 only; use --sensor-backend inhouse (or auto) for GEN4")
+        return PaxiniSensorReader(port, modules=modules, n_sensors=n_sensors, calibrate=calibrate,
+                                  baud=baud or SENSOR_BAUD).open()
     if backend == "inhouse":
-        return InhouseSensorReader(port, modules=modules, n_sensors=n_sensors, calibrate=calibrate).open()
+        ports = port.split(",") if isinstance(port, str) and "," in port else port
+        return InhouseSensorReader(ports, modules=modules, n_sensors=n_sensors, calibrate=calibrate,
+                                   board=board, baud=baud, generation=prof.gen).open()
     raise ValueError(f"unknown sensor backend {backend!r}")
 
 
@@ -425,7 +452,8 @@ class MockSensorReader:
     def read_static_fz(self, duration: float = 0.15) -> np.ndarray:
         f = self.model.static_fz(self.rig.position())
         f = f + self._rng.normal(0, 0.03, size=f.shape) * (f > 0.02)
-        return np.round(f / FORCE_LSB_N) * FORCE_LSB_N if self.quantize else f
+        lsb = self.model.prof.resultant_lsb_n
+        return np.round(f / lsb) * lsb if self.quantize else f
 
     def rate_hz(self) -> float:
         return self.hz

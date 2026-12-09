@@ -15,3 +15,13 @@ def run_mock():
         return sess.run_test(test, meta_from_spec(spec))
 
     return _run
+
+
+@pytest.fixture(autouse=True)
+def _reset_sensor_generation():
+    """--sensor-gen / set_generation() is process-global; every test starts and ends on GEN3."""
+    from paxini_grip.gen import set_generation
+
+    set_generation(3)
+    yield
+    set_generation(3)

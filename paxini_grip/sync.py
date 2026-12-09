@@ -6,7 +6,6 @@ from typing import List, Sequence
 import numpy as np
 import pandas as pd
 
-from .config import N_TAXELS
 from .rig import RigSample
 from .sensor import SensorBatch
 
@@ -46,7 +45,7 @@ def merge(rig: Sequence[RigSample], batch: SensorBatch) -> pd.DataFrame:
     cols["fz_mean"] = np.nanmean(batch.fz, axis=1)
     cols["fz_sum"] = np.nansum(batch.fz, axis=1)
     for i in range(S):
-        for j in range(N_TAXELS):
+        for j in range(batch.taxels_fz.shape[2]):
             cols[f"s{i}_tax{j:02d}"] = batch.taxels_fz[:, i, j]
     # frames before the first rig sample belong to the idle lead-in
     lead = t < rt[0]
@@ -60,5 +59,7 @@ def n_sensors(df: pd.DataFrame) -> int:
 
 
 def taxel_matrix(df: pd.DataFrame, sensor: int) -> np.ndarray:
-    """(n_frames, 52) taxel Fz for one sensor."""
-    return df[[f"s{sensor}_tax{j:02d}" for j in range(N_TAXELS)]].to_numpy()
+    """(n_frames, n_taxels) taxel Fz for one sensor (52 on GEN3, 85 on GEN4; read from the columns)."""
+    pre = f"s{sensor}_tax"
+    cols = [c for c in df.columns if c.startswith(pre) and c[len(pre):].isdigit()]
+    return df[sorted(cols)].to_numpy()

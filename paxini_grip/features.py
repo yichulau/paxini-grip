@@ -13,7 +13,7 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
-from .config import CONTACT_THRESHOLD_N, FIRMNESS_STRAIN, N_TAXELS
+from .config import CONTACT_THRESHOLD_N, FIRMNESS_STRAIN
 from .sync import n_sensors, taxel_matrix
 from .taxels import pad_center, taxel_xy
 
@@ -125,7 +125,7 @@ def relaxation_features(df: pd.DataFrame, thickness_mm: float) -> Dict[str, floa
 
 # ---- 4. Crumb uniformity ------------------------------------------------------
 def taxel_map_stats(tax: np.ndarray) -> Dict[str, float]:
-    """Stats for one mean taxel map (52,), N."""
+    """Stats for one mean taxel map (n_taxels,), N."""
     tax = np.nan_to_num(np.clip(tax, 0, None))
     xy = taxel_xy()
     tot = tax.sum()

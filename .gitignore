@@ -32,3 +32,4 @@ models/*.joblib
 
 # Local secrets
 .env
+data/sniff/

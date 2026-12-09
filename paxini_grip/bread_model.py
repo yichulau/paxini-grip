@@ -24,7 +24,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from .config import FORCE_LSB_N, N_SENSORS, N_TAXELS, freshness_from_age
+from .config import N_SENSORS, freshness_from_age
+from .gen import active_profile
 from .taxels import pad_center, taxel_xy
 
 BREAD_TYPE_FACTOR = {
@@ -138,6 +139,7 @@ class BreadModel:
 
     def __init__(self, spec: SampleSpec, n_sensors: int = N_SENSORS):
         self.spec = spec
+        self.prof = active_profile()  # sensor generation fixed at construction
         self.n = n_sensors
         self.rng = np.random.default_rng(spec.seed)
         self.params = make_spot_params(spec, self.rng, n_sensors)
@@ -145,7 +147,7 @@ class BreadModel:
         self.h = spec.thickness_mm
         # Fixed per-taxel crumb texture (uneven crumb -> lumpy pressure map)
         tex_sigma = 0.08 + 0.5 * (1.0 - spec.uniformity)
-        self.texture = self.rng.lognormal(0.0, tex_sigma, size=(n_sensors, N_TAXELS))
+        self.texture = self.rng.lognormal(0.0, tex_sigma, size=(n_sensors, self.prof.n_taxels))
         self.shear_bias = self.rng.normal(0, 0.04, size=(n_sensors, 2))
         self._xy = taxel_xy()
         self._c = pad_center()
@@ -211,7 +213,7 @@ class BreadModel:
         """Advance the model over frame times ``t`` (s) and rig positions ``pos`` (mm).
 
         Returns fz/fx/fy arrays (n_frames, n_sensors) and taxels_fz
-        (n_frames, n_sensors, 52) in newtons.
+        (n_frames, n_sensors, n_taxels) in newtons.
         """
         n_f = len(t)
         fz = np.zeros((n_f, self.n))
@@ -224,8 +226,8 @@ class BreadModel:
         # taxel spread: Gaussian footprint widening with indentation
         e = np.clip(pos - self.spec.surface_mm, 0, None)
         sigma = np.clip(2.0 + 0.35 * e, 2.0, 6.0)
-        d2 = ((self._xy - self._c) ** 2).sum(axis=1)  # (52,)
-        w = np.exp(-d2[None, :] / (2 * sigma[:, None] ** 2))  # (n_f, 52)
+        d2 = ((self._xy - self._c) ** 2).sum(axis=1)  # (n_taxels,)
+        w = np.exp(-d2[None, :] / (2 * sigma[:, None] ** 2))  # (n_f, n_taxels)
         w = w[:, None, :] * self.texture[None, :, :]
         w /= w.sum(axis=2, keepdims=True)
         noise = self.rng.normal(0, 0.03, size=fz.shape)
@@ -234,12 +236,14 @@ class BreadModel:
         shear = fz[:, :, None] * self.shear_bias[None, :, :] + self.rng.normal(0, 0.02, size=(n_f, self.n, 2))
         out = {"fz": fz_meas, "fx": shear[:, :, 0], "fy": shear[:, :, 1], "taxels_fz": taxels, "fz_true": fz}
         if quantize:
-            for k in ("fz", "fx", "fy", "taxels_fz"):
-                out[k] = np.round(out[k] / FORCE_LSB_N) * FORCE_LSB_N
-            out["fz"] = np.clip(out["fz"], 0, 25.5)          # uint8 Fz
-            out["taxels_fz"] = np.clip(out["taxels_fz"], 0, 25.5)
-            out["fx"] = np.clip(out["fx"], -12.8, 12.7)      # int8 Fx/Fy
-            out["fy"] = np.clip(out["fy"], -12.8, 12.7)
+            pr = self.prof
+            for k in ("fz", "fx", "fy"):  # resultant: GEN3 0.1 N/LSB, GEN4 0.05 N/LSB
+                out[k] = np.round(out[k] / pr.resultant_lsb_n) * pr.resultant_lsb_n
+            out["taxels_fz"] = np.round(out["taxels_fz"] / pr.taxel_lsb_n) * pr.taxel_lsb_n
+            out["fz"] = np.clip(out["fz"], 0, pr.fz_max_n)           # GEN3 uint8 Fz
+            out["taxels_fz"] = np.clip(out["taxels_fz"], 0, 25.5)    # uint8 taxel Fz
+            out["fx"] = np.clip(out["fx"], pr.shear_min_n, pr.shear_max_n)  # GEN3 int8 Fx/Fy
+            out["fy"] = np.clip(out["fy"], pr.shear_min_n, pr.shear_max_n)
         return out
 
 

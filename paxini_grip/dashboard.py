@@ -1,6 +1,6 @@
 """Streamlit dashboard: `paxini-grip dashboard --mock` (or `streamlit run host/paxini_grip/dashboard.py -- --mock`).
 
-Shows the force-vs-depth curve, a 52-taxel heatmap per fingertip, the live
+Shows the force-vs-depth curve, an n-taxel heatmap per fingertip, the live
 firmness number and the freshness prediction, with one button per test.
 In hardware mode the curve updates live while the rig moves; in mock mode the
 simulated test is replayed at real speed (toggle in the sidebar).
@@ -26,17 +26,22 @@ from paxini_grip.bread_model import BREAD_TYPE_FACTOR, SampleSpec
 from paxini_grip.logging_io import SampleMeta, append_panel_row
 from paxini_grip.qa_protocols import PROTOCOLS
 from paxini_grip.session import Session, panel_features
+from paxini_grip.gen import active_profile, set_generation
 from paxini_grip.sync import n_sensors, taxel_matrix
 from paxini_grip.taxels import taxel_xy
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--mock", action="store_true")
 ap.add_argument("--model", default="models/baseline.joblib")
+ap.add_argument("--sensor-gen", type=int, choices=[3, 4], default=3)
 ARGS, _ = ap.parse_known_args(sys.argv[1:])
+set_generation(ARGS.sensor_gen)
 
 st.set_page_config(page_title="Paxini-Grip bread QA", layout="wide")
 st.title("Paxini-Grip · tactile bread QA")
-st.caption("3 × Paxini DP-S2015-Elite fingertips (52 taxels each) on a motorised press")
+_P = active_profile()
+st.caption(f"3 × Paxini GEN{_P.gen} DP-S2015-Elite fingertips ({_P.n_taxels} taxels each) on a motorised press"
+           + ("  ·  GEN4 mode is EXPERIMENTAL (UART protocol unverified)" if _P.gen == 4 else ""))
 
 # ---- sidebar -----------------------------------------------------------------
 sb = st.sidebar
@@ -78,7 +83,8 @@ def get_session() -> Session:
             from paxini_grip.rig import SerialRig
             from paxini_grip.sensor import open_sensor_reader
 
-            sensor = open_sensor_reader(sensor_port, backend=backend, modules=modules.split(",") if modules else None)
+            sensor = open_sensor_reader(sensor_port, backend=backend, modules=modules.split(",") if modules else None,
+                                          gen=_P.gen)
             rig = SerialRig(rig_port)
             rig.home()
             sess = Session(rig, sensor, out_dir="data/sessions")
@@ -146,7 +152,7 @@ def fig_heatmaps(df):
     vmax = max(0.1, float(np.nanmax([np.nanmean(taxel_matrix(sl, i), axis=0) for i in range(S)])))
     for i, ax in enumerate(axes):
         m = np.nanmean(taxel_matrix(sl, i), axis=0)
-        sc = ax.scatter(xy[:, 0], xy[:, 1], c=m, s=140, cmap="inferno", vmin=0, vmax=vmax, marker="h", edgecolors="0.5")
+        sc = ax.scatter(xy[:, 0], xy[:, 1], c=m, s=140 * 52 / len(xy), cmap="inferno", vmin=0, vmax=vmax, marker="h", edgecolors="0.5")
         ax.set_aspect("equal"); ax.set_xticks([]); ax.set_yticks([])
         ax.set_title(f"fingertip {i}  ΣFz {np.nansum(m):.1f} N", fontsize=9)
     fig.colorbar(sc, ax=list(axes), shrink=0.8, label="taxel Fz (N)")

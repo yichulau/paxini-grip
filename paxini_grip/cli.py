@@ -2,7 +2,8 @@
 
 Two groups of sub-commands share the `paxini-grip` entry point:
 
-* SDK tools (in-house GEN3 SDK): ``list``, ``sensors``, ``smoke``, ``record``
+* SDK tools (in-house SDK, GEN3 verified / GEN4 experimental): ``list``, ``sensors``, ``smoke``, ``record``,
+  ``sniff`` (raw serial capture + protocol identification for an unknown / GEN4 board)
 * Press-rig bread QA: ``run``, ``panel``, ``features``, ``mock-dataset``, ``train``,
   ``predict``, ``dashboard``, ``rig``, ``demo``. Every hardware command has ``--mock``.
 """
@@ -12,13 +13,16 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import json
+import time
 import subprocess
 import sys
 import zlib
+import os
 from typing import List, Optional, Sequence
 
 from .boards import HandFrame, HighSpeedBoard, MockBreadBoard, SerialBoard
 from .recorder import save_hand_frames_csv
+from .gen import get_profile, set_generation
 from .registry import list_sensors
 from .transport import list_ports
 
@@ -41,22 +45,34 @@ def _cmd_list() -> int:
     return 0
 
 
-def _cmd_sensors() -> int:
-    print(f"{'Part Code':16s} {'Model':28s} {'Geometry':18s} {'Pts':>4s}")
-    print("-" * 70)
-    for s in list_sensors():
-        print(f"{s.vendor_part_code:16s} {s.sensor_model:28s} {s.geometry:18s} {s.n_points:4d}")
+def _cmd_sensors(args: Optional[argparse.Namespace] = None) -> int:
+    gen = int(getattr(args, "sensor_gen", None) or 3)
+    print(f"{'Part Code':16s} {'Model':32s} {'Geometry':18s} {'Pts':>5s}")
+    print("-" * 76)
+    for s in list_sensors(gen):
+        pts = "?" if s.n_points is None else f"{s.n_points}{'' if s.n_points_confirmed else '~'}"
+        print(f"{s.vendor_part_code or '(unknown)':16s} {s.sensor_model:32s} {s.geometry:18s} {pts:>5s}")
+    if gen == 4:
+        print("\n? = taxel count not public (GEN4 manual is login-gated); only DP-S2015-Elite=85 and GR-M2824-Gripper=135 "
+              "are confirmed by third parties. See docs/gen4_notes.md.")
     return 0
 
 
 def _cmd_stream(args: argparse.Namespace, *, record_out: Optional[Path] = None) -> int:
     captured: List[HandFrame] = []
+    prof = get_profile(getattr(args, "sensor_gen", None) or 3)
+    sensor = args.sensor or (prof.part_code or prof.model)
+    baud = args.baud or prof.baud
+    if prof.gen == 4 and args.board != "mock":
+        print("NOTE: GEN4 over UART is UNVERIFIED (docs/gen4_notes.md). If nothing comes back, run: "
+              f"paxini-grip sniff --port {args.port}")
     if args.board == "mock":
-        ctx = MockBreadBoard(sensor=args.sensor, condition=args.condition, realtime=args.realtime)
+        ctx = MockBreadBoard(sensor=sensor, condition=args.condition, realtime=args.realtime)
     elif args.board == "high-speed":
-        ctx = HighSpeedBoard(args.port, auto_track_tare=args.auto_tare)
+        ctx = HighSpeedBoard(args.port, baud, auto_track_tare=args.auto_tare)
     else:
-        ctx = SerialBoard(args.port, sensor=args.sensor, auto_track_tare=args.auto_tare)
+        ctx = SerialBoard(args.port, sensor=sensor, generation=prof.gen, baudrate=baud,
+                          auto_track_tare=args.auto_tare)
 
     with ctx as board:
         if args.board == "high-speed":
@@ -108,6 +124,10 @@ def _add_sample_args(p: argparse.ArgumentParser):
     h.add_argument("--sensor-port", help="Paxini High-Speed Communication Board port")
     h.add_argument("--modules", help="comma list of board module names, e.g. Thumb-Tip,Index-Tip,Middle-Tip")
     h.add_argument("--no-calibrate", action="store_true", help="skip sensor zeroing at start")
+    h.add_argument("--sensor-board", choices=["high-speed", "serial"], default=None,
+                   help="in-house backend only: High-Speed board (GEN3 default) or one serial board per fingertip "
+                        "(GEN4 default; --sensor-port may be a comma list of ports)")
+    h.add_argument("--sensor-baud", type=int, default=None, help="override the sensor baud rate (default 921600)")
     h.add_argument("--sensor-backend", choices=["auto", "paxini-sdk", "inhouse"], default="auto",
                    help="hardware reader: community paxini-sdk or this repo's in-house SDK (auto = paxini-sdk if installed)")
     h.add_argument("--surface-hint", type=float, default=None, help="approx. surface position (mm) to speed up approach")
@@ -140,7 +160,7 @@ def build_session(a) -> Session:
 
     modules = a.modules.split(",") if a.modules else None
     sensor = open_sensor_reader(a.sensor_port, backend=a.sensor_backend, modules=modules,
-                                calibrate=not a.no_calibrate)
+                                calibrate=not a.no_calibrate, board=a.sensor_board, baud=a.sensor_baud)
     print(f"Paxini board {sensor.version} via {type(sensor).__name__}; modules {sensor.modules}")
     rig = SerialRig(a.rig_port)
     print("Homing rig ...")
@@ -244,7 +264,36 @@ def cmd_dashboard(a):
            "--server.port", str(a.port), "--"]
     if a.mock:
         cmd.append("--mock")
+    if getattr(a, "sensor_gen", None):
+        cmd += ["--sensor-gen", str(a.sensor_gen)]
     sys.exit(subprocess.call(cmd))
+
+
+def cmd_sniff(a):
+    from . import sniff as sn
+
+    if a.analyze:
+        data = Path(a.analyze).read_bytes()
+        an = sn.analyze(data)
+        print(json.dumps(an, indent=2))
+        return
+    if a.fake:
+        from .mock_gen4 import FakeGen4Serial, Gen4FakeDevice
+
+        dev = Gen4FakeDevice()
+        dev.set_load(2.5, 0.3, -0.1)
+        opener = lambda port, baud: FakeGen4Serial(dev, baud, ok_baud=a.fake_baud, garbage_when_wrong=True)  # noqa: E731
+        port = a.port or "fake"
+    else:
+        if not a.port:
+            sys.exit("sniff needs --port (see `paxini-grip list`) or --fake")
+        opener, port = sn._open_pyserial, a.port
+    out = Path(a.out) / time.strftime("sniff_%Y%m%d_%H%M%S")
+    ids = [int(x, 0) for x in a.device_ids.split(",")]
+    summary = sn.sniff(port, sn.parse_bauds(a.baud), listen_s=a.listen, probe=not a.no_probe,
+                       device_ids=ids, out_dir=out, opener=opener)
+    print(sn.format_report(summary))
+    print(f"\nraw logs + summary.json in {out}")
 
 
 def cmd_rig(a):
@@ -296,7 +345,9 @@ def _add_sdk_commands(sub) -> None:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--board", choices=["high-speed", "serial", "mock"], default="high-speed")
         p.add_argument("--port", default="/dev/ttyUSB0", help="Serial port (COM7, /dev/ttyUSB0, /dev/cu.usbserial-*)")
-        p.add_argument("--sensor", default="PXSR-STDDP03G", help="Vendor part code (required for serial/mock)")
+        p.add_argument("--sensor", default=None,
+                       help="Vendor part code or model (default PXSR-STDDP03G on GEN3, PX6AX-GEN4-DP-S2015-Elite on GEN4)")
+        p.add_argument("--baud", type=int, default=None, help="Baud rate (default 921600)")
         p.add_argument("--condition", default="fresh_optimal", help="Bread condition when --board mock")
         p.add_argument("--calibrate", action="store_true", help="Send hardware zero-calibration before streaming")
         p.add_argument("--auto-tare", action="store_true", help="Enable rolling thermal-drift software auto-tare")
@@ -308,6 +359,9 @@ def _add_sdk_commands(sub) -> None:
         if name == "record":
             p.add_argument("--out", type=Path, required=True, help="Output CSV file path")
 
+
+
+_GEN_COMMANDS = ("sensors", "smoke", "record", "run", "panel", "mock-dataset", "dashboard", "demo", "features")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -347,6 +401,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--features-json")
     p.set_defaults(func=cmd_predict)
 
+    p = sub.add_parser("sniff", help="capture raw serial bytes and identify the protocol (day-one GEN4 tool)")
+    p.add_argument("--port", help="serial port, e.g. /dev/ttyUSB0 or COM7")
+    p.add_argument("--baud", default="all",
+                   help="comma list of baud rates to try, or 'all' (default: 921600,115200,460800,1000000,... )")
+    p.add_argument("--listen", type=float, default=1.0, help="passive listen time per baud, s (default 1)")
+    p.add_argument("--no-probe", action="store_true", help="listen only; never transmit")
+    p.add_argument("--device-ids", default="1", help="fin_master device ids to probe, comma list (default 1)")
+    p.add_argument("--out", default="data/sniff", help="folder for raw logs (a timestamped subfolder is created)")
+    p.add_argument("--analyze", help="analyse a saved raw capture file offline instead of opening a port")
+    p.add_argument("--fake", action="store_true", help="dry run against the built-in fake GEN4 device")
+    p.add_argument("--fake-baud", type=int, default=921600, help="baud at which the fake device answers")
+    p.set_defaults(func=cmd_sniff)
+
     p = sub.add_parser("dashboard", help="launch the Streamlit dashboard")
     p.add_argument("--mock", action="store_true")
     p.add_argument("--port", type=int, default=8501)
@@ -364,11 +431,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.set_defaults(func=cmd_demo)
 
 
+    for name in _GEN_COMMANDS:
+        sub.choices[name].add_argument(
+            "--sensor-gen", type=int, choices=[3, 4], default=None,
+            help="sensor generation: 3 (default, verified) or 4 (EXPERIMENTAL, see docs/gen4_notes.md); "
+                 "env PAXINI_SENSOR_GEN also works")
+
     args = parser.parse_args(argv)
+    gen = getattr(args, "sensor_gen", None) or int(os.environ.get("PAXINI_SENSOR_GEN", "0") or 0) or None
+    if gen:
+        args.sensor_gen = gen
+        set_generation(gen)
     if args.cmd == "list":
         return _cmd_list()
     if args.cmd == "sensors":
-        return _cmd_sensors()
+        return _cmd_sensors(args)
     if args.cmd == "smoke":
         return _cmd_stream(args)
     if args.cmd == "record":

@@ -1,5 +1,8 @@
-"""paxini_grip — In-house Python SDK for PaXini PX-6AX GEN3 Tactile Sensors,
+"""paxini_grip — In-house Python SDK for PaXini PX-6AX GEN3 (verified) and GEN4 (experimental) Tactile Sensors,
 plus the press-rig bread QA toolkit.
+
+GEN4: ``gen`` (generation profiles / ``--sensor-gen``), ``sniff`` (raw capture + protocol identification),
+``mock_gen4`` (simulated device). See docs/gen4_notes.md for what is confirmed vs assumed.
 
 SDK layer (zero third-party SDK deps): protocol, transport, boards, tare,
 registry, recorder, cli (``list``/``sensors``/``smoke``/``record``).
@@ -32,6 +35,7 @@ from .protocol import (
     compute_lrc,
     verify_lrc,
 )
+from .gen import active_profile, set_generation
 from .recorder import replay_csv, save_hand_frames_csv
 from .registry import SensorSpec, list_sensors, lookup_by_point_count, lookup_sensor
 from .tare import SoftwareTare
@@ -60,6 +64,7 @@ __all__ = [
     "SerialTransport",
     "SoftwareTare",
     "TransportTimeoutError",
+    "active_profile",
     "build_fin_request",
     "build_hs_calibrate_frame",
     "build_hs_request",
@@ -70,5 +75,6 @@ __all__ = [
     "lookup_sensor",
     "replay_csv",
     "save_hand_frames_csv",
+    "set_generation",
     "verify_lrc",
 ]

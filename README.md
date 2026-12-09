@@ -165,5 +165,22 @@ paxini-grip dashboard --mock                       # http://localhost:8501
 
 See [resources/README.md](resources/README.md) for the complete hackathon playbook.
 
+## GEN4 sensors (experimental) — `feat/gen4-support`
+
+The hardware we received is **PX6AX GEN4**. GEN3 remains the verified path; GEN4 is wired in behind a switch and a
+protocol-identification tool, because Paxini has not published the GEN4 USB/UART protocol.
+
+```bash
+paxini-grip sensors --sensor-gen 4                      # 19 GEN4 models (taxel counts known for 2)
+paxini-grip sniff --port /dev/ttyUSB0                   # DAY ONE: try 14 bauds, log raw bytes, run all frame parsers
+paxini-grip sniff --fake                                # dry run against a simulated GEN4 device
+paxini-grip smoke --board serial --sensor-gen 4 --port /dev/ttyUSB0 --baud 921600
+paxini-grip run tpa --mock --sensor-gen 4               # full mock pipeline with 85-taxel fingertips
+paxini-grip dashboard --mock --sensor-gen 4
+```
+
+Read [`docs/gen4_notes.md`](docs/gen4_notes.md): what is confirmed (85 taxels, resultant register 20050, SPI framing — from a
+third party with real GEN4 sensors), what is guessed (UART framing/baud, taxel scale) and the day-one checklist.
+
 ## Licence
 MIT. See [LICENSE](LICENSE).
