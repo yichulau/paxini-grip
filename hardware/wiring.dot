@@ -1,0 +1,52 @@
+// Paxini-Grip wiring. Render: dot -Tsvg wiring.dot -o wiring.svg && dot -Tpng -Gdpi=130 wiring.dot -o wiring.png
+digraph wiring {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=11, nodesep=0.5, ranksep=0.9, label="Paxini-Grip press rig — wiring (ESP32 DevKit + TMC2209)\nAll grounds common. Motor power 12–24 V; logic 3.3 V/5 V.", labelloc=t];
+  node  [shape=record, fontname="Helvetica", fontsize=10, style="rounded,filled", fillcolor="#f4f6fb"];
+  edge  [fontname="Helvetica", fontsize=9];
+
+  mains [label="Mains 220 V AC", shape=box, fillcolor="#ffe3e3"];
+  psu   [label="{<in> 12 V 5 A (or 24 V 3 A)\nPSU (enclosed)|{<vp> +V|<gnd> GND}}", fillcolor="#fff3d6"];
+  estop [label="E-STOP\n(mushroom, NC)", shape=octagon, fillcolor="#ffd0d0"];
+  cap   [label="100 µF / 35 V\nelectrolytic", shape=box];
+  buck  [label="{LM2596 buck (optional)\n12/24 V → 5 V|{<in> IN|<out> 5 V OUT}}"];
+
+  drv [label="{TMC2209 (or A4988)|{<vm> VM|<gnd> GND|<vio> VIO|<step> STEP|<dir> DIR|<en> EN|<ms> MS1+MS2=VIO (1/16)}|{<a> A1 A2|<b> B1 B2}}", fillcolor="#e3f1ff"];
+  motor [label="NEMA17 stepper\n+ T8 lead screw (8 mm/rev)\non 100 mm slide module", fillcolor="#e9ffe3"];
+
+  esp [label="{ESP32 DevKit V1|{<g25> GPIO25 STEP|<g26> GPIO26 DIR|<g27> GPIO27 EN|<g32> GPIO32 HOME|<g33> GPIO33 ESTOP|<g2> GPIO2 LED|<v33> 3V3|<vin> VIN 5 V|<gnd> GND|<usb> USB}}", fillcolor="#efe3ff"];
+  home [label="Home limit switch\n(NO, top of travel)", shape=box];
+  led  [label="Status LED\n+ 330 Ω", shape=box];
+
+  pc [label="PC / laptop\n(paxini-grip host)", shape=box3d, fillcolor="#ffffff"];
+  hub [label="Powered USB hub\n(recommended)", shape=box];
+  pxb [label="{Paxini High-Speed\nCommunication Board\nPXSR-STDOTO4B|{<usb> USB (921600 baud)|<m1> module port 1|<m2> module port 2|<m3> module port 3}}", fillcolor="#fff0f8"];
+  s0 [label="Fingertip 0 (left)\nDP-S2015-Elite", shape=ellipse];
+  s1 [label="Fingertip 1 (centre)\nDP-S2015-Elite", shape=ellipse];
+  s2 [label="Fingertip 2 (right)\nDP-S2015-Elite", shape=ellipse];
+
+  mains -> psu:in;
+  psu:vp -> estop [label="+V", color="#dd3333"];
+  estop -> drv:vm [label="+V (cut by E-stop)", color="#dd3333"];
+  cap -> drv:vm [arrowhead=none, style=dashed, label="across VM–GND, close to driver"];
+  psu:gnd -> drv:gnd [label="GND"];
+  psu:vp -> buck:in [style=dashed, color="#dd3333"];
+  buck:out -> esp:vin [style=dashed, label="5 V (only if not on USB)"];
+  psu:gnd -> esp:gnd [label="common GND"];
+
+  esp:g25 -> drv:step;
+  esp:g26 -> drv:dir;
+  esp:g27 -> drv:en [label="LOW = enabled"];
+  esp:v33 -> drv:vio;
+  drv:a -> motor [label="coil A"];
+  drv:b -> motor [label="coil B"];
+  home -> esp:g32 [label="NO → GND, INPUT_PULLUP"];
+  estop -> esp:g33 [style=dotted, label="2nd NC contact → GND\n(open = stop)"];
+  esp:g2 -> led;
+
+  esp:usb -> hub [dir=both, label="USB serial 115200\n(power + commands)"];
+  pxb:usb -> hub [dir=both, label="USB-C"];
+  hub -> pc [dir=both];
+  s0 -> pxb:m1 [dir=both, label="vendor cable"];
+  s1 -> pxb:m2 [dir=both];
+  s2 -> pxb:m3 [dir=both];
+}
