@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+build/
+dist/
+
+# PlatformIO
+firmware/.pio/
+firmware/.vscode/
+
+# Generated data / models (regenerate with `paxini-grip demo` or `mock-dataset` + `train`)
+data/sessions/
+data/demo/
+models/*.joblib
+*.parquet
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local secrets
+.env
