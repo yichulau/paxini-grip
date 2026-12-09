@@ -51,4 +51,4 @@ Steps per mm = 200 full steps × microsteps ÷ 8 mm per rev. At 1/16 that's **40
 | 3 × DP-S2015-Elite fingertips | Module ports on the **PXSR-STDOTO4B** High-Speed Communication Board | Use the vendor cables. Note which board slot each fingertip lands in. It appears as a module name such as `Thumb-Tip` or `Index-Tip`. Pass `--modules` in left/centre/right order |
 | PXSR-STDOTO4B | PC USB (CH340 USB-UART, 921600 baud) | **ASSUMPTION**: powered over USB. Confirm with Paxini whether it needs an external 5 V supply |
 
-Run `paxini-grip ports` to see both serial ports (rig and Paxini board).
+Run `paxini-grip list` to see both serial ports (rig and Paxini board).

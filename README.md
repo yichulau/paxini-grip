@@ -4,7 +4,7 @@ Hackathon workspace and resource pack for building a **non-destructive Bread Qua
 
 ## Why Tactile QA for Bread?
 
-Vision alone cannot tell whether a golden-brown loaf is fresh and springy, 2 days stale, underbaked and soggy inside, or has hollow crumb pockets. A **PaXini 3-axis distributed tactile sensor** (0.01 N sensitivity, triaxial `Fx/Fy/Fz` resultant + 9–239 distributed taxels) measures what a baker's fingers actually feel:
+Vision alone cannot tell whether a golden-brown loaf is fresh and springy, 2 days stale, underbaked and soggy inside, or has hollow crumb pockets. A **PaXini 3-axis distributed tactile sensor** (0.01 N sensitivity per vendor spec, reported at 0.1 N per count over the comm boards; triaxial `Fx/Fy/Fz` resultant + 9–239 distributed taxels) measures what a baker's fingers actually feel:
 
 - **Firmness / Hardness** — peak normal force and compression slope during a gentle, non-destructive squeeze.
 - **Springiness & Resilience** — elastic energy recovery on unload and rebound on a second tap.
@@ -16,17 +16,29 @@ Vision alone cannot tell whether a golden-brown loaf is fresh and springy, 2 day
 
 ```text
 paxini-grip/
-├── pyproject.toml                           # Installable in-house SDK (`pip install -e .`)
-├── paxini_grip/                             # Standalone PaXini PX-6AX GEN3 Python SDK (zero third-party SDK deps)
-│   ├── protocol.py                          # Byte-exact GEN3 wire codec (LRC, High-Speed AA56 auto-push, fin_master)
-│   ├── transport.py                         # Length-aware pyserial 921600 8N1 + InMemoryTransport
-│   ├── boards.py                            # HighSpeedBoard, SerialBoard, MockBreadBoard
-│   ├── tare.py                              # Rolling thermal-drift software zero-tare
-│   ├── registry.py                          # All 12 PaXini PX-6AX GEN3 SKUs & point counts
-│   ├── recorder.py                          # Multi-finger CSV recorder & vendor pxsr-gen3 CSV replayer
-│   └── cli.py                               # `paxini-grip` CLI (`list`, `sensors`, `smoke`, `record`)
+├── pyproject.toml                           # Installable package (`pip install -e ".[dev]"`)
+├── paxini_grip/                             # One package, two layers
+│   ├── protocol.py                          # [SDK] Byte-exact GEN3 wire codec (LRC, High-Speed AA56 auto-push, fin_master)
+│   ├── transport.py                         # [SDK] Length-aware pyserial 921600 8N1 + InMemoryTransport
+│   ├── boards.py                            # [SDK] HighSpeedBoard, SerialBoard, MockBreadBoard
+│   ├── tare.py                              # [SDK] Rolling thermal-drift software zero-tare
+│   ├── registry.py                          # [SDK] All 12 PaXini PX-6AX GEN3 SKUs & point counts
+│   ├── recorder.py                          # [SDK] Multi-finger CSV recorder & vendor pxsr-gen3 CSV replayer
+│   ├── sensor.py                            # [rig] 3-fingertip reader: in-house SDK *or* paxini-sdk backend, + mock
+│   ├── rig.py                               # [rig] Press-rig serial control (SerialRig), MockRig, fake firmware
+│   ├── bread_model.py                       # [rig] Bread/dough simulator behind the mock sensor
+│   ├── session.py, sync.py, logging_io.py   # [rig] Surface finding, force↔depth sync, CSV/Parquet + metadata
+│   ├── qa_protocols.py, features.py         # [rig] Six press tests and their feature extractors
+│   ├── ml.py                                # [rig] RandomForest: fresh/day-old/stale + 1–5 firmness grade
+│   ├── dashboard.py                         # [rig] Streamlit live dashboard
+│   └── cli.py                               # `paxini-grip` CLI (SDK: list/sensors/smoke/record; rig: run/panel/train/…)
+├── firmware/                                # PlatformIO press-rig firmware (ESP32 default, Arduino Uno), PROTOCOL.md
+├── hardware/                                # Pin map, wiring (Mermaid + SVG/PNG), BOM (Taobao), mechanics, OpenSCAD probe head
+├── docs/                                    # Press test protocols, baker data-collection guide + CSV template, Dec 20 runbook
+├── data/mock/                               # Simulated training set for the baseline model
 ├── tests/
-│   └── test_sdk.py                          # Offline byte-exact wire protocol & mock-board tests
+│   ├── test_sdk.py                          # Offline byte-exact wire protocol & mock-board tests
+│   └── test_*.py                            # Press-rig suite (mock mode) + SDK cross-check (in-house vs paxini-sdk)
 └── resources/
     ├── README.md                            # Hackathon roadmap & quickstart index
     ├── 01_paxini_hardware_and_protocol.md   # GEN3 variants, comm boards, wire protocol, setup & gotchas
@@ -37,6 +49,7 @@ paxini-grip/
     ├── 06_industrial_bakery_qa_optical_vs_tactile.md # Factory deployment: optical vs tactile, HACCP, SPC & PLC
     ├── 07_transcript_deep_analysis_and_dec20_plan.md # PaXini tutorial analysis, SKU order & Dec 20 / CES plan
     ├── 08_paxini_sensor_selection_and_bom.md # Sensor SKU comparison, comm boards, cables BOM & YH order template
+    ├── 09_grokbot_3day_build_playbook.md    # 3-day build plan (+ 09a summary)
     ├── sensor_registry.json                 # All 12 PaXini PX-6AX GEN3 variants & point counts
     └── scripts/
         ├── requirements.txt                 # Python dependencies
@@ -51,7 +64,7 @@ paxini-grip/
 # Install our standalone PaXini GEN3 SDK in editable mode
 pip install -e ".[dev]"
 
-# Run all SDK wire-protocol & Bread QA tests (no hardware needed)
+# Run all tests: SDK wire protocol, Bread QA engine, press-rig suite (no hardware needed)
 pytest -v
 
 # CLI tools
@@ -88,4 +101,69 @@ python3 resources/scripts/paxini_bread_qa.py --mode high-speed --port /dev/ttyUS
 python3 resources/scripts/paxini_bread_qa.py --mode serial --port /dev/ttyUSB0 --sensor PXSR-STDDP03G --calibrate --bread-type white_loaf
 ```
 
+
+## Press-Rig Demo (Dec 20): Three Fingertips on a Motorised Press
+
+The rig puts **three DP-S2015-Elite fingertips** (52 taxels each) on a NEMA17 + T8 lead-screw press. The press controls depth, speed and hold, so a single sensor head runs six repeatable tests. It then predicts **fresh / day-old / stale** and a **1–5 firmness grade**.
+
+```
+ PC (paxini-grip) ──USB 921600── PXSR-STDOTO4B ── 3 × DP-S2015-Elite fingertips
+        │                                                ▲ pressed into bread by
+        └────USB 115200── ESP32 + TMC2209 ── NEMA17 + T8 lead-screw press
+```
+
+| Method | What it measures | Limits |
+|---|---|---|
+| Lab texture analyser (TA.XT, AACC 74-09) | Force vs. compression, gold standard | Expensive benchtop unit, destructive, needs an operator |
+| Cameras / optical crumb scanners | Colour, cell size, shape | **Can't feel** firmness, staling or spring-back |
+| Acoustic / impact | Crust crackle, resonance | Laser vibrometers, noisy environments, little crumb information |
+| **Tactile fingertips on a press (this repo)** | Force **and** a 52-point pressure map at 3 spots | Small contact area, so lower force. Mounts on a gripper |
+
+| Test | Command | Key outputs |
+|---|---|---|
+| Firmness (AACC 74-09 style, force at 25 % strain) | `paxini-grip run firmness` | `firm_f25`, modulus |
+| TPA double press | `paxini-grip run tpa` | hardness, springiness, cohesiveness, chewiness, resilience |
+| Stress relaxation | `paxini-grip run relaxation` | % decay, time constant |
+| Crumb uniformity (3 spots + taxel map) | `paxini-grip run uniformity` | across-fingertip CV, taxel spread |
+| Crust crispness | `paxini-grip run crust --side crust` | force-drop count |
+| Dough poke | `paxini-grip run poke --product dough` | spring-back → proof call |
+
+Full details are in [docs/test_protocols.md](docs/test_protocols.md). The demo plan is in [docs/demo_runbook.md](docs/demo_runbook.md), and the guide for bakers in VN/ID is [docs/data_collection_guide.md](docs/data_collection_guide.md).
+
+### Quick start (mock mode, no hardware)
+```bash
+pip install -e ".[dev]"
+paxini-grip demo                                   # simulate dataset -> train -> grade 3 unseen loaves
+paxini-grip run tpa --mock --age-h 30 --sample-id L1
+paxini-grip mock-dataset --n 300 && paxini-grip train
+paxini-grip panel --mock --age-h 70 --rating 4     # TPA + relaxation + prediction
+paxini-grip dashboard --mock                       # http://localhost:8501
+```
+
+![Mock TPA curves and taxel map](docs/img/mock_curves.png)
+
+*Mock output (`python scripts/plot_mock_examples.py`). The simulator in `paxini_grip/bread_model.py` is illustrative only, so retrain on real presses.*
+
+### Hardware setup
+1. Build the rig: [hardware/mechanical.md](hardware/mechanical.md), [hardware/bom.md](hardware/bom.md), [hardware/pinmap.md](hardware/pinmap.md), [hardware/wiring.svg](hardware/wiring.svg).
+2. Flash the firmware: `cd firmware && pio run -e esp32dev -t upload`. Then `pio device monitor -b 115200` and type `HOME`. The protocol is in [firmware/PROTOCOL.md](firmware/PROTOCOL.md).
+3. Check the sensors: `paxini-grip list`, then `paxini-grip smoke --board high-speed --port <PXB> --calibrate`.
+4. Run a test:
+   ```bash
+   paxini-grip run firmness --rig-port /dev/ttyUSB0 --sensor-port /dev/ttyUSB1 \
+       --modules Thumb-Tip,Index-Tip,Middle-Tip --sensor-backend auto \
+       --sample-id VN-001 --bread-type banh_mi --age-h 6 --rating 2
+   ```
+   `--sensor-backend inhouse` uses this repo's `HighSpeedBoard`. `--sensor-backend paxini-sdk` uses the community [paxini-sdk](https://github.com/Jingyi-Z/paxini-sdk) (MIT, `pip install -e ".[paxini-sdk]"`). `auto` picks paxini-sdk when installed, because it's been verified on PXSR-STDOTO4B + DP-S2015-Elite hardware by its author, and falls back to the in-house SDK. Both decode identical bytes; this is checked in `tests/test_sdk_adapter.py`.
+
+### Assumptions to confirm
+* **Module names:** they depend on which board slots the 3 fingertips use. Pass `--modules` in left/centre/right order.
+* **Board power:** the PXSR-STDOTO4B is assumed USB-powered.
+* **Probe mount:** the fingertip body size in `hardware/sensor_mount.scad` is a guess. Measure it first.
+* **Sensitivity:** Fz is a uint8 at 0.1 N per count, so it saturates at 25.5 N. Soft fresh bread may only give about 0.5–1 N per fingertip. See the mitigations in docs/test_protocols.md.
+* **Baker rating:** defined as a hand-feel **firmness** grade from 1 (very soft) to 5 (very firm).
+
 See [resources/README.md](resources/README.md) for the complete hackathon playbook.
+
+## Licence
+MIT. See [LICENSE](LICENSE).

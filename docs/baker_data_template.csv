@@ -1,0 +1,4 @@
+sample_id,date,location,baker,bread_type,bake_time,test_time,age_h,storage,slice_thickness_mm,baker_rating,baker_freshness,baker_proof_call,crumb_notes,crust_notes,photo_files,notes
+VN-001,2026-12-11,HCMC-VN,Anh,banh_mi,2026-12-11 05:30,2026-12-11 09:30,4,paper bag 25C,12.5,2,fresh,,open even crumb,crisp crackles,VN-001_top.jpg;VN-001_cut.jpg,
+ID-001,2026-12-11,Jakarta-ID,Sari,roti_tawar,2026-12-10 06:00,2026-12-11 14:00,32,plastic bag 28C,12.5,3,day_old,,tight crumb,soft,ID-001_cut.jpg,slightly dry at edges
+ID-002,2026-12-11,Jakarta-ID,Sari,dough_white,2026-12-11 08:00,2026-12-11 09:10,,proofing box 32C,,,,proofed,,,ID-002_poke.mp4,poke dent fills slowly
