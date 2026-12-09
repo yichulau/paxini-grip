@@ -15,6 +15,11 @@ USB serial at **115200 baud, 8N1**. Each command is one line ending in `\n` (a `
 | `PRESS <depth_mm> [mm_s=1] [hold_s=0]` | Down by `depth`, hold, back up to the start | `OK PRESS` … `DONE PRESS` |
 | `TPA <depth_mm> <mm_s> [pause_s=5]` | Two press cycles (down, up, pause, down, up) | `OK TPA` … `DONE TPA` |
 | `POKE [depth=10] [mm_s=5] [hold_s=2]` | Dough poke: down, hold, then a **slow 0.5 mm/s retract** | `OK POKE` … `DONE POKE` |
+| `STICK [depth=2] [mm_s=0.5] [hold_s=0.1]` | Stickiness pull-off: press, hold, slow 4 mm retract | `OK STICK` … `DONE STICK` |
+| `GRIP <width_mm \| A<deg>> [force_limit_N]` | Servo gripper: ramp the jaws (≈30 °/s) toward a width or a raw angle. The limit is stored/echoed; the **host** enforces it from the board-2 fingertips | `OK GRIP angle=… limit_n=…` then `EV,…,GRIP_DONE` |
+| `GHOLD` | Freeze the jaws at the current angle (host sends this at the force limit) | `OK GHOLD` |
+| `RELEASE` | Open the jaws fully (also done automatically on E-stop) | `OK RELEASE` |
+| `GRIP?` | Gripper state | `GRIP angle=… width_mm=… limit_n=…` |
 | `POS?` | Position query | `POS <t_ms> <pos_mm> <phase> homed=<0/1>` |
 | `STOP` | Immediate stop, which clears the sequence (always accepted) | `OK STOP` + `EV,…,STOPPED` |
 | `SET <key> <value>` | Change a setting (only when idle) | `OK SET` + `CFG …` |
@@ -76,3 +81,9 @@ pio run                 # esp32dev (default)
 pio run -e uno          # Arduino Uno
 pio run -e esp32dev -t upload && pio device monitor -b 115200
 ```
+
+
+## Gripper notes
+* Servo signal: ESP32 GPIO13 (`-D PIN_SERVO`), Uno D11. `PIN_SERVO=-1` disables the gripper (`ERR no gripper`).
+* Gripper commands run independently of the Z axis and are accepted while the press is idle or moving.
+* Calibrate `GRIP_OPEN_DEG`, `GRIP_CLOSED_DEG`, `GRIP_MAX_WIDTH_MM` in `include/gripper.h` for your jaw kit.

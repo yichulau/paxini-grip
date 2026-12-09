@@ -296,7 +296,7 @@ class SerialRig(RigBase):
             if ln is None:
                 continue
             self.lines.append(ln)
-            if ln.startswith(("OK", "ERR", "POS", "CFG", "VER", "CMDS")):
+            if ln.startswith(("OK", "ERR", "POS", "CFG", "VER", "CMDS", "GRIP ")):
                 if ln.startswith("ERR"):
                     raise RigError(ln)
                 return ln
@@ -356,6 +356,7 @@ class FakeFirmwareSerial:
         self.rig = MockRig()
         self.out: deque = deque([b"READY paxini-grip-rig 0.1.0 (fake)\n"])
         self.t_ms0 = 1000
+        self.grip_deg, self.grip_limit = 20.0, 0.0
 
     def _emit(self, s: str):
         self.out.append((s + "\n").encode())
@@ -389,6 +390,21 @@ class FakeFirmwareSerial:
             self._emit(f"DONE {cmd}")
         elif cmd == "SET":
             self._emit("OK SET")
+        elif cmd == "GRIP?":
+            self._emit(f"GRIP angle={self.grip_deg:.1f} width_mm=0.0 limit_n={self.grip_limit:.2f}")
+        elif cmd == "GRIP":
+            parts = line.split()
+            if len(parts) < 2:
+                self._emit("ERR usage: GRIP <width_mm|Aangle> [force_limit_N]")
+                return
+            a = parts[1].upper()
+            self.grip_deg = float(a[1:]) if a.startswith("A") else 160 - 140 * min(float(a), 60) / 60
+            self.grip_limit = float(parts[2]) if len(parts) > 2 else 0.0
+            self._emit(f"OK GRIP angle={self.grip_deg:.1f} limit_n={self.grip_limit:.2f}")
+        elif cmd in ("GHOLD", "RELEASE"):
+            if cmd == "RELEASE":
+                self.grip_deg = 20.0
+            self._emit(f"OK {cmd}")
         else:
             self._emit("ERR unknown command (HELP)")
 

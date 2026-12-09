@@ -1,6 +1,6 @@
 item,qty,generic_name_en,taobao_search_cn,approx_cny_range,class,source,notes
-GEN4 fingertip,3,PX6AX-GEN4-DP-S2015-Elite (confirm),,—,PROVIDED,Paxini,85 taxels; measure body before printing mount
-GEN4 comm board,1-3,~40 mm Al adapter SN Y238T01084 class,,—,PROVIDED,Paxini,Confirm count; USB vs UART
+GEN4 fingertip,6,PX6AX-GEN4-DP-S2015-Elite (confirm),,—,PROVIDED,Paxini,85 taxels; measure body before printing mount
+GEN4 comm board,3,~40 mm Al adapter SN Y238T01084 class,,—,PROVIDED,Paxini,Confirm count; USB vs UART
 Sensor cable,3,DF53/FPC ~130 mm,,—,PROVIDED,Paxini,May need splice
 Slide module,1,NEMA17 T8 lead-screw stage 100 mm stroke,42步进电机 丝杆滑台模组 行程100mm,130-180,ESSENTIAL,Taobao,Quick kit; prefer T8x8
 TMC2209,1-2,Stepper driver module,TMC2209 步进驱动模块,15-25,ESSENTIAL,Taobao,Buy a spare
@@ -23,3 +23,20 @@ HX711 + 5kg cell,1,Force reference,称重传感器 5kg HX711,8-25,OPTIONAL,Taoba
 LM2596,1,12 to 5 V buck,LM2596,4-8,OPTIONAL,Taobao,If no USB power for ESP32
 Slice guide,1,12.5 mm bread guide,面包切片器,20-40,OPTIONAL,Taobao,
 Drag chain,1,10x10 cable chain,拖链 10x10,10-20,OPTIONAL,Taobao,
+USB camera 1080p UVC,1,"1080p UVC webcam/module, fixed focus, driver-free",USB摄像头 1080P 免驱 UVC 定焦,60-150,ESSENTIAL,Taobao/JD,Manual exposure + manual white balance supported (check listing). 60–90° FOV (six-tip+vision delta)
+LED ring light,1,"10–12 in USB LED ring, dimmable, 5600 K",环形补光灯 USB 10寸 可调光,25-60,ESSENTIAL,Taobao/JD,Fix brightness + colour temp; no room light on the sample (six-tip+vision delta)
+"1/4"" ball head",1,Mini ball-head mount 1/4-20,1/4 球形云台 迷你,10-25,ESSENTIAL,Taobao/JD,Camera to 2020 arm (six-tip+vision delta)
+2020 camera upright + arm,1,"2020 extrusion 330 mm + 250 mm cut, 2 corner brackets",2020铝型材 定制切割 角码,20-35,ESSENTIAL,Taobao/JD,"Rear-right upright, arm over platform (six-tip+vision delta)"
+Grey card + steel ruler,1,18% grey card + 150 mm ruler,18%灰卡 白平衡卡 + 钢尺,10-20,ESSENTIAL,Taobao/JD,Colour + mm/px calibration (six-tip+vision delta)
+Servo parallel-jaw gripper kit,1,Aluminium parallel gripper for MG996R (servo often not incl.),舵机夹爪 平行夹爪 机械爪 铝合金,35-80,ESSENTIAL,Taobao/JD,≥ 55 mm opening; measure jaw holes (six-tip+vision delta)
+MG996R servo,1,"Metal-gear 180° servo, 10+ kg·cm",MG996R舵机 金属齿 180度,15-30,ESSENTIAL,Taobao/JD,Skip if the kit includes one (six-tip+vision delta)
+6 V 5 A buck,1,"XL4016 / 300 W buck module, 12→6 V",XL4016 降压模块 5A,8-15,ESSENTIAL,Taobao/JD,Servo stall ≈ 2.5 A; never power servo from ESP32 (six-tip+vision delta)
+Gripper finger adapter print,2,PETG print gripper_finger.scad,3D打印代打印 PETG,10-20,ESSENTIAL,Taobao/JD,Mirror one (six-tip+vision delta)
+Handheld probe shell print,1,"PETG print handheld_probe.scad, 2 halves",3D打印代打印 PETG,20-50,ESSENTIAL,Taobao/JD,Board 3 inside (six-tip+vision delta)
+M3 heat-set inserts + screws,1,M3×5 inserts ×20 + M3×10 screws,M3热熔铜螺母 滚花,8-15,ESSENTIAL,Taobao/JD,Probe shell + gripper (six-tip+vision delta)
+Braided USB cable 2 m,1,USB A/C 2 m (match board 3 socket),编织 USB 数据线 2米,10-20,ESSENTIAL,Taobao/JD,Handheld to laptop (six-tip+vision delta)
+7-port powered USB hub,1,"7-port USB 3.0, own 5 V 3–4 A adapter (replaces the 4-port)",7口USB HUB 带电源 独立供电,50-110,ESSENTIAL,Taobao/JD,Net +¥20–50 vs the 4-port; 3 boards + ESP32 + camera + light (six-tip+vision delta)
+Bigger base plate,1,300×220×6 mm Al or acrylic (replaces 200×200),铝板 300x220x6 定制,30-60,ESSENTIAL,Taobao/JD,Net +¥10–20; fits the gripper + camera upright (six-tip+vision delta)
+Food-safe caps (3 more),3,Silicone/TPU flat caps ~15 mm,食品级硅胶垫 圆形,10-30,ESSENTIAL,Taobao/JD,"6 total: press, jaws, probe (six-tip+vision delta)"
+Servo extension + Dupont,1,30 cm servo lead + JST,舵机延长线 30cm,5-10,ESSENTIAL,Taobao/JD, (six-tip+vision delta)
+EVA carry case,1,Small hard case for the handheld probe,EVA 工具收纳盒 小号,20-40,OPTIONAL,Taobao/JD,Field trips VN / ID (six-tip+vision delta)

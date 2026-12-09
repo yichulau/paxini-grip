@@ -336,5 +336,18 @@ EXTRACTORS = {
 }
 
 
+def _squeeze(df, thickness_mm):
+    from .gripper import squeeze_features
+    return squeeze_features(df, thickness_mm)
+
+
+def _probe(df, thickness_mm):
+    from .handheld import probe_features
+    return probe_features(df)
+
+
+EXTRACTORS.update({"squeeze": _squeeze, "probe": _probe})
+
+
 def extract(test: str, df: pd.DataFrame, thickness_mm: float) -> Dict[str, float]:
     return EXTRACTORS[test](df, thickness_mm)

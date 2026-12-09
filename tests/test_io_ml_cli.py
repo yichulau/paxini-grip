@@ -17,7 +17,7 @@ def test_save_and_load_roundtrip(run_mock, tmp_path):
         df, m, test = load_recording(p)
         assert test == "tpa" and m.sample_id == "RT1" and m.baker_rating == 2 and m.notes == "soft, airy"
         assert len(df) == len(res.df)
-        assert {"t_s", "pos_mm", "s0_fz", "s2_tax51"} <= set(df.columns)
+        assert {"t_s", "pos_mm", "s0_fz", "s1_tax51"} <= set(df.columns)
     idx = pd.read_csv(tmp_path / "features.csv")
     assert idx.loc[0, "sample_id"] == "RT1" and "tpa_springiness" in idx.columns
     side = json.loads(paths["json"].read_text())

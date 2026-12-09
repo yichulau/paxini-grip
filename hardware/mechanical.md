@@ -93,3 +93,12 @@ NEMA17 + T8 screw + 2× MGN12H 200 mm rails + printed/coupler supports. Same mon
 
 ### Paxini tensile / pull force — design flag
 GEN4 **resultant** is signed → pull-off is measurable as negative Fz after our sign convention. Taxel Fz is uint8 → compression only. The mock bread model is compression-only, so `run stickiness --mock` always reports "no tension"; confirm on hardware with a capped fingertip on a sticky dough or silicone pad.
+
+
+## Six-tip + vision update (3 boards × 2 tips)
+- **Press head:** `sensor_mount.scad` now holds 2 tips at 30 mm pitch, with board 1 in a pocket on the carriage plate.
+- **Gripper:** an aluminium parallel-jaw kit with an MG996R servo sits on the platform, right of the press axis. `gripper_finger.scad` puts one tip on each jaw, facing inward. The servo runs off its own 6 V buck. ASSUMPTIONS: jaw opening is 60 mm at 20°, closed at 160°, and jaw holes are 2 × M3 at 12 mm. Measure the kit.
+- **Handheld:** `handheld_probe.scad` is a two-part PETG shell (≈ 120 × 50 × 22 mm), with 2 tips at 22 mm pitch at the nose, the board inside and USB out the tail.
+- **Camera:** a second 2020 upright at the rear right carries a 250 mm arm. The camera sits about 250 mm above the platform with the LED ring around the lens, and photos are taken with the press head parked at home. ASSUMPTION: mm/px is about 0.12 at 1080p; calibrate with a ruler in the frame.
+- **Footprint:** about 300 × 220 × 370 mm, on a 300 × 220 base plate.
+- Figures: `img/assembly_overview.png`, `img/exploded_parts.png`, `img/wiring_six_tip.png`, `img/test_modes.png`, `img/printed_parts_views.png`.

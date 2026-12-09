@@ -4,7 +4,7 @@
 SENSOR_MODEL = "PX6AX-GEN3-DP-S2015-Elite"
 SENSOR_PART_CODE = "PXSR-STDDP03G"  # paxini-sdk registry key, 52 points
 N_TAXELS = 52
-N_SENSORS = 3
+N_SENSORS = 2  # press head: board 1 carries 2 fingertips (see BOARDS below)
 FORCE_LSB_N = 0.1  # paxini-sdk: 0.1 N per count on every axis
 SENSOR_BAUD = 921600  # HighSpeedHandBoard.DEFAULT_BAUDRATE
 
@@ -52,3 +52,37 @@ PASS_FAIL = {
 # Contact area assumption for one capped fingertip (food-safe flat cap ~15 mm dia).
 # P = F/A. Without cap the dome area is smaller — measure and update.
 FINGERTIP_AREA_M2 = 1.77e-4  # pi*(0.0075 m)^2 ≈ 1.77 cm²
+
+# ---- Six-tip layout: 3 GEN4 boards x 2 fingertips (Paxini delivery, Dec 2026) ----
+# role: press = Z-axis press head, grip = servo pinch gripper, probe = handheld baker probe.
+# Ports are ASSUMPTIONS (Linux names); override with hardware/boards.json or the
+# PAXINI_BOARDS env var (path to a JSON file with the same shape).
+BOARDS = [
+    {"name": "board1", "role": "press", "port": "/dev/ttyUSB1", "tips": ["press-L", "press-R"]},
+    {"name": "board2", "role": "grip", "port": "/dev/ttyUSB2", "tips": ["jaw-L", "jaw-R"]},
+    {"name": "board3", "role": "probe", "port": "/dev/ttyUSB3", "tips": ["probe-A", "probe-B"]},
+]
+TIPS_PER_BOARD = 2
+
+# ---- Gripper (board 2) ----
+GRIP_MAX_WIDTH_MM = 60.0       # ASSUMPTION: parallel-jaw kit opening, matches firmware gripper.h
+GRIP_SPEED_MM_S = 2.0          # ~30 deg/s servo ramp
+SQUEEZE_FORCE_LIMIT_N = 3.0    # host sends GHOLD when mean jaw Fz reaches this
+SQUEEZE_HOLD_S = 2.0
+
+# ---- Vision (USB UVC camera above the platform) ----
+CAMERA_INDEX = 0
+CAMERA_RES = (1920, 1080)
+MM_PER_PX = 0.12               # ASSUMPTION: ~230 mm field of view over 1920 px at ~250 mm height; calibrate with a ruler
+
+PASS_FAIL.update({
+    "squeeze": {"metric": "squeeze_stiffness_n_mm", "lo": 0.05, "hi": 1.5, "unit": "N/mm"},
+    "probe": {"metric": "probe_peak_n", "lo": 0.3, "hi": 8.0, "unit": "N"},
+})
+# Vision bands (ASSUMPTION — calibrate with bakers' "good loaf" photos)
+VISION_PASS_FAIL = {
+    "crust_colour": {"metric": "vis_browning_index", "lo": 40.0, "hi": 110.0, "unit": "BI"},
+    "crumb": {"metric": "vis_cell_area_cv", "lo": 0.0, "hi": 0.85, "unit": "CV"},
+    "porosity": {"metric": "vis_porosity", "lo": 0.05, "hi": 0.45, "unit": ""},
+    "shape": {"metric": "vis_aspect", "lo": 1.2, "hi": 2.6, "unit": "W/H"},
+}

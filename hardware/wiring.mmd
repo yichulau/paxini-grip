@@ -1,16 +1,17 @@
-flowchart LR
-  PC[PC host] --> HUB[Powered USB hub]
-  HUB --> ESP[ESP32 DevKit]
-  HUB --> PX1[Paxini GEN4 board 1]
-  HUB --> PX2[Paxini GEN4 board 2]
-  HUB --> PX3[Paxini GEN4 board 3]
-  PX1 --> T0[Fingertip 0]
-  PX2 --> T1[Fingertip 1]
-  PX3 --> T2[Fingertip 2]
-  PSU[12V 5A PSU] --> ESTOP[E-stop NC]
-  ESTOP --> DRV[TMC2209 VM]
-  ESP -->|STEP DIR EN 3V3 GND| DRV
-  DRV --> MOT[NEMA17]
-  ESP -->|GPIO32| HOME[Home KW12]
-  ESP -->|GPIO33| ESTOPSENSE[E-stop sense NC]
-  PSU -.->|GND common| ESP
+flowchart TB
+  PC["PC host<br/>paxini-grip CLI / dashboard"]
+  HUB["7-port powered USB hub"]
+  B1["Board 1 · press<br/>tips P0 P1"] --> HUB
+  B2["Board 2 · gripper<br/>tips G0 G1"] --> HUB
+  B3["Board 3 · handheld<br/>tips H0 H1"] -.-> LAPTOP["Laptop (field)"]
+  B3 -.-> HUB
+  ESP["ESP32 DevKit<br/>115200"] --> HUB
+  CAM["USB camera 1080p UVC"] --> HUB
+  RING["LED ring light (USB 5 V)"] --- HUB
+  HUB --> PC
+  ESP -- "GPIO25/26/27" --> DRV["TMC2209"] --> MOT["NEMA17 + T8 slide"]
+  ESP -- "GPIO13 PWM" --> SERVO["MG996R gripper servo"]
+  PSU["12 V 5 A PSU"] --> ES["E-stop NC"] --> DRV
+  ES --> BUCK["6 V buck"] --> SERVO
+  HOME["home switch"] -- GPIO32 --> ESP
+  ES -- "GPIO33 sense" --> ESP

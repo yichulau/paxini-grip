@@ -1,6 +1,6 @@
 # Shopping list — Paxini-Grip bread QA press (GEN4)
 
-**Industrial texture-analyzer station (not a robot arm).** One motorised Z slide, three GEN4 fingertips, PC pass/fail dashboard. See `docs/why_not_a_robot_arm.md` for the SO-ARM101 cost comparison.
+**Industrial texture-analyzer station (not a robot arm).** One motorised Z slide (2 tips), a servo pinch gripper (2 tips), a handheld probe (2 tips), a USB camera, PC pass/fail dashboard. **New total: see the six-tip + vision delta at the bottom (≈ ¥ 616–1,250).** See `docs/why_not_a_robot_arm.md` for the SO-ARM101 cost comparison.
 
 **Buy for Shenzhen (Taobao / 京东), Dec 9–20 2026 demo.** Prices are **rough street ranges in CNY, excl. shipping**, checked against current Taobao listings (Dec 2026). They move; treat them as ±30 % estimates. Malaysia team: same parts via Taobao Global / Lazada / Shopee, or have the Shenzhen side buy and ship.
 
@@ -10,8 +10,8 @@
 
 | Item | Qty | Spec | Est. CNY | Class | Source |
 |---|---|---|---|---|---|
-| GEN4 fingertip sensor | 3 | `PX6AX-GEN4-DP-S2015-Elite` (or confirm model on the flex), ~20×15 mm dome, 85 taxels | — (list ~¥200–400 ea if bought) | PROVIDED | Paxini |
-| GEN4 communication board | 1–3 | ~40 mm black Al board, SN e.g. `Y238T01084`, FPC/ZIF + white JST/USB — **confirm how many** | — | PROVIDED | Paxini |
+| GEN4 fingertip sensor | 6 | `PX6AX-GEN4-DP-S2015-Elite` (or confirm model on the flex), ~20×15 mm dome, 85 taxels | — (list ~¥200–400 ea if bought) | PROVIDED | Paxini |
+| GEN4 communication board | 3 | ~40 mm black Al board, SN e.g. `Y238T01084`, FPC/ZIF + white JST/USB — 2 tips per board | — | PROVIDED | Paxini |
 | Sensor cable (DF53 / FPC) | 3 | Supplied with sensors (~130 mm; may need splice) | — | PROVIDED | Paxini |
 
 > Confirm with Paxini: (1) exact fingertip model, (2) **how many** adapter boards (1 vs 3), (3) whether a High-Speed HAND board is available, (4) GEN4 manual V1.0.5 + taxel xlsx + upper-computer software.
@@ -100,3 +100,33 @@ Shenzhen next-day Taobao is normal for these SKUs. Budget **one spare day** for 
 | Needed for Dec 20 demo? | **Yes** | **No** |
 
 Links: [SO-ARM101 motor kit](https://www.seeedstudio.com/SO-101-Low-Cost-AI-Arm-Kit-Pro-p-6427.html) · [assembled](https://www.seeedstudio.com/SO-101-Assembled-Kit-Pro-p-6691.html) · write-up: `docs/why_not_a_robot_arm.md`.
+
+
+## Six-tip + vision delta (Dec 2026: 3 boards × 2 tips, camera, gripper, handheld)
+
+Paxini supplied **3 GEN4 comm boards + 6 fingertips** (2 per board). Board 1 = press head,
+board 2 = servo pinch gripper, board 3 = handheld baker probe. New parts to buy:
+
+| Item | Qty | Spec | Taobao search | Est. ¥ | Class | Notes |
+|---|---|---|---|---|---|---|
+| USB camera 1080p UVC | 1 | 1080p UVC webcam/module, fixed focus, driver-free | USB摄像头 1080P 免驱 UVC 定焦 | 60–150 | essential | Manual exposure + manual white balance supported (check listing). 60–90° FOV |
+| LED ring light | 1 | 10–12 in USB LED ring, dimmable, 5600 K | 环形补光灯 USB 10寸 可调光 | 25–60 | essential | Fix brightness + colour temp; no room light on the sample |
+| 1/4" ball head | 1 | Mini ball-head mount 1/4-20 | 1/4 球形云台 迷你 | 10–25 | essential | Camera to 2020 arm |
+| 2020 camera upright + arm | 1 | 2020 extrusion 330 mm + 250 mm cut, 2 corner brackets | 2020铝型材 定制切割 角码 | 20–35 | essential | Rear-right upright, arm over platform |
+| Grey card + steel ruler | 1 | 18% grey card + 150 mm ruler | 18%灰卡 白平衡卡 + 钢尺 | 10–20 | essential | Colour + mm/px calibration |
+| Servo parallel-jaw gripper kit | 1 | Aluminium parallel gripper for MG996R (servo often not incl.) | 舵机夹爪 平行夹爪 机械爪 铝合金 | 35–80 | essential | ≥ 55 mm opening; measure jaw holes |
+| MG996R servo | 1 | Metal-gear 180° servo, 10+ kg·cm | MG996R舵机 金属齿 180度 | 15–30 | essential | Skip if the kit includes one |
+| 6 V 5 A buck | 1 | XL4016 / 300 W buck module, 12→6 V | XL4016 降压模块 5A | 8–15 | essential | Servo stall ≈ 2.5 A; never power servo from ESP32 |
+| Gripper finger adapter print | 2 | PETG print gripper_finger.scad | 3D打印代打印 PETG | 10–20 | essential | Mirror one |
+| Handheld probe shell print | 1 | PETG print handheld_probe.scad, 2 halves | 3D打印代打印 PETG | 20–50 | essential | Board 3 inside |
+| M3 heat-set inserts + screws | 1 | M3×5 inserts ×20 + M3×10 screws | M3热熔铜螺母 滚花 | 8–15 | essential | Probe shell + gripper |
+| Braided USB cable 2 m | 1 | USB A/C 2 m (match board 3 socket) | 编织 USB 数据线 2米 | 10–20 | essential | Handheld to laptop |
+| 7-port powered USB hub | 1 | 7-port USB 3.0, own 5 V 3–4 A adapter (replaces the 4-port) | 7口USB HUB 带电源 独立供电 | 50–110 | essential | Net +¥20–50 vs the 4-port; 3 boards + ESP32 + camera + light |
+| Bigger base plate | 1 | 300×220×6 mm Al or acrylic (replaces 200×200) | 铝板 300x220x6 定制 | 30–60 | essential | Net +¥10–20; fits the gripper + camera upright |
+| Food-safe caps (3 more) | 3 | Silicone/TPU flat caps ~15 mm | 食品级硅胶垫 圆形 | 10–30 | essential | 6 total: press, jaws, probe |
+| Servo extension + Dupont | 1 | 30 cm servo lead + JST | 舵机延长线 30cm | 5–10 | essential |  |
+| EVA carry case | 1 | Small hard case for the handheld probe | EVA 工具收纳盒 小号 | 20–40 | optional | Field trips VN / ID |
+
+**Delta (essential, net of the hub/base-plate swaps): ≈ ¥ 276–630.**
+**New essential total (excl. Paxini): ≈ ¥ 616–1250** (was ¥ 340–620). Optional carry case +¥ 20–40.
+Prices are Taobao listing estimates (Dec 2026), ±30 %, excluding shipping.

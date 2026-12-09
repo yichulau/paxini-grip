@@ -11,6 +11,7 @@
 //   HOME | MOVE <mm> <mm_s> | PRESS <depth> <mm_s> <hold_s>
 //   TPA <depth> <mm_s> <pause_s> | POKE [depth mm_s hold_s]
 //   STICK [depth mm_s hold_s] | POS? | STOP
+//   GRIP <width_mm|Aangle> [force_limit_N] | GHOLD | RELEASE | GRIP?   (servo gripper)
 //   SET <key> <value> | GET | ZERO | ENABLE | DISABLE | VER? | HELP
 // Output lines:
 //   P,<t_ms>,<pos_mm>,<phase>,<seg>   position stream while active
@@ -20,6 +21,9 @@
 #include <Arduino.h>
 #include <AccelStepper.h>
 #include "config.h"
+#include "gripper.h"
+
+Gripper gripper;
 
 AccelStepper stepper(AccelStepper::DRIVER, PIN_STEP, PIN_DIR);
 
@@ -336,10 +340,31 @@ void handleLine(char *line) {
   if (!strcmp(cmd, "VER?")) { Serial.print(F("VER ")); Serial.println(FW_VERSION); return; }
   if (!strcmp(cmd, "GET")) { printSettings(); return; }
   if (!strcmp(cmd, "HELP")) {
-    Serial.println(F("CMDS HOME|MOVE mm mm_s|PRESS depth mm_s hold_s|TPA depth mm_s pause_s|POKE [depth mm_s hold_s]|STICK [depth mm_s hold_s]|POS?|STOP|SET key val|GET|ZERO|ENABLE|DISABLE|VER?"));
+    Serial.println(F("CMDS HOME|MOVE mm mm_s|PRESS depth mm_s hold_s|TPA depth mm_s pause_s|POKE [depth mm_s hold_s]|STICK [depth mm_s hold_s]|GRIP width_mm|Adeg [limit_N]|GHOLD|RELEASE|GRIP?|POS?|STOP|SET key val|GET|ZERO|ENABLE|DISABLE|VER?"));
     return;
   }
   if (!strcmp(cmd, "SET")) { handleSet(a1, a2); return; }
+
+  // Gripper commands run independently of the Z axis (gripper sits on the platform).
+  if (!strcmp(cmd, "GRIP?")) {
+    Serial.print(F("GRIP angle=")); Serial.print(gripper.angle(), 1);
+    Serial.print(F(" width_mm=")); Serial.print(gripper.widthMm(), 1);
+    Serial.print(F(" limit_n=")); Serial.println(gripper.limit(), 2);
+    return;
+  }
+  if (!strcmp(cmd, "GRIP") || !strcmp(cmd, "GHOLD") || !strcmp(cmd, "RELEASE")) {
+    if (!gripper.fitted()) { Serial.println(F("ERR no gripper (PIN_SERVO=-1)")); return; }
+    if (estopLatched) { Serial.println(F("ERR ESTOP latched")); return; }
+    if (!strcmp(cmd, "GHOLD")) { gripper.hold(); Serial.println(F("OK GHOLD")); event("GRIP_HELD"); return; }
+    if (!strcmp(cmd, "RELEASE")) { gripper.release(); Serial.println(F("OK RELEASE")); return; }
+    if (!a1) { Serial.println(F("ERR usage: GRIP <width_mm|Aangle> [force_limit_N]")); return; }
+    float deg = (a1[0] == 'A') ? constrain(atof(a1 + 1), 0.0f, 180.0f) : Gripper::widthToDeg(atof(a1));
+    float lim = a2 ? atof(a2) : 0.0f;
+    gripper.grip(deg, lim);
+    Serial.print(F("OK GRIP angle=")); Serial.print(deg, 1);
+    Serial.print(F(" limit_n=")); Serial.println(lim, 2);
+    return;
+  }
 
   if (seqActive || homeState != HOME_NONE) { Serial.println(F("ERR busy (send STOP first)")); return; }
 
@@ -445,6 +470,7 @@ void setup() {
   driverEnable(true);
   stepper.setMinPulseWidth(3);  // TMC2209/A4988 need >=1-2 us
   applyKinematics(5.0f);
+  gripper.begin();
   delay(50);
   Serial.print(F("READY "));
   Serial.println(FW_VERSION);
@@ -454,6 +480,7 @@ void setup() {
 void loop() {
   if (estopActive() && !estopLatched) {
     hardStop();
+    gripper.release();  // E-stop opens the jaws
     driverEnable(false);
     estopLatched = true;
     homed = false;
@@ -471,5 +498,6 @@ void loop() {
     lastStreamMs = now;
     streamLine();
   }
+  if (gripper.update()) event("GRIP_DONE");
   serviceLed();
 }

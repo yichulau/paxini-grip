@@ -135,8 +135,36 @@ class Session:
             out[t] = self.run_test(t, meta)
         return out
 
+    # ---- board 2: squeeze on the servo gripper --------------------------------------
+    gripper = None  # hardware: set to gripper.SerialGripper(rig, board2_reader)
+    camera = None   # hardware: set to vision.UsbCamera()
+
+    def run_squeeze(self, meta: SampleMeta, **kw) -> TestResult:
+        from .gripper import MockGripper
+        g = MockGripper(self.spec) if self.is_mock else self.gripper
+        if g is None:
+            raise RuntimeError("no gripper configured (Session.gripper = SerialGripper(rig, board2_reader))")
+        df = g.squeeze(**kw)
+        f = feat.extract("squeeze", df, meta.thickness_mm)
+        res = TestResult("squeeze", "GRIP/GHOLD/RELEASE", df, f)
+        if self.save:
+            res.paths = save_recording(df, meta, "squeeze", f, self.out_dir)
+        return res
+
+    # ---- vision ------------------------------------------------------------------------
+    def capture_vision(self, slice_prompt=None):
+        """Grab top (+ cut slice) frames and return (features, frames)."""
+        from .vision import MockCamera, analyse
+        cam = MockCamera(self.spec) if self.is_mock else self.camera
+        if cam is None:
+            raise RuntimeError("no camera configured (Session.camera = vision.UsbCamera())")
+        fr = cam.grab() if self.is_mock else cam.grab(slice_prompt)
+        return analyse(fr.top, fr.slice, cam.mm_per_px), fr
+
     def close(self):
-        for x in (self.sensor, self.rig):
+        for x in (self.sensor, self.rig, self.camera):
+            if x is None:
+                continue
             try:
                 x.close()
             except Exception:

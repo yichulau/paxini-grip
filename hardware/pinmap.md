@@ -16,6 +16,7 @@ Pins are set per environment in `firmware/platformio.ini` (`-D PIN_...`). Change
 | HOME limit | GPIO32 | Microswitch NO → GND | `INPUT_PULLUP`; pressed = LOW. Mount at the **top** of travel |
 | E-stop sense | GPIO33 | E-stop 2nd NC contact → GND | `INPUT_PULLUP`; open circuit (pressed) = HIGH = stop. Set `-D PIN_ESTOP=-1` if you have no E-stop |
 | Status LED | GPIO2 | LED + 330 Ω → GND | Onboard LED on most DevKits. Solid = homed and idle, slow blink = moving, fast blink = E-stop |
+| Gripper servo | GPIO13 | Servo signal (orange) | Servo V+ from a **separate 6 V buck** (MG996R stalls ≈ 2.5 A); servo GND to common GND |
 | Driver logic | 3V3 | Driver VIO | |
 | Power | USB (from PC) **or** VIN 5 V from buck | | Don't feed VIN and USB at the same time unless your board has the USB diode |
 | GND | GND | PSU GND, driver GND | **Common ground is mandatory** |
@@ -32,6 +33,7 @@ Avoid GPIO 0/2/12/15 for switches (boot straps); GPIO 34–39 have no internal p
 | HOME limit | D9 | X- / X+ endstop |
 | E-stop sense | D10 | Y endstop (repurposed) |
 | LED | D13 | onboard LED |
+| Gripper servo | D11 | Z+ endstop pin (repurposed) |
 
 The Uno defaults to 1/8 microstepping (200 steps/mm), because AVR AccelStepper tops out around 4 kHz step rate. Use `SET stream_hz 50` if you see stutter.
 

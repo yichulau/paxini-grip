@@ -72,14 +72,14 @@ def test_reader_with_fake_board(monkeypatch):
     monkeypatch.setattr(paxini_sdk, "HighSpeedHandBoard", FakeBoard)
     r = PaxiniSensorReader("FAKE").open()
     try:
-        assert r.modules == ["Thumb-Tip", "Index-Tip", "Middle-Tip"]
+        assert r.modules == ["Thumb-Tip", "Index-Tip"]
         assert r.board.calibrated
         r.start_capture()
         time.sleep(0.15)
         b = r.stop_capture()
         assert len(b) > 5
-        np.testing.assert_allclose(b.fz[-1], [1.0, 2.0, 3.0])
-        np.testing.assert_allclose(r.read_static_fz(0.05), [1.0, 2.0, 3.0])
+        np.testing.assert_allclose(b.fz[-1], [1.0, 2.0])  # 2 tips per GEN4 board
+        np.testing.assert_allclose(r.read_static_fz(0.05), [1.0, 2.0])
     finally:
         r.close()
 
@@ -151,12 +151,12 @@ def test_inhouse_reader_with_fake_board(monkeypatch):
     r = open_sensor_reader("FAKE", backend="inhouse")
     try:
         assert isinstance(r, InhouseSensorReader)
-        assert r.modules == ["Thumb-Tip", "Index-Tip", "Middle-Tip"] and r.boards[0].calibrated
+        assert r.modules == ["Thumb-Tip", "Index-Tip"] and r.boards[0].calibrated
         r.start_capture()
         time.sleep(0.15)
         b = r.stop_capture()
         assert len(b) > 5
-        np.testing.assert_allclose(b.fz[-1], [1.0, 2.0, 3.0])
+        np.testing.assert_allclose(b.fz[-1], [1.0, 2.0])  # 2 tips per GEN4 board
         np.testing.assert_allclose(b.taxels_fz[-1], 0.5)
     finally:
         r.close()

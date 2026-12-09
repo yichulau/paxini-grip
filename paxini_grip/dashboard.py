@@ -41,7 +41,7 @@ set_generation(ARGS.sensor_gen)
 st.set_page_config(page_title="Paxini-Grip bread QA", layout="wide")
 st.title("Paxini-Grip · tactile texture analyzer")
 _P = active_profile()
-st.caption(f"3 × Paxini GEN{_P.gen} DP-S2015-Elite fingertips ({_P.n_taxels} taxels each) on a motorised press"
+st.caption(f"6 × Paxini GEN{_P.gen} fingertips on 3 boards ({_P.n_taxels} taxels each): press head · pinch gripper · handheld probe, plus a 1080p camera"
            + ("  ·  GEN4 mode is EXPERIMENTAL (UART protocol unverified)" if _P.gen == 4 else ""))
 
 # ---- sidebar -----------------------------------------------------------------
@@ -65,7 +65,9 @@ if mock:
 else:
     sb.subheader("Ports")
     rig_port = sb.text_input("Rig port", "/dev/ttyUSB0")
-    sensor_port = sb.text_input("Paxini board port", "/dev/ttyUSB1")
+    sensor_port = sb.text_input("Board 1 (press) port", "/dev/ttyUSB1")
+    grip_port = sb.text_input("Board 2 (gripper) port", "/dev/ttyUSB2")
+    cam_index = sb.number_input("Camera index", 0, 9, 0)
     modules = sb.text_input("Modules (comma, blank = auto)", "")
     backend = sb.selectbox("Sensor SDK", ["auto", "paxini-sdk", "inhouse"])
 model_path = sb.text_input("Model", ARGS.model)
@@ -89,6 +91,17 @@ def get_session() -> Session:
             rig = SerialRig(rig_port)
             rig.home()
             sess = Session(rig, sensor, out_dir="data/sessions")
+            from paxini_grip.gripper import SerialGripper
+            try:
+                sess.gripper = SerialGripper(rig, open_sensor_reader(grip_port, backend=backend, n_sensors=2,
+                                                                     gen=_P.gen))
+            except Exception as e:  # gripper optional
+                st.warning(f"gripper board not opened: {e}")
+            try:
+                from paxini_grip.vision import UsbCamera
+                sess.camera = UsbCamera(int(cam_index))
+            except Exception as e:  # camera optional
+                st.warning(f"camera not opened: {e}")
         st.session_state.sess, st.session_state.sess_key = sess, key
     sess = st.session_state.sess
     sess.save = save
@@ -164,9 +177,14 @@ def fig_heatmaps(df):
 cols = st.columns(len(PROTOCOLS) + 1)
 clicked = None
 for c, (name, p) in zip(cols, PROTOCOLS.items()):
-    if c.button(p.title.split(" (")[0], use_container_width=True, help=p.description):
+    if c.button(p.title.split(" (")[0], width="stretch", help=p.description):
         clicked = name
-panel_clicked = cols[-1].button("Standard panel + predict", type="primary", use_container_width=True)
+panel_clicked = cols[-1].button("Standard panel + predict", type="primary", width="stretch")
+
+c1, c2, c3 = st.columns(3)
+squeeze_clicked = c1.button("Squeeze (gripper, board 2)", width="stretch")
+vision_clicked = c2.button("Camera: crust · crumb · shape", width="stretch")
+fused_clicked = c3.button("Full QA: firmness + stickiness + squeeze + camera", type="primary", width="stretch")
 
 left, right = st.columns([3, 2])
 curve_ph = left.empty()
@@ -174,12 +192,19 @@ time_ph = left.empty()
 metric_ph = right.container()
 heat_ph = right.empty()
 status = st.empty()
+st.divider()
+cam_col, vt_col = st.columns([2, 3])
+cam_ph = cam_col.container()
+vt_ph = vt_col.container()
 
 
 def show(res_df, title, feats=None):
     curve_ph.pyplot(fig_curve(res_df, title), clear_figure=True)
     time_ph.pyplot(fig_time(res_df), clear_figure=True)
-    heat_ph.pyplot(fig_heatmaps(res_df), clear_figure=True)
+    if any(c.endswith("_tax00") for c in res_df.columns):
+        heat_ph.pyplot(fig_heatmaps(res_df), clear_figure=True)
+    else:
+        heat_ph.info("no taxel map for this test (resultant only)")
     plt.close("all")
 
 
@@ -241,8 +266,74 @@ def show_metrics(feats, pred=None, test=None):
             st.json({k: (round(v, 4) if isinstance(v, float) else v) for k, v in feats.items()})
 
 
+def bgr2rgb(img):
+    return img[:, :, ::-1]
+
+
+def show_vision(vfeats, frames):
+    from paxini_grip.vision import vision_pass_fail
+    with cam_ph:
+        st.subheader("Camera")
+        a, b = st.columns(2)
+        a.image(bgr2rgb(frames.top), caption="top view (crust colour, size/shape)")
+        if frames.slice is not None:
+            b.image(bgr2rgb(frames.slice), caption="cut slice (crumb cells)")
+        m = st.columns(4)
+        m[0].metric("Browning index", f"{vfeats.get('vis_browning_index', float('nan')):.0f}")
+        m[1].metric("L*", f"{vfeats.get('vis_L', float('nan')):.1f}")
+        m[2].metric("Cells / porosity", f"{vfeats.get('vis_cell_count', 0):.0f} / {vfeats.get('vis_porosity', float('nan')):.2f}")
+        m[3].metric("Size W×H mm", f"{vfeats.get('vis_width_mm', float('nan')):.0f}×{vfeats.get('vis_height_mm', float('nan')):.0f}")
+        for k, v in vision_pass_fail(vfeats).items():
+            (st.success if v["status"] == "pass" else st.error)(f"{k}: {v['status']} — {v['reason']}")
+
+
+def show_fusion(touch, vfeats, tests_run):
+    import pandas as pd
+    from paxini_grip.fusion import fused_verdict, vision_vs_touch
+    v = fused_verdict(touch, vfeats, tests_run)
+    with vt_ph:
+        st.subheader("Vision vs touch")
+        rows = vision_vs_touch(vfeats, touch)
+        st.dataframe(pd.DataFrame(rows).assign(
+            vision=lambda d: d["vision"].map(lambda x: "—" if x is None or x != x else f"{x:.3g}"),
+            touch=lambda d: d["touch"].map(lambda x: "—" if x is None or x != x else f"{x:.3g}")),
+            hide_index=True, width="stretch")
+        (st.success if v["status"] == "pass" else st.error)(
+            f"OVERALL {v['status'].upper()} · touch {'OK' if v['touch_ok'] else 'FAIL'} · "
+            f"vision {'OK' if v['vision_ok'] else 'FAIL'}" + (f" · failing: {', '.join(v['fails'])}" if v["fails"] else ""))
+    return v
+
+
 try:
-    if clicked:
+    if squeeze_clicked:
+        sess = get_session()
+        res = sess.run_squeeze(meta())
+        show(res.df, "Squeeze (jaw closure)")
+        show_metrics(res.features, test="squeeze")
+        pf = pass_fail("squeeze", res.features)
+        status.success(f"squeeze: stiffness {res.features['squeeze_stiffness_n_mm']:.2f} N/mm · {pf['status']}")
+        st.session_state.last = (res.df, "Squeeze (jaw closure)", res.features, None, "squeeze")
+    elif vision_clicked:
+        sess = get_session()
+        vfeats, frames = sess.capture_vision()
+        show_vision(vfeats, frames)
+        status.success("camera analysed")
+    elif fused_clicked:
+        sess = get_session()
+        # the mock bread is compression-only, so stickiness can't pass in mock: score it on hardware only
+        touch, tests = {}, (["firmness", "squeeze"] if mock else ["firmness", "stickiness", "squeeze"])
+        for t in ("firmness", "stickiness"):
+            r = sess.run_test(t, meta())
+            touch.update(r.features)
+        r = sess.run_squeeze(meta())
+        touch.update(r.features)
+        show(sess.run_test("firmness", meta()).df, "Firmness (press, board 1)")
+        show_metrics(touch, test="firmness")
+        vfeats, frames = sess.capture_vision()
+        show_vision(vfeats, frames)
+        v = show_fusion(touch, vfeats, tests)
+        status.info(f"Full QA done: {v['status'].upper()}" + (" (mock: stickiness shown but not scored)" if mock else ""))
+    elif clicked:
         sess = get_session()
         status.info(f"Running {PROTOCOLS[clicked].title} …")
         res = sess.run_test(clicked, meta(), on_sample=live_cb(sess, clicked))

@@ -305,12 +305,73 @@ def cmd_rig(a):
         if not line.strip():
             continue
         verb = line.split()[0].upper()
-        if verb in ("HOME", "MOVE", "PRESS", "TPA", "POKE"):
+        if verb in ("HOME", "MOVE", "PRESS", "TPA", "POKE", "STICK"):
             s = rig.execute(line, timeout=180)
             print(f"{len(s)} samples; end pos {s[-1].pos_mm:.3f} mm" if s else "done")
         else:
             print(rig.command(line))
     rig.close()
+
+
+def cmd_squeeze(a):
+    """Board 2: squeeze between the gripper jaws (mock or hardware)."""
+    sess = build_session(a)
+    if not a.mock:
+        from .gripper import SerialGripper
+        from .layout import open_role_reader
+        sess.gripper = SerialGripper(sess.rig, open_role_reader("grip", backend=a.sensor_backend,
+                                                                  calibrate=not a.no_calibrate))
+    try:
+        res = sess.run_squeeze(_meta(a), force_limit_n=a.force_limit)
+    finally:
+        sess.close()
+    _print({k: round(v, 4) for k, v in res.features.items()})
+    print("pass/fail:", feat.pass_fail("squeeze", res.features)["status"])
+
+
+def cmd_handheld(a):
+    """Board 3: record presses from the handheld baker probe (field data collection)."""
+    from .handheld import mock_hand_press, probe_features, record_live, save_handheld
+    from .layout import open_role_reader
+    meta = SampleMeta(sample_id=a.sample_id, bread_type=a.bread_type, age_h=a.age_h, baker_rating=a.rating,
+                      notes=a.notes, product=a.product, location=a.site, operator=a.baker,
+                      source="mock" if a.mock else "handheld")
+    reader = None if a.mock else open_role_reader("probe", backend=a.sensor_backend)
+    try:
+        for k in range(a.presses):
+            if a.mock:
+                df = mock_hand_press(SampleSpec(sample_id=a.sample_id, bread_type=a.bread_type,
+                                                age_h=a.age_h or 4.0, seed=(a.seed or 0) + k), a.duration)
+            else:
+                input(f"press {k + 1}/{a.presses}: press Enter, then press the probe into the bread ")
+                df = record_live(reader, a.duration)
+            f = probe_features(df)
+            paths = save_handheld(df, meta, f, a.out, site=a.site, baker=a.baker)
+            print(f"press {k + 1}: peak {f['probe_peak_n']:.2f} N, tilt {f['probe_tilt']:.2f} -> {paths['csv']}")
+    finally:
+        if reader:
+            reader.close()
+
+
+def cmd_vision(a):
+    """Camera: crust colour, crumb cells and size/shape (mock = synthetic images)."""
+    from .vision import MockCamera, UsbCamera, analyse, vision_pass_fail
+    import cv2
+    if a.image or a.slice:
+        top = cv2.imread(a.image) if a.image else None
+        sl = cv2.imread(a.slice) if a.slice else None
+        feats = analyse(top, sl, a.mm_per_px)
+    else:
+        cam = MockCamera(SampleSpec(seed=a.seed, uniformity=a.mock_uniformity)) if a.mock else UsbCamera(a.camera)
+        fr = cam.grab() if a.mock else cam.grab(lambda: input("Put the cut slice under the camera, Enter "))
+        feats = analyse(fr.top, fr.slice, cam.mm_per_px)
+        if a.save_frames:
+            Path(a.save_frames).mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(Path(a.save_frames) / "top.png"), fr.top)
+            if fr.slice is not None:
+                cv2.imwrite(str(Path(a.save_frames) / "slice.png"), fr.slice)
+    _print({k: round(v, 3) for k, v in feats.items()})
+    _print({k: v["status"] for k, v in vision_pass_fail(feats).items()})
 
 
 def cmd_demo(a):
@@ -424,6 +485,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--fake", action="store_true", help="talk to the built-in fake firmware")
     p.add_argument("commands", nargs="*")
     p.set_defaults(func=cmd_rig)
+
+    p = sub.add_parser("squeeze", help="board 2: squeeze test on the servo pinch gripper")
+    _add_sample_args(p)
+    p.add_argument("--force-limit", type=float, default=3.0, help="mean jaw Fz (N) at which to hold")
+    p.set_defaults(func=cmd_squeeze)
+
+    p = sub.add_parser("handheld", help="board 3: record presses from the handheld baker probe")
+    p.add_argument("--mock", action="store_true")
+    p.add_argument("--sample-id", default="H0001")
+    p.add_argument("--bread-type", default="white_sandwich")
+    p.add_argument("--product", default="bread")
+    p.add_argument("--age-h", type=float, default=None)
+    p.add_argument("--rating", type=int, default=None)
+    p.add_argument("--notes", default="")
+    p.add_argument("--site", default="", help="bakery / city, e.g. 'HCMC-1'")
+    p.add_argument("--baker", default="")
+    p.add_argument("--presses", type=int, default=3)
+    p.add_argument("--duration", type=float, default=4.0)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--sensor-backend", default="auto")
+    p.add_argument("--out", default="data/sessions")
+    p.set_defaults(func=cmd_handheld)
+
+    p = sub.add_parser("vision", help="camera: crust colour, crumb cells, size/shape")
+    p.add_argument("--mock", action="store_true")
+    p.add_argument("--camera", type=int, default=0)
+    p.add_argument("--image", help="analyse a saved top-down photo instead")
+    p.add_argument("--slice", help="analyse a saved cut-slice photo")
+    p.add_argument("--mm-per-px", type=float, default=0.12)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--mock-uniformity", type=float, default=0.8)
+    p.add_argument("--save-frames")
+    p.set_defaults(func=cmd_vision)
 
     p = sub.add_parser("demo", help="mock end-to-end: dataset, train, predict 3 loaves")
     p.add_argument("--n", type=int, default=150)

@@ -1,4 +1,5 @@
-// Paxini-Grip probe head: holds 3 x DP-S2015-Elite fingertips (GEN3 or GEN4) pad-down.
+// Paxini-Grip press head (board 1): holds 2 x GEN4 DP-S2015-Elite fingertips side by side, pad-down.
+// Two tips = firmness at two spots per press -> evenness (left vs right) in one stroke.
 // Parametric — MEASURE YOUR FINGERTIPS and edit the ASSUMPTION values below.
 // GEN4 DP-S2015-Elite is the same 20 x 15 mm class as GEN3; the pad is a taller dome.
 // Print in PETG (or PLA), 0.2 mm layers, 40 % infill, pad side facing the bed.
@@ -14,8 +15,8 @@ cable_w    = 8.0;    // FPC / DF53 cable exit slot width
 cable_h    = 3.0;
 
 /* [Layout] */
-n_tips     = 3;
-pitch      = 28.0;   // centre-to-centre spacing; keep >= tip_w + 6
+n_tips     = 2;      // board 1 carries 2 fingertips
+pitch      = 30.0;   // centre-to-centre spacing; keep >= tip_w + 6 (30 mm fits a 50 mm cap pair)
 wall       = 3.0;
 body_h     = tip_depth + 4.0;
 
@@ -28,7 +29,7 @@ m4         = 4.4;
 m3         = 3.3;
 
 /* [Board clip — optional pocket for a ~40 mm GEN4 USB/serial adapter board] */
-board_pocket = false; // set true if mounting the aluminium adapter on the head
+board_pocket = true;  // board 1 rides on the head so the two 130 mm FPCs reach
 board_w = 42;
 board_l = 42;
 board_t = 8;

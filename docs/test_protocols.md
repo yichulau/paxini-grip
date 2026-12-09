@@ -87,3 +87,20 @@ A fingertip has about 1/6 of the contact area of a 36 mm AACC plate, and Fz is r
 ## Pass / fail
 * Dashboard and `features.pass_fail(test, feats)` compare the key metric to `config.PASS_FAIL` bands.
 * Status is **pass** / **fail** / **n/a**. Thresholds are starting guesses — calibrate on day 2 against baker ratings.
+
+## Squeeze (gripper, board 2)
+`paxini-grip squeeze --mock` (hardware: `--rig-port … --sensor-port …`; board 2 port from `config.BOARDS`).
+Jaws close ~2 mm/s; host sends `GHOLD` when mean jaw Fz ≥ `--force-limit` (3 N), hold 2 s, `RELEASE`.
+Features: `squeeze_stiffness_n_mm`, `squeeze_deform_mm`, `squeeze_relax_pct`, `squeeze_balance`, `squeeze_pressure_kpa`.
+Pass/fail on stiffness (`PASS_FAIL["squeeze"]`).
+
+## Handheld probe (board 3)
+`paxini-grip handheld --mock --site HCMC-1 --baker An --presses 3`. Each press is saved to
+`data/sessions/handheld/*.csv|json`. Features: `probe_peak_n`, `probe_rise_s`, `probe_hold_cv`, `probe_tilt`, `probe_impulse_ns`.
+
+## Vision
+`paxini-grip vision --mock` or `--image top.jpg --slice cut.jpg --mm-per-px 0.12`.
+Crust L\*a\*b\* + browning index, crumb cell count / mean area / CV / porosity, size + aspect + solidity.
+Bands in `config.VISION_PASS_FAIL`. The dashboard's **Full QA** button runs firmness + stickiness + squeeze + camera and
+shows a vision-vs-touch table with one combined verdict (in mock, stickiness is shown but not scored because the
+mock has no adhesion).

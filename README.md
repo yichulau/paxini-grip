@@ -191,3 +191,16 @@ third party with real GEN4 sensors), what is guessed (UART framing/baud, taxel s
 
 ## Licence
 MIT. See [LICENSE](LICENSE).
+
+
+## Six tips, three boards, plus a camera (`feat/six-tip-vision`)
+Paxini supplied **3 GEN4 boards × 2 fingertips**:
+- **board 1 (press):** firmness, TPA, stickiness and evenness on the Z head
+- **board 2 (gripper):** squeeze test on a servo pinch gripper (`GRIP`/`GHOLD`/`RELEASE`)
+- **board 3 (handheld):** baker probe for field data in Vietnam and Indonesia (`paxini-grip handheld`)
+
+A 1080p USB camera with an LED ring adds crust colour, crumb cells and size/shape (`paxini_grip/vision.py`). These are fused with touch in the classifier and in the dashboard's vision-vs-touch panel.
+
+- Why the design is built this way, and how each test works: [`docs/design_rationale.md`](docs/design_rationale.md)
+- Figures: `hardware/img/` (regenerate with `python scripts/make_design_figures.py`)
+- Printed parts: `hardware/sensor_mount.scad` (2-tip head), `hardware/gripper_finger.scad`, `hardware/handheld_probe.scad`

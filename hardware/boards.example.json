@@ -1,0 +1,31 @@
+{
+  "boards": [
+    {
+      "name": "board1",
+      "role": "press",
+      "port": "/dev/ttyUSB1",
+      "tips": [
+        "press-L",
+        "press-R"
+      ]
+    },
+    {
+      "name": "board2",
+      "role": "grip",
+      "port": "/dev/ttyUSB2",
+      "tips": [
+        "jaw-L",
+        "jaw-R"
+      ]
+    },
+    {
+      "name": "board3",
+      "role": "probe",
+      "port": "/dev/ttyUSB3",
+      "tips": [
+        "probe-A",
+        "probe-B"
+      ]
+    }
+  ]
+}

@@ -21,6 +21,13 @@ FEATURES: List[str] = [
     "tpa_cohesiveness", "tpa_chewiness", "tpa_resilience",
     "relax_f0", "relax_pct", "relax_tau_s",
 ]
+# Camera features fused into the same classifier when present (vision.py).
+VISION_FEATURES: List[str] = [
+    "vis_L", "vis_a", "vis_b", "vis_browning_index", "vis_cell_area_mm2", "vis_cell_area_cv",
+    "vis_porosity", "vis_aspect",
+]
+# Squeeze test on the gripper (board 2)
+GRIP_FEATURES: List[str] = ["squeeze_stiffness_n_mm", "squeeze_deform_mm", "squeeze_relax_pct"]
 
 # Mock baker firmness grade from the true mean F25 per fingertip (N).
 GRADE_EDGES = [1.0, 1.6, 2.3, 3.0]  # -> 1 very soft, 2 soft, 3 medium, 4 firm, 5 very firm
@@ -39,7 +46,7 @@ def _mock_rating(spec: SampleSpec, rng: np.random.Generator) -> int:
 
 
 def generate_mock_dataset(n: int = 240, seed: int = 0, out_dir: Optional[str] = None,
-                          progress: bool = False) -> pd.DataFrame:
+                          progress: bool = False, vision: bool = True, squeeze: bool = True) -> pd.DataFrame:
     """Simulate ``n`` samples through the full panel and return one row each."""
     from .session import Session, meta_from_spec, panel_features
 
@@ -59,9 +66,18 @@ def generate_mock_dataset(n: int = 240, seed: int = 0, out_dir: Optional[str] = 
         meta = meta_from_spec(spec, baker_rating=rating)
         sess = Session.mock(spec, out_dir=out_dir or "data/sessions", save=out_dir is not None)
         feats = panel_features(sess.run_panel(meta))
+        if vision:
+            from .vision import MockCamera, analyse
+            cam = MockCamera(spec)
+            fr = cam.grab()
+            feats.update(analyse(fr.top, fr.slice, cam.mm_per_px))
+        if squeeze:
+            from .gripper import MockGripper, squeeze_features
+            feats.update(squeeze_features(MockGripper(spec).squeeze()))
+        extra = [f for f in VISION_FEATURES * vision + GRIP_FEATURES * squeeze]
         rows.append({"sample_id": spec.sample_id, "bread_type": spec.bread_type, "age_h": spec.age_h,
                      "uniformity_true": spec.uniformity, "baker_rating": rating,
-                     "freshness": freshness_from_age(spec.age_h), **{f: feats.get(f, np.nan) for f in FEATURES}})
+                     "freshness": freshness_from_age(spec.age_h), **{f: feats.get(f, np.nan) for f in FEATURES + extra}})
         if progress and (k + 1) % 20 == 0:
             print(f"  simulated {k + 1}/{n}")
     return pd.DataFrame(rows)
@@ -84,8 +100,9 @@ def train(df: pd.DataFrame, seed: int = 0, cv: int = 5) -> Dict:
     if "freshness" not in df.columns:
         df = df[df["age_h"].notna()]  # real data: rows without a known age can't be labelled
         df = df.assign(freshness=[freshness_from_age(a) for a in df["age_h"]])
-    X = df[FEATURES].to_numpy(dtype=float)
-    bundle: Dict = {"features": FEATURES, "metrics": {}}
+    cols = FEATURES + [f for f in VISION_FEATURES + GRIP_FEATURES if f in df.columns and df[f].notna().any()]
+    X = df[cols].to_numpy(dtype=float)
+    bundle: Dict = {"features": cols, "metrics": {}}
     targets = {"freshness": df["freshness"].astype(str).to_numpy()}
     if "baker_rating" in df.columns and df["baker_rating"].notna().all():
         targets["grade"] = df["baker_rating"].astype(int).to_numpy()
@@ -105,7 +122,7 @@ def train(df: pd.DataFrame, seed: int = 0, cv: int = 5) -> Dict:
         model.fit(X, y)
         rf = model.steps[-1][1]
         bundle["metrics"].setdefault(name, {})["importances"] = dict(
-            sorted(zip(FEATURES, map(float, rf.feature_importances_)), key=lambda kv: -kv[1]))
+            sorted(zip(cols, map(float, rf.feature_importances_)), key=lambda kv: -kv[1]))
         bundle[name] = model
     return bundle
 
