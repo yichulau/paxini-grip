@@ -23,6 +23,8 @@ from .protocol import (
     FIN_ADDR_CALIBRATE,
     FIN_ADDR_DISTRIBUTED,
     FIN_ADDR_RESULTANT,
+    FIN_ADDR_RESULTANT_GEN4,
+    GEN4_RESULTANT_SCALE_N,
     FIN_FC_CALIBRATE,
     FIN_FC_FORCE,
     FIN_STATUS_NAMES,
@@ -42,6 +44,7 @@ from .protocol import (
     counts_to_newtons,
     decode_distributed_array,
     decode_force_3bytes,
+    decode_resultant_gen4,
     parse_active_modules,
     parse_auto_push,
     parse_fin_response,
@@ -258,7 +261,8 @@ class SerialBoard:
         self,
         port: str,
         *,
-        sensor: str = "PXSR-STDDP03G",
+        sensor: Optional[str] = None,
+        generation: int = 3,
         n_points: Optional[int] = None,
         device_id: int = 0x01,
         baudrate: int = DEFAULT_BAUDRATE,
@@ -266,11 +270,19 @@ class SerialBoard:
         transport: Optional[BaseTransport] = None,
         auto_track_tare: bool = False,
     ) -> None:
+        if generation not in (3, 4):
+            raise ValueError(f"unsupported sensor generation {generation!r}; use 3 or 4")
+        self.generation = generation
         self.transport: BaseTransport = transport or SerialTransport(port, baudrate)
         self.device_id = device_id
         self.response_timeout = response_timeout
+        if sensor is None:
+            sensor = "PXSR-STDDP03G" if generation == 3 else "PX6AX-GEN4-DP-S2015-Elite"
         self.spec: Optional[SensorSpec] = lookup_sensor(sensor) if sensor else None
-        self.n_points: int = int(n_points) if n_points is not None else (self.spec.n_points if self.spec else 52)
+        if n_points is None and self.spec is not None and self.spec.n_points is None:
+            raise ValueError(f"{self.spec.sensor_model}: taxel count unknown; pass n_points=")
+        default_pts = 52 if generation == 3 else 85
+        self.n_points: int = int(n_points) if n_points is not None else (self.spec.n_points if self.spec else default_pts)
         self.tare = SoftwareTare()
         self.auto_track_tare = auto_track_tare
         self._warned_err_len = False
@@ -316,9 +328,14 @@ class SerialBoard:
             raise DeviceError(f"SerialBoard calibrate failed: {name}", code=resp.status)
 
     def read_once(self, *, timestamp_s: float = 0.0, seq: int = 1, apply_tare: bool = True) -> HandFrame:
-        res_bytes = self._read_region(FIN_ADDR_RESULTANT, 3)
+        if self.generation == 4:
+            # UNCONFIRMED over UART: register map taken from the SPI link of a real GEN4 sensor
+            res_bytes = self._read_region(FIN_ADDR_RESULTANT_GEN4, 6)
+            res_n = counts_to_newtons(decode_resultant_gen4(res_bytes), GEN4_RESULTANT_SCALE_N)
+        else:
+            res_bytes = self._read_region(FIN_ADDR_RESULTANT, 3)
+            res_n = counts_to_newtons(decode_force_3bytes(res_bytes))
         dist_bytes = self._read_region(FIN_ADDR_DISTRIBUTED, self.n_points * 3)
-        res_n = counts_to_newtons(decode_force_3bytes(res_bytes))
         dist_n = decode_distributed_array(dist_bytes, self.n_points)
         mod_name = "Sensor-0"
         if apply_tare:

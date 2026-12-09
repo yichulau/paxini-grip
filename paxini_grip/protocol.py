@@ -71,7 +71,14 @@ FIN_FC_CALIBRATE = 0x79
 FIN_FC_FORCE = 0x7B  # OR with 0x80 -> 0xFB for read
 FIN_ADDR_CALIBRATE = 0x00000003
 FIN_ADDR_RESULTANT = 0x000003F0
-FIN_ADDR_DISTRIBUTED = 0x0000040E
+FIN_ADDR_DISTRIBUTED = 0x0000040E  # = 1038, same on GEN4
+
+# ---- GEN4 additions (see docs/gen4_notes.md for evidence) -----------------------
+# CONFIRMED by a third party on a real GEN4 DP-S2015-Elite over SPI (m-va/EnchantingHand):
+FIN_ADDR_RESULTANT_GEN4 = 20050   # 0x4E52: 6 bytes = Fx, Fy, Fz as int16 LE, 0.05 N/LSB, pressing = negative Fz
+GEN4_RESULTANT_SCALE_N = 0.05
+GEN4_N_TAXELS_DP_S2015 = 85
+# UNCONFIRMED: whether the USB serial boards expose the same addresses through the 55 AA fin_master frame.
 
 FIN_STATUS_NAMES: Dict[int, str] = {
     0x00: "ERR_SUC",
@@ -118,6 +125,20 @@ def decode_resultant_6bytes(buf: bytes) -> Tuple[int, int, int]:
     return _signed_i8(buf[0]), _signed_i8(buf[2]), int(buf[4])
 
 
+def decode_resultant_gen4(buf: bytes, *, flip_fz: bool = True) -> Tuple[int, int, int]:
+    """Decode the GEN4 6-byte resultant (Fx, Fy, Fz int16 little-endian) into raw counts.
+
+    GEN4 reports pressing as a *negative* Fz. With ``flip_fz`` (default) Fz is negated so that
+    the rest of this package keeps its "pressing = positive Fz" convention.
+    """
+    if len(buf) < 6:
+        raise FrameError(f"Expected 6 bytes for GEN4 resultant force, got {len(buf)}")
+    fx = int.from_bytes(buf[0:2], "little", signed=True)
+    fy = int.from_bytes(buf[2:4], "little", signed=True)
+    fz = int.from_bytes(buf[4:6], "little", signed=True)
+    return fx, fy, (-fz if flip_fz else fz)
+
+
 def decode_force_3bytes(buf: bytes) -> Tuple[int, int, int]:
     """Decode 3-byte force vector (fin_master resultant or 1 distributed taxel) into raw LSB counts."""
     if len(buf) < 3:
@@ -148,6 +169,45 @@ def counts_to_newtons(counts: Tuple[int, int, int], scale: float = FORCE_SCALE_N
         round(counts[1] * scale, 3),
         round(counts[2] * scale, 3),
     )
+
+
+# ---- CRC8 used on the sensor-side SPI link (and possibly elsewhere) -------------
+
+
+def _crc8_table() -> bytes:
+    """High byte of the Modbus CRC-16 table (poly 0xA001): this is the 256-entry table printed in the Paxini manual."""
+    out = bytearray()
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0xA001 if c & 1 else c >> 1
+        out.append((c >> 8) & 0xFF)
+    return bytes(out)
+
+
+_CRC8_TABLE = _crc8_table()
+
+
+def paxini_crc8(data: bytes, init: int = 0xFF) -> int:
+    """CRC8 of the Paxini sensor SPI frames: ``crc = TABLE[crc ^ byte]``, init 0xFF.
+
+    A frame (command + payload + received CRC byte) that is intact gives 0.
+    """
+    crc = init
+    for b in data:
+        crc = _CRC8_TABLE[crc ^ b]
+    return crc
+
+
+def build_spi_read(addr: int, length: int, func: int = FIN_FC_FORCE) -> bytes:
+    """5-byte SPI read command: ``0xFB, addr16 LE, len16 LE`` (CRC8 is computed over command+status+data)."""
+    return bytes([(func | 0x80) & 0xFF]) + int(addr).to_bytes(2, "little") + int(length).to_bytes(2, "little")
+
+
+def build_spi_write(addr: int, data: bytes, func: int = FIN_FC_CALIBRATE) -> bytes:
+    """SPI write: ``0x79, addr16 LE, len16 LE, data, CRC8``. Zeroing = ``build_spi_write(3, b"\x01")``."""
+    body = bytes([func & 0x7F]) + int(addr).to_bytes(2, "little") + len(data).to_bytes(2, "little") + bytes(data)
+    return body + bytes([paxini_crc8(body)])
 
 
 # ---- High-Speed Communication Board Codec ----------------------------------
@@ -329,6 +389,27 @@ def build_fin_request(
     frame = bytearray(REQ_HEAD)
     frame += len(body).to_bytes(2, "little")
     frame += body
+    frame.append(compute_lrc(bytes(frame)))
+    return bytes(frame)
+
+
+def build_fin_response(
+    func_code: int,
+    addr: int,
+    data: bytes = b"",
+    *,
+    status: int = 0x00,
+    device_id: int = 0x01,
+    data_len: Optional[int] = None,
+) -> bytes:
+    """Build an ``AA 55`` fin_master response frame (inverse of :func:`parse_fin_response`; used by the mocks)."""
+    payload = bytes(data)
+    body = bytearray([device_id & 0xFF, 0x00, func_code & 0xFF])
+    body += int(addr).to_bytes(4, "little")
+    body += int(len(payload) if data_len is None else data_len).to_bytes(2, "little")
+    body.append(status & 0xFF)
+    body += payload
+    frame = bytearray(RESP_HEAD) + len(body).to_bytes(2, "little") + body
     frame.append(compute_lrc(bytes(frame)))
     return bytes(frame)
 

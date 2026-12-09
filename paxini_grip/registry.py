@@ -1,4 +1,4 @@
-"""Registry of PaXini PX-6AX GEN3 tactile sensor variants."""
+"""Registry of PaXini PX-6AX tactile sensor variants (GEN3 verified list + GEN4 model list)."""
 
 from __future__ import annotations
 
@@ -21,10 +21,16 @@ class SensorSpec:
     geometry: str
     grade: str  # Elite | Core | Omega
     nominal_size_mm: Optional[int]
-    n_points: int
+    n_points: Optional[int]  # None = unknown (GEN4 models whose taxel count is not public)
+    generation: int = 3
+    n_points_confirmed: bool = True  # False = estimate / unknown, see docs/gen4_notes.md
+    source: str = ""
 
     def default_coords_mm(self) -> np.ndarray:
         """Approximate (x, y) mm taxel coordinates when vendor XLSX coordinates are not loaded."""
+        if self.n_points is None:
+            raise ValueError(f"{self.sensor_model}: taxel count is unknown (GEN4 manual not public); "
+                             "pass the count from the Paxini bundle xlsx")
         radius = float(self.nominal_size_mm or 15) / 2.0
         idx = np.arange(self.n_points, dtype=np.float32) + 0.5
         r = radius * np.sqrt(idx / float(self.n_points))
@@ -48,6 +54,45 @@ _BUILTIN_SENSORS: List[Dict[str, object]] = [
     {"vendor_part_code": "PXSR-STDCP03A", "sensor_model": "PX6AX-GEN3-CP-L5325-Omega", "sensor_class": "CP", "geometry": "finger_pad", "grade": "Omega", "nominal_size_mm": 53, "n_points": 239},
 ]
 
+_G4_SRC = "https://www.paxini.com/en/ax/gen4"
+# GEN4 model list from paxini.com/en/ax/gen4 (Aug-2026 launch). The vendor page gives NO taxel counts; only
+# two are known from third parties (see docs/gen4_notes.md). vendor_part_code is unknown for every GEN4 SKU.
+# (model, class, geometry, grade, nominal_mm (2nd dimension in the model name), n_points, confirmed, source)
+_GEN4_MODELS = [
+    ("PX6AX-GEN4-DP-S1510-Superior", "DP", "fingertip", "Superior", 10, None, False, ""),
+    ("PX6AX-GEN4-U-M3323-Superior", "U", "u_shaped_tip_pad", "Superior", 23, None, False, ""),
+    ("PX6AX-GEN4-MC-M2723-Superior", "MC", "palm", "Superior", 23, None, False, ""),
+    ("PX6AX-GEN4-DP-S1813-Elite", "DP", "fingertip", "Elite", 13, None, False, ""),
+    ("PX6AX-GEN4-DP-S2015-Elite", "DP", "fingertip", "Elite", 15, 85, True,
+     "https://github.com/m-va/EnchantingHand (software/README.md, GEN4 manual V1.0.5, real sensor)"),
+    ("PX6AX-GEN4-IP-S1610-Elite", "IP", "finger_pad", "Elite", 10, None, False, ""),
+    ("PX6AX-GEN4-MC-M2020-Elite", "MC", "palm", "Elite", 20, None, False, ""),
+    ("PX6AX-GEN4-DP-L3530-Omega", "DP", "fingertip", "Omega", 30, None, False, ""),
+    ("PX6AX-GEN4-IP-L5325-Omega", "IP", "finger_pad", "Omega", 25, None, False, ""),
+    ("PX6AX-GEN4-DP-M2826-Omega", "DP", "fingertip", "Omega", 26, None, False, ""),
+    ("PX6AX-GEN4-DP-S1813-Core", "DP", "fingertip", "Core", 13, None, False, ""),
+    ("PX6AX-GEN4-DP-S2716-Core", "DP", "fingertip", "Core", 16, None, False, ""),
+    ("PX6AX-GEN4-DP-S3013-Core", "DP", "integrated_tip_pad", "Core", 13, None, False, ""),
+    ("PX6AX-GEN4-IP-M2015-Core", "IP", "finger_pad", "Core", 15, None, False, ""),
+    ("PX6AX-GEN4-IP-M2324-Core", "IP", "finger_pad", "Core", 24, None, False, ""),
+    ("PX6AX-GEN4-IP-M3025-Core", "IP", "finger_pad", "Core", 25, None, False, ""),
+    ("PX6AX-GEN4-SK-S1010-Neuron", "SK", "skin", "Neuron", 10, None, False, ""),
+    ("PX6AX-GEN4-GR-M2824-Gripper", "GR", "gripper_pad", "Gripper", 24, 135, True,
+     "https://github.com/langxin11/adaptive_tactile_gripper_description (config/sensors/paxini_m2824.yaml, 135 taxel sites)"),
+    ("PX6AX-GEN4-GR-M3525-Gripper", "GR", "gripper_pad", "Gripper", 25, None, False, ""),
+]
+
+
+def _gen4_entries() -> List[SensorSpec]:
+    return [
+        SensorSpec(
+            vendor_part_code="",
+            sensor_model=m, sensor_class=c, geometry=g, grade=gr, nominal_size_mm=size, n_points=n,
+            generation=4, n_points_confirmed=ok, source=src or _G4_SRC,
+        )
+        for (m, c, g, gr, size, n, ok, src) in _GEN4_MODELS
+    ]
+
 
 def _load_entries() -> List[SensorSpec]:
     repo_json = Path(__file__).resolve().parent.parent / "resources" / "sensor_registry.json"
@@ -55,7 +100,7 @@ def _load_entries() -> List[SensorSpec]:
         raw = json.loads(repo_json.read_text(encoding="utf-8")).get("sensors", _BUILTIN_SENSORS)
     else:
         raw = _BUILTIN_SENSORS
-    return [
+    gen3 = [
         SensorSpec(
             vendor_part_code=str(item["vendor_part_code"]),
             sensor_model=str(item["sensor_model"]),
@@ -67,16 +112,17 @@ def _load_entries() -> List[SensorSpec]:
         )
         for item in raw
     ]
+    return gen3 + _gen4_entries()
 
 
 SENSORS: List[SensorSpec] = _load_entries()
-_BY_PART_CODE: Dict[str, SensorSpec] = {s.vendor_part_code.upper(): s for s in SENSORS}
+_BY_PART_CODE: Dict[str, SensorSpec] = {s.vendor_part_code.upper(): s for s in SENSORS if s.vendor_part_code}
 _BY_MODEL: Dict[str, SensorSpec] = {s.sensor_model.upper(): s for s in SENSORS}
-_BY_POINTS: Dict[int, SensorSpec] = {s.n_points: s for s in SENSORS}
+_BY_POINTS: Dict[tuple, SensorSpec] = {(s.generation, s.n_points): s for s in SENSORS if s.n_points}
 
 
 def lookup_sensor(identifier: str) -> SensorSpec:
-    """Look up a GEN3 sensor by vendor part code (e.g. 'PXSR-STDDP03G') or model name."""
+    """Look up a sensor by vendor part code (GEN3, e.g. 'PXSR-STDDP03G') or model name (GEN3 or GEN4)."""
     key = identifier.strip().upper()
     if key in _BY_PART_CODE:
         return _BY_PART_CODE[key]
@@ -86,16 +132,16 @@ def lookup_sensor(identifier: str) -> SensorSpec:
         if key in spec.sensor_model.upper():
             return spec
     raise KeyError(
-        f"Unknown PaXini GEN3 sensor {identifier!r}. "
+        f"Unknown PaXini sensor {identifier!r}. "
         f"Known part codes: {sorted(_BY_PART_CODE.keys())}"
     )
 
 
-def lookup_by_point_count(n_points: int) -> Optional[SensorSpec]:
-    """Resolve sensor variant uniquely from its distributed taxel count."""
-    return _BY_POINTS.get(int(n_points))
+def lookup_by_point_count(n_points: int, generation: int = 3) -> Optional[SensorSpec]:
+    """Resolve sensor variant uniquely from its distributed taxel count (per generation)."""
+    return _BY_POINTS.get((int(generation), int(n_points)))
 
 
-def list_sensors() -> List[SensorSpec]:
-    """Return all registered PaXini PX-6AX GEN3 sensor specifications."""
-    return list(SENSORS)
+def list_sensors(generation: Optional[int] = 3) -> List[SensorSpec]:
+    """Return registered PaXini PX-6AX sensor specs (GEN3 by default; ``generation=4`` for GEN4, ``None`` for all)."""
+    return [s for s in SENSORS if generation is None or s.generation == generation]
