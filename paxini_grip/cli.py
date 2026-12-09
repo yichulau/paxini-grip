@@ -305,7 +305,7 @@ def cmd_rig(a):
         if not line.strip():
             continue
         verb = line.split()[0].upper()
-        if verb in ("HOME", "MOVE", "PRESS", "TPA", "POKE", "STICK"):
+        if verb in ("HOME", "MOVE", "PRESS", "TPA", "POKE", "STICK", "AACC"):
             s = rig.execute(line, timeout=180)
             print(f"{len(s)} samples; end pos {s[-1].pos_mm:.3f} mm" if s else "done")
         else:
@@ -372,6 +372,18 @@ def cmd_vision(a):
                 cv2.imwrite(str(Path(a.save_frames) / "slice.png"), fr.slice)
     _print({k: round(v, 3) for k, v in feats.items()})
     _print({k: v["status"] for k, v in vision_pass_fail(feats).items()})
+
+
+def cmd_calibrate_platform(a):
+    """No-switch workflow: touch the empty platform once; thickness = platform - surface afterwards."""
+    sess = build_session(a)
+    try:
+        if not a.mock:
+            input("Remove any sample from the platform and press Enter ")
+        p = sess.calibrate_platform()
+    finally:
+        sess.close()
+    print(f"platform at {p:.3f} mm (saved to {sess.PLATFORM_FILE})")
 
 
 def cmd_demo(a):
@@ -485,6 +497,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--fake", action="store_true", help="talk to the built-in fake firmware")
     p.add_argument("commands", nargs="*")
     p.set_defaults(func=cmd_rig)
+
+    p = sub.add_parser("calibrate-platform", help="touch the empty platform once (thickness reference)")
+    _add_sample_args(p)
+    p.set_defaults(func=cmd_calibrate_platform)
 
     p = sub.add_parser("squeeze", help="board 2: squeeze test on the servo pinch gripper")
     _add_sample_args(p)

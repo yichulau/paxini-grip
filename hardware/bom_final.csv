@@ -1,0 +1,34 @@
+phase,group,item,qty,spec,taobao_search_cn,cny_low_est,cny_high_est,source
+1,Press,"NEMA17 + T8 lead-screw slide module, 100 mm stroke",1,"T8×8 preferred, motor ≥1.2 A, 4×M4 carriage",42步进电机 丝杆滑台模组 行程100mm,130,180,Claude + ours
+1,Press,ESP32 DevKit V1 (30-pin),1,"CH340/CP2102, USB",ESP32 DevKit V1,7,25,ours (replaces ZK-SMC02)
+1,Press,TMC2209 stepper driver module,1,standalone STEP/DIR,TMC2209 步进驱动模块,15,25,ours
+1,Press,Driver expansion board,1,screw terminals + 100 µF,步进电机驱动扩展板,6,12,ours
+1,Press,12 V 5 A enclosed PSU,1,"60 W, terminal cover",12V5A 开关电源,12,40,both
+1,Press,"22 mm mushroom E-stop, NC",1,cuts 12 V to the driver,急停开关 22mm 常闭,8,18,ours
+1,Press,KW12 lever microswitch,2,"home switch + spare (optional, ZERO works without)",微动开关 KW12,4,8,ours
+1,Frame,2020 aluminium extrusion,~1 m,1× 300 mm post + 2× 200 mm feet,2020铝型材 切割,25,45,ours
+1,Frame,2020 corner brackets + T-nuts + M5,1 set,"4 brackets, 12 T-nuts",2020 角码 T型螺母,12,25,ours
+1,Frame,Base plate 200×200×6 mm,1,Al or acrylic,铝板 200x200x6,20,40,ours
+1,Mount,Aluminium flat bar 3×20 mm,0.5 m,"cut 100 mm, drill 2×M4",铝排 3x20 铝条,5,10,Claude
+1,Mount,3M VHB tape 4910/4991,1 roll,19–25 mm wide,3M VHB 4910 双面胶,10,25,Claude (data: no penalty)
+1,Hygiene,Food-safe flat silicone caps ~15 mm,6,for all 6 tips,食品级硅胶垫 圆形 15mm,10,30,ours
+1,Hygiene,Food-safe cutting board (platform),1,≥100×60 mm usable,砧板 小号,10,25,both
+1,Wiring,Wire kit: Dupont + 22 AWG silicone + JST-XH,1,,杜邦线 硅胶线,15,25,both
+1,Wiring,M3/M4/M5 screw assortment,1,,螺丝套装 M3 M4 M5,10,20,both
+1,Wiring,100 µF 35 V capacitor + LED + 330 Ω,1,,电解电容 100uF,2,2,ours
+1,PC,4-port powered USB hub,1,external 5 V adapter,有源USB集线器 4口,30,60,ours
+1,Handheld,Handheld probe shell print (PETG),1,"handheld_probe.scad, 2 halves",3D打印代打印 PETG,20,50,ours (board 3)
+1,Handheld,M3 heat-set inserts + M3×10 screws,1 set,,M3热熔铜螺母 滚花,8,15,ours
+1,Handheld,Braided USB cable 2 m,1,match board 3 socket,编织 USB 数据线 2米,10,20,ours
+2/opt,Camera,"1080p UVC USB camera, fixed focus",1,manual exposure + WB,USB摄像头 1080P 免驱 UVC 定焦,60,150,phase 2
+2/opt,Camera,USB LED ring light 10 in,1,"dimmable, 5600 K",环形补光灯 USB 10寸 可调光,25,60,phase 2
+2/opt,Camera,"1/4"" mini ball head + 2020 arm",1,,1/4 球形云台 迷你,20,40,phase 2
+2/opt,Camera,18 % grey card + steel ruler,1,colour + mm/px calibration,18%灰卡 + 钢尺,10,20,phase 2
+2/opt,Gripper,Servo parallel-jaw gripper kit,1,≥55 mm opening,舵机夹爪 平行夹爪 机械爪 铝合金,35,80,phase 2 (board 2)
+2/opt,Gripper,MG996R servo,1,skip if kit includes,MG996R舵机 金属齿 180度,15,30,phase 2
+2/opt,Gripper,XL4016 buck 12→6 V 5 A,1,servo supply,XL4016 降压模块 5A,8,15,phase 2
+2/opt,Gripper,Gripper finger prints (PETG),2,gripper_finger.scad,3D打印代打印 PETG,10,20,phase 2
+2/opt,Option,Bread slicing guide 12.5 mm,1,only for the ZK-SMC02 fallback,面包切片器,20,40,optional
+2/opt,Option,5 kg load cell + HX711,1,force cross-check,称重传感器 5kg HX711,8,25,optional
+2/opt,Option,4-tip strip: nothing to buy,—,board 2 on the same strip,—,0,0,optional
+2/opt,Option,Base plate 300×220 (if gripper),1,replaces 200×200 (net),铝板 300x220x6,10,20,phase 2

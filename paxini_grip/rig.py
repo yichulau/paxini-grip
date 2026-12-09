@@ -21,6 +21,9 @@ POKE_RETRACT_MM_S = 0.5  # slow retract so the fingertip can follow the dough sp
 STICK_DEFAULTS = (2.0, 0.5, 0.1)  # Chen-Hoseney-style approx (depth, mm/s, hold s)
 STICK_RETRACT_MM = 4.0
 STICK_RETRACT_MM_S = 0.5
+AACC_DEFAULTS = (6.25, 2.0)  # depth (25 % of 25 mm), pre-travel; firmware config.h
+AACC_MARGIN_MM = 1.0
+AACC_SPEED_MM_S = 1.7
 
 
 class RigError(RuntimeError):
@@ -73,6 +76,12 @@ def plan_command(line: str, start_mm: float, cfg: RigSettings, homed: bool) -> T
         target, v = args[0], (args[1] if len(args) > 1 else 5.0)
         check(target)
         return cmd, [Segment("move", target, v, phase="M")]
+    if cmd == "AACC":
+        depth, pre = (args + list(AACC_DEFAULTS)[len(args):])[:2]
+        d = pre + depth + AACC_MARGIN_MM
+        check(start_mm + d)
+        return cmd, [Segment("move", start_mm + d, AACC_SPEED_MM_S, phase="D"),
+                     Segment("move", start_mm, AACC_SPEED_MM_S, phase="U")]
     if cmd in ("PRESS", "POKE", "STICK"):
         poke = cmd == "POKE"
         stick = cmd == "STICK"
@@ -378,7 +387,7 @@ class FakeFirmwareSerial:
             r.home()
             self._emit(f"P,{int(r.t*1000)+self.t_ms0},{r.pos:.4f},M,0")
             self._emit("DONE HOME")
-        elif cmd in ("MOVE", "PRESS", "TPA", "POKE", "STICK"):
+        elif cmd in ("MOVE", "PRESS", "TPA", "POKE", "STICK", "AACC"):
             try:
                 samples = r.execute(line)
             except RigError as e:

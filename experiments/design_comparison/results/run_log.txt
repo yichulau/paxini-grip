@@ -1,0 +1,52 @@
+         config   acc  acc_firm_only  d_fresh_1d  d_1d_2d  retest_cv  sb_bias  sb_sd  false_pf  fresh_counts
+      C0_claude 0.824          0.642       1.315    0.942      0.246   -0.017  0.083     0.179        10.431
+       C1_guide 0.856          0.814       2.836    1.806      0.081   -0.022  0.071     0.064        10.512
+       C2_rigid 0.828          0.651       1.327    0.944      0.246   -0.018  0.082     0.163        10.462
+        C3_6p25 0.871          0.704       1.670    1.164      0.181   -0.019  0.068     0.109        13.148
+      C4_2press 0.880          0.637       1.293    0.969      0.241   -0.015  0.090     0.173        10.428
+        C5_1tip 0.761          0.623       1.292    0.922      0.263   -0.020  0.079     0.179        10.402
+      C6_interp 0.914          0.821       2.819    1.757      0.099   -0.016  0.044     0.049         9.343
+  B0_esp32_same 0.904          0.639       1.366    0.933      0.239   -0.125  0.080     0.173        10.396
+    B1_touchoff 0.959          0.786       2.826    1.732      0.080   -0.064  0.022     0.067        12.348
+      B2_strain 0.963          0.814       3.043    1.901      0.059   -0.064  0.022     0.036        12.485
+F1_final_1press 0.976          0.816       2.988    1.899      0.060   -0.064  0.022     0.048        12.519
+        F_final 0.979          0.852       3.175    2.046      0.042   -0.064  0.022     0.039        12.481
+   F2_final_vhb 0.988          0.849       3.163    2.043      0.042   -0.063  0.022     0.044        12.430
+  F3_final_hand 0.976          0.851       3.216    2.036      0.042   -0.065  0.022     0.040        12.480
+   F4_final_thr 0.987          0.842       3.120    2.039      0.041   -0.062  0.030     0.034        14.155
+  F5_final_6p25 0.970          0.851       3.151    2.041      0.043   -0.063  0.021     0.041        12.314
+         A_best 0.971          0.844       3.132    2.014      0.046   -0.014  0.030     0.042        12.266
+sens rec_delta x0.5: {'C0_claude': 0.768, 'C1_guide': 0.834, 'C4_2press': 0.823, 'B0_esp32_same': 0.794, 'F_final': 0.934, 'F2_final_vhb': 0.933, 'A_best': 0.941}
+sens rec_delta x1.5: {'C0_claude': 0.883, 'C1_guide': 0.904, 'C4_2press': 0.941, 'B0_esp32_same': 0.933, 'F_final': 0.986, 'F2_final_vhb': 0.983, 'A_best': 0.964}
+sens rec_sd x0.5: {'C0_claude': 0.822, 'C1_guide': 0.872, 'C4_2press': 0.918, 'B0_esp32_same': 0.877, 'F_final': 0.978, 'F2_final_vhb': 0.967, 'A_best': 0.957}
+sens rec_sd x1.5: {'C0_claude': 0.819, 'C1_guide': 0.871, 'C4_2press': 0.89, 'B0_esp32_same': 0.854, 'F_final': 0.937, 'F2_final_vhb': 0.939, 'A_best': 0.951}
+sens f25_fresh x0.5: {'C0_claude': 0.606, 'C1_guide': 0.772, 'C4_2press': 0.754, 'B0_esp32_same': 0.759, 'F_final': 0.95, 'F2_final_vhb': 0.951, 'A_best': 0.92}
+sens f25_fresh x1.5: {'C0_claude': 0.858, 'C1_guide': 0.897, 'C4_2press': 0.913, 'B0_esp32_same': 0.929, 'F_final': 0.968, 'F2_final_vhb': 0.967, 'A_best': 0.956}
+sens stale_ratio_d2 x0.5: {'C0_claude': 0.731, 'C1_guide': 0.757, 'C4_2press': 0.803, 'B0_esp32_same': 0.813, 'F_final': 0.931, 'F2_final_vhb': 0.914, 'A_best': 0.884}
+sens stale_ratio_d2 x1.5: {'C0_claude': 0.879, 'C1_guide': 0.929, 'C4_2press': 0.906, 'B0_esp32_same': 0.902, 'F_final': 0.974, 'F2_final_vhb': 0.976, 'A_best': 0.967}
+sens n_exp x0.5: {'C0_claude': 0.823, 'C1_guide': 0.847, 'C4_2press': 0.881, 'B0_esp32_same': 0.904, 'F_final': 0.938, 'F2_final_vhb': 0.926, 'A_best': 0.904}
+sens n_exp x1.5: {'C0_claude': 0.767, 'C1_guide': 0.84, 'C4_2press': 0.853, 'B0_esp32_same': 0.797, 'F_final': 0.974, 'F2_final_vhb': 0.974, 'A_best': 0.959}
+sens beta x0.5: {'C0_claude': 0.83, 'C1_guide': 0.889, 'C4_2press': 0.862, 'B0_esp32_same': 0.879, 'F_final': 0.967, 'F2_final_vhb': 0.957, 'A_best': 0.93}
+sens beta x1.5: {'C0_claude': 0.847, 'C1_guide': 0.877, 'C4_2press': 0.884, 'B0_esp32_same': 0.872, 'F_final': 0.956, 'F2_final_vhb': 0.957, 'A_best': 0.957}
+sens loaf_cv x0.5: {'C0_claude': 0.884, 'C1_guide': 0.934, 'C4_2press': 0.951, 'B0_esp32_same': 0.913, 'F_final': 0.983, 'F2_final_vhb': 0.988, 'A_best': 0.989}
+sens loaf_cv x1.5: {'C0_claude': 0.816, 'C1_guide': 0.81, 'C4_2press': 0.821, 'B0_esp32_same': 0.834, 'F_final': 0.93, 'F2_final_vhb': 0.927, 'A_best': 0.907}
+sens spot_cv x0.5: {'C0_claude': 0.83, 'C1_guide': 0.879, 'C4_2press': 0.919, 'B0_esp32_same': 0.861, 'F_final': 0.963, 'F2_final_vhb': 0.963, 'A_best': 0.94}
+sens spot_cv x1.5: {'C0_claude': 0.808, 'C1_guide': 0.869, 'C4_2press': 0.897, 'B0_esp32_same': 0.859, 'F_final': 0.959, 'F2_final_vhb': 0.966, 'A_best': 0.951}
+sens cut_sd_hand x0.5: {'C0_claude': 0.86, 'C1_guide': 0.87, 'C4_2press': 0.909, 'B0_esp32_same': 0.898, 'F_final': 0.964, 'F2_final_vhb': 0.956, 'A_best': 0.957}
+sens cut_sd_hand x1.5: {'C0_claude': 0.83, 'C1_guide': 0.87, 'C4_2press': 0.859, 'B0_esp32_same': 0.86, 'F_final': 0.964, 'F2_final_vhb': 0.956, 'A_best': 0.957}
+sens k_vhb x0.5: {'C0_claude': 0.83, 'C1_guide': 0.876, 'C4_2press': 0.894, 'B0_esp32_same': 0.868, 'F_final': 0.964, 'F2_final_vhb': 0.953, 'A_best': 0.927}
+sens k_vhb x1.5: {'C0_claude': 0.827, 'C1_guide': 0.872, 'C4_2press': 0.894, 'B0_esp32_same': 0.866, 'F_final': 0.964, 'F2_final_vhb': 0.968, 'A_best': 0.954}
+sens noise x0.5: {'C0_claude': 0.861, 'C1_guide': 0.902, 'C4_2press': 0.912, 'B0_esp32_same': 0.943, 'F_final': 0.958, 'F2_final_vhb': 0.953, 'A_best': 0.949}
+sens noise x1.5: {'C0_claude': 0.751, 'C1_guide': 0.797, 'C4_2press': 0.803, 'B0_esp32_same': 0.762, 'F_final': 0.964, 'F2_final_vhb': 0.966, 'A_best': 0.933}
+sens speed_bias_A x0.5: {'C0_claude': 0.821, 'C1_guide': 0.868, 'C4_2press': 0.89, 'B0_esp32_same': 0.862, 'F_final': 0.964, 'F2_final_vhb': 0.956, 'A_best': 0.939}
+sens speed_bias_A x1.5: {'C0_claude': 0.847, 'C1_guide': 0.88, 'C4_2press': 0.891, 'B0_esp32_same': 0.862, 'F_final': 0.964, 'F2_final_vhb': 0.956, 'A_best': 0.943}
+sens dwell_A x0.5: {'C0_claude': 0.839, 'C1_guide': 0.844, 'C4_2press': 0.902, 'B0_esp32_same': 0.862, 'F_final': 0.964, 'F2_final_vhb': 0.956, 'A_best': 0.949}
+sens dwell_A x1.5: {'C0_claude': 0.852, 'C1_guide': 0.872, 'C4_2press': 0.871, 'B0_esp32_same': 0.862, 'F_final': 0.964, 'F2_final_vhb': 0.956, 'A_best': 0.958}
+sens tau_rec x0.5: {'C0_claude': 0.768, 'C1_guide': 0.85, 'C4_2press': 0.836, 'B0_esp32_same': 0.778, 'F_final': 0.942, 'F2_final_vhb': 0.933, 'A_best': 0.933}
+sens tau_rec x1.5: {'C0_claude': 0.847, 'C1_guide': 0.881, 'C4_2press': 0.911, 'B0_esp32_same': 0.904, 'F_final': 0.983, 'F2_final_vhb': 0.988, 'A_best': 0.963}
+sens lsb x0.5: {'C0_claude': 0.87, 'C1_guide': 0.931, 'C4_2press': 0.933, 'B0_esp32_same': 0.89, 'F_final': 0.967, 'F2_final_vhb': 0.961, 'A_best': 0.946}
+sens lsb x1.5: {'C0_claude': 0.797, 'C1_guide': 0.836, 'C4_2press': 0.812, 'B0_esp32_same': 0.872, 'F_final': 0.95, 'F2_final_vhb': 0.961, 'A_best': 0.941}
+sens tax_lsb x0.5: {'C0_claude': 0.822, 'C1_guide': 0.864, 'C4_2press': 0.901, 'B0_esp32_same': 0.867, 'F_final': 0.966, 'F2_final_vhb': 0.96, 'A_best': 0.954}
+sens tax_lsb x1.5: {'C0_claude': 0.763, 'C1_guide': 0.868, 'C4_2press': 0.878, 'B0_esp32_same': 0.804, 'F_final': 0.958, 'F2_final_vhb': 0.956, 'A_best': 0.948}
+sens drift x0.5: {'C0_claude': 0.829, 'C1_guide': 0.871, 'C4_2press': 0.893, 'B0_esp32_same': 0.884, 'F_final': 0.967, 'F2_final_vhb': 0.97, 'A_best': 0.961}
+sens drift x1.5: {'C0_claude': 0.827, 'C1_guide': 0.893, 'C4_2press': 0.887, 'B0_esp32_same': 0.832, 'F_final': 0.961, 'F2_final_vhb': 0.957, 'A_best': 0.934}

@@ -57,6 +57,14 @@
 #define STICK_RETRACT_MM    4.0f
 #define STICK_RETRACT_MM_S  0.5f
 
+// AACC 74-09 firmness preset (final design, see docs/final_design.md):
+// host parks the tip AACC_PRE_MM above the touched-off surface, then AACC travels
+// pre + 25 % strain (6.25 mm on a 25 mm slice) + margin at 1.7 mm/s and returns.
+#define AACC_PRE_MM       2.0f
+#define AACC_DEPTH_MM     6.25f
+#define AACC_MARGIN_MM    1.0f
+#define AACC_SPEED_MM_S   1.7f
+
 #define DEFAULT_STREAM_HZ 100   // position stream rate while active
 #define SERIAL_BAUD 115200
 #define FW_VERSION "paxini-grip-rig 0.1.0"

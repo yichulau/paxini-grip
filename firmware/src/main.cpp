@@ -10,7 +10,7 @@
 // firmware/PROTOCOL.md for the full spec:
 //   HOME | MOVE <mm> <mm_s> | PRESS <depth> <mm_s> <hold_s>
 //   TPA <depth> <mm_s> <pause_s> | POKE [depth mm_s hold_s]
-//   STICK [depth mm_s hold_s] | POS? | STOP
+//   STICK [depth mm_s hold_s] | AACC [depth_mm=6.25] [pre_mm=2] | POS? | STOP
 //   GRIP <width_mm|Aangle> [force_limit_N] | GHOLD | RELEASE | GRIP?   (servo gripper)
 //   SET <key> <value> | GET | ZERO | ENABLE | DISABLE | VER? | HELP
 // Output lines:
@@ -340,7 +340,7 @@ void handleLine(char *line) {
   if (!strcmp(cmd, "VER?")) { Serial.print(F("VER ")); Serial.println(FW_VERSION); return; }
   if (!strcmp(cmd, "GET")) { printSettings(); return; }
   if (!strcmp(cmd, "HELP")) {
-    Serial.println(F("CMDS HOME|MOVE mm mm_s|PRESS depth mm_s hold_s|TPA depth mm_s pause_s|POKE [depth mm_s hold_s]|STICK [depth mm_s hold_s]|GRIP width_mm|Adeg [limit_N]|GHOLD|RELEASE|GRIP?|POS?|STOP|SET key val|GET|ZERO|ENABLE|DISABLE|VER?"));
+    Serial.println(F("CMDS HOME|MOVE mm mm_s|PRESS depth mm_s hold_s|TPA depth mm_s pause_s|POKE [depth mm_s hold_s]|STICK [depth mm_s hold_s]|AACC [depth pre]|GRIP width_mm|Adeg [limit_N]|GHOLD|RELEASE|GRIP?|POS?|STOP|SET key val|GET|ZERO|ENABLE|DISABLE|VER?"));
     return;
   }
   if (!strcmp(cmd, "SET")) { handleSet(a1, a2); return; }
@@ -392,11 +392,14 @@ void handleLine(char *line) {
     float target = atof(a1), v = a2 ? atof(a2) : 5.0f;
     if (v <= 0 || !targetOk(target, why)) { Serial.print(F("ERR ")); Serial.println(why ? why : "bad speed"); return; }
     addMove(target, v, 'M');
-  } else if (!strcmp(cmd, "PRESS") || !strcmp(cmd, "POKE") || !strcmp(cmd, "STICK")) {
+  } else if (!strcmp(cmd, "PRESS") || !strcmp(cmd, "POKE") || !strcmp(cmd, "STICK") || !strcmp(cmd, "AACC")) {
     bool poke = !strcmp(cmd, "POKE");
     bool stick = !strcmp(cmd, "STICK");
-    float d = a1 ? atof(a1) : (stick ? STICK_DEPTH_MM : poke ? POKE_DEPTH_MM : -1);
-    float v = a2 ? atof(a2) : (stick ? STICK_SPEED_MM_S : poke ? POKE_SPEED_MM_S : 1.0f);
+    bool aacc = !strcmp(cmd, "AACC");  // AACC [depth=6.25] [pre=2] : travel pre+depth+margin at 1.7 mm/s
+    float d = aacc ? (a2 ? atof(a2) : AACC_PRE_MM) + (a1 ? atof(a1) : AACC_DEPTH_MM) + AACC_MARGIN_MM
+                   : a1 ? atof(a1) : (stick ? STICK_DEPTH_MM : poke ? POKE_DEPTH_MM : -1);
+    if (aacc) { a2 = nullptr; a3 = nullptr; }
+    float v = aacc ? AACC_SPEED_MM_S : a2 ? atof(a2) : (stick ? STICK_SPEED_MM_S : poke ? POKE_SPEED_MM_S : 1.0f);
     float hold = a3 ? atof(a3) : (stick ? STICK_HOLD_S : poke ? POKE_HOLD_S : 0.0f);
     if (d <= 0 || v <= 0 || hold < 0) {
       Serial.print(F("ERR "));

@@ -16,6 +16,7 @@ USB serial at **115200 baud, 8N1**. Each command is one line ending in `\n` (a `
 | `TPA <depth_mm> <mm_s> [pause_s=5]` | Two press cycles (down, up, pause, down, up) | `OK TPA` … `DONE TPA` |
 | `POKE [depth=10] [mm_s=5] [hold_s=2]` | Dough poke: down, hold, then a **slow 0.5 mm/s retract** | `OK POKE` … `DONE POKE` |
 | `STICK [depth=2] [mm_s=0.5] [hold_s=0.1]` | Stickiness pull-off: press, hold, slow 4 mm retract | `OK STICK` … `DONE STICK` |
+| `AACC [depth_mm=6.25] [pre_mm=2]` | Final-design firmness preset: from a park `pre` mm above the touched-off surface, travel pre + depth + 1 mm at **1.7 mm/s**, return. Host reads F at 25 % of the *measured* thickness (fitted contact) | `OK AACC` … `DONE AACC` |
 | `GRIP <width_mm \| A<deg>> [force_limit_N]` | Servo gripper: ramp the jaws (≈30 °/s) toward a width or a raw angle. The limit is stored/echoed; the **host** enforces it from the board-2 fingertips | `OK GRIP angle=… limit_n=…` then `EV,…,GRIP_DONE` |
 | `GHOLD` | Freeze the jaws at the current angle (host sends this at the force limit) | `OK GHOLD` |
 | `RELEASE` | Open the jaws fully (also done automatically on E-stop) | `OK RELEASE` |
@@ -87,3 +88,9 @@ pio run -e esp32dev -t upload && pio device monitor -b 115200
 * Servo signal: ESP32 GPIO13 (`-D PIN_SERVO`), Uno D11. `PIN_SERVO=-1` disables the gripper (`ERR no gripper`).
 * Gripper commands run independently of the Z axis and are accepted while the press is idle or moving.
 * Calibrate `GRIP_OPEN_DEG`, `GRIP_CLOSED_DEG`, `GRIP_MAX_WIDTH_MM` in `include/gripper.h` for your jaw kit.
+
+## No-switch workflow (final design)
+The final design can run without a home switch:
+1. Jog the probe until the fingertips just clear the empty platform, then send `ZERO`. Position 0 is now "tips at platform height + clearance".
+2. Better: `paxini-grip calibrate-platform` steps down until the tips touch the bare platform (≥ 0.1 N), stores that position as `platform_mm` (in `data/platform.json`) and backs off. Every sample's thickness is then `platform_mm − surface_mm` from the touch-off, which is used for 25 % strain.
+3. Fit the home switch (¥3) anyway if you can: it lets the rig re-reference after a power cycle without re-calibrating.

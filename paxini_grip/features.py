@@ -29,6 +29,26 @@ def _contact(d: pd.DataFrame, thr: float = CONTACT_THRESHOLD_N) -> Optional[int]
     return int(hit[0]) if len(hit) else None
 
 
+def contact_pos_fit(pos: np.ndarray, f: np.ndarray, thr: float = CONTACT_THRESHOLD_N, n: float = 1.2,
+                    hi_frac: float = 0.6) -> Optional[float]:
+    """Surface position from the loading curve: fit F^(1/n) linear in pos over thr..hi_frac*peak and
+    extrapolate to F = 0. Removes the threshold lag (~1 mm on fresh bread at 0.1 N), see
+    experiments/design_comparison. Returns None if the fit is not usable."""
+    if len(f) < 4:
+        return None
+    kp = int(np.argmax(f))
+    fp = f[kp]
+    sel = np.flatnonzero((f[:kp + 1] >= thr) & (f[:kp + 1] <= hi_frac * fp))
+    if len(sel) < 4:
+        return None
+    a, b = np.polyfit(pos[sel], np.clip(f[sel], 1e-6, None) ** (1 / n), 1)
+    if a <= 0:
+        return None
+    x0 = -b / a
+    first = pos[sel[0]]
+    return float(x0) if first - 3.0 < x0 <= first + 1e-9 else None
+
+
 def _area(f: np.ndarray, x: np.ndarray) -> float:
     """Work (N*mm) under a force-displacement curve, |∫F dx|."""
     if len(f) < 2:
@@ -45,19 +65,33 @@ def _force_at_depth(d: pd.DataFrame, c: int, depth: float, col: str = "fz_mean")
 
 
 # ---- 1. Firmness -------------------------------------------------------------
+def _force_at_pos(d: pd.DataFrame, x0: float, depth: float, col: str = "fz_mean") -> float:
+    pos = d["pos_mm"].to_numpy() - x0
+    f = d[col].to_numpy()
+    k = pos >= 0
+    if k.sum() < 2 or pos.max() < depth:
+        return NAN
+    return float(np.interp(depth, pos[k], f[k]))
+
+
 def firmness_features(df: pd.DataFrame, thickness_mm: float, prefix: str = "firm") -> Dict[str, float]:
+    """F at 25 % strain measured from the *fitted* surface (threshold contact as fallback)."""
     d = _seg(df, 0)
     c = _contact(d)
     out = {f"{prefix}_f25": NAN, f"{prefix}_modulus_n_mm": NAN, f"{prefix}_contact_mm": NAN}
     if c is None:
         return out
     depth25 = FIRMNESS_STRAIN * thickness_mm
-    out[f"{prefix}_contact_mm"] = float(d["pos_mm"].iloc[c])
-    out[f"{prefix}_f25"] = _force_at_depth(d, c, depth25)
+    x0 = contact_pos_fit(d["pos_mm"].to_numpy(), d["fz_mean"].to_numpy())
+    if x0 is None:
+        x0 = float(d["pos_mm"].iloc[c])
+    out[f"{prefix}_contact_mm"] = x0
+    out[f"{prefix}_contact_thr_mm"] = float(d["pos_mm"].iloc[c])
+    out[f"{prefix}_f25"] = _force_at_pos(d, x0, depth25)
     for i in range(n_sensors(df)):
-        out[f"{prefix}_f25_s{i}"] = _force_at_depth(d, c, depth25, f"s{i}_fz")
+        out[f"{prefix}_f25_s{i}"] = _force_at_pos(d, x0, depth25, f"s{i}_fz")
     # secant modulus between 5 % and 25 % strain
-    f5 = _force_at_depth(d, c, 0.05 * thickness_mm)
+    f5 = _force_at_pos(d, x0, 0.05 * thickness_mm)
     if not math.isnan(out[f"{prefix}_f25"]):
         out[f"{prefix}_modulus_n_mm"] = (out[f"{prefix}_f25"] - f5) / (0.20 * thickness_mm)
     return out
@@ -346,7 +380,32 @@ def _probe(df, thickness_mm):
     return probe_features(df)
 
 
-EXTRACTORS.update({"squeeze": _squeeze, "probe": _probe})
+def aacc_features(df, thickness_mm):
+    """Final-design press: firmness at 25 % strain + springback (fitted unloading) from one stroke."""
+    out = firmness_features(df, thickness_mm, prefix="aacc")
+    u = df[df["phase"] == "U"]
+    x0 = out.get("aacc_contact_mm")
+    d = _seg(df, 0)
+    if x0 is None or x0 != x0 or len(u) < 4 or not len(d):
+        out["aacc_springback"] = NAN
+        return out
+    pmax = float(d["pos_mm"].max())
+    f, pos = u["fz_mean"].to_numpy(), u["pos_mm"].to_numpy()
+    below = np.flatnonzero(f < CONTACT_THRESHOLD_N)
+    kl = (below[0] - 1) if len(below) else len(f) - 1
+    p_loss = float(pos[max(kl, 0)])
+    sel = np.flatnonzero((f[:kl + 1] >= CONTACT_THRESHOLD_N) & (f[:kl + 1] <= 0.5 * f.max()))
+    if len(sel) >= 3:
+        a, b = np.polyfit(pos[sel], f[sel], 1)
+        if a > 1e-3 and p_loss - 3 < -b / a < p_loss + 0.2:
+            p_loss = float(-b / a)
+    dmax = pmax - x0
+    out["aacc_springback"] = float((pmax - p_loss) / dmax) if dmax > 0.3 else NAN
+    out["aacc_depth_mm"] = dmax
+    return out
+
+
+EXTRACTORS.update({"squeeze": _squeeze, "probe": _probe, "aacc": aacc_features})
 
 
 def extract(test: str, df: pd.DataFrame, thickness_mm: float) -> Dict[str, float]:

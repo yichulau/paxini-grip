@@ -24,6 +24,11 @@ PROTOCOLS: Dict[str, Protocol] = {
         "firmness", "Firmness (AACC 74-09 style)",
         "Single compression at 1.7 mm/s; firmness = force at 25 % strain.",
         lambda h, pre: f"PRESS {pre + FIRMNESS_STRAIN * h + 0.5:.3f} {TEST_SPEED_MM_S} 0"),
+    "aacc": Protocol(
+        "aacc", "Firmness, final design (AACC 25 % of measured thickness)",
+        "Touch-off, park 2 mm above, AACC preset at 1.7 mm/s; F at 25 % of the measured slice thickness from the "
+        "fitted surface. Needs `calibrate-platform` once (else uses the nominal thickness).",
+        lambda h, pre: f"AACC {FIRMNESS_STRAIN * h:.3f} {pre:.3f}"),
     "tpa": Protocol(
         "tpa", "Texture Profile Analysis (double press)",
         "Two 40 % compressions with a 5 s pause: hardness, springiness, cohesiveness, chewiness, resilience.",
@@ -59,3 +64,5 @@ PROTOCOLS: Dict[str, Protocol] = {
 PANEL = ["tpa", "relaxation"]  # standard per-sample panel used for ML features
 # Demo panel that covers the write-up's three QA pillars + pass/fail:
 QA_PANEL = ["firmness", "stickiness", "grip"]
+# Final design panel (docs/final_design.md): AACC firmness on two spots + springback from the same press
+FINAL_PANEL = ["aacc", "aacc"]

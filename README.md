@@ -1,5 +1,7 @@
 # paxini-grip — Tactile Bread QA with PaXini Sensors
 
+> **Final design (9 Dec 2026):** [docs/final_design.md](docs/final_design.md) · [hardware/shopping_list_final.md](hardware/shopping_list_final.md) · the evidence comes from a seeded **simulation** (not hardware) comparing designs: [experiments/design_comparison/](experiments/design_comparison/README.md)
+
 Hackathon workspace and resource pack for building a **non-destructive Bread Quality Assurance (QA) tactile sensing system** powered by **PaXini PX-6AX GEN3** multidimensional tactile sensors.
 
 ## Why Tactile QA for Bread?

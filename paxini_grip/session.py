@@ -38,6 +38,7 @@ class Session:
         self.pre = pre_travel_mm
         self.surface_hint = surface_hint_mm
         self.surface_mm: Optional[float] = None
+        self.platform_mm: Optional[float] = self._load_platform()
         self.save = save
         self.is_mock = isinstance(rig, MockRig)
 
@@ -93,6 +94,35 @@ class Session:
         self.surface_mm = pos - fine_step / 2
         return self.surface_mm
 
+    # ---- platform calibration (no-switch workflow; thickness = platform - surface) ----------
+    PLATFORM_FILE = Path("data/platform.json")
+
+    def _load_platform(self) -> Optional[float]:
+        import json
+        try:
+            return float(json.loads(self.PLATFORM_FILE.read_text())["platform_mm"])
+        except Exception:
+            return None
+
+    def calibrate_platform(self, save: bool = True) -> float:
+        """Touch the *empty* platform once; later thickness = platform_mm - surface_mm.
+        Mock: the simulated platform sits at surface_mm + thickness of the loaded spec."""
+        import json
+        if self.is_mock:
+            self.platform_mm = float(self.spec.surface_mm + self.spec.thickness_mm)
+        else:
+            self.platform_mm = self.find_surface()
+            self.rig.move_to(max(self.platform_mm - 5.0, 0.0), 5.0)
+        if save:
+            self.PLATFORM_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.PLATFORM_FILE.write_text(json.dumps({"platform_mm": self.platform_mm}))
+        return self.platform_mm
+
+    def measured_thickness(self) -> Optional[float]:
+        if self.platform_mm is None or self.surface_mm is None:
+            return None
+        return float(self.platform_mm - self.surface_mm)
+
     def prepare(self):
         """Home if needed, find the surface, park pre_travel above it, settle."""
         if self.is_mock and not self.rig.homed:
@@ -111,6 +141,9 @@ class Session:
         proto = PROTOCOLS[test]
         if prepare:
             self.prepare()
+        h_meas = self.measured_thickness() if test == "aacc" else None
+        if h_meas is not None and 5.0 < h_meas < 80.0:
+            meta = dataclasses.replace(meta, thickness_mm=round(h_meas, 2))
         cmd = proto.build(meta.thickness_mm, self.pre)
         self.sensor.start_capture()
         try:
@@ -119,6 +152,16 @@ class Session:
             batch = self.sensor.stop_capture()
         df = merge(rig_samples, batch)
         f = feat.extract(test, df, meta.thickness_mm)
+        if h_meas is not None:
+            # refine: thickness from the *fitted* surface of this very press (removes touch-off lag)
+            x0 = f.get("aacc_contact_mm")
+            if x0 is not None and x0 == x0:
+                h_fit = float(self.platform_mm - x0)
+                if abs(h_fit - h_meas) < 3.0:
+                    h_meas = h_fit
+                    meta = dataclasses.replace(meta, thickness_mm=round(h_meas, 2))
+                    f = feat.extract(test, df, meta.thickness_mm)
+            f["thickness_measured_mm"] = h_meas
         res = TestResult(test, cmd, df, f)
         if self.save:
             res.paths = save_recording(df, meta, test, f, self.out_dir)

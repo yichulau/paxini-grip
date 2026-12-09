@@ -1,0 +1,57 @@
+{
+  "seed": 20261210,
+  "n_per_age": 120,
+  "world": {
+    "f25_fresh": 0.75,
+    "stale_ratio_d2": 2.2,
+    "stale_frac_d1": 0.5,
+    "n_exp": 1.2,
+    "beta": 1.0,
+    "m_unload": 1.8,
+    "g1": [
+      0.4,
+      0.52,
+      0.56
+    ],
+    "tau_relax": 3.0,
+    "r_inst": [
+      0.49,
+      0.37,
+      0.26
+    ],
+    "r_final": [
+      0.94,
+      0.91,
+      0.88
+    ],
+    "tau_rec": 1.0,
+    "rec_delta": 1.0,
+    "loaf_cv": 0.12,
+    "spot_cv": 0.08,
+    "rec_sd": 0.03,
+    "tex_sigma": 0.3,
+    "lsb": 0.05,
+    "tax_lsb": 0.1,
+    "noise": 0.015,
+    "tare_sd": 0.02,
+    "drift": 0.002,
+    "hz": 83.3,
+    "jitter_ms": 1.0,
+    "v": 1.7,
+    "accel": 100.0,
+    "speed_bias_A": 0.03,
+    "speed_jit_A": 0.003,
+    "dwell_A": 0.03,
+    "start_walk_A": 0.03,
+    "sync_ms_B": 3.0,
+    "lead_err": 0.002,
+    "cut_sd_hand": 1.25,
+    "cut_sd_guide": 0.3,
+    "wedge_hand": 0.03,
+    "wedge_guide": 0.008,
+    "k_vhb": 30.0,
+    "tau_vhb": 0.5,
+    "k_rigid": 300.0,
+    "tip_pitch": 30.0
+  }
+}

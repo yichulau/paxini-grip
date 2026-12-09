@@ -76,6 +76,7 @@ CAMERA_RES = (1920, 1080)
 MM_PER_PX = 0.12               # ASSUMPTION: ~230 mm field of view over 1920 px at ~250 mm height; calibrate with a ruler
 
 PASS_FAIL.update({
+    "aacc": {"metric": "aacc_f25", "lo": 0.2, "hi": 1.2, "unit": "N"},  # per tip; ~fresh..1-day (simulation)
     "squeeze": {"metric": "squeeze_stiffness_n_mm", "lo": 0.05, "hi": 1.5, "unit": "N/mm"},
     "probe": {"metric": "probe_peak_n", "lo": 0.3, "hi": 8.0, "unit": "N"},
 })
