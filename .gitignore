@@ -5,14 +5,30 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+build/
+dist/
 
 # OS & Editors
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+*.swp
 
 # Local sensor logs & large binary captures (keep sample CSVs explicitly if needed)
 *.rrd
 runs/
 *.jsonl
+
+# PlatformIO
+firmware/.pio/
+firmware/.vscode/
+
+# Generated press-rig data / models (regenerate with `paxini-grip demo` or `mock-dataset` + `train`)
+data/sessions/
+data/demo/
+models/*.joblib
+*.parquet
+
+# Local secrets
+.env
