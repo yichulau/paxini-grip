@@ -1,0 +1,77 @@
+rig ...
+glove ...
+        config   acc  acc_lo  acc_hi  acc_new_op  acc_fresh_vs_2d  retest_cv  firm_rmse_log  false_pf
+         R_rig 0.979   0.964   0.991         NaN            1.000      0.042          0.056     0.039
+      G0_naive 0.618   0.568   0.669       0.608            0.921      0.164          0.208     0.166
+     G1_target 0.704   0.662   0.746       0.672            0.909      0.160          0.188     0.116
+  G1a_no_patch 0.632   0.586   0.678       0.575            0.865      0.171          0.244     0.192
+G1b_patch_only 0.637   0.591   0.683       0.642            0.894      0.157          0.208     0.137
+G1c_relax_only 0.565   0.512   0.615       0.569            0.807      0.155          0.287     0.219
+ G1d_rise_only 0.551   0.500   0.605       0.533            0.772      0.153          0.280     0.260
+lever L0_base
+lever L1_clean_taxels
+lever L2_pace
+lever L3_one_wearer
+lever L4_5squeezes
+lever L5_software_best
+lever L6_best_pace
+lever L7_gap
+lever L8_gap_best
+          config   acc  acc_lo  acc_hi  acc_new_op  acc_fresh_vs_2d  retest_cv  firm_rmse_log  false_pf
+         L0_base 0.704   0.662   0.746       0.672            0.909      0.160          0.188     0.116
+ L1_clean_taxels 0.797   0.757   0.837       0.789            0.990      0.091          0.100     0.073
+         L2_pace 0.653   0.603   0.702       0.647            0.922      0.159          0.206     0.115
+   L3_one_wearer 0.763   0.722   0.807         NaN            0.961      0.129          0.145     0.091
+    L4_5squeezes 0.754   0.713   0.797       0.733            0.968      0.142          0.168     0.082
+L5_software_best 0.857   0.821   0.891         NaN            0.994      0.076          0.079     0.028
+    L6_best_pace 0.828   0.792   0.865         NaN            1.000      0.079          0.085     0.040
+          L7_gap 0.818   0.782   0.853       0.781            0.989      0.087          0.093     0.051
+     L8_gap_best 0.858   0.825   0.893         NaN            0.994      0.066          0.069     0.029
+sens tax_noise x0.5: naive 0.611 target 0.774
+sens tax_noise x1.5: naive 0.611 target 0.604
+sens speed_scale x0.5: naive 0.576 target 0.684
+sens speed_scale x1.5: naive 0.618 target 0.726
+sens speed_press_cv x0.5: naive 0.602 target 0.703
+sens speed_press_cv x1.5: naive 0.593 target 0.657
+sens react_scale x0.5: naive 0.611 target 0.689
+sens react_scale x1.5: naive 0.611 target 0.652
+sens tilt_scale x0.5: naive 0.599 target 0.649
+sens tilt_scale x1.5: naive 0.616 target 0.633
+sens tilt_k x0.5: naive 0.599 target 0.654
+sens tilt_k x1.5: naive 0.616 target 0.630
+sens tilt_shift x0.5: naive 0.611 target 0.686
+sens tilt_shift x1.5: naive 0.611 target 0.679
+sens tremor_scale x0.5: naive 0.601 target 0.691
+sens tremor_scale x1.5: naive 0.620 target 0.699
+sens drift_press_sd x0.5: naive 0.614 target 0.676
+sens drift_press_sd x1.5: naive 0.612 target 0.686
+sens hold_sd x0.5: naive 0.611 target 0.679
+sens hold_sd x1.5: naive 0.611 target 0.654
+sens glove_drift x0.5: naive 0.612 target 0.706
+sens glove_drift x1.5: naive 0.617 target 0.652
+sens target_n x0.5: naive 0.611 target 0.640
+sens target_n x1.5: naive 0.611 target 0.699
+sens n_squeeze x0.5: naive 0.589 target 0.599
+sens n_squeeze x1.5: naive 0.572 target 0.702
+sens feel_gain x0.5: naive 0.659 target 0.682
+sens feel_gain x1.5: naive 0.573 target 0.682
+sens naive_depth_press_sd x0.5: naive 0.649 target 0.682
+sens naive_depth_press_sd x1.5: naive 0.593 target 0.682
+sens stale_ratio_d2 x0.5: naive 0.459 target 0.560
+sens stale_ratio_d2 x1.5: naive 0.724 target 0.750
+sens loaf_cv x0.5: naive 0.662 target 0.719
+sens loaf_cv x1.5: naive 0.549 target 0.577
+sens spot_cv x0.5: naive 0.611 target 0.660
+sens spot_cv x1.5: naive 0.614 target 0.654
+sens noise x0.5: naive 0.613 target 0.672
+sens noise x1.5: naive 0.618 target 0.659
+sens tax_lsb x0.5: naive 0.611 target 0.704
+sens tax_lsb x1.5: naive 0.611 target 0.784
+sens tex_sigma x0.5: naive 0.611 target 0.681
+sens tex_sigma x1.5: naive 0.611 target 0.677
+sens n_exp x0.5: naive 0.731 target 0.780
+sens n_exp x1.5: naive 0.518 target 0.587
+sens beta x0.5: naive 0.618 target 0.666
+sens beta x1.5: naive 0.629 target 0.629
+sens g1 x0.5: naive 0.649 target 0.669
+sens g1 x1.5: naive 0.583 target 0.638

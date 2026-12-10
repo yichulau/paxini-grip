@@ -199,6 +199,7 @@ MIT. See [LICENSE](LICENSE).
 Paxini supplied **3 GEN4 boards × 2 fingertips**:
 - **board 1 (press):** firmness, TPA, stickiness and evenness on the Z head
 - **board 2 (gripper):** squeeze test on a servo pinch gripper (`GRIP`/`GHOLD`/`RELEASE`)
+- **board 2 (secondary demo, wearable glove):** `paxini-grip glove`, `scripts/glove_demo.py`, [docs/glove_design.md](docs/glove_design.md), [hardware/glove_parts.md](hardware/glove_parts.md). A simulation says it is about 70 % accurate against the rig's 98 % (91 % for fresh vs stale), so it's a demo extra and not an instrument: [experiments/glove_vs_rig/](experiments/glove_vs_rig/README.md)
 - **board 3 (handheld):** baker probe for field data in Vietnam and Indonesia (`paxini-grip handheld`)
 
 A 1080p USB camera with an LED ring adds crust colour, crumb cells and size/shape (`paxini_grip/vision.py`). These are fused with touch in the classifier and in the dashboard's vision-vs-touch panel.

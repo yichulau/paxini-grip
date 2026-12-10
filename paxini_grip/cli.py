@@ -353,6 +353,80 @@ def cmd_handheld(a):
             reader.close()
 
 
+def _glove_report(b, cfg, xy, label: str):
+    """Analyse one recorded squeeze, print what happened, return its features."""
+    from .glove import analyze_squeeze, quality_flags
+    f = analyze_squeeze(b.t, b.fz, b.taxels_fz, xy, cfg)
+    flags = quality_flags(f, cfg)
+    if f["glove_t_rise_s"] == f["glove_t_rise_s"]:
+        print(f"  {label}: {f['glove_t_rise_s']:.1f} s to {cfg.target_n:g} N, overshoot {f['glove_overshoot']:.2f}x, "
+              f"force after {cfg.hold_s:g} s hold {f['glove_relax_ratio']:.2f} of peak, "
+              f"patch {f['glove_patch_n']:.0f} taxels / {f['glove_patch_spread_mm']:.1f} mm spread")
+    for r in flags:
+        print(f"    redo: {r}")
+    return f, flags
+
+
+def cmd_glove(a):
+    """Board 2 on the glove: beep at the target force, hold, release -> features -> live verdict."""
+    from .glove import (GloveClassifier, GloveConfig, MockHand, average_features, capture_squeeze, glove_verdict,
+                        mock_glove_dataset, mock_squeeze)
+    from .layout import open_role_reader
+    from .taxels import taxel_xy
+
+    cfg = GloveConfig(target_n=a.target, hold_s=a.hold)
+    xy = taxel_xy()
+    clf = GloveClassifier.load(a.model) if a.model else None
+    if clf is None and a.train_mock:
+        print("training a mock-only classifier (replace with baker data: docs/glove_design.md) ...")
+        df = mock_glove_dataset(a.train_mock, seed=0, cfg=cfg, squeezes=3)
+        clf = GloveClassifier().fit(df, df["label"])
+        if a.save_model:
+            clf.save(a.save_model)
+    reader = None if a.mock else open_role_reader(a.role, backend=a.sensor_backend)
+    good = []
+    try:
+        k = 0
+        while len(good) < a.squeezes and k < a.squeezes + a.max_retries:
+            if a.mock:
+                spec = SampleSpec(sample_id=a.sample_id, age_h=a.age_h if a.age_h is not None else 4.0,
+                                  seed=(a.seed or 0) + k)
+                hand = MockHand(speed_mm_s=a.speed, hold_s=cfg.hold_s)
+                b = mock_squeeze(spec, hand, cfg)
+                print(f"squeeze {k + 1}: BEEP at {cfg.target_n:g} N, hold {cfg.hold_s:g} s, release")
+            else:
+                input(f"squeeze {k + 1}: press Enter, then pinch the slice slowly until you hear the beep ")
+
+                def on_event(name, t):
+                    if name == "beep":
+                        print(f"\a  BEEP: hold for {cfg.hold_s:g} s", flush=True)
+                    elif name == "release":
+                        print("\a  release", flush=True)
+                b = capture_squeeze(reader, cfg, on_event=on_event)
+            f, flags = _glove_report(b, cfg, xy, f"squeeze {k + 1}")
+            if not flags:
+                good.append(f)
+            k += 1
+    finally:
+        if reader:
+            reader.close()
+    if not good:
+        print("no usable squeeze")
+        return
+    feats = average_features(good)
+    v = glove_verdict(feats, clf, cfg)
+    print(f"verdict ({len(good)} usable squeezes): {v['status'].upper()}  " + "; ".join(v["reasons"]))
+    if v["proba"]:
+        print("   " + ", ".join(f"{c} {p:.0%}" for c, p in v["proba"].items()))
+    if a.out:
+        out = Path(a.out)
+        out.mkdir(parents=True, exist_ok=True)
+        path = out / f"glove_{a.sample_id}.json"
+        path.write_text(json.dumps({"sample_id": a.sample_id, "age_h": a.age_h, "features": feats, "verdict": v,
+                                    "squeezes": good}, indent=2, default=float))
+        print("saved", path)
+
+
 def cmd_vision(a):
     """Camera: crust colour, crumb cells and size/shape (mock = synthetic images)."""
     from .vision import MockCamera, UsbCamera, analyse, vision_pass_fail
@@ -523,6 +597,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--sensor-backend", default="auto")
     p.add_argument("--out", default="data/sessions")
     p.set_defaults(func=cmd_handheld)
+
+    p = sub.add_parser("glove", help="board 2 on the wearable glove: squeeze to the beep, hold, release, verdict")
+    p.add_argument("--mock", action="store_true")
+    p.add_argument("--sample-id", default="G0001")
+    p.add_argument("--age-h", type=float, default=None, help="mock only: bread age")
+    p.add_argument("--speed", type=float, default=2.2, help="mock only: wearer's closing speed, mm/s")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--squeezes", type=int, default=3, help="usable squeezes to average per sample")
+    p.add_argument("--max-retries", type=int, default=3)
+    p.add_argument("--target", type=float, default=1.0, help="beep at this mean tip force (N)")
+    p.add_argument("--hold", type=float, default=2.0, help="seconds to hold after the beep")
+    p.add_argument("--role", default="grip", help="board role in the layout (board 2 is 'grip' by default)")
+    p.add_argument("--model", default=None, help="GloveClassifier .joblib")
+    p.add_argument("--train-mock", type=int, default=0, metavar="N", help="train a mock classifier on N squeezes per class")
+    p.add_argument("--save-model", default=None)
+    p.add_argument("--sensor-backend", default="auto")
+    p.add_argument("--sensor-gen", type=int, choices=[3, 4], default=4, help="the glove uses GEN4 tips (default 4)")
+    p.add_argument("--out", default=None)
+    p.set_defaults(func=cmd_glove)
 
     p = sub.add_parser("vision", help="camera: crust colour, crumb cells, size/shape")
     p.add_argument("--mock", action="store_true")
