@@ -10,7 +10,7 @@ registry, recorder, cli (``list``/``sensors``/``smoke``/``record``).
 Press-rig QA layer (imported on demand, needs pandas/scikit-learn):
 config, taxels, bread_model (simulator), sensor (readers for paxini-sdk *or*
 the in-house SDK, plus mock), rig (press-rig serial control + mock), sync,
-logging_io, qa_protocols, features, ml, session, dashboard.
+logging_io, qa_protocols, features, ml, session, rerun_ui.
 """
 
 from .boards import HandFrame, HighSpeedBoard, MockBreadBoard, ModuleReading, SerialBoard

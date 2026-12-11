@@ -318,11 +318,47 @@ def test_gen4_taxel_geometry_is_85_points():
 
 
 # ---- readers -----------------------------------------------------------------------------------------
-def test_open_sensor_reader_gen4_rejects_paxini_sdk():
-    from paxini_grip.sensor import open_sensor_reader
+def test_open_sensor_reader_gen4_supports_paxini_sdk_high_speed(monkeypatch):
+    pytest.importorskip("paxini_sdk")
+    import paxini_sdk
+    from paxini_sdk.boards.high_speed import AutoPushConfig, AutoPushFrame
+    from paxini_grip.sensor import PaxiniSensorReader, open_sensor_reader
 
-    with pytest.raises(ValueError, match="GEN3 only"):
-        open_sensor_reader("FAKE", backend="paxini-sdk", gen=4)
+    mods = [14, 18]  # Ring-Tip, Little-Tip (matches real ADAPTER_FW02.40 board)
+    cfg = AutoPushConfig(active_modules=mods, has_resultant=True, has_distributed=True,
+                         point_counts={m: 85 for m in mods})
+    payload = b"".join(bytes([0, 0, 0, 0, 15, 0]) + bytes([0, 0, 3]) * 85 for _ in mods)
+    frame = AutoPushFrame(config=cfg, error_code=0, valid_data=payload, raw=payload)
+
+    class FakeHS:
+        def __init__(self, port, baud):
+            pass
+
+        open = lambda self: self
+        disable_auto_push = lambda self: None
+        read_version = lambda self: "ADAPTER_FW02.40"
+        calibrate = lambda self: None
+        read_auto_push_config = lambda self: cfg
+        close = lambda self: None
+
+        def stream_auto_push(self, config=None, **kw):
+            while True:
+                time.sleep(0.005)
+                yield frame
+
+    monkeypatch.setattr(paxini_sdk, "HighSpeedHandBoard", FakeHS)
+    with generation(4):
+        r = open_sensor_reader("FAKE", backend="paxini-sdk", gen=4)
+        try:
+            assert isinstance(r, PaxiniSensorReader)
+            assert r.modules == ["Ring-Tip", "Little-Tip"]
+            r.start_capture()
+            time.sleep(0.08)
+            b = r.stop_capture()
+            assert len(b) >= 2 and b.taxels_fz.shape[2] == 85
+            np.testing.assert_allclose(b.fz[-1], [1.5, 1.5])
+        finally:
+            r.close()
 
 
 def test_inhouse_reader_gen4_serial_with_fake_device(monkeypatch):
@@ -337,7 +373,7 @@ def test_inhouse_reader_gen4_serial_with_fake_device(monkeypatch):
         return Real(port, transport=InMemoryTransport(responder=dev.handle), **kw)
 
     monkeypatch.setattr(boards, "SerialBoard", fake_board)
-    r = open_sensor_reader("FAKE", backend="auto", gen=4, calibrate=False)
+    r = open_sensor_reader("FAKE", backend="auto", gen=4, board="serial", calibrate=False)
     try:
         assert isinstance(r, InhouseSensorReader) and r.board_kind == "serial" and r.prof.gen == 4
         r.start_capture()
@@ -349,22 +385,20 @@ def test_inhouse_reader_gen4_serial_with_fake_device(monkeypatch):
         r.close()
 
 
-# ---- dashboard -----------------------------------------------------------------------------------------
-def test_dashboard_gen4_mock(tmp_path, monkeypatch):
-    pytest.importorskip("streamlit")
-    from pathlib import Path
+def test_factory_qa_verdict_four_classes():
+    from paxini_grip.features import factory_qa_verdict
 
-    from streamlit.testing.v1 import AppTest
+    assert factory_qa_verdict({"aacc_f25": 1.1, "crust_drops": 4.0, "aacc_springback": 0.85, "unif_sensor_cv": 0.08})["code"] == "PASS"
+    assert factory_qa_verdict({"aacc_f25": 3.2, "crust_drops": 0.0, "aacc_springback": 0.70, "unif_sensor_cv": 0.10})["code"] == "REJECT"
+    assert factory_qa_verdict({"aacc_f25": 0.9, "aacc_springback": 0.30, "unif_sensor_cv": 0.10})["code"] == "ALERT"
+    assert factory_qa_verdict({"aacc_f25": 1.2, "aacc_springback": 0.80, "unif_sensor_cv": 0.45})["code"] == "WARN"
 
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["dashboard", "--mock", "--sensor-gen", "4"])
-    app = str(Path(__file__).resolve().parents[1] / "paxini_grip/dashboard.py")
-    at = AppTest.from_file(app, default_timeout=90)
-    at.run()
-    assert not at.exception
-    assert any("85 taxels" in c.value and "EXPERIMENTAL" in c.value for c in at.caption)
-    next(c for c in at.sidebar.checkbox if c.label == "Save recordings").uncheck()
-    at.run()
-    at.button[0].click()
-    at.run()
-    assert not at.exception
+
+# ---- rerun viewer --------------------------------------------------------------------------------------
+def test_rerun_viewer_gen4_blueprint_and_coords():
+    pytest.importorskip("rerun")
+    from paxini_grip import rerun_ui
+
+    coords, _ = rerun_ui.resolve_surface_coords(85)
+    assert len(coords) >= 85
+    assert rerun_ui.build_blueprint([("Ring-Tip", "ring_tip"), ("Little-Tip", "little_tip")]) is not None

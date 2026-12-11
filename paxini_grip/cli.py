@@ -5,7 +5,7 @@ Two groups of sub-commands share the `paxini-grip` entry point:
 * SDK tools (in-house SDK, GEN3 verified / GEN4 experimental): ``list``, ``sensors``, ``smoke``, ``record``,
   ``sniff`` (raw serial capture + protocol identification for an unknown / GEN4 board)
 * Press-rig bread QA: ``run``, ``panel``, ``features``, ``mock-dataset``, ``train``,
-  ``predict``, ``dashboard``, ``rig``, ``demo``. Every hardware command has ``--mock``.
+  ``predict``, ``viewer`` (Rerun 3D tactile QA), ``rig``, ``demo``. Every hardware command has ``--mock``.
 """
 
 from __future__ import annotations
@@ -258,15 +258,24 @@ def cmd_predict(a):
     _print(ml.predict(bundle, feats))
 
 
-def cmd_dashboard(a):
-    app = Path(__file__).with_name("dashboard.py")
-    cmd = [sys.executable, "-m", "streamlit", "run", str(app), "--server.headless", "true",
-           "--server.port", str(a.port), "--"]
-    if a.mock:
-        cmd.append("--mock")
-    if getattr(a, "sensor_gen", None):
-        cmd += ["--sensor-gen", str(a.sensor_gen)]
-    sys.exit(subprocess.call(cmd))
+def cmd_viewer(a):
+    from . import rerun_ui
+
+    rc = rerun_ui.run_live(
+        port=a.port,
+        baud=a.baud,
+        calibrate=a.calibrate,
+        duration=a.duration,
+        sensor_part=a.sensor_part,
+        threshold_n=a.threshold_n,
+        threshold_lsb=a.threshold_lsb,
+        stream_all=a.stream_all,
+        spawn=a.spawn,
+        show_arrows=not a.no_arrows,
+        no_viewer=a.no_viewer,
+    )
+    if rc:
+        sys.exit(rc)
 
 
 def cmd_sniff(a):
@@ -508,7 +517,7 @@ def _add_sdk_commands(sub) -> None:
 
 
 
-_GEN_COMMANDS = ("sensors", "smoke", "record", "run", "panel", "mock-dataset", "dashboard", "demo", "features")
+_GEN_COMMANDS = ("sensors", "smoke", "record", "run", "panel", "mock-dataset", "viewer", "demo", "features")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -561,10 +570,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--fake-baud", type=int, default=921600, help="baud at which the fake device answers")
     p.set_defaults(func=cmd_sniff)
 
-    p = sub.add_parser("dashboard", help="launch the Streamlit dashboard")
-    p.add_argument("--mock", action="store_true")
-    p.add_argument("--port", type=int, default=8501)
-    p.set_defaults(func=cmd_dashboard)
+    p = sub.add_parser("viewer", help="launch the Rerun 2-finger 3D tactile & Factory QA viewer")
+    p.add_argument("--port", default=None, help="Paxini serial port (auto-detected if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--calibrate", action="store_true", help="zero baseline before streaming")
+    p.add_argument("--duration", type=float, default=None, help="stop after N seconds (default: Ctrl+C)")
+    p.add_argument("--sensor-part", default=None, help="override 3D fingertip layout (default: PXSR-STDDP03E for 85-pt)")
+    p.add_argument("--threshold-n", type=float, default=0.1)
+    p.add_argument("--threshold-lsb", type=int, default=2)
+    p.add_argument("--stream-all", action="store_true", help="log all fingers continuously instead of freezing idle ones")
+    p.add_argument("--no-arrows", action="store_true", help="hide 3D per-taxel force arrows")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window instead of connecting to an open one")
+    p.add_argument("--no-viewer", action="store_true", help="log in-memory without spawning/connecting a viewer")
+    p.set_defaults(func=cmd_viewer)
 
     p = sub.add_parser("rig", help="send raw commands to the press rig")
     p.add_argument("--port")

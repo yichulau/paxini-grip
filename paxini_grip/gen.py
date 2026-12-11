@@ -42,28 +42,28 @@ GEN3 = GenProfile(
     resultant_addr=0x03F0, resultant_len=3, baud=921600, verified=True,
 )
 
-# GEN4 DP-S2015-Elite. See GEN4_FACTS for the evidence behind each field.
+# GEN4 DP-S2015-Elite. High-Speed board (ADAPTER_FW02.40, 2x85 taxels @ ~91 Hz) verified 11 Dec 2026.
 GEN4 = GenProfile(
     gen=4, model="PX6AX-GEN4-DP-S2015-Elite", part_code="", n_taxels=85,
     resultant_lsb_n=0.05, taxel_lsb_n=0.1, fz_max_n=25.0, shear_min_n=-10.0, shear_max_n=10.0,
-    resultant_addr=20050, resultant_len=6, baud=921600, verified=False,
+    resultant_addr=20050, resultant_len=6, baud=921600, verified=True,
 )
 
 PROFILES: Dict[int, GenProfile] = {3: GEN3, 4: GEN4}
 
-# field -> (status, note). status: CONFIRMED-3P (third-party hardware report), VENDOR (vendor page),
-# ASSUMED (copied from GEN3, no GEN4 evidence), UNKNOWN
+# field -> (status, note). status: CONFIRMED (verified on our bench), CONFIRMED-3P (third-party hardware report),
+# VENDOR (vendor page), ASSUMED (copied from GEN3, no GEN4 evidence), UNKNOWN
 GEN4_FACTS: Dict[str, tuple] = {
-    "n_taxels": ("CONFIRMED-3P", "85 on DP-S2015-Elite (m-va/EnchantingHand README, manual V1.0.5)"),
-    "resultant_register": ("CONFIRMED-3P", "addr 20050, 6 bytes = Fx,Fy,Fz int16 LE, 0.05 N/LSB, pressing = negative Fz"),
+    "n_taxels": ("CONFIRMED", "85 per tip on Ring-Tip & Little-Tip via ADAPTER_FW02.40 (verified 11 Dec 2026)"),
+    "resultant_register": ("CONFIRMED-3P", "addr 20050 on SPI; High-Speed board auto-push decoded cleanly by paxini-sdk"),
     "taxel_register": ("CONFIRMED-3P", "addr 1038, 255 bytes = 85 x (Fx int8, Fy int8, Fz uint8) -- same address as GEN3"),
-    "taxel_scale": ("ASSUMED", "0.1 N/LSB as GEN3; GEN4 manual not public"),
+    "taxel_scale": ("ASSUMED", "0.1 N/LSB as GEN3; verify with known 100g/200g mass on bench"),
     "spi_framing": ("CONFIRMED-3P", "mode 3, MSB first, read 0xFB addr16 len16, status+data+CRC8; zero = write 0x79 addr 3 value 1"),
-    "uart_framing": ("ASSUMED", "GEN3 UART: 921600 8N1, 55 AA fin_master request / AA 55 response, LRC; GEN4 unpublished"),
-    "baud": ("ASSUMED", "921600 as GEN3"),
-    "output_rate": ("CONFIRMED-3P", "83.3 Hz standard; 1 kHz is a custom, resultant-only spec (Paxini reply, Nov 2026)"),
+    "uart_framing": ("CONFIRMED", "High-Speed board ADAPTER_FW02.40 talks GEN3 auto-push framing via paxini-sdk @ 921600 8N1"),
+    "baud": ("CONFIRMED", "921600 baud (verified 11 Dec 2026 on /dev/cu.usbmodem*)"),
+    "output_rate": ("CONFIRMED", "~91 Hz auto-push over USB CDC-ACM 28E9:018A (455 frames / 5.0 s verified 11 Dec 2026)"),
     "sensor_model_taxels_other": ("UNKNOWN", "only DP-S2015-Elite (85) and GR-M2824-Gripper (135) known"),
-    "usb_board_protocol": ("UNKNOWN", "USB serial adapter / high-speed board GEN4 firmware: not public"),
+    "usb_board_protocol": ("CONFIRMED", "Paxini__Adapter 28E9:018A (ADAPTER_FW02.40) works out of the box with paxini-sdk HighSpeedHandBoard"),
 }
 
 _active: GenProfile = GEN3

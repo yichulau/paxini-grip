@@ -180,7 +180,15 @@ class PaxiniSensorReader(_ThreadedReader):
 
         self.board = HighSpeedHandBoard(self.port, self.baud)
         self.board.open()
-        self.version = self.board.read_version()
+        try:
+            self.version = self.board.read_version()
+        except Exception:
+            # Recover if a prior interrupted run left the board in auto-push streaming mode
+            try:
+                self.board.disable_auto_push()
+            except Exception:
+                pass
+            self.version = self.board.read_version()
         if self.do_calibrate:
             self.board.calibrate()  # probe must be in free air
         self.config = self.board.read_auto_push_config()
@@ -391,26 +399,43 @@ def paxini_sdk_available() -> bool:
         return False
 
 
+def detect_paxini_port(default: str = "/dev/ttyUSB1") -> str:
+    """Return the first attached USB serial port (macOS usbmodem/usbserial or Linux ttyACM/ttyUSB)."""
+    import glob
+
+    candidates = sorted(
+        glob.glob("/dev/cu.usbmodem*")
+        + glob.glob("/dev/cu.usbserial*")
+        + glob.glob("/dev/ttyACM*")
+        + glob.glob("/dev/ttyUSB*")
+    )
+    return candidates[0] if candidates else default
+
+
 def open_sensor_reader(port: str, backend: str = "auto", modules: Optional[List[str]] = None,
                        calibrate: bool = True, n_sensors: int = N_SENSORS, gen: Optional[int] = None,
                        board: Optional[str] = None, baud: Optional[int] = None):
     """Open a hardware reader. backend: auto | paxini-sdk | inhouse.
 
-    ``gen`` (3 or 4, default = the active generation) selects the sensor generation. GEN4 is only supported by
-    the in-house backend (paxini-sdk is GEN3-only) and defaults to ``board="serial"`` (one request/response
-    board per fingertip; pass several ports comma-separated). The GEN4 UART link is UNVERIFIED, run
-    ``paxini-grip sniff`` first.
+    ``gen`` (3 or 4, default = the active generation) selects the sensor generation.
+    Both GEN3 and GEN4 High-Speed Communication Boards (e.g. ADAPTER_FW02.40, 2x85 taxels @ ~91 Hz)
+    are supported via ``paxini-sdk``; pass ``board="serial"`` (or comma-separated ports) to use
+    the in-house single-channel request/response ``SerialBoard``.
     """
     prof = active_profile() if gen is None else get_profile(gen)
+    multi_port = isinstance(port, str) and "," in port
     if backend == "auto":
-        backend = "paxini-sdk" if (prof.gen == 3 and paxini_sdk_available()) else "inhouse"
+        if board == "serial" or multi_port:
+            backend = "inhouse"
+        else:
+            backend = "paxini-sdk" if paxini_sdk_available() else "inhouse"
     if backend == "paxini-sdk":
-        if prof.gen != 3:
-            raise ValueError("paxini-sdk supports GEN3 only; use --sensor-backend inhouse (or auto) for GEN4")
+        if board == "serial" or multi_port:
+            raise ValueError("paxini-sdk HighSpeedHandBoard expects a single high-speed port; use --sensor-backend inhouse for serial boards")
         return PaxiniSensorReader(port, modules=modules, n_sensors=n_sensors, calibrate=calibrate,
                                   baud=baud or SENSOR_BAUD).open()
     if backend == "inhouse":
-        ports = port.split(",") if isinstance(port, str) and "," in port else port
+        ports = port.split(",") if multi_port else port
         return InhouseSensorReader(ports, modules=modules, n_sensors=n_sensors, calibrate=calibrate,
                                    board=board, baud=baud, generation=prof.gen).open()
     raise ValueError(f"unknown sensor backend {backend!r}")

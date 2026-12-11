@@ -219,23 +219,53 @@ def count_drops(f: np.ndarray, thr: float) -> np.ndarray:
 def crust_features(df: pd.DataFrame, thickness_mm: float, thr: float = 0.2) -> Dict[str, float]:
     d = _seg(df, 0)
     c = _contact(d)
-    out = {"crust_drops": NAN, "crust_drops_per_mm": NAN, "crust_mean_drop_n": NAN, "crust_peak_n": NAN}
+    out = {
+        "crust_drops": NAN,
+        "crust_drops_per_mm": NAN,
+        "crust_mean_drop_n": NAN,
+        "crust_peak_n": NAN,
+        "crust_shear_peak_n": NAN,
+        "crust_sensor_cv": NAN,
+        "crust_hysteresis_pct": NAN,
+        "crust_springback": NAN,
+    }
     if c is None:
         return out
     d = d.iloc[c:]
     travel = float(d["pos_mm"].iloc[-1] - d["pos_mm"].iloc[0])
-    counts, mags = [], []
-    for i in range(n_sensors(df)):
+    S = n_sensors(df)
+    counts, mags, peaks, shears = [], [], [], []
+    for i in range(S):
         # 5-frame median kills +-1 LSB flicker; a real fracture drop is sustained
         sig = d[f"s{i}_fz"].rolling(5, center=True, min_periods=1).median().to_numpy()
         dr = count_drops(sig, thr)
         counts.append(len(dr))
         mags.extend(dr.tolist())
+        peaks.append(float(d[f"s{i}_fz"].max()))
         out[f"crust_drops_s{i}"] = float(len(dr))
+        if f"s{i}_fx" in d.columns and f"s{i}_fy" in d.columns:
+            shears.append(float(np.hypot(d[f"s{i}_fx"].to_numpy(), d[f"s{i}_fy"].to_numpy()).max()))
     out["crust_drops"] = float(np.mean(counts))
     out["crust_drops_per_mm"] = out["crust_drops"] / travel if travel > 0 else NAN
     out["crust_mean_drop_n"] = float(np.mean(mags)) if mags else 0.0
     out["crust_peak_n"] = float(d["fz_mean"].max())
+    if shears:
+        out["crust_shear_peak_n"] = float(np.mean(shears))
+    peaks_arr = np.asarray(peaks, dtype=float)
+    if len(peaks_arr) > 1 and peaks_arr.mean() > 0:
+        out["crust_sensor_cv"] = float(peaks_arr.std() / peaks_arr.mean())
+
+    # Loading/unloading energy loss (hysteresis) & springback if retract frames exist
+    u = df[df["phase"] == "U"]
+    if len(u) >= 3 and travel > 0.3:
+        a_down = _area(d["fz_mean"].to_numpy(), d["pos_mm"].to_numpy())
+        a_up = _area(np.clip(u["fz_mean"].to_numpy(), 0, None), u["pos_mm"].to_numpy())
+        if a_down > 1e-6:
+            out["crust_hysteresis_pct"] = float(np.clip(100.0 * (1.0 - a_up / a_down), 0.0, 100.0))
+        in_contact = np.flatnonzero(u["fz_sum"].to_numpy() >= CONTACT_THRESHOLD_N - 1e-9)
+        pmax = float(d["pos_mm"].max())
+        loss_pos = float(u["pos_mm"].iloc[in_contact[-1]]) if len(in_contact) else pmax
+        out["crust_springback"] = float(np.clip((pmax - loss_pos) / travel, 0.0, 1.0))
     return out
 
 
@@ -406,6 +436,84 @@ def aacc_features(df, thickness_mm):
 
 
 EXTRACTORS.update({"squeeze": _squeeze, "probe": _probe, "aacc": aacc_features})
+
+
+def _first_valid(feats: Dict[str, float], keys) -> float:
+    for k in keys:
+        v = feats.get(k)
+        if v is not None and not (isinstance(v, float) and math.isnan(v)):
+            return float(v)
+    return NAN
+
+
+def factory_qa_verdict(feats: Dict[str, float]) -> Dict[str, object]:
+    """Map tactile features to an actionable 4-class bakery QA verdict.
+
+    Classes (prioritized for crusty artisan bread / baguette QA):
+      1. WARN   — Hollow / Uneven Crumb (high L/R fingertip CV or taxel void variance)
+      2. ALERT  — Underbaked / Gummy Core (low springback / resilience; stays dented)
+      3. REJECT — Stale / Leathery (high firmness or rubbery crust with zero crackle drops)
+      4. PASS   — Optimal Fresh
+    """
+    firm = _first_valid(feats, ("aacc_f25", "firm_f25", "tpa_f25", "relax_f25", "unif_f25", "crust_peak_n"))
+    crackle = _first_valid(feats, ("crust_drops",))
+    recovery = _first_valid(feats, ("aacc_springback", "crust_springback", "tpa_springiness", "poke_springback"))
+    resilience = _first_valid(feats, ("tpa_resilience",))
+    sensor_cv = _first_valid(feats, ("unif_sensor_cv", "grip_sensor_cv", "crust_sensor_cv"))
+    tax_cv = _first_valid(feats, ("unif_tax_cv", "grip_tax_cv"))
+    shear = _first_valid(feats, ("crust_shear_peak_n", "grip_shear_mean_n"))
+
+    kpis = {
+        "firmness_n": firm,
+        "crackle_drops": crackle,
+        "recovery_pct": recovery * 100.0 if not math.isnan(recovery) else NAN,
+        "uniformity_cv": sensor_cv,
+        "shear_n": shear,
+    }
+
+    if (not math.isnan(sensor_cv) and sensor_cv >= 0.35) or (not math.isnan(tax_cv) and tax_cv >= 1.2):
+        return {
+            "code": "WARN",
+            "label": "WARN — Hollow / Uneven Crumb",
+            "action": "Check proofer & mixer uniformity (spatial defect invisible to cameras)",
+            "reason": f"High spatial mismatch across fingertips/taxels (sensor CV={sensor_cv:.2f})",
+            "kpis": kpis,
+        }
+
+    if (
+        (not math.isnan(recovery) and recovery < 0.45)
+        or (not math.isnan(resilience) and resilience < 0.25)
+    ) and (math.isnan(firm) or firm < 2.2):
+        return {
+            "code": "ALERT",
+            "label": "ALERT — Underbaked / Gummy Core",
+            "action": "Check oven belt speed & zone temperature (crumb stays dented)",
+            "reason": f"Low elastic recovery ({kpis['recovery_pct']:.0f}%) with soft force ({firm:.2f} N)",
+            "kpis": kpis,
+        }
+
+    if (not math.isnan(firm) and firm >= 2.5) or (
+        not math.isnan(crackle) and crackle < 1.0 and not math.isnan(firm) and firm >= 1.5
+    ):
+        return {
+            "code": "REJECT",
+            "label": "REJECT — Stale / Leathery",
+            "action": "Shelf-life risk: quarantine batch & check cooling/packaging humidity",
+            "reason": (
+                f"Elevated force ({firm:.2f} N) with smooth rubbery crust (crackle={crackle:.1f})"
+                if not math.isnan(crackle)
+                else f"Firmness {firm:.2f} N exceeds fresh band (<2.5 N)"
+            ),
+            "kpis": kpis,
+        }
+
+    return {
+        "code": "PASS",
+        "label": "PASS — Optimal Fresh",
+        "action": "Release batch (crisp/springy tactile profile within spec)",
+        "reason": "Firmness, recovery, and spatial uniformity within fresh band",
+        "kpis": kpis,
+    }
 
 
 def extract(test: str, df: pd.DataFrame, thickness_mm: float) -> Dict[str, float]:

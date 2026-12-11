@@ -1,6 +1,20 @@
 # Paxini PX6AX GEN4: what we know, what we guess, and how to find out fast
 
-*Research date 2026-12-09. The user's hardware is **GEN4** (black dome fingertip on a cable + ~40 mm black aluminium
+## 0. Verified on Hardware (11 Dec 2026)
+Real-bench bring-up on macOS 26.5 (arm64) resolved the biggest Day-1 protocol unknowns:
+- **USB interface:** Native USB CDC-ACM (`Paxini__Adapter`, Manufacturer `PaxiniAdapte3`, USB VID:PID `28E9:018A`, GigaDevice MCU) — enumerates on macOS as `/dev/cu.usbmodem*` (**no CH340/WCH driver needed**).
+  - **Cable gotcha:** 5A e-marked USB-C PD charging cables fail USB2 enumeration (board LED lights up via CC power, but zero USB devices appear). Always use a verified USB data cable (or USB-A→USB-C via hub/adapter).
+- **Protocol & SDK:** Works **out of the box** with `paxini-sdk` (`HighSpeedHandBoard` @ 921600 baud) — `paxini-grip sniff` is not required for this board!
+- **Firmware:** `ADAPTER_FW02.40`
+- **Active modules & taxels:** 2 active fingertips (`Ring-Tip`, `Little-Tip`), **85 distributed-force taxels each**, data-type `0x0016 = 0x03` (resultant + distributed).
+- **Calibration & rate:** `hand.calibrate()` succeeds cleanly (baseline zeroes to `0.0 N`); auto-push streams at **~91 Hz** (455 frames / 5.0 s).
+- **Rerun visualization:** Stock `paxini-rerun` only bundles GEN3 point counts (no 85-pt layout), so use `scripts/paxini_live_rerun.py --calibrate` (split 2-finger 3D fingertip view) or pass `--sensor-part PXSR-STDDP03E` to `paxini-rerun`.
+- **Still to verify on bench:** Exact N/LSB force scale (press a known 100 g / 200 g mass to check 0.1 N/LSB vs 0.05 N/LSB) and real 85-point taxel coordinate sheet (`PX6AX-GEN4-DP-S2015-Elite.xlsx`) if obtained from Paxini.
+
+---
+
+*Original research notes (2026-12-09) kept below for reference.*
+*The user's hardware is **GEN4** (black dome fingertip on a cable + ~40 mm black aluminium
 board, `SN:Y238T01084`). The whole repo was first written against GEN3; this branch adds GEN4 support **as far as the
 public evidence allows** and a tool (`paxini-grip sniff`) to settle the rest on day one.*
 

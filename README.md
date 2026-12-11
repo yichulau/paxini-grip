@@ -32,7 +32,7 @@ paxini-grip/
 │   ├── session.py, sync.py, logging_io.py   # [rig] Surface finding, force↔depth sync, CSV/Parquet + metadata
 │   ├── qa_protocols.py, features.py         # [rig] Six press tests and their feature extractors
 │   ├── ml.py                                # [rig] RandomForest: fresh/day-old/stale + 1–5 firmness grade
-│   ├── dashboard.py                         # [rig] Streamlit live dashboard
+│   ├── rerun_ui.py                          # [viz] 100% Rerun 2-finger 3D tactile & Factory QA viewer
 │   └── cli.py                               # `paxini-grip` CLI (SDK: list/sensors/smoke/record; rig: run/panel/train/…)
 ├── firmware/                                # PlatformIO press-rig firmware (ESP32 default, Arduino Uno), PROTOCOL.md
 ├── hardware/                                # Pin map, wiring (Mermaid + SVG/PNG), BOM (Taobao), mechanics, OpenSCAD probe head
@@ -139,7 +139,7 @@ paxini-grip demo                                   # simulate dataset -> train -
 paxini-grip run tpa --mock --age-h 30 --sample-id L1
 paxini-grip mock-dataset --n 300 && paxini-grip train
 paxini-grip panel --mock --age-h 70 --rating 4     # TPA + relaxation + prediction
-paxini-grip dashboard --mock                       # http://localhost:8501
+paxini-grip viewer --mock --sensor-gen 4           # 100% Rerun 2-finger 3D tactile + Factory QA demo
 ```
 
 ![Mock TPA curves and taxel map](docs/img/mock_curves.png)
@@ -185,7 +185,7 @@ paxini-grip sniff --port /dev/ttyUSB0                   # DAY ONE: try 14 bauds,
 paxini-grip sniff --fake                                # dry run against a simulated GEN4 device
 paxini-grip smoke --board serial --sensor-gen 4 --port /dev/ttyUSB0 --baud 921600
 paxini-grip run tpa --mock --sensor-gen 4               # full mock pipeline with 85-taxel fingertips
-paxini-grip dashboard --mock --sensor-gen 4
+paxini-grip viewer --mock --sensor-gen 4
 ```
 
 Read [`docs/gen4_notes.md`](docs/gen4_notes.md): what is confirmed (85 taxels, resultant register 20050, SPI framing — from a
@@ -202,7 +202,7 @@ Paxini supplied **3 GEN4 boards × 2 fingertips**:
 - **board 2 (secondary demo, wearable glove):** `paxini-grip glove`, `scripts/glove_demo.py`, [docs/glove_design.md](docs/glove_design.md), [hardware/glove_parts.md](hardware/glove_parts.md). A simulation says it is about 70 % accurate against the rig's 98 % (91 % for fresh vs stale), so it's a demo extra and not an instrument: [experiments/glove_vs_rig/](experiments/glove_vs_rig/README.md)
 - **board 3 (handheld):** baker probe for field data in Vietnam and Indonesia (`paxini-grip handheld`)
 
-A 1080p USB camera with an LED ring adds crust colour, crumb cells and size/shape (`paxini_grip/vision.py`). These are fused with touch in the classifier and in the dashboard's vision-vs-touch panel.
+A 1080p USB camera with an LED ring adds crust colour, crumb cells and size/shape (`paxini_grip/vision.py`), fused with touch in `paxini_grip/fusion.py`.
 
 - Why the design is built this way, and how each test works: [`docs/design_rationale.md`](docs/design_rationale.md)
 - Figures: `hardware/img/` (regenerate with `python scripts/make_design_figures.py`)
