@@ -278,6 +278,53 @@ def cmd_viewer(a):
         sys.exit(rc)
 
 
+def cmd_map(a):
+    from . import tactile_mapper
+
+    ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
+    rc = tactile_mapper.run_mapper(
+        ports=ports,
+        baud=a.baud,
+        calibrate=a.calibrate,
+        duration=a.duration,
+        mode=a.mode,
+        pinch=a.pinch,
+        loaf_length_mm=a.loaf_length,
+        threshold_n=a.threshold_n,
+        threshold_lsb=a.threshold_lsb,
+        sensor_part=a.sensor_part,
+        profiles_path=a.profiles,
+        save_profile_label=a.save_profile,
+        gate_path=a.gate,
+        no_gate=a.no_gate,
+        camera_index=a.camera,
+        vlm_model=a.vlm_model,
+        vlm_interval_s=a.vlm_interval,
+        show_arrows=not a.no_arrows,
+        spawn=a.spawn,
+    )
+    if rc:
+        sys.exit(rc)
+
+
+def cmd_calibrate_gate(a):
+    from . import tactile_mapper
+
+    ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
+    rc = tactile_mapper.run_calibrate_gate(
+        ports=ports,
+        baud=a.baud,
+        calibrate=a.calibrate,
+        n_samples=a.samples,
+        out_path=a.out,
+        threshold_n=a.threshold_n,
+        threshold_lsb=a.threshold_lsb,
+        sensor_part=a.sensor_part,
+    )
+    if rc:
+        sys.exit(rc)
+
+
 def cmd_sniff(a):
     from . import sniff as sn
 
@@ -576,13 +623,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--calibrate", action="store_true", help="zero baseline before streaming")
     p.add_argument("--duration", type=float, default=None, help="stop after N seconds (default: Ctrl+C)")
     p.add_argument("--sensor-part", default=None, help="override 3D fingertip layout (default: PXSR-STDDP03E for 85-pt)")
-    p.add_argument("--threshold-n", type=float, default=0.1)
-    p.add_argument("--threshold-lsb", type=int, default=2)
+    p.add_argument("--threshold-n", type=float, default=0.35)
+    p.add_argument("--threshold-lsb", type=int, default=3)
     p.add_argument("--stream-all", action="store_true", help="log all fingers continuously instead of freezing idle ones")
     p.add_argument("--no-arrows", action="store_true", help="hide 3D per-taxel force arrows")
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window instead of connecting to an open one")
     p.add_argument("--no-viewer", action="store_true", help="log in-memory without spawning/connecting a viewer")
     p.set_defaults(func=cmd_viewer)
+
+    p = sub.add_parser("map", help="vision-free 3D column-carving bread voxel mapper in Rerun (2 or 4 fingertips)")
+    p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--calibrate", action="store_true", help="zero all connected boards before mapping")
+    p.add_argument("--duration", type=float, default=None, help="stop after N seconds (default: Ctrl+C)")
+    p.add_argument("--mode", choices=["walk", "glide"], default="walk", help="multi-grasp walk or continuous tactile glide")
+    p.add_argument("--pinch", action="store_true", help="for 2 fingertips: opposing pinch geometry")
+    p.add_argument("--loaf-length", type=float, default=180.0, help="nominal loaf length in mm (default: 180)")
+    p.add_argument("--threshold-n", type=float, default=0.35)
+    p.add_argument("--threshold-lsb", type=int, default=3)
+    p.add_argument("--sensor-part", default=None, help="override 3D dome layout (default: PXSR-STDDP03E for 85-pt)")
+    p.add_argument("--profiles", type=Path, default=Path("data/bread_profiles.json"))
+    p.add_argument("--save-profile", default=None, help="save captured real bread touches under this label")
+    p.add_argument("--gate", type=Path, default=Path("data/bread_gate.json"), help="Stage-1 Bread Gate JSON path")
+    p.add_argument("--no-gate", action="store_true", help="bypass Stage-1 Bread vs. Not-Bread gate")
+    p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="enable live webcam + Gemini VLM bread detection (default camera 0)")
+    p.add_argument("--vlm-model", default=None, help="Gemini model name (default: gemini-flash-lite-latest)")
+    p.add_argument("--vlm-interval", type=float, default=2.0, help="seconds between Gemini anchor refreshes (30fps tracker runs continuously)")
+    p.add_argument("--no-arrows", action="store_true", help="hide 3D per-taxel force arrows")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
+    p.set_defaults(func=cmd_map)
+
+    p = sub.add_parser("calibrate-gate", help="30-sec real-hardware Stage-1 Bread vs. Not-Bread calibration")
+    p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--calibrate", action="store_true", default=True, help="zero sensors before capture (default: True)")
+    p.add_argument("--samples", type=int, default=5, help="number of touches per class (default: 5)")
+    p.add_argument("--out", type=Path, default=Path("data/bread_gate.json"), help="output Bread Gate JSON path")
+    p.add_argument("--threshold-n", type=float, default=0.35)
+    p.add_argument("--threshold-lsb", type=int, default=3)
+    p.add_argument("--sensor-part", default=None)
+    p.set_defaults(func=cmd_calibrate_gate)
 
     p = sub.add_parser("rig", help="send raw commands to the press rig")
     p.add_argument("--port")

@@ -413,6 +413,29 @@ def log_finger_frame(
             )
 
 
+def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) -> None:
+    """Attach to an already-running Rerun viewer on 127.0.0.1:9876, else spawn one."""
+    import socket
+
+    if no_viewer:
+        rr.init(app_id, spawn=False)
+        return
+
+    viewer_listening = False
+    if not spawn:
+        try:
+            with socket.create_connection(("127.0.0.1", 9876), timeout=0.15):
+                viewer_listening = True
+        except OSError:
+            viewer_listening = False
+
+    if viewer_listening:
+        rr.init(app_id, spawn=False)
+        rr.connect_grpc()
+    else:
+        rr.init(app_id, spawn=True)
+
+
 def _init_rerun_session(
     rr,
     finger_specs: List[Tuple[str, str]],
@@ -425,12 +448,7 @@ def _init_rerun_session(
     show_arrows: bool,
     header_info: str,
 ) -> Dict[str, Dict[str, float]]:
-    rr.init("paxini_bread_qa", spawn=(spawn and not no_viewer))
-    if not no_viewer and not spawn:
-        try:
-            rr.connect_grpc()
-        except Exception:
-            rr.spawn()
+    _connect_or_spawn_rerun(rr, "paxini_bread_qa", spawn=spawn, no_viewer=no_viewer)
 
     rr.send_blueprint(build_blueprint(finger_specs), make_active=True, make_default=True)
     rr.set_time("session_s", duration=0.0)
@@ -572,12 +590,7 @@ def run_live(
                     pts = distributed.get(name, [])
                     max_lsb = max((p[2] for p in pts), default=0)
 
-                    is_active = (
-                        abs(fx) >= threshold_n
-                        or abs(fy) >= threshold_n
-                        or abs(fz) >= threshold_n
-                        or max_lsb >= threshold_lsb
-                    )
+                    is_active = (fz >= threshold_n) or (max_lsb >= threshold_lsb)
                     if is_active:
                         currently_active.append(name)
 
@@ -619,7 +632,11 @@ def run_live(
                         )
                         last_ui_t = t_now
                 elif in_press:
-                    if any(len(v) >= 5 for v in episode.values()):
+                    max_ep_fz = max(
+                        (max((s[2] for s in v), default=0.0) for v in episode.values()),
+                        default=0.0,
+                    )
+                    if any(len(v) >= 5 for v in episode.values()) and max_ep_fz >= threshold_n:
                         latest_verdict, summary = score_press_episode(episode)
                         summary["id"] = f"#{len(batch_log) + 1}"
                         batch_log.append(summary)
@@ -663,8 +680,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--calibrate", action="store_true", help="Zero baseline before streaming.")
     p.add_argument("--duration", type=float, default=None, help="Stop after N seconds (default: Ctrl+C).")
     p.add_argument("--sensor-part", default=None, help="Override 3D dome layout (default: PXSR-STDDP03E for 85-pt).")
-    p.add_argument("--threshold-n", type=float, default=0.1, help="Force threshold (N) to mark a finger active.")
-    p.add_argument("--threshold-lsb", type=int, default=2, help="Per-taxel Fz LSB threshold to mark a finger active.")
+    p.add_argument("--threshold-n", type=float, default=0.2, help="Normal force Fz threshold (N) to mark a finger active.")
+    p.add_argument("--threshold-lsb", type=int, default=3, help="Per-taxel Fz LSB threshold to mark a finger active.")
     p.add_argument("--stream-all", action="store_true", help="Log all fingers continuously instead of freezing idle ones.")
     p.add_argument("--no-arrows", action="store_true", help="Hide 3D per-taxel force arrows.")
     p.add_argument("--spawn", action="store_true", help="Spawn a fresh Rerun window instead of connecting to an open one.")
