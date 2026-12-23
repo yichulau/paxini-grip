@@ -1487,6 +1487,14 @@ def run_collect_explore(
     ``region``, ``action_type`` (``squeeze`` | ``slide``), and ``step_index``.
     Works seamlessly on 2-finger (170 taxels / 510 ch) or 4-finger (340 taxels / 1,020 ch) gloves.
     """
+    from uuid import uuid4
+    from .game_session import GloveZero
+    from .rerun_ui import CollectionGuide
+
+    guide = None
+    zero = GloveZero()
+    zeroing = zero_failed = False
+    zero_count = 0
     plan = get_exploration_plan(label)
     n_explorations = max(1, int(explorations))
     steps_per_exp = len(plan)
@@ -1528,9 +1536,9 @@ def run_collect_explore(
         if camera_index is not None:
             cam_worker = WebcamVisionWorker(
                 camera_index=camera_index,
-                api_key=None,
+                api_key="",  # Explicit local CV. None reads an ambient Gemini key.
                 model=DEFAULT_GEMINI_MODEL,
-                vlm_interval_s=9999.0,
+                vlm_interval_s=1.8,
                 aruco_finger_map=build_aruco_finger_map(all_names),
             ).open()
             print(f"Camera {camera_index} active for exploration keyframes.")
@@ -1545,11 +1553,21 @@ def run_collect_explore(
 
         if rr is not None:
             _connect_or_spawn_rerun(rr, "paxini_collect_explore", spawn=spawn, no_viewer=False)
+            if hasattr(rr, "Viewer") and hasattr(rr.Viewer, "get_selection"):
+                try:
+                    import PIL
+                except ImportError:
+                    print("Install the game extra to enable the interactive collection guide.")
+                else:
+                    guide = CollectionGuide(rr, finger_specs, label, n_explorations,
+                                            steps_per_exp, cam_worker is not None)
             rr.send_blueprint(
-                build_collect_blueprint(finger_specs, has_camera=(cam_worker is not None)),
+                guide.layout if guide else build_collect_blueprint(finger_specs, has_camera=(cam_worker is not None)),
                 make_active=True,
                 make_default=True,
             )
+            if guide:
+                guide.listen()
             rr.set_time("session_s", duration=0.0)
             palette = [(68, 206, 188), (245, 180, 72), (120, 175, 255), (242, 102, 102)]
             for idx, (name, slug) in enumerate(finger_specs):
@@ -1575,17 +1593,40 @@ def run_collect_explore(
         recent_rows: List[Dict[str, object]] = []
         last_event = f"Start Exploration 1/{n_explorations}: [{plan[0][0]} · {plan[0][1].upper()}] {plan[0][2]}"
         print(f"  >> {last_event}")
-        announcer.speak(f"Exploration 1. {plan[0][2]}")
+        if guide and guide.bread:
+            last_event = "Place bread in view, then click Scan bread."
+        announcer.speak(last_event)
 
         def _update_explore_progress(t_sec: float) -> None:
             if rr is None:
                 return
             rr.set_time("session_s", duration=t_sec)
-            cur_reg, cur_act, cur_instr = plan[min(step_idx, steps_per_exp - 1)]
+            if collected >= total_target:
+                if guide:
+                    guide.paint(collected, "")
+                message = (
+                    f"## Collection complete · {collected}/{total_target} saved\n\n"
+                    f"**{n_explorations}/{n_explorations} rounds** · {rejected} retries · {zero_count} manual zeros\n\n"
+                    f"**Sample** `{sid}`\n\n**Saved locally** `{out_dir}`"
+                )
+                rr.log("collect/progress", rr.TextDocument(message, media_type="text/markdown"))
+                return
+            cur_reg, cur_act, cur_instr = plan[step_idx]
+            if guide:
+                note = last_event if last_event.startswith(("Rejected", "Contact too", "Zero")) else ""
+                guide.paint(collected, cur_instr, note)
             exp_id_cur = f"{sid}_exp{exp_idx + 1:02d}"
+            shown_label = label
+            if guide and guide.bread:
+                if guide.mesh is None:
+                    rr.log("collect/progress", rr.TextDocument(
+                        "## Automatic bread selection\n\nPlace the bread in view and select **Scan bread**. "
+                        f"The guide chooses the steps after the scan.\n\n**Sample** `{sid}`", media_type="text/markdown"))
+                    return
+                shown_label = f"{guide.detected_name} · {label}"
             checklist_lines = [
                 f"## Gen-4 Active Exploration Collector (`GOLD`)",
-                f"**Object:** `{label}` · **Sample:** `{sid}` · **Operator:** `{op_id}`",
+                f"**Object:** `{shown_label}` · **Sample:** `{sid}` · **Operator:** `{op_id}`",
                 f"**Exploration:** `{exp_idx + 1}/{n_explorations}` (`{exp_id_cur}`) · **Total:** `{collected}/{total_target}` · Rejected: `{rejected}`",
                 f"**Active Glove:** `{n_fingers} fingers` ({n_taxels_total} taxels · {n_taxels_total * 3} 3-axis ch)",
                 "",
@@ -1626,7 +1667,34 @@ def run_collect_explore(
         last_seqs = [-1] * len(workers)
         t0 = time.monotonic()
 
-        while collected < total_target:
+        while True:
+            if guide and guide.viewer_closed.is_set():
+                break
+            if collected == total_target:
+                print(f"\n[collect-explore] Complete! Saved {collected} touches for {sid} -> {out_dir}", flush=True)
+                announcer.speak(f"Collection complete. {collected} touches saved.")
+                if not guide:
+                    break
+                # Do not process touches or save any frames while changing specimens.
+                while not guide.viewer_closed.wait(.08):
+                    if guide.poll() == "next":
+                        break
+                if guide.viewer_closed.is_set():
+                    break
+                sid = f"{op_id}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}"
+                collected = rejected = exp_idx = step_idx = zero_count = 0
+                recent_rows.clear()
+                in_contact = zeroing = zero_failed = False
+                release_start_t = None
+                was_active = dict.fromkeys(all_names, False)
+                latest_cam_bgr = ep_kf_start = ep_kf_peak = None
+                last_cam_seq = -1
+                rr.set_time("session_s", duration=time.monotonic() - t0)
+                guide.reset_sample()
+                last_event = guide.scan_message if guide.bread else "Release all fingers."
+                print(f"[collect-explore] New sample {sid}. {last_event}", flush=True)
+                announcer.speak(last_event)
+                _update_explore_progress(time.monotonic() - t0)
             for w in workers:
                 if w.error is not None:
                     raise RuntimeError(
@@ -1644,6 +1712,7 @@ def run_collect_explore(
 
             if cam_worker is not None:
                 c_seq, c_frame, _, _ = cam_worker.snapshot()
+                cam_worker.set_touch_active(in_contact)
                 if c_frame is not None and c_seq != last_cam_seq:
                     last_cam_seq = c_seq
                     latest_cam_bgr = c_frame
@@ -1654,6 +1723,60 @@ def run_collect_explore(
             if rr is not None:
                 rr.set_time("session_s", duration=t_now)
 
+            if guide:
+                action = guide.poll()
+                if action == "scan":
+                    in_contact = False
+                    release_start_t = None
+                    guide.scan(latest_cam_bgr)
+                    last_event = "Checking bread."
+                    _update_explore_progress(t_now)
+                if guide.finish_scan():
+                    if collected and label != guide.label:
+                        # A different family must not inherit the previous specimen's touches.
+                        sid = f"{guide.label}_{uuid4().hex[:12]}"
+                        print(f"[collect] Prior records retained. New sample: {sid}", flush=True)
+                        collected = rejected = exp_idx = step_idx = 0
+                        recent_rows.clear()
+                    label = guide.label
+                    plan = get_exploration_plan(label)
+                    steps_per_exp = len(plan)
+                    total_target = n_explorations * steps_per_exp
+                    guide.steps = steps_per_exp
+                    cur_reg, cur_act, cur_instr = plan[step_idx]
+                    is_slide_step = cur_act == "slide"
+                    last_event = guide.scan_message
+                    _update_explore_progress(t_now)
+                if action == "zero":
+                    zero.samples.clear()
+                    zeroing = True
+                    in_contact = False
+                    release_start_t = None
+                    guide.button("zero", "Hold still", enabled=False)
+                    guide.paint(collected, cur_instr, "Zeroing all fingers. Hold still in free air for one second.")
+                if zeroing:
+                    raw = {}
+                    for name, (worker, mod) in finger_binding.items():
+                        _, forces, dist = snaps[worker.board_idx]
+                        raw[name] = (forces.get(mod, (0., 0., 0.)), dist.get(mod, []))
+                    result = zero.sample(t_now, raw, any(w.snapshot_faults() for w in workers))
+                    if result is None:
+                        continue
+                    zeroing = False
+                    zero_failed = result != "OK"
+                    if zero_failed:
+                        last_event = "Zero failed. " + result + " Click Zero again."
+                    else:
+                        zero_count += 1
+                        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare, tare_during_contact=False)
+                        last_event = "Zero complete. Continue this step." if guide.phase == "active" else "Zero complete."
+                    guide.button("zero", "Retry Zero" if zero_failed else "Zero  /  hands off")
+                    print("[collect]", last_event, flush=True)
+                    announcer.speak(last_event)
+                    _update_explore_progress(t_now)
+                if zero_failed:
+                    continue
+
             currently_active: List[str] = []
             frame_forces: Dict[str, Tuple[float, float, float]] = {}
             frame_pts: Dict[str, List[Tuple[int, int, int]]] = {}
@@ -1662,8 +1785,10 @@ def run_collect_explore(
                 w, raw_mod = finger_binding[name]
                 _, forces, dist = snaps[w.board_idx]
                 rfx, rfy, rfz = forces.get(raw_mod, (0.0, 0.0, 0.0))
-                fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
                 pts = dist.get(raw_mod, [])
+                if zero.offsets:
+                    (rfx, rfy, rfz), pts = zero.apply(name, (rfx, rfy, rfz), pts)
+                fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
                 frame_forces[name] = (fx, fy, fz)
                 frame_pts[name] = pts
                 # Allow gentler normal force threshold during surface-slide steps
@@ -1688,6 +1813,23 @@ def run_collect_explore(
                         log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, pts, show_arrows=True)
                 was_active[name] = is_active
 
+            if guide:
+                if in_contact and t_now - contact_start_t > _COLLECT_LIMIT_S:
+                    fingers = ", ".join(n.split("-")[0] for n in currently_active)
+                    note = f"{fingers} active. Lift all fingers. If already clear, click Zero."
+                elif currently_active:
+                    note = "Contact detected. Release fully to finish this step."
+                else:
+                    note = last_event if last_event.startswith(("Rejected", "Contact too", "Zero")) else ""
+                previous = guide.phase
+                allowed = guide.accepts(bool(currently_active))
+                if previous == "release" and allowed:
+                    announcer.speak("Collection active. " + cur_instr)
+                    last_event = cur_instr
+                    _update_explore_progress(t_now)
+                guide.paint(collected, cur_instr, note)
+                if not allowed:
+                    continue
             if currently_active:
                 release_start_t = None
                 if not in_contact:
@@ -1765,6 +1907,9 @@ def run_collect_explore(
                         "region": cur_reg,
                         "action_type": cur_act,
                         "operator_id": op_id,
+                        "suggested_zone": exp_idx + 1 if guide and guide.mesh is not None else None,
+                        "manual_zero_count": zero_count,
+                        "vision_bread_type": guide.detected_name if guide and guide.bread else None,
                     },
                 )
                 collected += 1
@@ -1805,9 +1950,6 @@ def run_collect_explore(
                         announcer.speak("Now slide gently across the surface.")
                 _update_explore_progress(t_now)
 
-        if collected >= total_target:
-            print(f"\n[collect-explore] Complete! Saved {collected} touches ({n_explorations} explorations) -> {out_dir}")
-            announcer.speak(f"Active exploration collection complete! {n_explorations} explorations recorded for {label}.")
     except KeyboardInterrupt:
         print(f"\n[collect-explore] Stopped early ({collected}/{total_target} saved in {out_dir}).")
     finally:
@@ -1816,6 +1958,8 @@ def run_collect_explore(
             cam_worker.close()
         for w in workers:
             w.close()
+        if guide:
+            guide.close()
     return 0
 
 
@@ -1853,8 +1997,20 @@ def run_paper_bag_challenge(
     max_touches: int = 5,
     require_both_fingers: bool = False,
     fuse_vlm: bool = True,
+    game_mode: bool = False,
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
+    eval_tracker = None
+    is_eval_mode = False
+    game = game_view = None
+    if game_mode:
+        if no_viewer or camera_index is not None:
+            raise ValueError("--game requires Rerun and blind operation without --camera")
+        if reset_online:
+            raise ValueError("--game never resets saved learning state. Omit --reset-online.")
+        from .game_session import GameSession
+        from .rerun_ui import GameViewer
+        blind, explore, mode = True, True, "eval"
     model_p = Path(model_path)
     state_p = Path(online_state_path)
     live_dir = Path(live_dataset_dir)
@@ -1863,6 +2019,8 @@ def run_paper_bag_challenge(
         backbone = TacNet91Hz.load(model_p)
         print(f"Loaded TacNet91Hz Gen {backbone.model_generation} from {model_p} ({len(backbone.class_names)} classes)")
     else:
+        if game_mode:
+            raise FileNotFoundError(model_p)
         backbone = TacNet91Hz.create_bootstrap_model()
         print(f"Model {model_p} not found — running physics-calibrated Bootstrap TacNet91Hz (Gen 0)")
 
@@ -1875,7 +2033,7 @@ def run_paper_bag_challenge(
             except OSError:
                 pass
         print("Reset Tier-1 online state (--reset-online).")
-    elif state_p.exists():
+    elif not game_mode and state_p.exists():
         if adapter.load_state(state_p):
             print(
                 f"Restored Tier-1 online state from {state_p} "
@@ -1927,8 +2085,12 @@ def run_paper_bag_challenge(
 
         metrics_by_name: Dict[str, Dict[str, float]] = {}
         if rr is not None:
-            _connect_or_spawn_rerun(rr, "paxini_paper_bag_challenge", spawn=spawn, no_viewer=False)
-            rr.send_blueprint(build_challenge_blueprint(finger_specs), make_active=True, make_default=True)
+            if game_mode:
+                game = GameSession(DEFAULT_CHALLENGE_LOG_DIR, adapter.class_names, EvaluationSessionTracker())
+                game_view = GameViewer(rr, finger_specs, game, adapter.display_names, build_challenge_blueprint)
+            else:
+                _connect_or_spawn_rerun(rr, "paxini_paper_bag_challenge", spawn=spawn, no_viewer=False)
+                rr.send_blueprint(build_challenge_blueprint(finger_specs), make_active=True, make_default=True)
             rr.set_time("session_s", duration=0.0)
 
             # Static signal styles
@@ -2043,6 +2205,8 @@ def run_paper_bag_challenge(
                 ),
             )
             _log_evolution_curve(rr, adapter)
+            if game_view:
+                game_view.render(explorer, latest_pred, latest_faults)
 
         if rr is not None:
             if cam_worker is None:
@@ -2093,6 +2257,43 @@ def run_paper_bag_challenge(
 
                 # 1. Poll 1-key live feedback controls
                 ch = key_reader.poll_key()
+                if game_view:
+                    action = game_view.poll()
+                    if action == "closed":
+                        print("[GAME] Viewer closed. Ending session.")
+                        break
+                    if ch in ("q", "Q"):
+                        action = "stop"
+                    if not game.dev:
+                        if game.phase == "result" and ch in ("y", "Y", "\r", "\n"):
+                            action = "yes"
+                        elif game.phase in ("result", "choose") and ch and ch in "123456789" and int(ch)<=len(game.classes):
+                            game.phase = "choose"
+                            action = "pick_" + str(int(ch)-1)
+                        ch = None
+                    if action:
+                        ch = None
+                        directive = game.act(action)
+                        if directive == "quit":
+                            print("[GAME] Saved", game.path, flush=True)
+                            break
+                        if directive in ("start", "switch"):
+                            in_contact = False
+                            release_start_t = None
+                            last_feedback_applied = True
+                            latest_pred = last_captured = latest_explore_status = None
+                            latest_uncertain = False
+                            latest_runner_up, latest_gap_pp = "", 0.
+                            active_explore_caps = []
+                            last_exploration_caps = []
+                            voter.reset()
+                            explorer.start_new()
+                            status_banner = "Ready for active exploration."
+                        if game.phase == "scored" and directive == "change":
+                            last_feedback_applied = True
+                            announcer.chime("confirm")
+                        print(f"[GAME] {action} -> {game.phase} | scored={len(game.tracker.records)}", flush=True)
+                        _refresh_rerun_cards(t_now)
                 if ch is not None:
                     if ch in ("q", "Q"):
                         print("\n[challenge] Exiting cleanly...")
@@ -2327,6 +2528,22 @@ def run_paper_bag_challenge(
                 tick_fxy_sum = 0.0
                 tick_active_count = 0
 
+                if game and game.phase == "zeroing":
+                    raw = {}
+                    for name, (worker, mod) in finger_binding.items():
+                        _, forces, dist = snaps[worker.board_idx]
+                        raw[name] = (forces.get(mod, (0., 0., 0.)), dist.get(mod, []))
+                    result = game.zero.sample(t_now, raw, any(w.snapshot_faults() for w in workers))
+                    if result is not None:
+                        game.phase = game.after_zero
+                        game.quiet_since = None
+                        game.message = result
+                        if result == "OK":
+                            tare_tracker = AutoTareTracker(all_names, enabled=auto_tare)
+                            game.message = "Zero complete."
+                            game_view.last_readings = None
+                        print("[GAME] Zero:", result, flush=True)
+
                 is_slide_step = (
                     explorer is not None
                     and enroll_target_name is None
@@ -2338,8 +2555,10 @@ def run_paper_bag_challenge(
                     w, raw_mod = finger_binding[name]
                     _, forces, dist = snaps[w.board_idx]
                     rfx, rfy, rfz = forces.get(raw_mod, (0.0, 0.0, 0.0))
-                    fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
                     pts = dist.get(raw_mod, [])
+                    if game:
+                        (rfx, rfy, rfz), pts = game.zero.apply(name, (rfx, rfy, rfz), pts)
+                    fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
                     frame_forces[name] = (fx, fy, fz)
                     frame_pts[name] = pts
                     # Match strict collect-bag contact gating (relaxed=False) for squeezes,
@@ -2360,7 +2579,15 @@ def run_paper_bag_challenge(
 
                     # Always keep metrics fresh while in contact (prevents stale cross-squeeze
                     # area/kPa from inactive fingers leaking into ep_metrics).
-                    if is_active or was_active[name] or in_contact:
+                    if game and not game.dev and not is_active:
+                        # Remove the last pressure footprint when the finger releases.
+                        if was_active[name]:
+                            idle = [(0, 0, 0)] * n_pts_by_name[name]
+                            m = compute_contact_metrics(coords_by_name[name], 0., 0., 0., idle, len(idle))
+                            metrics_by_name[name] = m
+                            log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m,
+                                             idle, show_arrows=show_arrows)
+                    elif is_active or was_active[name] or in_contact:
                         m = compute_contact_metrics(coords_by_name[name], fx, fy, fz, pts, n_pts_by_name[name])
                         metrics_by_name[name] = m
                         if rr is not None and (is_active or was_active[name]):
@@ -2374,6 +2601,29 @@ def run_paper_bag_challenge(
                                 show_arrows=show_arrows,
                             )
                     was_active[name] = is_active
+
+                if game_view:
+                    faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
+                    game_view.meter(t_now, frame_forces, metrics_by_name)
+                    if not game.dev:
+                        latest_faults = faults
+                        touching = bool(currently_active)
+                        game.blocked = ", ".join(n.split("-")[0] for n in currently_active)
+                        before = game.phase
+                        allow = game.accepts(t_now, touching, bool(faults))
+                        if before != game.phase:
+                            print("[GAME]", game.phase, flush=True)
+                        game_view.render(explorer, latest_pred, faults)
+                        if not allow:
+                            in_contact = False
+                            release_start_t = None
+                            continue
+                        if in_contact and t_now-contact_start_t >= 5.5:
+                            game.message = "Contact too long. Release fully and retry."
+                            game.arm()
+                            in_contact = False
+                            release_start_t = None
+                            continue
 
                 # Strap-deadlock guard (5.5 s continuous contact)
                 force_release = False
@@ -2453,6 +2703,8 @@ def run_paper_bag_challenge(
                     release_start_t = None
 
                     if len(ep_ts) < 5:
+                        if game and not game.dev:
+                            game.message = "Touch too short. Try again."
                         continue
 
                     ep = extract_episode_tensors(
@@ -2471,6 +2723,8 @@ def run_paper_bag_challenge(
                         action_type=("slide" if is_slide_step else "squeeze"),
                     )
                     if not guard.accepted:
+                        if game and not game.dev:
+                            game.message = "Retry this touch. " + guard.reason
                         status_banner = f"⛔ Bag-Entry Guard ignored brush: {guard.reason}"
                         print(f"  [BAG GUARD] Ignored: {guard.reason}")
                         announcer.chime("reject")
@@ -2545,6 +2799,9 @@ def run_paper_bag_challenge(
                         )
                         active_explore_caps.append((cap, p_reg, p_act))
                         latest_explore_status = exp_status
+                        if game and not game.dev:
+                            game.touch_count = exp_status.n_touches
+                            game.message = ""
                         if not exp_status.is_complete:
                             latest_pred = exp_status.fused_prediction
                             status_banner = exp_status.next_prompt
@@ -2638,6 +2895,9 @@ def run_paper_bag_challenge(
                     latest_gap_pp = gap_pp
                     last_captured = cap
                     last_feedback_applied = False
+                    if game and not game.dev:
+                        game.reveal(pred, last_exploration_id, last_trial_touches,
+                                    last_trial_elapsed_s, last_trial_retry, is_uncertain)
 
                     t_row = _append_challenge_telemetry_jsonl(
                         telem_path,
@@ -2732,7 +2992,9 @@ def run_paper_bag_challenge(
                         if is_uncertain
                         else pred.spoken_text
                     )
-                    print(f"           \"{spoken_line}\"")
+                    if game and not game.dev and (is_uncertain or pred.is_ood):
+                        spoken_line = "Uncertain. Please check the result."
+                    print(f'           "{spoken_line}"')
                     if silver_applied:
                         print(f"           [SILVER AUTO-VERIFIED] Agreed with Vision ({latest_det.bread_type if latest_det else ''})")
 
@@ -2772,4 +3034,8 @@ def run_paper_bag_challenge(
             cam_worker.close()
         for w in workers:
             w.close()
+        if game_view:
+            if game.phase != "stopped" and game.act("stop") == "error":
+                print("[GAME] Could not save final status.")
+            game_view.close()
     return 0
