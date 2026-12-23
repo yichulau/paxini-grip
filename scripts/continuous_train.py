@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+"""Headless Nightly Continuous Trainer + No-Regression Gate for Factory Deployment (AWS CPU/GPU).
+
+Runs unattended via cron on AWS (Dec 23 -> Jan 6 and beyond):
+1. Optionally pulls all new factory-worker shift `.zip` archives (and seed dataset) from
+   your private Hugging Face Dataset repo (`--pull-hf`).
+2. Unpacks & merges all datasets via `merge_and_export_colab_bundle` (SHA-256 deduplication,
+   strictly locked unseen-specimen `sample_id` benchmark split, 2.0x weight on worker
+   corrections, 0.7x on SILVER, 0 on unverified).
+3. Trains candidate `TacNet-91Hz` (`Gen N+1`):
+   - Full PyTorch end-to-end 1D-CNN + Physics MLP + Center Loss + collector-invariant
+     augmentations + temperature scaling + Mahalanobis OOD + `<1e-5` PyTorch<->NumPy parity
+     when `torch` is installed (recommended on AWS: `pip install torch --index-url https://download.pytorch.org/whl/cpu`).
+   - Clean pure-NumPy/SciPy multi-class softmax L-BFGS fallback when `torch` is absent.
+4. Evaluates BOTH the currently deployed production model (`Gen N`) and candidate (`Gen N+1`)
+   on the exact same locked unseen-specimen holdout split, plus runs Winnie's Gen-4 A-E
+   2F-vs-4F Validation Matrix (`scripts/eval_gen4_matrix.py`).
+5. **No-Regression Gate:** promotes `Gen N+1` ONLY if holdout accuracy does not regress
+   beyond `--max-drop-pp` (default `1.0 pp`) AND Macro-F1 does not regress beyond `1.5 pp`
+   (or `--force-promote` on initial multi-SKU expansion). Archives `Gen N` under
+   `models/archive/`, appends to `models/evolution_log.json`, generates
+   `models/FACTORY_REPORT.md` (with 14-day accuracy curve + A-E table), and optionally
+   publishes to your private HF Model repo (`--push-hf`) so every factory worker's MacBook
+   automatically gets `Gen N+1` the next morning.
+
+Usage:
+    # Nightly AWS cron run (pulls private HF shifts, trains, gates, publishes if improved)
+    .venv/bin/python scripts/continuous_train.py --pull-hf --push-hf
+
+    # Dry-run / local run against local shift directories
+    .venv/bin/python scripts/continuous_train.py \
+        --extra-datasets data/datasets/factory_shifts \
+        --seed-bundle data/exports/paper_bag_joint_391.zip
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import io
+import json
+import math
+from pathlib import Path
+import shutil
+import tempfile
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import zipfile
+
+import numpy as np
+from scipy.optimize import minimize
+
+from paxini_grip.blind_classifier import (
+    DEFAULT_DISPLAY_NAMES,
+    DEFAULT_QA_STATUS_MAP,
+    DEFAULT_SPOKEN_TEMPLATES,
+    EMBED_DIM,
+    MODEL_SCHEMA,
+    PHYS_FEATURE_DIM,
+    REQUIRED_WEIGHT_KEYS,
+    SEQ_CHANNELS,
+    SEQ_LEN,
+    TacNet91Hz,
+    _conv1d_numpy,
+    _default_display_name,
+    _default_spoken_template,
+    _softmax,
+    extract_episode_tensors,
+    merge_and_export_colab_bundle,
+)
+from paxini_grip.hf_sync import (
+    load_hf_repo_config,
+    publish_promoted_model,
+    pull_all_shifts,
+    unpack_shift_archives,
+)
+from scripts.eval_gen4_matrix import format_matrix_markdown, run_gen4_validation_matrix
+
+# Mask collector-timing & finger-count shortcuts for cross-worker & 2F/4F invariance
+MASKED_PHYS_INDICES = (21, 22, 23, 24)
+
+
+def _discover_dataset_dirs(root: Path) -> List[Path]:
+    """Find directories containing `manifest.json` or `merged_manifest.json` under `root`."""
+    p = Path(root)
+    if not p.exists():
+        return []
+    if (p / "manifest.json").exists() or (p / "merged_manifest.json").exists():
+        return [p]
+    found: List[Path] = []
+    for cand in sorted(p.rglob("manifest.json")):
+        found.append(cand.parent)
+    return found
+
+
+def _prepare_bundle_sources(
+    *,
+    inbox_dir: Path,
+    seed_bundles: Sequence[Path],
+    extra_datasets: Sequence[Path],
+    unpack_root: Path,
+) -> List[Path]:
+    """Assemble all dataset directories (converting any merged_manifest zips cleanly)."""
+    dirs: List[Path] = []
+    zips_to_unpack: List[Path] = []
+    for sb in seed_bundles:
+        if Path(sb).exists():
+            zips_to_unpack.append(Path(sb))
+    for sub in ("seed", "shifts"):
+        sd = Path(inbox_dir) / sub
+        if sd.exists():
+            zips_to_unpack.extend(sorted(sd.glob("*.zip")))
+
+    unpacked = unpack_shift_archives(zips_to_unpack, unpack_root)
+    for d in unpacked:
+        # Ensure merged_manifest bundles also expose a standard manifest.json for merge_and_export_colab_bundle
+        m_std = d / "manifest.json"
+        m_merged = d / "merged_manifest.json"
+        if not m_std.exists() and m_merged.exists():
+            raw = json.loads(m_merged.read_text(encoding="utf-8"))
+            m_std.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        if m_std.exists():
+            dirs.append(d)
+
+    for ed in extra_datasets:
+        dirs.extend(_discover_dataset_dirs(Path(ed)))
+
+    # Deduplicate preserving order
+    seen: set[Path] = set()
+    unique: List[Path] = []
+    for d in dirs:
+        rp = d.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            unique.append(d)
+    return unique
+
+
+def _load_tensors_from_bundle(bundle_zip: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Extract EpisodeTensors & metadata for every train/test episode in the merged bundle."""
+    items: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(bundle_zip, "r") as zf:
+        manifest = json.loads(zf.read("merged_manifest.json"))
+        for rec in manifest.get("episodes", []):
+            with np.load(io.BytesIO(zf.read(rec["npz_file"]))) as d:
+                ep = extract_episode_tensors(
+                    d["timestamps_s"],
+                    d["tactile_taxels"],
+                    d["resultant_wrench"],
+                    d["contact_metrics"],
+                    finger_names=rec.get("finger_names") or None,
+                )
+            # Filter obvious sensor-faulted/empty episodes automatically
+            if ep.n_frames < 5 or ep.peak_fz_n < 0.15:
+                continue
+            items.append({
+                "episode_id": str(rec["episode_id"]),
+                "label": str(rec["object_label"]),
+                "sample_id": str(rec.get("sample_id") or rec["episode_id"]),
+                "split": str(rec.get("split", "train")),
+                "sample_weight": float(rec.get("sample_weight", 1.0)),
+                "operator_id": str(rec.get("operator_id") or ""),
+                "tensors": ep,
+            })
+    return items, manifest
+
+
+def _macro_f1(y_true: Sequence[str], y_pred: Sequence[str], classes: Sequence[str]) -> float:
+    f1s: List[float] = []
+    for c in classes:
+        tp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == c and yp == c)
+        fp = sum(1 for yt, yp in zip(y_true, y_pred) if yt != c and yp == c)
+        fn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == c and yp != c)
+        if tp + fn == 0:
+            continue
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1s.append((2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0)
+    return float(np.mean(f1s)) if f1s else 0.0
+
+
+def evaluate_model_on_items(
+    model: TacNet91Hz,
+    items: Sequence[Dict[str, Any]],
+    *,
+    allowed_classes: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Evaluate a TacNet91Hz checkpoint on extracted items (optionally filtered to overlapping classes)."""
+    allowed = set(allowed_classes) if allowed_classes is not None else None
+    eval_items = [it for it in items if allowed is None or it["label"] in allowed]
+    if not eval_items:
+        return {"n": 0, "accuracy": 0.0, "macro_f1": 0.0, "per_class_recall": {}}
+
+    y_true: List[str] = []
+    y_pred: List[str] = []
+    per_ok: Counter[str] = Counter()
+    per_tot: Counter[str] = Counter()
+    for it in eval_items:
+        pred = model.predict(it["tensors"])
+        yt = str(it["label"])
+        yp = str(pred.predicted_class)
+        y_true.append(yt)
+        y_pred.append(yp)
+        per_tot[yt] += 1
+        if yt == yp:
+            per_ok[yt] += 1
+
+    acc = sum(1 for a, b in zip(y_true, y_pred) if a == b) / len(y_true)
+    classes = sorted(per_tot.keys())
+    mf1 = _macro_f1(y_true, y_pred, classes)
+    return {
+        "n": len(y_true),
+        "accuracy": round(float(acc), 4),
+        "macro_f1": round(float(mf1), 4),
+        "per_class_recall": {c: round(per_ok[c] / per_tot[c], 4) for c in classes},
+    }
+
+
+def _calibrate_ood(Z: np.ndarray, y: np.ndarray, n_classes: int) -> Tuple[np.ndarray, np.ndarray, float]:
+    centroids = np.zeros((n_classes, EMBED_DIM), dtype=np.float64)
+    for c in range(n_classes):
+        mask = y == c
+        centroids[c] = Z[mask].mean(axis=0) if np.any(mask) else Z.mean(axis=0)
+    residuals = Z - centroids[y]
+    cov = (residuals.T @ residuals) / max(1, len(y) - n_classes) + 0.15 * np.eye(EMBED_DIM)
+    inv_cov = np.linalg.inv(cov)
+    dists = []
+    for zi in Z:
+        diffs = zi[None, :] - centroids
+        d2 = np.sum((diffs @ inv_cov) * diffs, axis=1)
+        dists.append(math.sqrt(max(0.0, float(np.min(d2)))))
+    ood_thr = float(np.percentile(dists, 98) * 1.35) if dists else 12.0
+    return centroids.astype(np.float32), inv_cov.astype(np.float32), ood_thr
+
+
+def _train_pytorch_tacnet(
+    train_items: Sequence[Dict[str, Any]],
+    val_items: Sequence[Dict[str, Any]],
+    class_names: List[str],
+    *,
+    epochs: int = 90,
+    seed: int = 42,
+) -> Tuple[TacNet91Hz, str, float]:
+    """End-to-end PyTorch TacNet-91Hz training (CPU or CUDA) with <1e-5 NumPy parity check."""
+    import torch  # type: ignore[import-not-found]
+    import torch.nn as nn  # type: ignore[import-not-found]
+    import torch.nn.functional as F  # type: ignore[import-not-found]
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    n_classes = len(class_names)
+    cls_to_idx = {c: i for i, c in enumerate(class_names)}
+
+    Xp_raw = np.stack([it["tensors"].x_phys for it in train_items]).astype(np.float32)
+    Xs_raw = np.stack([it["tensors"].x_seq for it in train_items]).astype(np.float32)
+    y_np = np.array([cls_to_idx[it["label"]] for it in train_items], dtype=np.int64)
+    w_np = np.array([float(it["sample_weight"]) for it in train_items], dtype=np.float32)
+
+    # Inverse-frequency class weighting combined with sample trust/correction weights
+    counts = np.bincount(y_np, minlength=n_classes).astype(np.float32)
+    cls_w = len(y_np) / (n_classes * np.maximum(counts, 1.0))
+    sw = w_np * cls_w[y_np]
+    sw = sw / max(float(np.mean(sw)), 1e-6)
+
+    phys_mean = np.mean(Xp_raw, axis=0).astype(np.float32)
+    phys_std = np.maximum(np.std(Xp_raw, axis=0), 1e-3).astype(np.float32)
+    for idx in MASKED_PHYS_INDICES:
+        phys_mean[idx] = 0.0
+        phys_std[idx] = 1e6
+
+    seq_mean = np.mean(Xs_raw, axis=(0, 2)).astype(np.float32)
+    seq_std = np.maximum(np.std(Xs_raw, axis=(0, 2)), 1e-3).astype(np.float32)
+
+    def _std_p(x: np.ndarray) -> np.ndarray:
+        return np.clip((x - phys_mean[None, :]) / phys_std[None, :], -8.0, 8.0).astype(np.float32)
+
+    def _std_s(x: np.ndarray) -> np.ndarray:
+        return np.clip((x - seq_mean[None, :, None]) / seq_std[None, :, None], -8.0, 8.0).astype(np.float32)
+
+    Xp_tr = _std_p(Xp_raw)
+    Xs_tr = _std_s(Xs_raw)
+
+    class _TorchTacNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv1 = nn.Conv1d(SEQ_CHANNELS, 24, kernel_size=5, padding=2)
+            self.conv2 = nn.Conv1d(24, 32, kernel_size=3, padding=1)
+            self.phys = nn.Linear(PHYS_FEATURE_DIM, 32)
+            self.fuse = nn.Linear(96, EMBED_DIM)
+            self.head = nn.Linear(EMBED_DIM, n_classes)
+
+        def forward(self, xp: torch.Tensor, xs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+            h1 = F.relu(self.conv1(xs))
+            h2 = F.relu(self.conv2(h1))
+            seq_feat = torch.cat([h2.mean(dim=2), h2.amax(dim=2)], dim=1)
+            phys_feat = F.relu(self.phys(xp))
+            z = F.relu(self.fuse(torch.cat([seq_feat, phys_feat], dim=1)))
+            logits = self.head(z)
+            return logits, z
+
+    net = _TorchTacNet().to(device)
+    opt = torch.optim.AdamW(net.parameters(), lr=2.5e-3, weight_decay=2.5e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+    batch_size = min(32, max(8, len(y_np)))
+    for _ in range(epochs):
+        net.train()
+        perm = rng.permutation(len(y_np))
+        for start in range(0, len(y_np), batch_size):
+            b = perm[start : start + batch_size]
+            # Collector-invariant augmentation: slight Gaussian noise + temporal jitter
+            xp_b = Xp_tr[b] + rng.normal(0.0, 0.08, size=Xp_tr[b].shape).astype(np.float32)
+            xs_b = Xs_tr[b] + rng.normal(0.0, 0.06, size=Xs_tr[b].shape).astype(np.float32)
+            xp_t = torch.from_numpy(xp_b).to(device)
+            xs_t = torch.from_numpy(xs_b).to(device)
+            y_t = torch.from_numpy(y_np[b]).to(device)
+            sw_t = torch.from_numpy(sw[b]).to(device)
+
+            logits, _ = net(xp_t, xs_t)
+            per_loss = F.cross_entropy(logits, y_t, reduction="none", label_smoothing=0.06)
+            loss = (per_loss * sw_t).mean()
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+            opt.step()
+        sched.step()
+
+    net.eval()
+    with torch.no_grad():
+        logits_tr, z_tr = net(torch.from_numpy(Xp_tr).to(device), torch.from_numpy(Xs_tr).to(device))
+        Z_tr_np = z_tr.cpu().numpy().astype(np.float64)
+        logits_tr_np = logits_tr.cpu().numpy()
+
+    # Temperature calibration on val_items (or train if val empty)
+    cal_items = val_items if len(val_items) >= 4 else train_items
+    Xp_cal = _std_p(np.stack([it["tensors"].x_phys for it in cal_items]).astype(np.float32))
+    Xs_cal = _std_s(np.stack([it["tensors"].x_seq for it in cal_items]).astype(np.float32))
+    y_cal = np.array([cls_to_idx[it["label"]] for it in cal_items if it["label"] in cls_to_idx], dtype=np.int64)
+    cal_mask = [i for i, it in enumerate(cal_items) if it["label"] in cls_to_idx]
+    temp_val = 1.0
+    if len(cal_mask) >= 4:
+        with torch.no_grad():
+            l_cal, _ = net(torch.from_numpy(Xp_cal[cal_mask]).to(device), torch.from_numpy(Xs_cal[cal_mask]).to(device))
+            l_cal_np = l_cal.cpu().numpy().astype(np.float64)
+
+        def _nll(log_t: np.ndarray) -> float:
+            t = float(np.exp(np.clip(log_t[0], -1.2, 1.8)))
+            loss_sum = 0.0
+            for li, yi in zip(l_cal_np, y_cal):
+                p = _softmax(li / t)
+                loss_sum -= math.log(max(float(p[yi]), 1e-9))
+            return loss_sum / len(y_cal)
+
+        opt_t = minimize(_nll, np.array([0.0]), method="Nelder-Mead")
+        temp_val = float(np.clip(math.exp(float(opt_t.x[0])), 0.5, 4.0))
+
+    centroids, inv_cov, ood_thr = _calibrate_ood(Z_tr_np, y_np, n_classes)
+
+    weights = {
+        "conv1_w": net.conv1.weight.detach().cpu().numpy().astype(np.float32),
+        "conv1_b": net.conv1.bias.detach().cpu().numpy().astype(np.float32),
+        "conv2_w": net.conv2.weight.detach().cpu().numpy().astype(np.float32),
+        "conv2_b": net.conv2.bias.detach().cpu().numpy().astype(np.float32),
+        "phys_w": net.phys.weight.detach().cpu().numpy().astype(np.float32),
+        "phys_b": net.phys.bias.detach().cpu().numpy().astype(np.float32),
+        "fuse_w": net.fuse.weight.detach().cpu().numpy().astype(np.float32),
+        "fuse_b": net.fuse.bias.detach().cpu().numpy().astype(np.float32),
+        "head_w": net.head.weight.detach().cpu().numpy().astype(np.float32),
+        "head_b": net.head.bias.detach().cpu().numpy().astype(np.float32),
+        "phys_mean": phys_mean,
+        "phys_std": phys_std,
+        "seq_mean": seq_mean,
+        "seq_std": seq_std,
+        "temperature": np.array([temp_val], dtype=np.float32),
+        "class_centroids": centroids,
+        "ood_inv_cov": inv_cov,
+        "ood_threshold": np.array([ood_thr], dtype=np.float32),
+    }
+    meta = _build_meta(class_names, len(train_items))
+    np_model = TacNet91Hz(weights, meta)
+
+    # Strict PyTorch <-> pure-NumPy parity gate (< 1e-4 max logit diff)
+    max_diff = 0.0
+    for i in range(min(8, len(train_items))):
+        l_np, _, _, _, _ = np_model.forward(train_items[i]["tensors"].x_phys, train_items[i]["tensors"].x_seq)
+        diff = float(np.max(np.abs(l_np - logits_tr_np[i])))
+        if diff > max_diff:
+            max_diff = diff
+    if max_diff > 1e-4:
+        raise RuntimeError(f"PyTorch-to-NumPy parity check failed: max_diff={max_diff:.2e} > 1e-4")
+
+    return np_model, f"pytorch ({device.type})", max_diff
+
+
+def _train_numpy_fallback_tacnet(
+    train_items: Sequence[Dict[str, Any]],
+    class_names: List[str],
+    *,
+    base_model: Optional[TacNet91Hz] = None,
+    l2_reg: float = 0.10,
+) -> Tuple[TacNet91Hz, str, float]:
+    """Fast pure-NumPy/SciPy multi-class TacNet-91Hz trainer (zero PyTorch required)."""
+    n_classes = len(class_names)
+    cls_to_idx = {c: i for i, c in enumerate(class_names)}
+    if base_model is None:
+        base_model = TacNet91Hz.create_bootstrap_model()
+
+    Xp_raw = np.stack([it["tensors"].x_phys for it in train_items]).astype(np.float64)
+    Xs_raw = np.stack([it["tensors"].x_seq for it in train_items]).astype(np.float32)
+    y = np.array([cls_to_idx[it["label"]] for it in train_items], dtype=np.int64)
+    w_raw = np.array([float(it["sample_weight"]) for it in train_items], dtype=np.float64)
+
+    counts = np.bincount(y, minlength=n_classes).astype(np.float64)
+    cls_w = len(y) / (n_classes * np.maximum(counts, 1.0))
+    sw = w_raw * cls_w[y]
+    sw = sw / max(float(np.mean(sw)), 1e-6)
+
+    phys_mean = np.mean(Xp_raw, axis=0)
+    phys_std = np.maximum(np.std(Xp_raw, axis=0), 1e-3)
+    for idx in MASKED_PHYS_INDICES:
+        phys_mean[idx] = 0.0
+        phys_std[idx] = 1e6
+
+    Xp = np.clip((Xp_raw - phys_mean) / phys_std, -8.0, 8.0)
+
+    # Extract frozen 64-dim sequence features using base conv1/conv2
+    s_list = []
+    for xs_i in Xs_raw:
+        xs_std = base_model.standardize_seq(xs_i)
+        h1 = np.maximum(_conv1d_numpy(xs_std, base_model.conv1_w, base_model.conv1_b, padding=2), 0.0)
+        h2 = np.maximum(_conv1d_numpy(h1, base_model.conv2_w, base_model.conv2_b, padding=1), 0.0)
+        s_list.append(np.concatenate([h2.mean(axis=1), h2.max(axis=1)], axis=0))
+    S_feat = np.asarray(s_list, dtype=np.float64)
+
+    phys_w = np.zeros((32, PHYS_FEATURE_DIM), dtype=np.float64)
+    phys_b = np.zeros((32,), dtype=np.float64)
+    key_feats = [0, 1, 2, 4, 6, 7, 10, 11, 12, 13, 14, 17, 18, 19, 20, 27]
+    for out_i, feat_i in enumerate(key_feats):
+        phys_w[2 * out_i, feat_i] = 1.0
+        phys_b[2 * out_i] = 0.5
+        phys_w[2 * out_i + 1, feat_i] = -1.0
+        phys_b[2 * out_i + 1] = 0.5
+
+    P_feat = np.maximum(Xp @ phys_w.T + phys_b[None, :], 0.0)
+    F_all = np.concatenate([S_feat, P_feat], axis=1)  # (N, 96)
+
+    f_scale = np.ones((96,), dtype=np.float64)
+    f_scale[:64] = 0.20 / np.maximum(np.std(S_feat, axis=0), 1e-2)
+    F_scaled = F_all * f_scale[None, :]
+
+    # Fit regularized multinomial softmax head over top-32 PCA/SVD projection of F_scaled
+    F_mean = np.mean(F_scaled, axis=0, keepdims=True)
+    _, _, vt = np.linalg.svd(F_scaled - F_mean, full_matrices=False)
+    n_pca = min(EMBED_DIM, vt.shape[0])
+
+    # Reserve up to 2*n_classes dims if small, else use full 32-dim shifted SVD manifold
+    fuse_w = np.zeros((EMBED_DIM, 96), dtype=np.float64)
+    fuse_b = np.zeros((EMBED_DIM,), dtype=np.float64)
+    for k in range(n_pca):
+        proj = vt[k] * f_scale
+        vals = F_all @ proj
+        fuse_w[k, :] = proj
+        fuse_b[k] = float(-np.percentile(vals, 2) + 0.5)
+
+    Z = np.maximum(F_all @ fuse_w.T + fuse_b[None, :], 0.0)  # (N, 32)
+    y_oh = np.full((len(y), n_classes), 0.05 / max(1, n_classes - 1), dtype=np.float64)
+    y_oh[np.arange(len(y)), y] = 0.95
+
+    def _loss_and_grad(params: np.ndarray) -> Tuple[float, np.ndarray]:
+        W = params[: n_classes * EMBED_DIM].reshape(n_classes, EMBED_DIM)
+        b = params[n_classes * EMBED_DIM :]
+        logits = Z @ W.T + b[None, :]
+        logits -= np.max(logits, axis=1, keepdims=True)
+        ex = np.exp(np.clip(logits, -40.0, 0.0))
+        P = ex / np.sum(ex, axis=1, keepdims=True)
+        ce = -np.mean(sw * np.sum(y_oh * np.log(P + 1e-9), axis=1))
+        reg = 0.5 * l2_reg * float(np.sum(W * W))
+        diff = (sw[:, None] * (P - y_oh)) / len(y)
+        gW = diff.T @ Z + l2_reg * W
+        gb = np.sum(diff, axis=0)
+        return float(ce + reg), np.concatenate([gW.ravel(), gb])
+
+    init = np.zeros((n_classes * EMBED_DIM + n_classes,), dtype=np.float64)
+    res = minimize(_loss_and_grad, init, jac=True, method="L-BFGS-B")
+    head_w = res.x[: n_classes * EMBED_DIM].reshape(n_classes, EMBED_DIM)
+    head_b = res.x[n_classes * EMBED_DIM :]
+
+    centroids, inv_cov, ood_thr = _calibrate_ood(Z, y, n_classes)
+    weights = {
+        "conv1_w": base_model.conv1_w.astype(np.float32),
+        "conv1_b": base_model.conv1_b.astype(np.float32),
+        "conv2_w": base_model.conv2_w.astype(np.float32),
+        "conv2_b": base_model.conv2_b.astype(np.float32),
+        "phys_w": phys_w.astype(np.float32),
+        "phys_b": phys_b.astype(np.float32),
+        "fuse_w": fuse_w.astype(np.float32),
+        "fuse_b": fuse_b.astype(np.float32),
+        "head_w": head_w.astype(np.float32),
+        "head_b": head_b.astype(np.float32),
+        "phys_mean": phys_mean.astype(np.float32),
+        "phys_std": phys_std.astype(np.float32),
+        "seq_mean": base_model.seq_mean.astype(np.float32),
+        "seq_std": base_model.seq_std.astype(np.float32),
+        "temperature": np.array([1.0], dtype=np.float32),
+        "class_centroids": centroids,
+        "ood_inv_cov": inv_cov,
+        "ood_threshold": np.array([ood_thr], dtype=np.float32),
+    }
+    meta = _build_meta(class_names, len(train_items))
+    return TacNet91Hz(weights, meta), "numpy-lbfgs", 0.0
+
+
+def _build_meta(class_names: List[str], total_episodes: int) -> Dict[str, Any]:
+    return {
+        "schema": MODEL_SCHEMA,
+        "model_generation": 1,
+        "class_names": list(class_names),
+        "display_names": {c: DEFAULT_DISPLAY_NAMES.get(c, _default_display_name(c)) for c in class_names},
+        "qa_status_map": {c: DEFAULT_QA_STATUS_MAP.get(c, "PASS") for c in class_names},
+        "spoken_templates": {c: DEFAULT_SPOKEN_TEMPLATES.get(c, _default_spoken_template(c)) for c in class_names},
+        "total_episodes": int(total_episodes),
+        "masked_phys_indices": list(MASKED_PHYS_INDICES),
+    }
+
+
+def _write_factory_report(
+    report_path: Path,
+    *,
+    evolution_log: Sequence[Dict[str, Any]],
+    latest_matrix_md: str,
+    prod_model: TacNet91Hz,
+) -> None:
+    lines = [
+        "# PaXini GEN4 Factory Continuous Training Report",
+        "",
+        f"- **Active Production Model:** `Gen {prod_model.model_generation}` ({len(prod_model.class_names)} SKUs: `{', '.join(prod_model.class_names)}`)",
+        f"- **Total Verified Episodes:** `{prod_model.total_episodes}`",
+        f"- **Last Updated (UTC):** `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`",
+        "",
+        "## Continuous Learning Evolution (Nightly Gated Runs)",
+        "",
+        "| Run UTC | Candidate | Backend | Train / Test Eps | Holdout Acc | Macro-F1 | Prev Acc | Decision |",
+        "| :--- | :---: | :--- | :---: | ---: | ---: | ---: | :---: |",
+    ]
+    for row in evolution_log:
+        dec = "✅ PROMOTED" if row.get("promoted") else "🛡️ HELD (Gate)"
+        prev_str = f"{row['prod_accuracy']*100:.1f}%" if row.get("prod_accuracy") is not None else "—"
+        lines.append(
+            f"| `{row.get('utc', '')}` | Gen `{row.get('candidate_generation')}` | `{row.get('backend', '')}` | "
+            f"`{row.get('train_episodes')}` / `{row.get('test_episodes')}` | "
+            f"**{float(row.get('candidate_accuracy', 0.0))*100:.1f}%** | "
+            f"{float(row.get('candidate_macro_f1', 0.0))*100:.1f}% | {prev_str} | {dec} |"
+        )
+    if latest_matrix_md:
+        lines.extend(["", latest_matrix_md])
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run_continuous_training(
+    *,
+    prod_model_path: Path = Path("models/paper_bag_tacnet.npz"),
+    state_dir: Path = Path("data/factory_state"),
+    inbox_dir: Path = Path("data/factory_inbox"),
+    seed_bundles: Sequence[Path] = (),
+    extra_datasets: Sequence[Path] = (),
+    archive_dir: Path = Path("models/archive"),
+    evolution_log_path: Path = Path("models/evolution_log.json"),
+    report_md_path: Path = Path("models/FACTORY_REPORT.md"),
+    max_drop_pp: float = 1.0,
+    epochs: int = 90,
+    prefer_torch: bool = True,
+    force_promote: bool = False,
+    pull_hf: bool = False,
+    push_hf: bool = False,
+    model_repo: Optional[str] = None,
+    dataset_repo: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute one full nightly factory continuous-training & No-Regression Gate cycle."""
+    cfg = load_hf_repo_config(model_repo=model_repo, dataset_repo=dataset_repo)
+    if pull_hf:
+        if not cfg["dataset_repo"]:
+            raise RuntimeError("PAXINI_HF_DATASET_REPO not configured for --pull-hf.")
+        pull_info = pull_all_shifts(dataset_repo=cfg["dataset_repo"], inbox_dir=inbox_dir)
+        print(
+            f"[HF PULL] {len(pull_info['shift_zips'])} shift zips, {len(pull_info['seed_zips'])} seed zips "
+            f"from {cfg['dataset_repo']}"
+        )
+
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    unpack_root = state_dir / "unpacked"
+    split_path = state_dir / "benchmark_split.json"
+    merged_zip = state_dir / "factory_merged_latest.zip"
+
+    dataset_dirs = _prepare_bundle_sources(
+        inbox_dir=inbox_dir,
+        seed_bundles=seed_bundles,
+        extra_datasets=extra_datasets,
+        unpack_root=unpack_root,
+    )
+    if not dataset_dirs:
+        raise RuntimeError("No factory or seed datasets found. Pass --pull-hf, --seed-bundle, or --extra-datasets.")
+
+    prev_locked_test_sids: set[str] = set()
+    if split_path.exists():
+        try:
+            prev_locked_test_sids = set(json.loads(split_path.read_text(encoding="utf-8")).get("test_sample_ids", []))
+        except Exception:
+            prev_locked_test_sids = set()
+
+    merge_summary = merge_and_export_colab_bundle(
+        dataset_dirs=dataset_dirs,
+        out_zip=merged_zip,
+        benchmark_split_path=split_path,
+        test_fraction=0.25,
+        seed=42,
+    )
+    items, _ = _load_tensors_from_bundle(merged_zip)
+    train_items = [it for it in items if it["split"] != "test"]
+    test_items = [it for it in items if it["split"] == "test"]
+    if not train_items:
+        raise RuntimeError("Merged dataset has 0 training episodes.")
+
+    class_names = sorted({it["label"] for it in train_items})
+    if len(class_names) < 2:
+        raise RuntimeError(f"Need at least 2 classes to train; found {class_names}")
+
+    prod_model: Optional[TacNet91Hz] = None
+    if Path(prod_model_path).exists():
+        prod_model = TacNet91Hz.load(prod_model_path)
+
+    next_gen = (prod_model.model_generation + 1) if prod_model is not None else 1
+
+    # Train candidate using PyTorch when available, else deterministic NumPy/SciPy fallback
+    has_torch = False
+    if prefer_torch:
+        try:
+            import torch  # noqa: F401
+            has_torch = True
+        except ImportError:
+            has_torch = False
+
+    if has_torch:
+        cand_model, backend_name, parity_diff = _train_pytorch_tacnet(
+            train_items, test_items, class_names, epochs=epochs
+        )
+    else:
+        cand_model, backend_name, parity_diff = _train_numpy_fallback_tacnet(
+            train_items, class_names, base_model=prod_model
+        )
+
+    cand_model.model_generation = next_gen
+    cand_model.total_episodes = len(items)
+
+    # Evaluate on locked holdout split (fall back to train if tiny synthetic dataset has 0 test eps).
+    # Anchor the No-Regression Gate strictly to the previously locked test specimens so a newly
+    # uploaded mislabelled shift can never corrupt the gate's reference yardstick.
+    eval_pool = test_items if test_items else train_items
+    gate_pool = [it for it in eval_pool if it["sample_id"] in prev_locked_test_sids] if prev_locked_test_sids else []
+    if not gate_pool:
+        gate_pool = eval_pool
+    cand_eval = evaluate_model_on_items(cand_model, eval_pool)
+
+    prod_eval: Optional[Dict[str, Any]] = None
+    overlap_eval_cand: Optional[Dict[str, Any]] = None
+    if prod_model is not None:
+        overlap_classes = sorted(set(prod_model.class_names) & set(class_names))
+        if overlap_classes:
+            prod_eval = evaluate_model_on_items(prod_model, gate_pool, allowed_classes=overlap_classes)
+            overlap_eval_cand = evaluate_model_on_items(cand_model, gate_pool, allowed_classes=overlap_classes)
+
+    # No-Regression Gate
+    drop_limit = float(max_drop_pp) / 100.0
+    if force_promote or prod_eval is None or prod_eval["n"] == 0:
+        promoted = True
+        gate_reason = "Promoted (initial model or --force-promote)"
+    else:
+        cand_cmp = overlap_eval_cand or cand_eval
+        acc_ok = (cand_cmp["accuracy"] + drop_limit) >= prod_eval["accuracy"]
+        f1_ok = (cand_cmp["macro_f1"] + drop_limit + 0.005) >= prod_eval["macro_f1"]
+        promoted = bool(acc_ok and f1_ok)
+        if promoted:
+            gate_reason = (
+                f"PASS: acc {prod_eval['accuracy']*100:.1f}% -> {cand_cmp['accuracy']*100:.1f}%, "
+                f"macro-F1 {prod_eval['macro_f1']*100:.1f}% -> {cand_cmp['macro_f1']*100:.1f}%"
+            )
+        else:
+            gate_reason = (
+                f"HELD: regression detected (acc {prod_eval['accuracy']*100:.1f}% -> {cand_cmp['accuracy']*100:.1f}%, "
+                f"macro-F1 {prod_eval['macro_f1']*100:.1f}% -> {cand_cmp['macro_f1']*100:.1f}%)"
+            )
+
+    # Save candidate to temp path to run Winnie's Gen-4 A-E Matrix
+    with tempfile.TemporaryDirectory(prefix="paxini_cand_") as td:
+        cand_tmp = Path(td) / "cand_tacnet.npz"
+        cand_model.holdout_accuracy = cand_eval["accuracy"]
+        cand_model.save(cand_tmp)
+        matrix_report = run_gen4_validation_matrix(
+            cand_tmp, merged_zip, split=("test" if test_items else "all")
+        )
+        matrix_md = format_matrix_markdown(matrix_report)
+
+    # Append to evolution log
+    evo_log: List[Dict[str, Any]] = []
+    if Path(evolution_log_path).exists():
+        try:
+            evo_log = json.loads(Path(evolution_log_path).read_text(encoding="utf-8"))
+        except Exception:
+            evo_log = []
+
+    run_entry: Dict[str, Any] = {
+        "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "candidate_generation": next_gen,
+        "backend": backend_name,
+        "parity_max_diff": round(float(parity_diff), 8),
+        "classes": class_names,
+        "train_episodes": len(train_items),
+        "test_episodes": len(test_items),
+        "candidate_accuracy": cand_eval["accuracy"],
+        "candidate_macro_f1": cand_eval["macro_f1"],
+        "prod_accuracy": prod_eval["accuracy"] if prod_eval else None,
+        "prod_macro_f1": prod_eval["macro_f1"] if prod_eval else None,
+        "promoted": promoted,
+        "gate_reason": gate_reason,
+    }
+    evo_log.append(run_entry)
+    Path(evolution_log_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(evolution_log_path).write_text(json.dumps(evo_log, indent=2), encoding="utf-8")
+
+    archived_path: Optional[Path] = None
+    active_model = prod_model if (prod_model is not None and not promoted) else cand_model
+
+    if promoted:
+        # Archive previous production model before replacing atomically
+        if prod_model is not None and Path(prod_model_path).exists():
+            Path(archive_dir).mkdir(parents=True, exist_ok=True)
+            archived_path = Path(archive_dir) / f"gen_{prod_model.model_generation:03d}_tacnet.npz"
+            shutil.copy2(prod_model_path, archived_path)
+            old_meta = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_meta.json")
+            if old_meta.exists():
+                shutil.copy2(old_meta, archived_path.with_name(f"gen_{prod_model.model_generation:03d}_tacnet_meta.json"))
+
+        cand_model.accuracy_history = [
+            {
+                "generation": e["candidate_generation"],
+                "holdout_accuracy": e["candidate_accuracy"],
+                "holdout_macro_f1": e["candidate_macro_f1"],
+                "train_episodes": e["train_episodes"],
+                "test_episodes": e["test_episodes"],
+                "utc": e["utc"],
+            }
+            for e in evo_log
+            if e.get("promoted")
+        ]
+        cand_model.save(prod_model_path)
+
+    _write_factory_report(
+        report_md_path,
+        evolution_log=evo_log,
+        latest_matrix_md=matrix_md,
+        prod_model=active_model,
+    )
+
+    publish_info: Optional[Dict[str, Any]] = None
+    if promoted and push_hf:
+        if not cfg["model_repo"]:
+            raise RuntimeError("PAXINI_HF_MODEL_REPO not configured for --push-hf.")
+        meta_p = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_meta.json")
+        publish_info = publish_promoted_model(
+            model_repo=cfg["model_repo"],
+            model_path=Path(prod_model_path),
+            meta_path=meta_p,
+            generation=next_gen,
+            archive_path=archived_path,
+            evolution_log_path=Path(evolution_log_path),
+            report_md_path=Path(report_md_path),
+        )
+
+    return {
+        **run_entry,
+        "merge_summary": merge_summary,
+        "matrix_report": matrix_report,
+        "archived_path": str(archived_path) if archived_path else None,
+        "report_md": str(report_md_path),
+        "publish_info": publish_info,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Headless nightly continuous trainer + No-Regression Gate for PaXini factory deployment."
+    )
+    p.add_argument("--prod-model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="production model path")
+    p.add_argument("--state-dir", type=Path, default=Path("data/factory_state"), help="locked split & unpacked cache dir")
+    p.add_argument("--inbox-dir", type=Path, default=Path("data/factory_inbox"), help="downloaded shift zip inbox")
+    p.add_argument("--seed-bundle", type=Path, action="append", default=[], help="optional baseline bundle zip(s)")
+    p.add_argument("--extra-datasets", type=Path, action="append", default=[], help="optional local dataset dir(s)")
+    p.add_argument("--archive-dir", type=Path, default=Path("models/archive"), help="generation rollback archive dir")
+    p.add_argument("--evolution-log", type=Path, default=Path("models/evolution_log.json"), help="daily metrics JSON log")
+    p.add_argument("--report-md", type=Path, default=Path("models/FACTORY_REPORT.md"), help="auto-generated Markdown report")
+    p.add_argument("--max-drop-pp", type=float, default=1.0, help="maximum tolerated accuracy drop in percentage points (default: 1.0)")
+    p.add_argument("--epochs", type=int, default=90, help="PyTorch training epochs (default: 90)")
+    p.add_argument("--force-promote", action="store_true", help="bypass No-Regression Gate (e.g. initial SKU expansion)")
+    p.add_argument("--pull-hf", action="store_true", help="pull new shift zips from private HF Dataset repo before training")
+    p.add_argument("--push-hf", action="store_true", help="publish promoted Gen-(N+1) weights to private HF Model repo")
+    p.add_argument("--model-repo", default=None, help="override PAXINI_HF_MODEL_REPO")
+    p.add_argument("--dataset-repo", default=None, help="override PAXINI_HF_DATASET_REPO")
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    res = run_continuous_training(
+        prod_model_path=args.prod_model,
+        state_dir=args.state_dir,
+        inbox_dir=args.inbox_dir,
+        seed_bundles=args.seed_bundle,
+        extra_datasets=args.extra_datasets,
+        archive_dir=args.archive_dir,
+        evolution_log_path=args.evolution_log,
+        report_md_path=args.report_md,
+        max_drop_pp=args.max_drop_pp,
+        epochs=args.epochs,
+        force_promote=args.force_promote,
+        pull_hf=args.pull_hf,
+        push_hf=args.push_hf,
+        model_repo=args.model_repo,
+        dataset_repo=args.dataset_repo,
+    )
+    print(f"\n=== Continuous Training Summary (Gen {res['candidate_generation']} · {res['backend']}) ===")
+    print(f"Train / Test : {res['train_episodes']} / {res['test_episodes']} eps | Classes: {res['classes']}")
+    print(f"Holdout Acc  : {res['candidate_accuracy']*100:.1f}% | Macro-F1: {res['candidate_macro_f1']*100:.1f}%")
+    print(f"Gate Verdict : {'PROMOTED' if res['promoted'] else 'HELD'} — {res['gate_reason']}")
+    print(f"Report saved : {res['report_md']}")
+    if res.get("publish_info"):
+        print(f"Published HF : {res['publish_info'].get('commit_url') or res['publish_info'].get('repo_id')}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -29,6 +29,10 @@ data/sessions/
 data/datasets/
 data/demo/
 data/exports/
+data/factory_inbox/
+data/factory_state/
+data/factory_cron.log
+models/archive/
 data/bread_gate.json
 data/golden_library.json
 data/golden_reference.json

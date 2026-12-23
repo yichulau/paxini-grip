@@ -477,7 +477,106 @@ def cmd_challenge(a):
         max_touches=a.max_touches,
         require_both_fingers=a.pinch,
         fuse_vlm=not a.no_fuse_vlm,
+        record_verified=a.record_verified,
+        operator_id=a.operator,
     )
+    if rc:
+        sys.exit(rc)
+
+
+def cmd_factory_setup(a):
+    from .hf_sync import bootstrap_private_repos, load_hf_repo_config
+
+    cfg = load_hf_repo_config(model_repo=a.model_repo, dataset_repo=a.dataset_repo)
+    if not cfg["model_repo"] or not cfg["dataset_repo"]:
+        sys.exit(
+            "Provide --model-repo and --dataset-repo (or set PAXINI_HF_MODEL_REPO & PAXINI_HF_DATASET_REPO in .env)."
+        )
+    res = bootstrap_private_repos(
+        model_repo=cfg["model_repo"],
+        dataset_repo=cfg["dataset_repo"],
+        seed_model_path=a.seed_model,
+        seed_dataset_zip=a.seed_dataset,
+    )
+    print(f"Private HF Model Repo  : https://huggingface.co/{res['model_repo']} (private=True)")
+    print(f"Private HF Dataset Repo: https://huggingface.co/datasets/{res['dataset_repo']} (private=True)")
+    print(f"Seeded files           : {res['uploaded']}")
+    print("\nAdd these lines to `.env` on BOTH the worker MacBook and AWS server:")
+    print(f"  PAXINI_HF_MODEL_REPO={res['model_repo']}")
+    print(f"  PAXINI_HF_DATASET_REPO={res['dataset_repo']}")
+    print("  HF_TOKEN=<your_fine_grained_hf_token>")
+
+
+def cmd_factory_shift(a):
+    from datetime import datetime
+    from . import challenge_runner
+    from .hf_sync import load_hf_repo_config, pull_latest_model, push_shift_dataset
+
+    worker = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(a.worker).strip()) or "worker"
+    shift_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{worker}_{a.mode}"
+    shift_dir = Path(a.shift_root) / shift_id
+    shift_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = load_hf_repo_config(model_repo=a.model_repo, dataset_repo=a.dataset_repo)
+    if not a.no_sync and cfg["model_repo"]:
+        pull_res = pull_latest_model(model_repo=cfg["model_repo"], local_model_path=a.model)
+        if pull_res.get("updated"):
+            print(f"[FACTORY SYNC] Pulled latest model Gen {pull_res.get('model_generation')} from {cfg['model_repo']}")
+        else:
+            print(f"[FACTORY SYNC] {pull_res.get('reason')}")
+
+    ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
+    print(f"\n=== PaXini Factory Shift ({a.mode.upper()}) | worker={worker} | shift={shift_id} ===")
+    rc = 0
+    if a.mode == "collect":
+        rc = challenge_runner.run_collect_explore(
+            label=a.label,
+            sample_id=a.sample_id or f"{a.label}_{worker}_{datetime.now().strftime('%m%d_%H%M')}",
+            explorations=a.explorations,
+            out_dir=shift_dir,
+            operator_id=worker,
+            ports=ports,
+            baud=a.baud,
+            calibrate=a.calibrate,
+            camera_index=a.camera,
+            audio=a.audio,
+            spawn=a.spawn,
+            auto_tare=True,
+        )
+    else:
+        rc = challenge_runner.run_paper_bag_challenge(
+            model_path=a.model,
+            live_dataset_dir=shift_dir,
+            ports=ports,
+            baud=a.baud,
+            calibrate=a.calibrate,
+            audio=a.audio,
+            game_mode=True,
+            record_verified=True,
+            operator_id=worker,
+            shift_id=shift_id,
+        )
+
+    if not a.no_sync and cfg["dataset_repo"]:
+        try:
+            push_res = push_shift_dataset(
+                shift_dir,
+                dataset_repo=cfg["dataset_repo"],
+                worker_id=worker,
+                shift_id=shift_id,
+                mode=a.mode,
+            )
+            if push_res.get("uploaded"):
+                print(
+                    f"[FACTORY SYNC] Uploaded {push_res['episode_count']} episodes -> "
+                    f"{cfg['dataset_repo']}/{push_res['remote_path']}"
+                )
+            else:
+                print(f"[FACTORY SYNC] Skipped upload: {push_res.get('reason')}")
+        except Exception as exc:
+            print(f"[FACTORY SYNC WARN] Upload failed ({exc}) — data safely preserved locally at {shift_dir}")
+    else:
+        print(f"[FACTORY SHIFT] Saved locally -> {shift_dir}")
     if rc:
         sys.exit(rc)
 
@@ -963,7 +1062,41 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-touches", type=int, default=5, help="maximum touches per exploration when confidence is low (default: 5)")
     p.add_argument("--pinch", action="store_true", help="require at least 2 opposing fingertips in contact (ignores 1-finger idle taps)")
     p.add_argument("--no-fuse-vlm", action="store_true", help="disable open-air Gemini VLM + tactile fusion when --camera is active")
+    p.add_argument("--record-verified", action="store_true", help="save verified GOLD .npz episodes in --game mode for continuous training while keeping weights frozen")
+    p.add_argument("--operator", "--operator-id", dest="operator", default="", help="operator/worker name saved into verified episode metadata")
     p.set_defaults(func=cmd_challenge)
+
+    p = sub.add_parser(
+        "factory-setup",
+        help="create private Hugging Face model & shift-dataset repos and seed baseline TacNet-91Hz",
+    )
+    p.add_argument("--model-repo", default=None, help="private HF model repo ID (e.g. YiChuLau/paxini-factory-model)")
+    p.add_argument("--dataset-repo", default=None, help="private HF dataset repo ID (e.g. YiChuLau/paxini-factory-shifts)")
+    p.add_argument("--seed-model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="initial TacNet91Hz .npz to seed")
+    p.add_argument("--seed-dataset", type=Path, default=Path("data/exports/paper_bag_joint_391.zip"), help="optional baseline dataset zip to seed")
+    p.set_defaults(func=cmd_factory_setup)
+
+    p = sub.add_parser(
+        "factory-shift",
+        help="1-command worker shift launcher: auto-pulls latest model, runs Winnie's Rerun UI, and uploads verified shift data to private HF",
+    )
+    p.add_argument("--worker", required=True, help="factory worker ID (e.g. worker_01)")
+    p.add_argument("--mode", choices=["collect", "game"], default="collect", help="collect (Winnie 3D Gemini scan guide) or game (frozen Game Mode + verified GOLD recording)")
+    p.add_argument("--label", default="fresh_soft_bun", help="initial SKU label for --mode collect (Gemini Scan bread auto-detects family)")
+    p.add_argument("--sample-id", default=None, help="optional starting sample ID for --mode collect")
+    p.add_argument("--explorations", type=int, default=5, help="rounds per sample in --mode collect (default: 5)")
+    p.add_argument("--model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="local model path refreshed from private HF at shift start")
+    p.add_argument("--shift-root", type=Path, default=Path("data/datasets/factory_shifts"), help="local root folder for per-shift recordings")
+    p.add_argument("--model-repo", default=None, help="private HF model repo ID (defaults to PAXINI_HF_MODEL_REPO)")
+    p.add_argument("--dataset-repo", default=None, help="private HF dataset repo ID (defaults to PAXINI_HF_DATASET_REPO)")
+    p.add_argument("--ports", default=None, help="comma-separated Paxini serial ports (auto-detects 4-tip boards if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--camera", type=int, default=0, help="webcam index for --mode collect (default: 0)")
+    p.add_argument("--calibrate", action="store_true", default=True, help="zero sensors on launch (default: True)")
+    p.add_argument("--audio", action="store_true", help="enable macOS voice prompts and chimes")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
+    p.add_argument("--no-sync", action="store_true", help="run offline without pulling/pushing private HF repos")
+    p.set_defaults(func=cmd_factory_shift)
 
     p = sub.add_parser("rig", help="send raw commands to the press rig")
     p.add_argument("--port")

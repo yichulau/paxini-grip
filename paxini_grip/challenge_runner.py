@@ -1998,6 +1998,9 @@ def run_paper_bag_challenge(
     require_both_fingers: bool = False,
     fuse_vlm: bool = True,
     game_mode: bool = False,
+    record_verified: bool = False,
+    operator_id: str = "",
+    shift_id: str = "",
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
     eval_tracker = None
@@ -2292,6 +2295,43 @@ def run_paper_bag_challenge(
                         if game.phase == "scored" and directive == "change":
                             last_feedback_applied = True
                             announcer.chime("confirm")
+                            # Factory continuous-training hook: persist verified GOLD episodes while keeping
+                            # the live Game Mode model strictly frozen (no mid-shift weight drift).
+                            if record_verified and action in ("yes", "submit") and game.choice is not None:
+                                caps_to_save = last_exploration_caps or (
+                                    [(last_captured, "center", "squeeze")] if last_captured is not None else []
+                                )
+                                if caps_to_save:
+                                    live_sample_seq += 1
+                                    was_corr = action == "submit"
+                                    tag_pfx = shift_id or f"game_{session_tag}"
+                                    sid_g = f"{tag_pfx}_r{game.round:03d}_{live_sample_seq:03d}"
+                                    exp_tag = last_exploration_id or f"{sid_g}_exp01"
+                                    for s_i, (c_item, c_reg, c_act) in enumerate(caps_to_save, start=1):
+                                        _save_captured_episode(
+                                            live_recorder,
+                                            c_item,
+                                            object_label=str(game.choice),
+                                            sample_id=sid_g,
+                                            trust_tier="GOLD",
+                                            was_correction=was_corr,
+                                            qa_code=adapter.qa_status_map.get(str(game.choice), "PASS"),
+                                            extra_meta={
+                                                "exploration_id": exp_tag,
+                                                "step_index": s_i,
+                                                "region": c_reg,
+                                                "action_type": c_act,
+                                                "operator_id": operator_id or os.environ.get("USER", "worker"),
+                                                "shift_id": shift_id,
+                                                "game_round": int(game.round),
+                                            },
+                                        )
+                                    live_saved = live_recorder.episode_count
+                                    print(
+                                        f"  [FACTORY GOLD x{len(caps_to_save)}] Saved verified '{game.choice}' "
+                                        f"(corr={was_corr}, total={live_saved}) -> {live_dir}",
+                                        flush=True,
+                                    )
                         print(f"[GAME] {action} -> {game.phase} | scored={len(game.tracker.records)}", flush=True)
                         _refresh_rerun_cards(t_now)
                 if ch is not None:
