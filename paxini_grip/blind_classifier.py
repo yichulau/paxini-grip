@@ -3006,6 +3006,13 @@ def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path
                         "data_quality_status": "REJECTED",
                         "meta_corrupt": True,
                     }
+            else:
+                meta = {
+                    "excluded_from_training": True,
+                    "trust_tier": "UNVERIFIED",
+                    "data_quality_status": "REJECTED",
+                    "meta_missing": True,
+                }
             out.append((npz_path, meta_path if meta_path.exists() else None, meta))
     return out
 

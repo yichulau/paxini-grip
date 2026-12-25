@@ -1398,7 +1398,7 @@ class WorkerDatasetSink:
             )
         try:
             raw = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             raise RuntimeError(
                 f"Cannot undo {episode_id}: episode metadata unreadable or corrupt ({meta_path}): {exc}"
             ) from exc

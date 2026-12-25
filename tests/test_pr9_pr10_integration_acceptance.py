@@ -1322,8 +1322,15 @@ class TestRepairCycle1ReviewFixes:
         assert session.episodes()[0].status == "accepted"
         assert manifest_path.read_text(encoding="utf-8") == manifest_before
 
+        # 3. Invalid UTF-8 bytes in _meta.json -> UnicodeDecodeError wraps cleanly into RuntimeError
+        meta_path.write_bytes(b"\xff\xfe\xfd")
+        with pytest.raises(RuntimeError, match="unreadable or corrupt"):
+            sink.validate_undo(session.episodes()[0])
+        assert ctrl.undo(now=t) is None
+        assert session.progress().accepted == 1
+
     def test_merge_bundle_fails_closed_on_corrupt_or_missing_meta_json(self, tmp_path: Path):
-        """Blocking Finding 1b: corrupt or missing declared _meta.json is NEVER silently treated as GOLD in cloud merge."""
+        """Blocking Finding 1b: corrupt or missing _meta.json (with OR without manifest.json) is NEVER silently treated as GOLD."""
         ds_dir = tmp_path / "corrupt_meta_ds"
         rec = VisuoTactileDatasetRecorder(ds_dir, finger_names=FINGERS_2, device_id="glove_01")
         _record_n_eligible_episodes(rec, start_idx=0, count=3, shift_tag="CM")
@@ -1339,6 +1346,17 @@ class TestRepairCycle1ReviewFixes:
         with zipfile.ZipFile(merged_zip, "r") as zf:
             man = json.loads(zf.read("merged_manifest.json"))
             assert [ep["source_episode_id"] for ep in man["episodes"]] == ["CM_ep_0002"]
+
+        # Manifest-absent fallback scan: orphan .npz without _meta.json MUST fail closed (never default to GOLD!)
+        orphan_dir = tmp_path / "manifest_absent_orphan_ds"
+        rec_orphan = VisuoTactileDatasetRecorder(orphan_dir, finger_names=FINGERS_2, device_id="glove_01")
+        _record_n_eligible_episodes(rec_orphan, start_idx=50, count=1, shift_tag="ORPH")
+        (orphan_dir / "manifest.json").unlink()
+        (orphan_dir / "episodes" / "ORPH_ep_0050_meta.json").unlink()
+        orphan_merged = tmp_path / "merged_orphan.zip"
+        orphan_summary = merge_and_export_colab_bundle([orphan_dir], orphan_merged)
+        assert orphan_summary["total_episodes"] == 0
+        assert orphan_summary["skipped_unverified"] == 1
 
     def test_qc_rejected_pinches_never_accepted_and_never_train_tier1_online_worker(self, tmp_path: Path):
         """Blocking Finding 2: QC-rejected pinches (0.55N, 5.0s, or QC-quarantined duplicate) are not accepted & never train Tier-1."""
