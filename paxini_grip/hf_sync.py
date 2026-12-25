@@ -381,6 +381,45 @@ def check_storage_capacity(
     }
 
 
+def _episode_logical_state_sha256(entry: Dict[str, Any], meta_path: Optional[Path]) -> str:
+    """Deterministic fingerprint of an episode's raw content hash + ground-truth/QC/undo state."""
+    merged: Dict[str, Any] = dict(entry)
+    if meta_path is not None and meta_path.exists():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                merged.update(loaded)
+        except Exception:
+            pass
+    qc_obj = merged.get("data_quality_status")
+    qc_status = (
+        str(qc_obj.get("status", ""))
+        if isinstance(qc_obj, dict)
+        else str(qc_obj or "")
+    )
+    payload = {
+        "episode_id": str(merged.get("episode_id") or ""),
+        "content_sha256": str(
+            merged.get("content_sha256")
+            or (merged.get("raw_tactile_measurements") or {}).get("content_sha256")
+            or ""
+        ),
+        "ground_truth_label": merged.get("ground_truth_label"),
+        "object_label": merged.get("object_label"),
+        "verified_condition": merged.get("verified_condition"),
+        "ground_truth_source": merged.get("ground_truth_source"),
+        "ground_truth_status": merged.get("ground_truth_status"),
+        "excluded_from_training": bool(merged.get("excluded_from_training", False)),
+        "was_correction": bool(merged.get("was_correction", False)),
+        "trust_tier": str(merged.get("trust_tier", "GOLD")),
+        "data_quality_status": qc_status,
+        "corrected_at_utc": str(merged.get("corrected_at_utc") or ""),
+        "undone_at_utc": str(merged.get("undone_at_utc") or ""),
+        "invalidated_at_utc": str(merged.get("invalidated_at_utc") or ""),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def pack_shift_archive(
     shift_dir: Path,
     out_zip: Path,
@@ -395,51 +434,100 @@ def pack_shift_archive(
     if not src.exists():
         raise FileNotFoundError(f"Shift directory does not exist: {src}")
 
-    manifest_p = src / "manifest.json"
     ep_count = 0
     episode_ids: List[str] = []
     content_hashes: List[str] = []
-    if manifest_p.exists():
+    episode_state_hashes: List[str] = []
+    for manifest_p in sorted(p for p in src.rglob("manifest.json") if p.is_file()):
         try:
             man = json.loads(manifest_p.read_text(encoding="utf-8"))
             eps = man.get("episodes", [])
-            ep_count = len(eps)
-            episode_ids = [str(e.get("episode_id")) for e in eps if e.get("episode_id")]
-            content_hashes = [str(e.get("content_sha256")) for e in eps if e.get("content_sha256")]
+            ep_count += len(eps)
+            rel_parent = manifest_p.parent.relative_to(src).as_posix()
+            prefix = "" if rel_parent == "." else f"{rel_parent}/"
+            for e in eps:
+                eid = e.get("episode_id")
+                if eid:
+                    episode_ids.append(f"{prefix}{eid}" if prefix else str(eid))
+                ch = e.get("content_sha256")
+                if ch:
+                    content_hashes.append(str(ch))
+                meta_rel = e.get("meta_file")
+                meta_p = (manifest_p.parent / str(meta_rel)) if meta_rel else None
+                episode_state_hashes.append(_episode_logical_state_sha256(e, meta_p))
         except Exception:
-            ep_count = 0
+            pass
+
+    # Capture deterministic corrections audit digest across any corrections.jsonl in shift_dir
+    corr_h = hashlib.sha256()
+    corrections_count = 0
+    for corr_p in sorted(p for p in src.rglob("corrections.jsonl") if p.is_file()):
+        rel_c = corr_p.relative_to(src).as_posix()
+        raw_lines = [ln.strip() for ln in corr_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        corrections_count += len(raw_lines)
+        corr_h.update(rel_c.encode("utf-8"))
+        corr_h.update(b"\n")
+        corr_h.update("\n".join(raw_lines).encode("utf-8"))
+        corr_h.update(b"\n")
+    corrections_sha256 = corr_h.hexdigest() if corrections_count > 0 else ""
 
     out_zip = Path(out_zip)
     out_zip.parent.mkdir(parents=True, exist_ok=True)
-    tmp_zip = out_zip.with_suffix(".zip.part")
+    tmp_zip = out_zip.with_name(f".{out_zip.name}.part.{os.getpid()}")
 
+    content_fp_hasher = hashlib.sha256()
     files_written = 0
-    with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(src.rglob("*")):
-            if p.is_file():
-                arc = p.relative_to(src).as_posix()
-                zf.write(p, arcname=arc)
-                files_written += 1
-        for ef in extra_files:
-            ep_path = Path(ef)
-            if ep_path.exists() and ep_path.is_file():
-                zf.write(ep_path, arcname=f"session_logs/{ep_path.name}")
-                files_written += 1
+    try:
+        with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in sorted(src.rglob("*")):
+                if p.is_file() and ".tmp." not in p.name and not p.name.endswith(".part"):
+                    arc = p.relative_to(src).as_posix()
+                    zf.write(p, arcname=arc)
+                    files_written += 1
+                    if arc != "shift_meta.json":
+                        content_fp_hasher.update(arc.encode("utf-8"))
+                        content_fp_hasher.update(b":")
+                        content_fp_hasher.update(_sha256_file(p).encode("utf-8"))
+                        content_fp_hasher.update(b"\n")
+            for ef in extra_files:
+                ep_path = Path(ef)
+                if ep_path.exists() and ep_path.is_file():
+                    arc = f"session_logs/{ep_path.name}"
+                    zf.write(ep_path, arcname=arc)
+                    files_written += 1
+                    content_fp_hasher.update(arc.encode("utf-8"))
+                    content_fp_hasher.update(b":")
+                    content_fp_hasher.update(_sha256_file(ep_path).encode("utf-8"))
+                    content_fp_hasher.update(b"\n")
 
-        meta = {
-            "schema": "paxini_factory_shift_v2",
-            "packed_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "worker_id": str(worker_id or "worker"),
-            "shift_id": str(shift_id),
-            "mode": str(mode),
-            "episode_count": int(ep_count),
-            "episode_ids": episode_ids,
-            "content_hashes": content_hashes,
-            "file_count": int(files_written),
-        }
-        zf.writestr("shift_meta.json", json.dumps(meta, indent=2))
+            shift_content_sha256 = content_fp_hasher.hexdigest()
+            meta = {
+                "schema": "paxini_factory_shift_v2",
+                "packed_at_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "worker_id": str(worker_id or "worker"),
+                "shift_id": str(shift_id),
+                "mode": str(mode),
+                "episode_count": int(ep_count),
+                "episode_ids": episode_ids,
+                "content_hashes": content_hashes,
+                "episode_state_hashes": episode_state_hashes,
+                "corrections_count": int(corrections_count),
+                "corrections_sha256": corrections_sha256,
+                "shift_content_sha256": shift_content_sha256,
+                "file_count": int(files_written),
+            }
+            zf.writestr("shift_meta.json", json.dumps(meta, indent=2))
 
-    tmp_zip.replace(out_zip)
+        with tmp_zip.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp_zip, out_zip)
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+
     meta["zip_path"] = str(out_zip)
     meta["zip_bytes"] = int(out_zip.stat().st_size)
     meta["zip_sha256"] = _sha256_file(out_zip)
@@ -452,7 +540,7 @@ def unpack_shift_archives(
     *,
     expected_sha256_map: Optional[Dict[str, str]] = None,
 ) -> List[Path]:
-    """Unpack shift `.zip` archives deterministically with SHA-256 verification."""
+    """Atomically unpack shift `.zip` archives deterministically with SHA-256 verification."""
     root = Path(extract_root)
     root.mkdir(parents=True, exist_ok=True)
     dataset_dirs: List[Path] = []
@@ -465,15 +553,51 @@ def unpack_shift_archives(
 
         dest = root / zpath.stem
         marker = dest / ".unpacked_sha256"
-        if not (dest.exists() and marker.exists() and marker.read_text(encoding="utf-8").strip() == z_sha):
-            if dest.exists():
-                shutil.rmtree(dest)
-            dest.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(zpath, "r") as zf:
-                zf.extractall(dest)
-            marker.write_text(z_sha, encoding="utf-8")
+        already_current = (
+            dest.exists()
+            and marker.exists()
+            and marker.read_text(encoding="utf-8").strip() == z_sha
+        )
+        if not already_current:
+            staging = root / f".unpack_{zpath.stem}_{os.getpid()}"
+            backup = root / f".old_{zpath.stem}_{os.getpid()}"
+            if staging.exists():
+                shutil.rmtree(staging)
+            if backup.exists():
+                shutil.rmtree(backup)
+            try:
+                staging.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    zf.extractall(staging)
+                (staging / ".unpacked_sha256").write_text(z_sha, encoding="utf-8")
+                if dest.exists():
+                    os.replace(dest, backup)
+                os.replace(staging, dest)
+                if backup.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
+            except Exception:
+                # Restore previous known-good unpacked directory if swap failed
+                if not dest.exists() and backup.exists():
+                    try:
+                        os.replace(backup, dest)
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+                if backup.exists() and dest.exists():
+                    shutil.rmtree(backup, ignore_errors=True)
+
         if (dest / "manifest.json").exists() or (dest / "merged_manifest.json").exists():
             dataset_dirs.append(dest)
+        else:
+            nested_dirs = sorted(
+                p.parent
+                for p in dest.rglob("manifest.json")
+                if p.is_file() and p.parent != dest
+            )
+            dataset_dirs.extend(nested_dirs)
     return dataset_dirs
 
 
@@ -512,6 +636,7 @@ class LocalStagingHFBackend:
         self.fail_next_uploads: int = 0
         self.fail_next_downloads: int = 0
         self.interrupt_next_upload: bool = False
+        self.interrupt_next_download: bool = False
         self.corrupt_next_download: bool = False
         self.online: bool = True
 
@@ -598,9 +723,21 @@ class LocalStagingHFBackend:
             raise IOError("Injected interrupted upload mid-transfer")
         dest = self._repo_dir(repo_id, repo_type) / path_in_repo
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(Path(path_or_fileobj), dest)
+        tmp_dest = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        try:
+            shutil.copy2(Path(path_or_fileobj), tmp_dest)
+            os.replace(tmp_dest, dest)
+        finally:
+            if tmp_dest.exists():
+                try:
+                    tmp_dest.unlink()
+                except OSError:
+                    pass
         sha = _sha256_file(dest)
-        dest.with_name(dest.name + ".sha256").write_text(sha, encoding="utf-8")
+        sidecar = dest.with_name(dest.name + ".sha256")
+        tmp_sc = sidecar.with_name(f".{sidecar.name}.tmp.{os.getpid()}")
+        tmp_sc.write_text(sha, encoding="utf-8")
+        os.replace(tmp_sc, sidecar)
         return _StagingCommitInfo(commit_url=f"staging://{repo_type}/{repo_id}/{path_in_repo}#{sha[:12]}")
 
     def create_commit(
@@ -632,6 +769,9 @@ class LocalStagingHFBackend:
         if self.fail_next_downloads > 0:
             self.fail_next_downloads -= 1
             raise ConnectionError("Injected transient download failure")
+        if self.interrupt_next_download:
+            self.interrupt_next_download = False
+            raise IOError("Injected interrupted download mid-transfer")
         src = self._repo_dir(repo_id, repo_type) / filename
         if not src.exists():
             raise FileNotFoundError(f"{repo_type}:{repo_id}/{filename} not found in staging")
@@ -713,12 +853,18 @@ class SyncQueueEntry:
     synced_at_utc: Optional[str] = None
     remote_sha256: Optional[str] = None
     last_error: str = ""
+    episode_state_hashes: List[str] = field(default_factory=list)
+    shift_content_sha256: str = ""
+    corrections_sha256: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "item_id": self.item_id,
             "episode_ids": list(self.episode_ids),
             "content_hashes": list(self.content_hashes),
+            "episode_state_hashes": list(self.episode_state_hashes),
+            "shift_content_sha256": self.shift_content_sha256,
+            "corrections_sha256": self.corrections_sha256,
             "local_path": self.local_path,
             "archive_sha256": self.archive_sha256,
             "remote_path": self.remote_path,
@@ -737,6 +883,9 @@ class SyncQueueEntry:
             item_id=str(d["item_id"]),
             episode_ids=list(d.get("episode_ids", [])),
             content_hashes=list(d.get("content_hashes", [])),
+            episode_state_hashes=list(d.get("episode_state_hashes", [])),
+            shift_content_sha256=str(d.get("shift_content_sha256", "")),
+            corrections_sha256=str(d.get("corrections_sha256", "")),
             local_path=str(d["local_path"]),
             archive_sha256=str(d["archive_sha256"]),
             remote_path=str(d["remote_path"]),
@@ -789,6 +938,9 @@ class IncrementalSyncManager:
         self._entries: Dict[str, SyncQueueEntry] = {}
         self._seen_episode_ids: Set[str] = set()
         self._seen_content_hashes: Set[str] = set()
+        self._seen_episode_state_hashes: Set[str] = set()
+        self._seen_shift_fingerprints: Set[str] = set()
+        self._seen_corrections_hashes: Set[str] = set()
         self._load_and_recover_queue()
 
     def _load_and_recover_queue(self) -> None:
@@ -808,6 +960,11 @@ class IncrementalSyncManager:
             self._seen_episode_ids.update(entry.episode_ids)
             self._seen_content_hashes.update(entry.content_hashes)
             self._seen_content_hashes.add(entry.archive_sha256)
+            self._seen_episode_state_hashes.update(entry.episode_state_hashes)
+            if entry.shift_content_sha256:
+                self._seen_shift_fingerprints.add(entry.shift_content_sha256)
+            if entry.corrections_sha256:
+                self._seen_corrections_hashes.add(entry.corrections_sha256)
         if recovered:
             self._persist_queue()
 
@@ -854,10 +1011,14 @@ class IncrementalSyncManager:
             )
             ep_ids = [str(e) for e in meta.get("episode_ids", [])]
             c_hashes = [str(h) for h in meta.get("content_hashes", [])]
+            ep_state_hashes = [str(h) for h in meta.get("episode_state_hashes", [])]
+            shift_content_sha = str(meta.get("shift_content_sha256", ""))
+            corr_sha = str(meta.get("corrections_sha256", ""))
             zip_sha = str(meta["zip_sha256"])
 
-            # Duplicate prevention by archive checksum, raw tactile content hashes,
-            # or globally-unique episode IDs (namespacing legacy short local `ep_0001` IDs by shift_id)
+            # Duplicate prevention by archive checksum, deterministic shift content fingerprint,
+            # or episode logical-state hashes (which INCLUDE ground-truth label/undo/correction state,
+            # so post-sync undos, supervisor corrections, and newly recorded episodes are NEVER dropped!).
             def _is_legacy_local_ep_id(eid: str) -> bool:
                 return eid.startswith("ep_") and len(eid) <= 8 and eid[3:].isdigit()
 
@@ -865,12 +1026,32 @@ class IncrementalSyncManager:
                 f"{shift_id}:{eid}" if _is_legacy_local_ep_id(eid) else eid for eid in ep_ids
             ]
 
+            has_new_corrections = bool(corr_sha and corr_sha not in self._seen_corrections_hashes)
             is_dup = False
             if zip_sha in self._seen_content_hashes:
                 is_dup = True
-            elif c_hashes and all(ch in self._seen_content_hashes for ch in c_hashes):
+            elif shift_content_sha and shift_content_sha in self._seen_shift_fingerprints:
                 is_dup = True
-            elif scoped_ep_ids and all(eid in self._seen_episode_ids for eid in scoped_ep_ids):
+            elif (
+                not has_new_corrections
+                and ep_state_hashes
+                and all(sh in self._seen_episode_state_hashes for sh in ep_state_hashes)
+            ):
+                is_dup = True
+            elif (
+                not has_new_corrections
+                and not ep_state_hashes
+                and c_hashes
+                and all(ch in self._seen_content_hashes for ch in c_hashes)
+            ):
+                is_dup = True
+            elif (
+                not has_new_corrections
+                and not ep_state_hashes
+                and not c_hashes
+                and scoped_ep_ids
+                and all(eid in self._seen_episode_ids for eid in scoped_ep_ids)
+            ):
                 is_dup = True
 
             if is_dup:
@@ -879,10 +1060,11 @@ class IncrementalSyncManager:
                     "duplicate": True,
                     "reason": "Duplicate archive/episodes already queued or synced",
                     "zip_sha256": zip_sha,
+                    "shift_content_sha256": shift_content_sha,
                 }
 
             # Persist atomically under a unique content-addressed filename so re-enqueuing
-            # the same shift_id with new episodes can never collide with an earlier queued batch
+            # the same shift_id with new episodes or corrections can never collide with an earlier queued batch
             staged_zip = self.staged_dir / f"{shift_id}_{zip_sha[:12]}.zip"
             os.replace(tmp_zip, staged_zip)
 
@@ -892,6 +1074,9 @@ class IncrementalSyncManager:
             item_id=f"{shift_id}_{zip_sha[:12]}",
             episode_ids=scoped_ep_ids,
             content_hashes=c_hashes,
+            episode_state_hashes=ep_state_hashes,
+            shift_content_sha256=shift_content_sha,
+            corrections_sha256=corr_sha,
             local_path=str(staged_zip),
             archive_sha256=zip_sha,
             remote_path=remote_path,
@@ -904,6 +1089,11 @@ class IncrementalSyncManager:
         self._seen_episode_ids.update(scoped_ep_ids)
         self._seen_content_hashes.update(c_hashes)
         self._seen_content_hashes.add(zip_sha)
+        self._seen_episode_state_hashes.update(ep_state_hashes)
+        if shift_content_sha:
+            self._seen_shift_fingerprints.add(shift_content_sha)
+        if corr_sha:
+            self._seen_corrections_hashes.add(corr_sha)
         self._persist_queue()
         return {
             "enqueued": True,
@@ -1274,6 +1464,106 @@ def push_shift_dataset(
         }
 
 
+def _get_remote_file_version(
+    api: Any,
+    *,
+    repo_id: str,
+    repo_type: str,
+    filename: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(remote_version_token, remote_sha256)`` for reliable content-version reconciliation.
+
+    Supports both ``LocalStagingHFBackend`` (``.get_remote_sha256``) and ``huggingface_hub.HfApi``
+    (``.get_paths_info`` / ``repo_info.sha``). Returns ``(None, None)`` if version metadata is
+    unavailable so callers fail safe by re-downloading and comparing content hashes.
+    """
+    if hasattr(api, "get_remote_sha256"):
+        try:
+            r_sha = api.get_remote_sha256(repo_id=repo_id, repo_type=repo_type, filename=filename)
+            if r_sha:
+                s = str(r_sha).strip().lower()
+                return (f"sha256:{s}", s)
+        except Exception:
+            pass
+    if hasattr(api, "get_paths_info"):
+        try:
+            infos = api.get_paths_info(repo_id=repo_id, paths=[filename], repo_type=repo_type)
+            if infos:
+                info = infos[0]
+                lfs = getattr(info, "lfs", None)
+                lfs_sha = None
+                if isinstance(lfs, dict):
+                    lfs_sha = lfs.get("sha256")
+                elif lfs is not None:
+                    lfs_sha = getattr(lfs, "sha256", None)
+                if lfs_sha:
+                    s = str(lfs_sha).strip().lower()
+                    return (f"sha256:{s}", s)
+                blob_id = getattr(info, "blob_id", None)
+                if blob_id:
+                    return (f"blob:{blob_id}", None)
+                last_commit = getattr(info, "last_commit", None)
+                oid = getattr(last_commit, "oid", None) if last_commit is not None else None
+                if oid:
+                    return (f"commit:{oid}", None)
+        except Exception:
+            pass
+    try:
+        rinfo = api.repo_info(repo_id=repo_id, repo_type=repo_type)
+        rev = getattr(rinfo, "sha", None)
+        if rev:
+            return (f"rev:{rev}:{filename}", None)
+    except Exception:
+        pass
+    return (None, None)
+
+
+def _atomic_download_verified_zip(
+    *,
+    api: Any,
+    token: str,
+    repo_id: str,
+    repo_type: str,
+    remote_filename: str,
+    local_path: Path,
+    expected_sha256: Optional[str] = None,
+) -> str:
+    """Download a remote `.zip` into an isolated `.part` file, verify SHA-256 + zip integrity, and replace atomically."""
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = local_path.with_name(f".{local_path.name}.part.{os.getpid()}")
+    try:
+        cached = _download_from_backend(
+            api=api,
+            token=token,
+            repo_id=repo_id,
+            repo_type=repo_type,
+            filename=remote_filename,
+        )
+        if expected_sha256:
+            verify_file_sha256(cached, expected_sha256)
+        shutil.copy2(cached, tmp_p)
+        if expected_sha256:
+            verify_file_sha256(tmp_p, expected_sha256)
+        if not zipfile.is_zipfile(tmp_p):
+            raise IntegrityCheckError(f"Downloaded archive is not a valid zip file: {remote_filename}")
+        with zipfile.ZipFile(tmp_p, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                raise IntegrityCheckError(
+                    f"Corrupted zip member {bad_member!r} inside {remote_filename}"
+                )
+        with tmp_p.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, local_path)
+        return _sha256_file(local_path)
+    finally:
+        if tmp_p.exists():
+            try:
+                tmp_p.unlink()
+            except OSError:
+                pass
+
+
 def pull_all_shifts(
     *,
     dataset_repo: str,
@@ -1283,7 +1573,13 @@ def pull_all_shifts(
     role: CredentialRole | str = CredentialRole.CENTRAL_TRAINING,
     api_client: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Incrementally download all shift `.zip` archives with checksum verification & dedup."""
+    """Incrementally download & reconcile all shift `.zip` archives by content version + SHA-256.
+
+    NEVER skips an updated remote archive just because an earlier local zip with the same
+    filename already exists. Tracks remote version/SHA-256 + local SHA-256 in an atomic
+    `.pull_sync_state.json` sidecar, downloads via verified atomic `.part` swap, and recovers
+    cleanly after interrupted transfers.
+    """
     authorize_role_action(role, "download_shift_data", worker_context=False)
     api, tok = _require_hf_api(token, api_client=api_client, role=role)
     verify_repo_private(api, repo_id=dataset_repo, repo_type="dataset")
@@ -1293,51 +1589,117 @@ def pull_all_shifts(
     seed_dir = inbox / "seed"
     shifts_dir.mkdir(parents=True, exist_ok=True)
     seed_dir.mkdir(parents=True, exist_ok=True)
+    state_path = inbox / ".pull_sync_state.json"
 
-    repo_files = api.list_repo_files(repo_id=dataset_repo, repo_type="dataset")
+    pull_state: Dict[str, Any] = {"schema": "paxini_pull_sync_state_v1", "repo_id": dataset_repo, "files": {}}
+    if state_path.exists():
+        try:
+            loaded_state = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_state, dict) and isinstance(loaded_state.get("files"), dict):
+                pull_state = loaded_state
+        except Exception:
+            pass
+    files_state: Dict[str, Dict[str, Any]] = dict(pull_state.get("files", {}))
+
+    repo_files = sorted(api.list_repo_files(repo_id=dataset_repo, repo_type="dataset"))
+    shift_rfs = [rf for rf in repo_files if rf.startswith("shifts/") and rf.endswith(".zip")]
+    seed_rfs = [rf for rf in repo_files if include_seed and rf.startswith("seed/") and rf.endswith(".zip")]
+
+    # Detect basename collisions across different shift subdirectories so distinct remote paths never clobber each other
+    basename_counts: Dict[str, int] = {}
+    for rf in shift_rfs:
+        bn = Path(rf).name
+        basename_counts[bn] = basename_counts.get(bn, 0) + 1
+
+    def _local_shift_path(rf: str) -> Path:
+        bn = Path(rf).name
+        if basename_counts.get(bn, 0) <= 1:
+            return shifts_dir / bn
+        rel_sub = rf[len("shifts/") :].replace("/", "__")
+        return shifts_dir / rel_sub
+
     downloaded_shifts: List[Path] = []
+    updated_shifts: List[Path] = []
     downloaded_seeds: List[Path] = []
     seen_hashes: Set[str] = set()
     skipped_duplicates: List[str] = []
 
-    for rf in sorted(repo_files):
-        if rf.startswith("shifts/") and rf.endswith(".zip"):
-            local_p = shifts_dir / Path(rf).name
-            if not local_p.exists():
-                cached = _download_from_backend(
-                    api=api, token=tok, repo_id=dataset_repo, repo_type="dataset", filename=rf
-                )
-                if hasattr(api, "get_remote_sha256"):
-                    r_sha = api.get_remote_sha256(repo_id=dataset_repo, repo_type="dataset", filename=rf)
-                    if r_sha:
-                        verify_file_sha256(cached, r_sha)
-                tmp_p = local_p.with_suffix(".zip.part")
-                shutil.copy2(cached, tmp_p)
-                tmp_p.replace(local_p)
-            f_sha = _sha256_file(local_p)
-            if f_sha in seen_hashes:
-                skipped_duplicates.append(rf)
-                continue
-            seen_hashes.add(f_sha)
-            downloaded_shifts.append(local_p)
-        elif include_seed and rf.startswith("seed/") and rf.endswith(".zip"):
-            local_p = seed_dir / Path(rf).name
-            if not local_p.exists():
-                cached = _download_from_backend(
-                    api=api, token=tok, repo_id=dataset_repo, repo_type="dataset", filename=rf
-                )
-                if hasattr(api, "get_remote_sha256"):
-                    r_sha = api.get_remote_sha256(repo_id=dataset_repo, repo_type="dataset", filename=rf)
-                    if r_sha:
-                        verify_file_sha256(cached, r_sha)
-                tmp_p = local_p.with_suffix(".zip.part")
-                shutil.copy2(cached, tmp_p)
-                tmp_p.replace(local_p)
-            downloaded_seeds.append(local_p)
+    def _reconcile_archive(rf: str, local_p: Path) -> Tuple[str, bool]:
+        remote_ver, remote_sha = _get_remote_file_version(
+            api, repo_id=dataset_repo, repo_type="dataset", filename=rf
+        )
+        prev = files_state.get(rf) or {}
+        need_download = True
+        local_sha = ""
+        if local_p.exists() and zipfile.is_zipfile(local_p):
+            try:
+                local_sha = _sha256_file(local_p)
+            except OSError:
+                local_sha = ""
+            if (
+                local_sha
+                and remote_ver is not None
+                and prev.get("remote_version") == remote_ver
+                and prev.get("local_sha256") == local_sha
+                and (remote_sha is None or local_sha == remote_sha)
+            ):
+                need_download = False
+            elif local_sha and remote_sha is not None and local_sha == remote_sha:
+                need_download = False
+                files_state[rf] = {
+                    "remote_version": remote_ver,
+                    "local_sha256": local_sha,
+                    "local_path": str(local_p),
+                    "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+                pull_state["files"] = files_state
+                _atomic_write_json(state_path, pull_state)
+
+        was_updated = False
+        if need_download:
+            prev_sha = local_sha
+            local_sha = _atomic_download_verified_zip(
+                api=api,
+                token=tok,
+                repo_id=dataset_repo,
+                repo_type="dataset",
+                remote_filename=rf,
+                local_path=local_p,
+                expected_sha256=remote_sha,
+            )
+            was_updated = (local_sha != prev_sha)
+            files_state[rf] = {
+                "remote_version": remote_ver or f"sha256:{local_sha}",
+                "local_sha256": local_sha,
+                "local_path": str(local_p),
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            pull_state["repo_id"] = dataset_repo
+            pull_state["files"] = files_state
+            _atomic_write_json(state_path, pull_state)
+        return local_sha, was_updated
+
+    for rf in shift_rfs:
+        local_p = _local_shift_path(rf)
+        f_sha, was_updated = _reconcile_archive(rf, local_p)
+        if was_updated:
+            updated_shifts.append(local_p)
+        if f_sha in seen_hashes:
+            skipped_duplicates.append(rf)
+            continue
+        seen_hashes.add(f_sha)
+        downloaded_shifts.append(local_p)
+
+    for rf in seed_rfs:
+        local_p = seed_dir / Path(rf).name
+        _reconcile_archive(rf, local_p)
+        downloaded_seeds.append(local_p)
 
     return {
         "repo_id": dataset_repo,
         "shift_zips": downloaded_shifts,
+        "updated_shifts": updated_shifts,
+        "reconciled_count": len(updated_shifts),
         "seed_zips": downloaded_seeds,
         "skipped_duplicates": skipped_duplicates,
     }

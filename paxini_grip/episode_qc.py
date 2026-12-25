@@ -141,6 +141,10 @@ GOLD_GT_SOURCES: frozenset[str] = frozenset({
     "labeled_collection",
     "expert_audit",
     "qa_ground_truth",
+    "independent_batch_verification",
+    "supervisor_verification",
+    "lab_reference_test",
+    "preassigned_task_schedule",
 })
 SILVER_GT_SOURCES: frozenset[str] = frozenset({
     "cross_modal_vlm_agreed",

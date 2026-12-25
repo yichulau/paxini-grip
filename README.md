@@ -238,6 +238,17 @@ Enforces the **100% Rerun-only visualization policy** (zero Streamlit/Gradio/Plo
 
 ---
 
+## Factory Worker Mode (EN / 中文 / BM)
+
+Everyday operators double-click `Paxini Grip.app` (or run `paxini-grip worker`): hold hand open to
+auto-calibrate, scan the batch QR once, then pinch & release — every specimen inherits the verified
+product, batch and condition automatically. Product identity (e.g. *White sandwich bread*) is kept
+strictly separate from the independently verified condition (e.g. `verified_fresh`), and model
+predictions are never accepted as ground truth.
+
+- Worker guide (1 page): [`docs/worker_quick_guide.md`](docs/worker_quick_guide.md)
+- Admin provisioning, QR/task formats, diagnostics, rollback & signing: [`docs/admin_provisioning_guide.md`](docs/admin_provisioning_guide.md)
+
 ## Wearable Glove Hardware & 3D-Printable PAXINI-DexUMI Exoskeleton
 
 Beyond software and `TacNet-91Hz`, this repository includes the complete **wearable glove mechanical design** — from the rapid nitrile/Velcro prototype used for initial data capture to a custom **3D-printable PAXINI-DexUMI wearable exoskeleton** engineered specifically around real **PaXini PX-6AX GEN4** dimensions.

@@ -2976,6 +2976,116 @@ def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path
     return out
 
 
+def _collect_correction_audit_records(existing_dirs: Sequence[Path]) -> List[Dict[str, Any]]:
+    """Collect and chronologically order all append-only `corrections.jsonl` audit records across `existing_dirs`."""
+    from .dataset_recorder import CORRECTIONS_FILENAME
+
+    seen_paths: set[Path] = set()
+    seen_ids: set[str] = set()
+    collected: List[Tuple[str, int, Dict[str, Any]]] = []
+    seq = 0
+    for d in existing_dirs:
+        for cand in (d / CORRECTIONS_FILENAME, d.parent / CORRECTIONS_FILENAME):
+            if not cand.exists() or not cand.is_file():
+                continue
+            rp = cand.resolve()
+            if rp in seen_paths:
+                continue
+            seen_paths.add(rp)
+            try:
+                with cand.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        rec = json.loads(s)
+                        if not isinstance(rec, dict):
+                            continue
+                        cid = str(rec.get("correction_id") or "")
+                        dedup_key = cid or json.dumps(rec, sort_keys=True, default=str)
+                        if dedup_key in seen_ids:
+                            continue
+                        seen_ids.add(dedup_key)
+                        rec_copy = dict(rec)
+                        rec_copy.setdefault("_source_dir", str(d))
+                        ts = str(rec.get("timestamp_utc") or "")
+                        collected.append((ts, seq, rec_copy))
+                        seq += 1
+            except Exception:
+                continue
+    collected.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in collected]
+
+
+def _read_dir_timestamps(d: Path) -> Tuple[str, str]:
+    """Return ``(manifest_updated_at_utc, archive_packed_at_utc)`` for precedence reconciliation."""
+    man_ts = ""
+    pack_ts = ""
+    mp = d / "manifest.json"
+    if mp.exists():
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                man_ts = str(raw.get("updated_at_utc") or "")
+        except Exception:
+            pass
+    for sm in (d / "shift_meta.json", d.parent / "shift_meta.json"):
+        if sm.exists():
+            try:
+                raw = json.loads(sm.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    pack_ts = str(raw.get("packed_at_utc") or "")
+                    break
+            except Exception:
+                pass
+    return man_ts, pack_ts
+
+
+def _apply_authoritative_correction(meta: Dict[str, Any], corr: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply the latest authoritative `corrections.jsonl` event to an episode's metadata copy."""
+    action = str(corr.get("action") or "").strip().lower()
+    out = dict(meta)
+    corr_ts = str(corr.get("timestamp_utc") or "")
+    if action == "undo":
+        out["ground_truth_status"] = "undone"
+        out["excluded_from_training"] = True
+        out["trust_tier"] = "UNVERIFIED"
+        if corr_ts:
+            out["undone_at_utc"] = corr_ts
+        out["undo_reason"] = str(corr.get("reason") or out.get("undo_reason") or "worker_undo")
+    elif action == "invalidate":
+        out["ground_truth_status"] = "invalidated"
+        out["excluded_from_training"] = True
+        out["trust_tier"] = "UNVERIFIED"
+        if corr_ts:
+            out["invalidated_at_utc"] = corr_ts
+        out["invalidation_reason"] = str(corr.get("reason") or out.get("invalidation_reason") or "invalidated")
+    elif action == "correct_label":
+        new_lbl = str(corr.get("new_label") or "").strip()
+        if new_lbl:
+            out["ground_truth_label"] = new_lbl
+            out["object_label"] = new_lbl
+            if "verified_condition" in out:
+                out["verified_condition"] = new_lbl
+            out["ground_truth_status"] = "corrected"
+            out["was_correction"] = True
+            out["excluded_from_training"] = False
+            out["trust_tier"] = "GOLD"
+            if str(out.get("ground_truth_source") or "").strip().lower() in ("", "unlabelled"):
+                out["ground_truth_source"] = "human_corrected"
+            if corr_ts:
+                out["corrected_at_utc"] = corr_ts
+            out["corrected_by"] = str(corr.get("supervisor_id") or corr.get("actor") or "")
+            out["correction_reason"] = str(corr.get("reason") or "")
+            qc_obj = out.get("data_quality_status")
+            if isinstance(qc_obj, dict) and str(qc_obj.get("status", "")).upper() in ("UNLABELLED", "SILVER"):
+                qc_copy = dict(qc_obj)
+                qc_copy["status"] = "GOLD"
+                qc_copy["training_eligible"] = True
+                out["data_quality_status"] = qc_copy
+    return out
+
+
 def merge_and_export_colab_bundle(
     dataset_dirs: Sequence[Path | str],
     out_zip: Path | str,
@@ -2983,10 +3093,15 @@ def merge_and_export_colab_bundle(
     test_fraction: float = 0.2,
     seed: int = 42,
 ) -> Dict[str, object]:
-    """Merge datasets, deduplicate, apply trust weights, lock `sample_id` benchmark split, and zip for Colab.
+    """Merge datasets, reconcile updates/corrections/undos, deduplicate, apply trust weights, lock split, and zip.
 
-    - Skips any episode with ``trust_tier == "UNVERIFIED"`` (or unrecognized tier).
-    - Deduplicates episodes by sha256 of ``tactile_taxels`` + ``resultant_wrench``.
+    - Reconciles multiple incremental archives of the same shift by ``content_sha256`` and
+      authoritative ``corrections.jsonl`` audit logs so the latest ground-truth correction or
+      undo ALWAYS wins and stale pre-correction or undone copies can NEVER enter training.
+    - Preserves full append-only ``corrections.jsonl`` audit history inside the exported bundle.
+    - Skips any episode with ``excluded_from_training``, ``undone``/``invalidated``, bad QC,
+      forbidden GT source, or ``trust_tier == "UNVERIFIED"``.
+    - Deduplicates episodes by sha256 of ``tactile_taxels`` + ``resultant_wrench`` and globally-unique ``episode_id``.
     - Assigns ``sample_weight``: ``2.0`` if ``was_correction``, ``1.0`` for ``GOLD``, ``0.7`` for ``SILVER``.
     - Preserves existing ``sample_id -> train|test`` assignments from ``benchmark_split_path`` so
       Gen 1 -> Gen 2 -> Gen 3 holdout comparisons are strictly apples-to-apples.
@@ -3014,66 +3129,174 @@ def merge_and_export_colab_bundle(
         except Exception:
             locked_assignments = {}
 
-    seen_hashes: set[str] = set()
+    # Pass 1: Collect authoritative chronological correction/undo/invalidation audit records
+    all_corrections = _collect_correction_audit_records(existing_dirs)
+    latest_corr_by_sha: Dict[str, Dict[str, Any]] = {}
+    latest_corr_by_dir_ep: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for corr in all_corrections:
+        c_sha = str(corr.get("content_sha256") or "").strip().lower()
+        c_eid = str(corr.get("episode_id") or "").strip()
+        c_dir = str(corr.get("_source_dir") or "")
+        if c_sha:
+            latest_corr_by_sha[c_sha] = corr
+        if c_dir and c_eid:
+            latest_corr_by_dir_ep[(c_dir, c_eid)] = corr
+
+    # Pass 2: Discover all occurrences across all dirs and reconcile duplicates by content_sha256
+    # BEFORE applying eligibility filters so a newer undo/correction ALWAYS supersedes an older archive copy.
+    by_digest: Dict[str, List[Dict[str, Any]]] = {}
+    digest_order: List[str] = []
+    order_idx = 0
+    for d in existing_dirs:
+        man_ts, pack_ts = _read_dir_timestamps(d)
+        for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
+            digest = _episode_content_sha256(npz_path)
+            if digest not in by_digest:
+                by_digest[digest] = []
+                digest_order.append(digest)
+            by_digest[digest].append(
+                {
+                    "npz_path": npz_path,
+                    "source_dir": d,
+                    "meta": dict(meta),
+                    "digest": digest,
+                    "manifest_updated_at": man_ts,
+                    "archive_packed_at": pack_ts,
+                    "order_idx": order_idx,
+                }
+            )
+            order_idx += 1
+
+    def _occurrence_rank(occ: Dict[str, Any]) -> Tuple[int, str, int, int, int, str, str, int]:
+        m = occ["meta"]
+        mut_ts = max(
+            str(m.get("corrected_at_utc") or ""),
+            str(m.get("undone_at_utc") or ""),
+            str(m.get("invalidated_at_utc") or ""),
+        )
+        gt_st = str(m.get("ground_truth_status", "")).strip().lower()
+        is_explicit_excl = bool(m.get("excluded_from_training", False)) or gt_st in ("undone", "invalidated")
+        is_corrected = bool(m.get("was_correction", False)) or gt_st == "corrected"
+        is_gold_silver = str(m.get("trust_tier", "GOLD")).strip().upper() in ("GOLD", "SILVER")
+        return (
+            1 if (mut_ts or is_explicit_excl or is_corrected) else 0,
+            mut_ts,
+            1 if is_explicit_excl else 0,
+            1 if is_corrected else 0,
+            1 if is_gold_silver else 0,
+            str(occ["manifest_updated_at"]),
+            str(occ["archive_packed_at"]),
+            int(occ["order_idx"]),
+        )
+
     skipped_unverified = 0
     skipped_duplicates = 0
+    seen_global_ep_ids: set[str] = set()
 
     from .episode_qc import FORBIDDEN_GT_SOURCES
 
     forbidden_sources = set(FORBIDDEN_GT_SOURCES) | {"unlabelled"}
 
-    candidates: List[Dict[str, Any]] = []
-    for d in existing_dirs:
-        for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
-            qc_obj = meta.get("data_quality_status")
-            if isinstance(qc_obj, dict):
-                qc_st = str(qc_obj.get("status", "")).strip().upper()
-                if qc_st in ("REJECTED", "REVIEW", "UNLABELLED"):
-                    skipped_unverified += 1
-                    continue
-            gt_src = str(meta.get("ground_truth_source", "")).strip().lower()
-            if gt_src in forbidden_sources:
-                skipped_unverified += 1
-                continue
-            trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
-            if trust_tier == "UNVERIFIED" or trust_tier not in ("GOLD", "SILVER"):
-                skipped_unverified += 1
-                continue
+    def _is_legacy_local_ep_id(eid: str) -> bool:
+        return eid.startswith("ep_") and len(eid) <= 8 and eid[3:].isdigit()
 
-            digest = _episode_content_sha256(npz_path)
-            if digest in seen_hashes:
+    def _is_ineligible_meta(m: Dict[str, Any]) -> bool:
+        if bool(m.get("excluded_from_training", False)):
+            return True
+        gt_st = str(m.get("ground_truth_status", "")).strip().lower()
+        if gt_st in ("undone", "invalidated"):
+            return True
+        qc_o = m.get("data_quality_status")
+        if isinstance(qc_o, dict):
+            if str(qc_o.get("status", "")).strip().upper() in ("REJECTED", "REVIEW", "UNLABELLED"):
+                return True
+        elif isinstance(qc_o, str) and qc_o.strip().upper() in ("REJECTED", "REVIEW", "UNLABELLED"):
+            return True
+        if str(m.get("ground_truth_source", "")).strip().lower() in forbidden_sources:
+            return True
+        tt = str(m.get("trust_tier", "GOLD")).strip().upper()
+        if tt == "UNVERIFIED" or tt not in ("GOLD", "SILVER"):
+            return True
+        return False
+
+    candidates: List[Dict[str, Any]] = []
+    for digest in digest_order:
+        occs = by_digest[digest]
+        winner = max(occs, key=_occurrence_rank)
+        npz_path = winner["npz_path"]
+        d = winner["source_dir"]
+        meta = dict(winner["meta"])
+        src_ep_id = str(meta.get("episode_id") or npz_path.stem)
+
+        # Apply latest authoritative correction record from corrections.jsonl if present
+        auth_corr = latest_corr_by_sha.get(digest.lower()) or latest_corr_by_dir_ep.get((str(d), src_ep_id))
+        if auth_corr is not None:
+            corr_ts = str(auth_corr.get("timestamp_utc") or "")
+            meta_mut_ts = max(
+                str(meta.get("corrected_at_utc") or ""),
+                str(meta.get("undone_at_utc") or ""),
+                str(meta.get("invalidated_at_utc") or ""),
+            )
+            if not meta_mut_ts or not corr_ts or corr_ts >= meta_mut_ts:
+                meta = _apply_authoritative_correction(meta, auth_corr)
+
+        if _is_ineligible_meta(meta):
+            distinct_dirs = {str(o["source_dir"]) for o in occs}
+            if len(occs) > 1 and len(distinct_dirs) == 1 and all(_is_ineligible_meta(o["meta"]) for o in occs):
+                skipped_unverified += len(occs)
+            else:
+                if len(occs) > 1:
+                    skipped_duplicates += len(occs) - 1
+                skipped_unverified += 1
+            continue
+
+        if len(occs) > 1:
+            skipped_duplicates += len(occs) - 1
+
+        gt_status = str(meta.get("ground_truth_status", "")).strip().lower()
+        trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
+
+        # Also prevent duplicates by globally unique non-legacy episode_id
+        if src_ep_id and not _is_legacy_local_ep_id(src_ep_id):
+            if src_ep_id in seen_global_ep_ids:
                 skipped_duplicates += 1
                 continue
-            seen_hashes.add(digest)
+            seen_global_ep_ids.add(src_ep_id)
 
-            was_correction = bool(meta.get("was_correction", False))
-            if was_correction:
-                sample_weight = 2.0
-            elif trust_tier == "GOLD":
-                sample_weight = 1.0
-            else:
-                sample_weight = 0.7
+        was_correction = bool(meta.get("was_correction", False))
+        if was_correction:
+            sample_weight = 2.0
+        elif trust_tier == "GOLD":
+            sample_weight = 1.0
+        else:
+            sample_weight = 0.7
 
-            raw_label = str(meta.get("object_label") or meta.get("label") or "unknown").strip()
-            label = _sanitize_slug(raw_label)
-            src_ep_id = str(meta.get("episode_id") or npz_path.stem)
-            sample_id = str(meta.get("sample_id") or f"{label}_{src_ep_id}").strip()
+        if was_correction or gt_status == "corrected":
+            raw_label = str(
+                meta.get("ground_truth_label") or meta.get("object_label") or meta.get("label") or "unknown"
+            ).strip()
+        else:
+            raw_label = str(
+                meta.get("object_label") or meta.get("ground_truth_label") or meta.get("label") or "unknown"
+            ).strip()
+        label = _sanitize_slug(raw_label)
+        sample_id = str(meta.get("sample_id") or f"{label}_{src_ep_id}").strip()
 
-            candidates.append(
-                {
-                    "npz_path": npz_path,
-                    "source_dir": d,
-                    "source_dataset": d.name,
-                    "source_episode_id": src_ep_id,
-                    "meta": meta,
-                    "label": label,
-                    "sample_id": sample_id,
-                    "trust_tier": trust_tier,
-                    "was_correction": was_correction,
-                    "sample_weight": sample_weight,
-                    "content_sha256": digest,
-                }
-            )
+        candidates.append(
+            {
+                "npz_path": npz_path,
+                "source_dir": d,
+                "source_dataset": d.name,
+                "source_episode_id": src_ep_id,
+                "meta": meta,
+                "label": label,
+                "sample_id": sample_id,
+                "trust_tier": trust_tier,
+                "was_correction": was_correction,
+                "sample_weight": sample_weight,
+                "content_sha256": digest,
+            }
+        )
 
     # Group sample_ids by label and assign any new sample_ids deterministically
     label_to_sids: Dict[str, List[str]] = {}
@@ -3224,11 +3447,18 @@ def merge_and_export_colab_bundle(
             "class_counts": dict(sorted(class_counts.items())),
             "trust_tier_counts": tier_counts,
             "correction_count": correction_count,
+            "correction_audit_count": len(all_corrections),
             "episodes": merged_episodes,
         }
 
         zf.writestr("merged_manifest.json", json.dumps(merged_manifest_obj, indent=2, default=str))
         zf.writestr("benchmark_split.json", json.dumps(benchmark_split_obj, indent=2, default=str))
+        if all_corrections:
+            clean_audit_lines = []
+            for rec in all_corrections:
+                clean_rec = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+                clean_audit_lines.append(json.dumps(clean_rec, sort_keys=True, default=str))
+            zf.writestr("corrections.jsonl", "\n".join(clean_audit_lines) + "\n")
 
     if split_path is not None:
         split_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3245,5 +3475,6 @@ def merge_and_export_colab_bundle(
         "class_counts": dict(sorted(class_counts.items())),
         "trust_tier_counts": tier_counts,
         "correction_count": correction_count,
+        "correction_audit_count": len(all_corrections),
         "source_dirs": [str(d) for d in existing_dirs],
     }

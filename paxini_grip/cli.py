@@ -676,6 +676,137 @@ def cmd_factory_shift(a):
         sys.exit(rc)
 
 
+def cmd_provision_worker(a):
+    from .worker_lifecycle import DEFAULT_PRODUCT_CATALOG, WorkerPaths, provision_worker
+
+    token = a.hf_token
+    if not token and a.hf_token_env:
+        token = os.environ.get(a.hf_token_env, "").strip() or None
+    products = (
+        [p.strip() for p in a.products.split(",") if p.strip()]
+        if a.products
+        else list(DEFAULT_PRODUCT_CATALOG)
+    )
+    paths = WorkerPaths.resolve(a.worker_home)
+    res = provision_worker(
+        paths,
+        device_id=a.device_id,
+        site_id=a.site_id,
+        default_language=a.language,
+        product_catalog=products,
+        hf_model_repo=a.model_repo,
+        hf_dataset_repo=a.dataset_repo,
+        hf_token=token,
+        use_macos_keychain=a.macos_keychain,
+        update_manifest_url=a.update_manifest_url,
+        worker_mode=a.worker_mode,
+        seed_model_path=a.seed_model if a.seed_model and a.seed_model.exists() else None,
+    )
+    _print(res)
+
+
+def cmd_worker_status(a):
+    from .worker_lifecycle import run_worker_startup
+
+    report = run_worker_startup(
+        root_dir=a.worker_home,
+        fallback_model_path=a.fallback_model,
+        pull_from_hf=not a.no_sync,
+    )
+    _print(report.to_summary_dict())
+    if not report.ok:
+        sys.exit(1)
+
+
+def cmd_worker(a):
+    from .i18n import validate_language
+    from .worker_mode import run_worker_mode
+
+    lang = validate_language(a.lang) if a.lang else None
+    rc = run_worker_mode(
+        lang=lang,
+        batch_qr=a.batch_qr,
+        task_id=a.task_id,
+        task_schedule=a.task_schedule,
+        admin_diagnostics=a.admin_diagnostics,
+        worker_home=a.worker_home,
+        fallback_model=a.fallback_model,
+        no_sync=a.no_sync,
+        ports=a.port or None,
+        baud=a.baud,
+        audio=not a.no_audio,
+        spawn=not a.connect,
+        controls=not a.no_controls,
+        duration=a.duration,
+        sensor_part=a.sensor_part,
+    )
+    if rc:
+        sys.exit(rc)
+
+
+def cmd_worker_rollback(a):
+    from .worker_lifecycle import ModelReleaseManager, WorkerPaths
+
+    paths = WorkerPaths.resolve(a.worker_home)
+    res = ModelReleaseManager(paths).rollback(target_version=a.target_version)
+    _print(
+        {
+            "ok": res.ok,
+            "active_version": res.active_version,
+            "previous_version": res.previous_version,
+            "rolled_back": res.rolled_back,
+            "reason": res.reason,
+        }
+    )
+    if not res.ok:
+        sys.exit(1)
+
+
+def cmd_correct_label(a):
+    from .dataset_recorder import (
+        correct_episode_label,
+        invalidate_recorded_episode,
+        undo_recorded_episode,
+    )
+
+    if a.action == "correct_label":
+        if not a.new_label:
+            raise SystemExit("--new-label is required when --action=correct_label")
+        res = correct_episode_label(
+            a.dataset_dir,
+            a.episode_id,
+            a.new_label,
+            supervisor_id=a.supervisor_id,
+            reason=a.reason,
+            actor=a.actor,
+            sync_queue_path=a.sync_queue,
+            shift_id=a.shift_id,
+            shift_dir=a.shift_dir,
+        )
+    elif a.action == "undo":
+        res = undo_recorded_episode(
+            a.dataset_dir,
+            a.episode_id,
+            actor=a.actor or a.supervisor_id or "worker",
+            reason=a.reason or "cli_undo",
+            sync_queue_path=a.sync_queue,
+            shift_id=a.shift_id,
+            shift_dir=a.shift_dir,
+        )
+    else:
+        res = invalidate_recorded_episode(
+            a.dataset_dir,
+            a.episode_id,
+            supervisor_id=a.supervisor_id,
+            reason=a.reason or "supervisor_invalidated",
+            actor=a.actor,
+            sync_queue_path=a.sync_queue,
+            shift_id=a.shift_id,
+            shift_dir=a.shift_dir,
+        )
+    _print(res)
+
+
 def cmd_sniff(a):
     from . import sniff as sn
 
@@ -1260,6 +1391,79 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n", type=int, default=150)
     p.add_argument("--out", default="data/demo")
     p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser(
+        "provision-worker",
+        help="admin-only setup: configure workstation device/site ID, language, catalog, and optional private HF credentials",
+    )
+    p.add_argument("--device-id", required=True, help="unique glove/workstation ID (e.g. glove_01)")
+    p.add_argument("--site-id", required=True, help="factory/site ID (e.g. bakery_line_a)")
+    p.add_argument("--language", choices=["en", "zh", "ms", "vi", "es", "fr"], default="en", help="default UI language (Worker Mode: en, zh, ms)")
+    p.add_argument("--products", default=None, help="comma-separated bread/product catalog labels")
+    p.add_argument("--model-repo", default="", help="optional private HF model repo ID")
+    p.add_argument("--dataset-repo", default="", help="optional private HF shift dataset repo ID")
+    p.add_argument("--hf-token", default=None, help="optional private HF token (prefer --hf-token-env)")
+    p.add_argument("--hf-token-env", default=None, help="read private HF token from this environment variable")
+    p.add_argument("--macos-keychain", action="store_true", help="store optional HF token in macOS Keychain")
+    p.add_argument("--update-manifest-url", default="", help="optional versioned update manifest URL or path")
+    p.add_argument("--worker-mode", choices=["worker", "collect", "game"], default="worker")
+    p.add_argument("--seed-model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="initial TacNet91Hz .npz to seed")
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.set_defaults(func=cmd_provision_worker)
+
+    p = sub.add_parser(
+        "worker-status",
+        help="run worker startup environment check, model integrity check, update check, and hardware auto-discovery",
+    )
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--fallback-model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
+    p.add_argument("--no-sync", action="store_true", help="skip remote HF sync (offline status check)")
+    p.set_defaults(func=cmd_worker_status)
+
+    p = sub.add_parser(
+        "worker",
+        help="dedicated hands-free Rerun Worker Mode (real GEN4 glove): calibrate, scan batch once, pinch & release",
+    )
+    p.add_argument("--lang", choices=["en", "zh", "ms"], default=None, help="worker language (default: provisioned language)")
+    p.add_argument("--batch-qr", default=None, help="pre-select a batch from a QR/barcode payload, e.g. 'PROD=white_sandwich_bread|BATCH=B20261225-01|COND=verified_fresh|TARGET=50'")
+    p.add_argument("--task-id", default=None, help="pre-select a preassigned task ID from the task schedule")
+    p.add_argument("--task-schedule", type=Path, default=None, help="preassigned batch task JSON (default: <worker-home>/config/batch_tasks.json)")
+    p.add_argument("--admin-diagnostics", action="store_true", help="add the Administrator / Diagnostic Rerun tab (ports, Hz, drift, model SHA, sync log)")
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--fallback-model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
+    p.add_argument("--no-sync", action="store_true", help="offline: skip HF model pull and cloud dataset upload")
+    p.add_argument("--port", action="append", default=None, help="explicit Paxini serial port (repeat for 2 boards; auto-detected if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--no-audio", action="store_true", help="disable audio cues")
+    p.add_argument("--no-controls", action="store_true", help="hide the clickable Rerun control tiles")
+    p.add_argument("--connect", action="store_true", help="connect to an already-open Rerun viewer instead of spawning one")
+    p.add_argument("--duration", type=float, default=None, help="stop after N seconds (default: until quit)")
+    p.add_argument("--sensor-part", default=None, help="override 3D fingertip layout")
+    p.set_defaults(func=cmd_worker)
+
+    p = sub.add_parser(
+        "worker-rollback",
+        help="atomically roll back the worker active model and config release to a previous known-good version",
+    )
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--target-version", default=None, help="specific release version ID (defaults to previous known-good)")
+    p.set_defaults(func=cmd_worker_rollback)
+
+    p = sub.add_parser(
+        "correct-label",
+        help="auditable supervisor label correction, undo, or invalidation (atomic manifest + meta + corrections.jsonl)",
+    )
+    p.add_argument("--dataset-dir", type=Path, required=True, help="dataset directory containing manifest.json")
+    p.add_argument("--episode-id", required=True, help="episode ID to correct, undo, or invalidate (e.g. ep_0003)")
+    p.add_argument("--action", choices=["correct_label", "undo", "invalidate"], default="correct_label")
+    p.add_argument("--new-label", default=None, help="replacement verified ground-truth label (required for correct_label)")
+    p.add_argument("--supervisor-id", required=True, help="supervisor or operator ID recorded in corrections.jsonl")
+    p.add_argument("--actor", default=None, help="optional actor ID (defaults to --supervisor-id)")
+    p.add_argument("--reason", default="", help="audit reason for the correction or invalidation")
+    p.add_argument("--sync-queue", type=Path, default=None, help="optional worker sync_queue.json to mark dirty for re-sync")
+    p.add_argument("--shift-id", default=None, help="optional shift ID when marking --sync-queue dirty")
+    p.add_argument("--shift-dir", type=Path, default=None, help="optional shift root directory when marking --sync-queue dirty")
+    p.set_defaults(func=cmd_correct_label)
 
 
     for name in _GEN_COMMANDS:

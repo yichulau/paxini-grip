@@ -20,6 +20,7 @@ import math
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from uuid import uuid4
 
 import numpy as np
 
@@ -42,6 +43,36 @@ from .episode_qc import (
 )
 
 DEFAULT_DATASET_DIR = Path("data/datasets/wearable_qa")
+CORRECTIONS_FILENAME = "corrections.jsonl"
+CORRECTION_AUDIT_SCHEMA = "paxini_correction_audit_v1"
+VALID_CORRECTION_ACTIONS: Tuple[str, ...] = ("undo", "correct_label", "invalidate")
+
+
+def _append_jsonl_durable(path: Path, record: Dict[str, Any]) -> None:
+    """Append one JSON record to a JSONL audit log with flush + fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, sort_keys=True, ensure_ascii=False, default=str) + "\n"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def load_correction_audit(root_dir: Path) -> List[Dict[str, Any]]:
+    """Load all append-only correction/undo/invalidation audit records from `corrections.jsonl`."""
+    cpath = Path(root_dir) / CORRECTIONS_FILENAME
+    if not cpath.exists():
+        return []
+    records: List[Dict[str, Any]] = []
+    with cpath.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                records.append(obj)
+    return records
 
 
 def _safe_float(v: object) -> Optional[float]:
@@ -95,9 +126,9 @@ class VisuoTactileDatasetRecorder:
         self,
         root_dir: Path = DEFAULT_DATASET_DIR,
         *,
-        task: str = "wearable_bread_qa",
-        finger_names: Sequence[str] = ("Ring-Tip", "Little-Tip"),
-        n_taxels: int = 85,
+        task: Optional[str] = None,
+        finger_names: Optional[Sequence[str]] = None,
+        n_taxels: Optional[int] = None,
         device_id: str = "",
         session_id: str = "",
         calibration_version: str = "cal_v1",
@@ -109,9 +140,12 @@ class VisuoTactileDatasetRecorder:
         self.root_dir = Path(root_dir)
         self.episodes_dir = self.root_dir / "episodes"
         self.manifest_path = self.root_dir / "manifest.json"
-        self.task = task
-        self.finger_names = list(finger_names)
-        self.n_taxels = int(n_taxels)
+        self._explicit_task = task is not None
+        self._explicit_finger_names = finger_names is not None
+        self._explicit_n_taxels = n_taxels is not None
+        self.task = "wearable_bread_qa" if task is None else task
+        self.finger_names = list(("Ring-Tip", "Little-Tip") if finger_names is None else finger_names)
+        self.n_taxels = 85 if n_taxels is None else int(n_taxels)
         self.device_id = str(device_id or "dev_local")
         self.session_id = str(session_id or f"sess_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
         self.calibration_version = str(calibration_version)
@@ -119,7 +153,6 @@ class VisuoTactileDatasetRecorder:
         self.model_version = str(model_version)
         self.pseudonymize_ids = bool(pseudonymize_ids)
         self.qc_config = qc_config or QCConfig()
-
         self.episode_count = 0
         self.total_frames = 0
         self._episodes_index: List[Dict[str, object]] = []
@@ -132,6 +165,24 @@ class VisuoTactileDatasetRecorder:
             return
         try:
             raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            if not self._explicit_task:
+                m_task = raw.get("task")
+                if isinstance(m_task, str) and m_task.strip():
+                    self.task = m_task
+            if not self._explicit_finger_names:
+                m_fingers = raw.get("finger_names")
+                if (
+                    isinstance(m_fingers, list)
+                    and m_fingers
+                    and all(isinstance(f, str) and f.strip() for f in m_fingers)
+                ):
+                    self.finger_names = list(m_fingers)
+            if not self._explicit_n_taxels:
+                m_taxels = raw.get("n_taxels_per_finger")
+                if isinstance(m_taxels, int) and not isinstance(m_taxels, bool) and m_taxels > 0:
+                    self.n_taxels = int(m_taxels)
             eps = raw.get("episodes", [])
             if isinstance(eps, list):
                 self._episodes_index = list(eps)
@@ -150,6 +201,8 @@ class VisuoTactileDatasetRecorder:
     def _resolve_gt_from_metadata(self, meta_in: Dict[str, Any]) -> Tuple[Optional[str], str]:
         """Resolve ground_truth_label & ground_truth_source without ever accepting model predictions."""
         gt_src_raw = meta_in.get("ground_truth_source")
+        if gt_src_raw is None:
+            gt_src_raw = meta_in.get("label_provenance")
         if gt_src_raw is not None:
             gt_src = str(gt_src_raw).strip().lower()
             if gt_src in FORBIDDEN_GT_SOURCES:
@@ -414,8 +467,13 @@ class VisuoTactileDatasetRecorder:
         for opt_key in (
             "sample_id",
             "physical_specimen_id",
+            "specimen_id",
             "batch_id",
             "product_id",
+            "product_identity",
+            "verified_condition",
+            "ground_truth_label",
+            "label_provenance",
             "device_id",
             "site_id",
             "session_id",
@@ -424,12 +482,294 @@ class VisuoTactileDatasetRecorder:
             "region",
             "action_type",
             "operator_id",
+            "trust_tier",
+            "excluded_from_training",
+            "ground_truth_status",
         ):
             if opt_key in clean_meta and clean_meta[opt_key] not in (None, ""):
                 index_entry[opt_key] = clean_meta[opt_key]
         self._episodes_index.append(index_entry)
         self._write_manifest()
         return clean_meta
+
+    @property
+    def corrections_path(self) -> Path:
+        return self.root_dir / CORRECTIONS_FILENAME
+
+    def mark_episode(self, episode_id: str, **fields: object) -> Dict[str, object]:
+        """Annotate a saved episode (e.g. ``ground_truth_status="undone"``) in its meta file and the manifest.
+
+        Tensors are never deleted, so an undo or label correction stays reversible and auditable.
+        Fails closed on missing/corrupt/unwritable ``_meta.json`` and uses atomic disk writes.
+        """
+        entry = next((e for e in self._episodes_index if e.get("episode_id") == episode_id), None)
+        if entry is None:
+            raise KeyError(f"Unknown episode {episode_id!r} in {self.manifest_path}")
+        meta_rel = str(entry.get("meta_file", f"episodes/{episode_id}_meta.json"))
+        meta_path = self.root_dir / meta_rel
+        if not meta_path.exists():
+            raise FileNotFoundError(
+                f"Cannot update episode {episode_id!r}: metadata file missing at {meta_path}"
+            )
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError(f"Episode metadata at {meta_path} is not a JSON object")
+        meta.update(fields)
+        _atomic_write_text(meta_path, json.dumps(meta, indent=2, default=str))
+        entry.update(fields)
+        self._write_manifest()
+        return dict(entry)
+
+    def _append_correction_record(
+        self,
+        *,
+        episode_id: str,
+        content_sha256: str,
+        action: str,
+        old_label: Optional[str],
+        new_label: Optional[str],
+        actor: str,
+        supervisor_id: str = "",
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        act = str(action).strip().lower()
+        if act not in VALID_CORRECTION_ACTIONS:
+            raise ValueError(
+                f"Invalid correction action {action!r}; expected one of {VALID_CORRECTION_ACTIONS}"
+            )
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="milliseconds")
+        rec: Dict[str, Any] = {
+            "schema": CORRECTION_AUDIT_SCHEMA,
+            "correction_id": f"corr_{now_dt.strftime('%Y%m%dT%H%M%S')}_{uuid4().hex[:8]}",
+            "episode_id": str(episode_id),
+            "content_sha256": str(content_sha256 or ""),
+            "action": act,
+            "old_label": old_label,
+            "new_label": new_label,
+            "actor": str(actor or supervisor_id or "unknown"),
+            "supervisor_id": str(supervisor_id or actor or ""),
+            "reason": str(reason or ""),
+            "timestamp_utc": now_iso,
+        }
+        _append_jsonl_durable(self.corrections_path, rec)
+        return rec
+
+    def _read_episode_meta_strict(self, episode_id: str) -> Tuple[Dict[str, object], Path, Dict[str, Any]]:
+        entry = next((e for e in self._episodes_index if e.get("episode_id") == episode_id), None)
+        if entry is None:
+            raise KeyError(f"Unknown episode {episode_id!r} in {self.manifest_path}")
+        meta_rel = str(entry.get("meta_file", f"episodes/{episode_id}_meta.json"))
+        meta_path = self.root_dir / meta_rel
+        if not meta_path.exists():
+            raise FileNotFoundError(
+                f"Cannot update episode {episode_id!r}: metadata file missing at {meta_path}"
+            )
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError(f"Episode metadata at {meta_path} is not a JSON object")
+        return entry, meta_path, meta
+
+    def undo_episode(
+        self,
+        episode_id: str,
+        *,
+        actor: str = "worker",
+        reason: str = "worker_undo",
+    ) -> Dict[str, Any]:
+        """Fail-closed atomic undo of a saved episode with append-only `corrections.jsonl` audit."""
+        entry, meta_path, meta = self._read_episode_meta_strict(episode_id)
+        old_label = meta.get("ground_truth_label") or meta.get("object_label")
+        old_label_str = str(old_label) if old_label not in (None, "") else None
+        content_sha = str(
+            meta.get("content_sha256")
+            or (meta.get("raw_tactile_measurements") or {}).get("content_sha256")
+            or entry.get("content_sha256")
+            or ""
+        )
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        updates: Dict[str, Any] = {
+            "ground_truth_status": "undone",
+            "excluded_from_training": True,
+            "trust_tier": "UNVERIFIED",
+            "undone_at_utc": now_iso,
+            "undo_reason": str(reason or "worker_undo"),
+            "undone_by": str(actor or "worker"),
+        }
+        meta.update(updates)
+        _atomic_write_text(meta_path, json.dumps(meta, indent=2, default=str))
+        entry.update(updates)
+        self._write_manifest()
+        audit = self._append_correction_record(
+            episode_id=episode_id,
+            content_sha256=content_sha,
+            action="undo",
+            old_label=old_label_str,
+            new_label=None,
+            actor=str(actor or "worker"),
+            supervisor_id="",
+            reason=str(reason or "worker_undo"),
+        )
+        return {"episode": dict(entry), "audit": audit}
+
+    def invalidate_episode(
+        self,
+        episode_id: str,
+        *,
+        supervisor_id: str,
+        reason: str = "supervisor_invalidated",
+        actor: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Fail-closed atomic invalidation of a saved episode with append-only `corrections.jsonl` audit."""
+        sup = str(supervisor_id or "").strip()
+        if not sup:
+            raise ValueError("supervisor_id is required to invalidate an episode")
+        entry, meta_path, meta = self._read_episode_meta_strict(episode_id)
+        old_label = meta.get("ground_truth_label") or meta.get("object_label")
+        old_label_str = str(old_label) if old_label not in (None, "") else None
+        content_sha = str(
+            meta.get("content_sha256")
+            or (meta.get("raw_tactile_measurements") or {}).get("content_sha256")
+            or entry.get("content_sha256")
+            or ""
+        )
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        updates: Dict[str, Any] = {
+            "ground_truth_status": "invalidated",
+            "excluded_from_training": True,
+            "trust_tier": "UNVERIFIED",
+            "invalidated_at_utc": now_iso,
+            "invalidation_reason": str(reason or "supervisor_invalidated"),
+            "invalidated_by": sup,
+        }
+        meta.update(updates)
+        _atomic_write_text(meta_path, json.dumps(meta, indent=2, default=str))
+        entry.update(updates)
+        self._write_manifest()
+        audit = self._append_correction_record(
+            episode_id=episode_id,
+            content_sha256=content_sha,
+            action="invalidate",
+            old_label=old_label_str,
+            new_label=None,
+            actor=str(actor or sup),
+            supervisor_id=sup,
+            reason=str(reason or "supervisor_invalidated"),
+        )
+        return {"episode": dict(entry), "audit": audit}
+
+    def correct_episode_label(
+        self,
+        episode_id: str,
+        new_label: str,
+        *,
+        supervisor_id: str,
+        reason: str = "",
+        actor: Optional[str] = None,
+        ground_truth_source: str = "human_corrected",
+        update_object_label: bool = True,
+    ) -> Dict[str, Any]:
+        """Fail-closed atomic supervisor label correction with append-only `corrections.jsonl` audit.
+
+        Raw tactile `.npz` tensors are NEVER deleted; full correction history is preserved.
+        """
+        sup = str(supervisor_id or "").strip()
+        if not sup:
+            raise ValueError("supervisor_id is required for an auditable label correction")
+        clean_new = str(new_label or "").strip()
+        if not clean_new or clean_new.lower() in ("none", "unlabelled", "unlabeled"):
+            raise ValueError(f"new_label must be a non-empty valid label, got {new_label!r}")
+        gt_src = str(ground_truth_source or "human_corrected").strip().lower()
+        if gt_src in FORBIDDEN_GT_SOURCES:
+            raise ValueError(
+                f"Forbidden ground_truth_source={gt_src!r}: model predictions must NEVER be used as ground truth."
+            )
+
+        entry, meta_path, meta = self._read_episode_meta_strict(episode_id)
+        old_label = meta.get("ground_truth_label") or meta.get("object_label")
+        old_label_str = str(old_label) if old_label not in (None, "") else None
+        content_sha = str(
+            meta.get("content_sha256")
+            or (meta.get("raw_tactile_measurements") or {}).get("content_sha256")
+            or entry.get("content_sha256")
+            or ""
+        )
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+        history = list(meta.get("correction_history") or [])
+        history.append(
+            {
+                "action": "correct_label",
+                "old_label": old_label_str,
+                "new_label": clean_new,
+                "actor": str(actor or sup),
+                "supervisor_id": sup,
+                "reason": str(reason or ""),
+                "timestamp_utc": now_iso,
+            }
+        )
+
+        meta_updates: Dict[str, Any] = {
+            "ground_truth_label": clean_new,
+            "ground_truth_source": gt_src,
+            "ground_truth_status": "corrected",
+            "was_correction": True,
+            "excluded_from_training": False,
+            "trust_tier": "GOLD",
+            "previous_label": old_label_str,
+            "corrected_by": sup,
+            "correction_reason": str(reason or ""),
+            "corrected_at_utc": now_iso,
+            "correction_history": history,
+        }
+        if update_object_label:
+            meta_updates["object_label"] = clean_new
+        if "verified_condition" in meta:
+            meta_updates["verified_condition"] = clean_new
+
+        qc_obj = meta.get("data_quality_status")
+        if isinstance(qc_obj, dict):
+            qc_st = str(qc_obj.get("status", "")).strip().upper()
+            if qc_st in ("UNLABELLED", "SILVER"):
+                qc_copy = dict(qc_obj)
+                qc_copy["status"] = QC_STATUS_GOLD
+                qc_copy["training_eligible"] = True
+                meta_updates["data_quality_status"] = qc_copy
+
+        meta.update(meta_updates)
+        _atomic_write_text(meta_path, json.dumps(meta, indent=2, default=str))
+
+        manifest_updates: Dict[str, Any] = {
+            "ground_truth_label": clean_new,
+            "ground_truth_source": gt_src,
+            "ground_truth_status": "corrected",
+            "was_correction": True,
+            "excluded_from_training": False,
+            "trust_tier": "GOLD",
+            "corrected_by": sup,
+            "corrected_at_utc": now_iso,
+        }
+        if update_object_label:
+            manifest_updates["object_label"] = clean_new
+        if "verified_condition" in entry:
+            manifest_updates["verified_condition"] = clean_new
+        if isinstance(meta.get("data_quality_status"), dict):
+            manifest_updates["data_quality_status"] = str(meta["data_quality_status"].get("status", QC_STATUS_GOLD))
+
+        entry.update(manifest_updates)
+        self._write_manifest()
+
+        audit = self._append_correction_record(
+            episode_id=episode_id,
+            content_sha256=content_sha,
+            action="correct_label",
+            old_label=old_label_str,
+            new_label=clean_new,
+            actor=str(actor or sup),
+            supervisor_id=sup,
+            reason=str(reason or ""),
+        )
+        return {"episode": dict(entry), "audit": audit}
 
     def _write_manifest(self) -> None:
         self.root_dir.mkdir(parents=True, exist_ok=True)
@@ -534,3 +874,112 @@ def summarize_dataset(root_dir: Path) -> Dict[str, object]:
         "by_qc": by_qc,
         "size_mb": round(total_bytes / (1024.0 * 1024.0), 2),
     }
+
+
+def _mark_sync_queue_dirty_if_configured(
+    *,
+    dataset_dir: Path,
+    sync_queue_path: Optional[Path] = None,
+    shift_id: Optional[str] = None,
+    shift_dir: Optional[Path] = None,
+) -> bool:
+    if sync_queue_path is None:
+        return False
+    from .worker_mode import PendingSyncQueue
+
+    q_dir = Path(shift_dir) if shift_dir is not None else Path(dataset_dir)
+    q_shift = str(shift_id or q_dir.name)
+    queue = PendingSyncQueue(Path(sync_queue_path))
+    queue.mark_dirty(q_shift, q_dir)
+    return True
+
+
+def correct_episode_label(
+    dataset_dir: Path | str,
+    episode_id: str,
+    new_label: str,
+    *,
+    supervisor_id: str,
+    reason: str = "",
+    actor: Optional[str] = None,
+    ground_truth_source: str = "human_corrected",
+    update_object_label: bool = True,
+    sync_queue_path: Optional[Path | str] = None,
+    shift_id: Optional[str] = None,
+    shift_dir: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Supervisor label correction API: updates `_meta.json` + `manifest.json` + `corrections.jsonl` atomically."""
+    ds_dir = Path(dataset_dir)
+    if not (ds_dir / "manifest.json").exists():
+        raise FileNotFoundError(f"Dataset manifest not found in {ds_dir}")
+    rec = VisuoTactileDatasetRecorder(ds_dir)
+    res = rec.correct_episode_label(
+        episode_id,
+        new_label,
+        supervisor_id=supervisor_id,
+        reason=reason,
+        actor=actor,
+        ground_truth_source=ground_truth_source,
+        update_object_label=update_object_label,
+    )
+    dirty = _mark_sync_queue_dirty_if_configured(
+        dataset_dir=ds_dir,
+        sync_queue_path=Path(sync_queue_path) if sync_queue_path is not None else None,
+        shift_id=shift_id,
+        shift_dir=Path(shift_dir) if shift_dir is not None else None,
+    )
+    res["requeued_for_sync"] = dirty
+    return res
+
+
+def undo_recorded_episode(
+    dataset_dir: Path | str,
+    episode_id: str,
+    *,
+    actor: str = "worker",
+    reason: str = "worker_undo",
+    sync_queue_path: Optional[Path | str] = None,
+    shift_id: Optional[str] = None,
+    shift_dir: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Undo a recorded episode atomically and append to `corrections.jsonl` (optionally dirtying sync queue)."""
+    ds_dir = Path(dataset_dir)
+    if not (ds_dir / "manifest.json").exists():
+        raise FileNotFoundError(f"Dataset manifest not found in {ds_dir}")
+    rec = VisuoTactileDatasetRecorder(ds_dir)
+    res = rec.undo_episode(episode_id, actor=actor, reason=reason)
+    dirty = _mark_sync_queue_dirty_if_configured(
+        dataset_dir=ds_dir,
+        sync_queue_path=Path(sync_queue_path) if sync_queue_path is not None else None,
+        shift_id=shift_id,
+        shift_dir=Path(shift_dir) if shift_dir is not None else None,
+    )
+    res["requeued_for_sync"] = dirty
+    return res
+
+
+def invalidate_recorded_episode(
+    dataset_dir: Path | str,
+    episode_id: str,
+    *,
+    supervisor_id: str,
+    reason: str = "supervisor_invalidated",
+    actor: Optional[str] = None,
+    sync_queue_path: Optional[Path | str] = None,
+    shift_id: Optional[str] = None,
+    shift_dir: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Invalidate a recorded episode atomically and append to `corrections.jsonl` (optionally dirtying sync queue)."""
+    ds_dir = Path(dataset_dir)
+    if not (ds_dir / "manifest.json").exists():
+        raise FileNotFoundError(f"Dataset manifest not found in {ds_dir}")
+    rec = VisuoTactileDatasetRecorder(ds_dir)
+    res = rec.invalidate_episode(episode_id, supervisor_id=supervisor_id, reason=reason, actor=actor)
+    dirty = _mark_sync_queue_dirty_if_configured(
+        dataset_dir=ds_dir,
+        sync_queue_path=Path(sync_queue_path) if sync_queue_path is not None else None,
+        shift_id=shift_id,
+        shift_dir=Path(shift_dir) if shift_dir is not None else None,
+    )
+    res["requeued_for_sync"] = dirty
+    return res

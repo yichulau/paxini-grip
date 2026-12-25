@@ -125,7 +125,7 @@ def _prepare_bundle_sources(
     for sub in ("seed", "shifts"):
         sd = Path(inbox_dir) / sub
         if sd.exists():
-            zips_to_unpack.extend(sorted(sd.glob("*.zip")))
+            zips_to_unpack.extend(sorted(sd.rglob("*.zip")))
 
     unpacked = unpack_shift_archives(zips_to_unpack, unpack_root)
     for d in unpacked:
@@ -653,9 +653,17 @@ class TrainingRunLock:
 
 
 def _dataset_fingerprint(manifest: Dict[str, Any], *, epochs: int, prefer_torch: bool) -> str:
-    hashes = sorted(str(e.get("content_sha256") or e.get("episode_id")) for e in manifest.get("episodes", []))
+    entries = sorted(
+        (
+            str(e.get("content_sha256") or e.get("episode_id")),
+            str(e.get("object_label") or ""),
+            round(float(e.get("sample_weight", 1.0)), 4),
+            bool(e.get("was_correction", False)),
+        )
+        for e in manifest.get("episodes", [])
+    )
     h = hashlib.sha256()
-    h.update(json.dumps(hashes).encode("utf-8"))
+    h.update(json.dumps(entries).encode("utf-8"))
     h.update(f"|epochs={int(epochs)}|torch={bool(prefer_torch)}".encode("utf-8"))
     return h.hexdigest()
 

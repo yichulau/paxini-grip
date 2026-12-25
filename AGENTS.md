@@ -10,7 +10,7 @@ These rules apply unconditionally to every code edit, script, skill, and review 
 - Do not create `*dashboard*.py` files. All live UI changes go into `paxini_grip/rerun_ui.py` using `rerun` and `rerun.blueprint`.
 
 ## 2. Real Hardware Only in Viewer & Live Runners (No Mock Viewer)
-- **NEVER** add `--mock`, `run_mock`, or synthetic demo generators to `paxini_grip/rerun_ui.py`, `paxini_grip/tactile_mapper.py`, `paxini_grip/challenge_runner.py`, or `paxini-grip viewer`.
+- **NEVER** add `--mock`, `run_mock`, or synthetic demo generators to `paxini_grip/rerun_ui.py`, `paxini_grip/tactile_mapper.py`, `paxini_grip/challenge_runner.py`, `paxini_grip/worker_mode.py`, `paxini-grip viewer`, or `paxini-grip worker`.
 - Target hardware (verified 11 Dec 2026):
   - **Paxini GEN4 High-Speed Communication Board**: `Paxini__Adapter` (USB CDC-ACM `28E9:018A`), firmware `ADAPTER_FW02.40`, macOS port `/dev/cu.usbmodem*`, 921600 baud, ~91 Hz auto-push, 2-to-4 active fingertips × **85 distributed taxels** each, driven via `paxini-sdk` (`HighSpeedHandBoard`).
   - **USB-C cable rule**: Never use 5A e-marked PD charging-only cables (e.g. Hynetek `0x2E99`); use a verified USB data cable.
@@ -35,7 +35,7 @@ This runs every policy linter, syntax/AST check, dynamic CLI `--help` check, and
 | Rule / Invariant | Automated Enforcer |
 | :--- | :--- |
 | 100% Rerun-only visualization (zero banned UI/viz frameworks or WebGL/HTML assets) | `check_rerun_only_policy` (`scripts/verify_repo.py`) + `test_rerun_only_policy_passes` |
-| No `--mock` / `run_mock` in live hardware Rerun runners (`rerun_ui.py`, `tactile_mapper.py`, `challenge_runner.py`) | `check_rerun_only_policy` (`scripts/verify_repo.py`) + `test_hardware_runners_mock_guard_catches_mock_in_challenge_runner` |
+| No `--mock` / `run_mock` in live hardware Rerun runners (`rerun_ui.py`, `tactile_mapper.py`, `challenge_runner.py`, `worker_mode.py`) | `check_rerun_only_policy` (`scripts/verify_repo.py`) + `test_hardware_runners_mock_guard_catches_mock_in_challenge_runner` |
 | Single GEN4 stream gateway (`paxini_grip.sensor.stream_auto_push_resilient`); fail-fast `_BoardWorker.snapshot()` | `check_stream_gateway_invariant` (`scripts/verify_repo.py`) + `test_stream_gateway_invariant_passes_and_catches_raw_call` + `test_board_worker_snapshot_fails_fast_on_stream_error` |
 | Single canonical fingertip contact detector (`paxini_grip.voxel_map.is_fingertip_contact`) | `check_single_contact_detector_invariant` (`scripts/verify_repo.py`) + `test_single_contact_detector_invariant_passes_and_catches_inline_formula` + `tests/test_collect_release.py` |
 | Every CLI subcommand's `--help` parses cleanly (no Python 3.14 `argparse` `%` crashes) | `check_syntax_and_cli` via `paxini_grip.cli.build_parser()` (`scripts/verify_repo.py`) + `test_cli_build_parser_covers_all_subcommands` |
