@@ -41,6 +41,7 @@ from .episode_qc import (
     normalize_legacy_episode_meta,
     normalize_source_provenance,
     pseudonymize_identifier,
+    resolve_origin_for_label_correction,
     resolve_provenance_fields,
     segment_six_phases,
     validate_source_provenance,
@@ -658,13 +659,10 @@ class VisuoTactileDatasetRecorder:
         src_prov = normalize_source_provenance(
             meta.get("source_provenance") or entry.get("source_provenance")
         )
-        orig_prov = normalize_source_provenance(
+        raw_orig_prov = normalize_source_provenance(
             meta.get("original_source_provenance") or entry.get("original_source_provenance")
         )
-        if orig_prov == SourceProvenance.CORRECTED_LABEL.value:
-            orig_prov = None
-        if orig_prov is None and src_prov and src_prov != SourceProvenance.CORRECTED_LABEL.value:
-            orig_prov = src_prov
+        orig_prov = resolve_origin_for_label_correction(src_prov, raw_orig_prov)
         phys_spec = str(
             meta.get("physical_specimen_id")
             or entry.get("physical_specimen_id")

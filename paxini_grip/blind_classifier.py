@@ -3098,20 +3098,16 @@ def _apply_authoritative_correction(meta: Dict[str, Any], corr: Dict[str, Any]) 
             out["invalidated_at_utc"] = corr_ts
         out["invalidation_reason"] = str(corr.get("reason") or out.get("invalidation_reason") or "invalidated")
     elif action == "correct_label":
-        from .episode_qc import SourceProvenance, normalize_source_provenance
+        from .episode_qc import SourceProvenance, resolve_origin_for_label_correction
 
         new_lbl = str(corr.get("new_label") or "").strip()
         if new_lbl:
-            # Fail-closed: resolve origin strictly from `out`'s OWN provenance (NEVER from `corr`
-            # and NEVER defaulting missing / bare `corrected_label` to `original_physical`).
-            own_orig = normalize_source_provenance(out.get("original_source_provenance"))
-            own_src = normalize_source_provenance(out.get("source_provenance"))
-            if own_orig and own_orig != SourceProvenance.CORRECTED_LABEL.value:
-                orig_prov: Optional[str] = own_orig
-            elif own_src and own_src != SourceProvenance.CORRECTED_LABEL.value:
-                orig_prov = own_src
-            else:
-                orig_prov = None
+            # Monotonic fail-closed invariant: NEVER launder non-physical, unknown, or missing
+            # source_provenance into original_physical even if original_source_provenance=="original_physical".
+            orig_prov: Optional[str] = resolve_origin_for_label_correction(
+                out.get("source_provenance"),
+                out.get("original_source_provenance"),
+            )
             out["ground_truth_label"] = new_lbl
             out["object_label"] = new_lbl
             if "verified_condition" in out:

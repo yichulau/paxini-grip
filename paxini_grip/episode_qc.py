@@ -171,6 +171,48 @@ def resolve_provenance_fields(
     return src_norm, orig_norm, src_spec
 
 
+def resolve_origin_for_label_correction(
+    source_provenance: Optional[str | SourceProvenance],
+    original_source_provenance: Optional[str | SourceProvenance],
+) -> Optional[str]:
+    """Monotonic fail-closed origin resolver for label corrections/audits.
+
+    Returns ``"original_physical"`` ONLY when the episode's own provenance is already
+    production-eligible physical:
+      - ``source_provenance == "original_physical"`` with ``original_source_provenance in (None, "original_physical")``, OR
+      - ``source_provenance == "corrected_label"`` with ``original_source_provenance == "original_physical"``.
+
+    In every other case (non-physical ``source_provenance`` such as ``augmented`` / ``derived`` /
+    ``recorded_replay`` / ``synthetic_fixture``, unknown ``source_provenance``, or missing
+    ``source_provenance``), NEVER returns ``"original_physical"`` — preserving the non-physical
+    or unknown marker (or returning ``None`` when ``source_provenance`` is missing and no
+    explicit non-physical/unknown origin is recorded).
+    """
+    src = normalize_source_provenance(source_provenance)
+    orig = normalize_source_provenance(original_source_provenance)
+
+    if src == SourceProvenance.ORIGINAL_PHYSICAL.value:
+        if orig in (None, SourceProvenance.ORIGINAL_PHYSICAL.value):
+            return SourceProvenance.ORIGINAL_PHYSICAL.value
+        return orig
+
+    if src == SourceProvenance.CORRECTED_LABEL.value:
+        if orig == SourceProvenance.ORIGINAL_PHYSICAL.value:
+            return SourceProvenance.ORIGINAL_PHYSICAL.value
+        if orig is None or orig == SourceProvenance.CORRECTED_LABEL.value:
+            return None
+        return orig
+
+    if src is None:
+        if orig in NON_PHYSICAL_PROVENANCES or (orig is not None and orig not in VALID_SOURCE_PROVENANCES):
+            return orig
+        return None
+
+    # Non-physical (augmented, derived, recorded_replay, synthetic_fixture) or unknown src:
+    # strictly preserve src and NEVER allow laundering via original_source_provenance="original_physical".
+    return src
+
+
 def is_production_eligible_provenance(
     meta: Mapping[str, Any],
     *,

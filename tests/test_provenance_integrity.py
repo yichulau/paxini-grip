@@ -1236,3 +1236,137 @@ def test_nit6_merge_groups_split_by_physical_specimen_id_when_sample_id_differs(
         man = json.loads(zf.read("merged_manifest.json"))
     shared_splits = {e["split"] for e in man["episodes"] if e["physical_specimen_id"] == "PHYS_SHARED_1"}
     assert len(shared_splits) == 1
+
+
+def test_repair_cycle2_monotonic_fail_closed_correction_blocks_derived_augmented_replay_and_missing_src(
+    tmp_path: Path,
+):
+    """Repair Cycle 2 regression test:
+    - augmented / derived / recorded_replay with original_source_provenance="original_physical"
+      MUST NEVER launder into production-eligible corrected_label via correct_episode_label,
+      _apply_authoritative_correction, or merge_and_export_colab_bundle.
+    - source_provenance=None with original_source_provenance="original_physical"
+      MUST NEVER launder into production-eligible corrected_label.
+    """
+    from paxini_grip.blind_classifier import _apply_authoritative_correction
+
+    # 1. Direct _apply_authoritative_correction checks for non-physical & missing source_provenance
+    for bad_src in ("augmented", "derived", "recorded_replay", "synthetic_fixture", "unknown_src"):
+        out = _apply_authoritative_correction(
+            {
+                "episode_id": "ep_bad",
+                "source_provenance": bad_src,
+                "original_source_provenance": "original_physical",
+                "physical_specimen_id": "SPEC_BAD",
+            },
+            {
+                "action": "correct_label",
+                "new_label": "stale_baguette",
+                "supervisor_id": "sup_rc2",
+                "timestamp_utc": "2026-12-25T20:30:00Z",
+            },
+        )
+        assert out["source_provenance"] == "corrected_label"
+        assert out["original_source_provenance"] == bad_src
+        ok, _ = is_production_eligible_provenance(out)
+        assert ok is False
+
+    out_missing_src = _apply_authoritative_correction(
+        {
+            "episode_id": "ep_missing_src",
+            "source_provenance": None,
+            "original_source_provenance": "original_physical",
+            "physical_specimen_id": "SPEC_MISS",
+        },
+        {
+            "action": "correct_label",
+            "new_label": "stale_baguette",
+            "supervisor_id": "sup_rc2",
+            "timestamp_utc": "2026-12-25T20:30:00Z",
+        },
+    )
+    assert out_missing_src["source_provenance"] == "corrected_label"
+    assert out_missing_src["original_source_provenance"] is None
+    ok_miss, _ = is_production_eligible_provenance(out_missing_src)
+    assert ok_miss is False
+
+    # 2. End-to-end correct_episode_label + merge_and_export_colab_bundle for augmented/derived/recorded_replay
+    #    carrying original_source_provenance="original_physical"
+    for idx, non_phys in enumerate(("augmented", "derived", "recorded_replay"), start=1):
+        ds_dir = tmp_path / f"shift_{non_phys}"
+        rec = VisuoTactileDatasetRecorder(
+            ds_dir,
+            finger_names=FINGERS_2,
+            source_provenance=non_phys,
+        )
+        ts, tax, wr, met = _make_episode_arrays(910 + idx, stiff=False)
+        saved = rec.save_episode(
+            timestamps_s=ts,
+            taxels_seq=tax,
+            wrench_seq=wr,
+            metrics_seq=met,
+            run_qc=True,
+            source_provenance=non_phys,
+            original_source_provenance="original_physical",
+            metadata={
+                "object_label": "fresh_soft_bun",
+                "ground_truth_label": "fresh_soft_bun",
+                "ground_truth_source": "independent_batch_verification",
+                "sample_id": f"SPEC_{non_phys.upper()}",
+                "physical_specimen_id": f"SPEC_{non_phys.upper()}",
+                "trust_tier": "GOLD",
+            },
+        )
+        assert saved["source_provenance"] == non_phys
+        assert saved["original_source_provenance"] == "original_physical"
+
+        corr_res = correct_episode_label(
+            ds_dir,
+            saved["episode_id"],
+            "stale_baguette",
+            supervisor_id="sup_rc2",
+            reason=f"attempt_correct_{non_phys}",
+        )
+        assert corr_res["episode"]["source_provenance"] == "corrected_label"
+        assert corr_res["episode"]["original_source_provenance"] == non_phys
+
+        merged = merge_and_export_colab_bundle([ds_dir], tmp_path / f"merged_{non_phys}.zip")
+        assert merged["total_episodes"] == 0
+        assert merged["skipped_non_physical"] == 1
+        assert f"corrected_non_physical_origin:{non_phys}" in merged["skipped_provenance_reasons"]
+
+    # 3. End-to-end correct_episode_label + merge_and_export_colab_bundle for source_provenance=None
+    #    + original_source_provenance="original_physical"
+    miss_dir = tmp_path / "shifts" / "shift_missing_src_with_orig_phys"
+    _rec_m, saved_m = _write_physical_dataset(
+        miss_dir,
+        [("fresh_soft_bun", "SPEC_MISS_WITH_ORIG", False, 920)],
+        source_provenance=SourceProvenance.ORIGINAL_PHYSICAL,
+    )
+    # Remove ONLY source_provenance while leaving original_source_provenance="original_physical"
+    man_p = miss_dir / "manifest.json"
+    man_obj = json.loads(man_p.read_text(encoding="utf-8"))
+    for ep in man_obj["episodes"]:
+        ep.pop("source_provenance", None)
+        ep["original_source_provenance"] = "original_physical"
+        mp = miss_dir / ep["meta_file"]
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        m.pop("source_provenance", None)
+        m["original_source_provenance"] = "original_physical"
+        mp.write_text(json.dumps(m, indent=2), encoding="utf-8")
+    man_p.write_text(json.dumps(man_obj, indent=2), encoding="utf-8")
+
+    corr_miss = correct_episode_label(
+        miss_dir,
+        saved_m[0]["episode_id"],
+        "stale_baguette",
+        supervisor_id="sup_rc2",
+        reason="attempt_correct_missing_src_with_orig_phys",
+    )
+    assert corr_miss["episode"]["source_provenance"] == "corrected_label"
+    assert corr_miss["episode"]["original_source_provenance"] is None
+
+    merged_miss = merge_and_export_colab_bundle([miss_dir], tmp_path / "merged_missing_src_with_orig.zip")
+    assert merged_miss["total_episodes"] == 0
+    assert merged_miss["skipped_non_physical"] == 1
+    assert "corrected_non_physical_origin:missing" in merged_miss["skipped_provenance_reasons"]
