@@ -1575,6 +1575,7 @@ class WorkerDatasetSink:
         self.last_qc_training_eligible: Optional[bool] = None
         self.last_qc_reason_codes: Tuple[str, ...] = ()
         self.last_saved_meta: Optional[Dict[str, Any]] = None
+        self.last_canonical_record: Optional[Dict[str, Any]] = None
 
     @property
     def last_qc_result(self) -> Optional[Dict[str, Any]]:
@@ -1803,6 +1804,73 @@ class WorkerDatasetSink:
         self.last_qc_status = qc_status
         self.last_qc_training_eligible = qc_eligible
         self.last_qc_reason_codes = qc_reasons
+
+        # Emit and validate canonical 13-field v2.0.0 worker collection record (Section 5)
+        from .worker_collection_schema import (
+            build_calibration_health_snapshot,
+            upgrade_legacy_record,
+            validate_worker_collection_record,
+        )
+
+        cal_health_in = meta.get("calibration_and_sensor_health")
+        if isinstance(cal_health_in, Mapping):
+            cal_health = build_calibration_health_snapshot(
+                calibration_id=str(cal_health_in.get("calibration_id") or meta.get("calibration_id") or "cal_v1"),
+                calibration_timestamp=cal_health_in.get("calibration_timestamp"),
+                tare_offset=cal_health_in.get("tare_offset"),
+                dead_finger_flags=cal_health_in.get("dead_finger_flags"),
+                active_taxel_count=cal_health_in.get("active_taxel_count", len(names) * n_tax),
+                firmware_version=str(cal_health_in.get("firmware_version") or meta.get("firmware_version") or "unknown"),
+                driver_version=str(cal_health_in.get("driver_version") or saved.get("software_version") or "paxini_grip_0.1.0"),
+                calibration_valid=bool(cal_health_in.get("calibration_valid", True)),
+                sensor_faults=tuple(cal_health_in.get("sensor_faults") or sorted(pinch.sensor_faults)),
+            )
+        else:
+            cal_health = build_calibration_health_snapshot(
+                calibration_id=str(meta.get("calibration_id") or saved.get("calibration_version") or "cal_v1"),
+                calibration_timestamp=meta.get("calibration_timestamp"),
+                tare_offset=meta.get("tare_offset") if isinstance(meta.get("tare_offset"), Mapping) else {},
+                dead_finger_flags={n: (n in pinch.sensor_faults) for n in names},
+                active_taxel_count=len(names) * n_tax,
+                firmware_version=str(meta.get("firmware_version") or "unknown"),
+                driver_version=str(saved.get("software_version") or "paxini_grip_0.1.0"),
+                calibration_valid=True,
+                sensor_faults=sorted(pinch.sensor_faults),
+            )
+        enriched_for_canonical = dict(saved)
+        enriched_for_canonical["calibration_and_sensor_health"] = cal_health
+        canonical = upgrade_legacy_record(enriched_for_canonical)
+        val_errs = validate_worker_collection_record(canonical)
+        if val_errs:
+            raise ValueError("Invalid canonical worker collection record: " + "; ".join(val_errs))
+
+        # Persist additive Section 5 canonical fields cleanly onto _meta.json without breaking v1/v2 keys
+        meta_file_rel = str(saved.get("meta_file") or f"episodes/{saved['episode_id']}_meta.json")
+        meta_path = rec.root_dir / meta_file_rel
+        if meta_path.exists():
+            import json
+            from .dataset_recorder import _atomic_write_text
+
+            disk_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            disk_meta["schema_version"] = canonical["schema_version"]
+            disk_meta["original_recording_id"] = canonical["original_recording_id"]
+            disk_meta["freshness"] = canonical["freshness"]
+            disk_meta["proofing_condition"] = canonical["proofing_condition"]
+            disk_meta["texture_firmness"] = canonical["texture_firmness"]
+            disk_meta["physical_properties"] = canonical["physical_properties"]
+            disk_meta["operator_pseudonym"] = canonical["operator_pseudonym"]
+            disk_meta["device_pseudonym"] = canonical["device_pseudonym"]
+            disk_meta["provenance"] = canonical["provenance"]
+            disk_meta["calibration_and_sensor_health"] = canonical["calibration_and_sensor_health"]
+            disk_meta["label_source"] = canonical["label_source"]
+            disk_meta["label_corrections"] = canonical["label_corrections"]
+            disk_meta["missing_label_indicators"] = canonical["missing_label_indicators"]
+            disk_meta["training_eligibility_by_task"] = canonical["training_eligibility_by_task"]
+            disk_meta["worker_collection_record"] = canonical
+            _atomic_write_text(meta_path, json.dumps(disk_meta, indent=2, default=str))
+            saved = disk_meta
+
+        self.last_canonical_record = canonical
         self.last_saved_meta = dict(saved)
         return str(rec.root_dir / str(saved["npz_file"]))
 
