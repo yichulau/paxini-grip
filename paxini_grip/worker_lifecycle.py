@@ -327,7 +327,8 @@ def provision_worker(
         raise ValueError("site_id must be non-empty")
 
     paths.ensure_dirs()
-    backend = "file"
+    existing_cfg = load_worker_config(paths)
+    backend = existing_cfg.credential_backend if existing_cfg is not None else "file"
     token_stored = False
     clean_token = (hf_token or "").strip()
     if clean_token:
@@ -894,6 +895,17 @@ class ModelReleaseManager:
             release_dir=target_dir,
         )
 
+    @staticmethod
+    def _expected_release_sha256(release_dir: Path) -> Optional[str]:
+        man_p = release_dir / "release_manifest.json"
+        if not man_p.exists():
+            return None
+        try:
+            val = json.loads(man_p.read_text(encoding="utf-8")).get("model_sha256")
+            return str(val).strip().lower() if val else None
+        except Exception:
+            return None
+
     def rollback(self, *, target_version: Optional[str] = None) -> ReleaseOperationResult:
         """Atomically roll back `current` to the previous known-good release (or target_version)."""
         cur_dir = self.active_release_dir()
@@ -927,13 +939,7 @@ class ModelReleaseManager:
             )
 
         dest_model = dest_dir / "paper_bag_tacnet.npz"
-        expected_sha = None
-        man_p = dest_dir / "release_manifest.json"
-        if man_p.exists():
-            try:
-                expected_sha = json.loads(man_p.read_text(encoding="utf-8")).get("model_sha256")
-            except Exception:
-                expected_sha = None
+        expected_sha = self._expected_release_sha256(dest_dir)
 
         integrity = verify_model_integrity(dest_model, expected_sha256=expected_sha)
         if not integrity.ok:
@@ -999,6 +1005,25 @@ class ModelReleaseManager:
                             token=tok,
                         )
                         if pull_res.get("updated") and staged_npz.exists():
+                            staged_sha = _sha256_file(staged_npz)
+                            cur_dir = self.active_release_dir()
+                            if cur_dir is not None:
+                                cur_model = cur_dir / "paper_bag_tacnet.npz"
+                                cur_expected = self._expected_release_sha256(cur_dir)
+                                cur_integrity = verify_model_integrity(cur_model, expected_sha256=cur_expected)
+                                if cur_integrity.ok and cur_integrity.sha256 == staged_sha:
+                                    return ModelLoadResult(
+                                        ok=True,
+                                        model=TacNet91Hz.load(cur_model),
+                                        model_path=cur_model,
+                                        version_id=cur_dir.name,
+                                        source="release_current",
+                                        sha256=cur_integrity.sha256,
+                                        reason=(
+                                            f"Remote model matches active release {cur_dir.name} "
+                                            "(SHA-256 unchanged)"
+                                        ),
+                                    )
                             gen = pull_res.get("model_generation") or "latest"
                             ver_id = f"hf_gen_{gen}_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
                             staged_meta = staged_npz.with_name("paper_bag_tacnet_meta.json")
@@ -1027,7 +1052,8 @@ class ModelReleaseManager:
         cur_dir = self.active_release_dir()
         if cur_dir is not None:
             cur_model = cur_dir / "paper_bag_tacnet.npz"
-            integrity = verify_model_integrity(cur_model)
+            expected_sha = self._expected_release_sha256(cur_dir)
+            integrity = verify_model_integrity(cur_model, expected_sha256=expected_sha)
             if integrity.ok:
                 return ModelLoadResult(
                     ok=True,

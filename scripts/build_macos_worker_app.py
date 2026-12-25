@@ -241,6 +241,9 @@ MODE="launch"
 EXTRA_ARGS=()
 for arg in "$@"; do
   case "$arg" in
+    -psn_*)
+      # Ignore macOS LaunchServices process serial number argument on Finder/Dock launch.
+      ;;
     --dry-run|--self-test)
       MODE="status"
       EXTRA_ARGS+=(--dry-run --no-sync)
@@ -338,10 +341,11 @@ def build_macos_app_bundle(
         bundled_model_rel = f"Contents/Resources/models/{src_model.name}"
 
     # 4. Executable launcher script (0o755)
+    # Preserve venv symlink paths (abspath, NOT resolve) so Python locates pyvenv.cfg.
     launcher_path = macos_dir / EXECUTABLE_NAME
     launcher_src = _render_launcher_script(
         default_repo_dir=repo_root.resolve(),
-        default_python=python_path.resolve() if python_path else None,
+        default_python=Path(os.path.abspath(python_path)) if python_path else None,
     )
     launcher_path.write_text(launcher_src, encoding="utf-8")
     launcher_path.chmod(

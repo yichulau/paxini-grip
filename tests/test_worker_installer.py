@@ -329,10 +329,10 @@ def test_macos_app_bundle_build_smoke_dry_run_and_no_gatekeeper_bypass(tmp_path:
         for bad in forbidden_security_bypasses:
             assert bad not in txt, f"Forbidden Gatekeeper/quarantine bypass {bad!r} found in {checked_path}"
 
-    # Execute launcher --dry-run end-to-end with isolated PAXINI_WORKER_HOME!
+    # Execute launcher --dry-run end-to-end with isolated PAXINI_WORKER_HOME (relying on embedded DEFAULT_PYTHON)!
     env = dict(os.environ)
     env["PAXINI_WORKER_HOME"] = str(tmp_path / "dry_run_home")
-    env["PAXINI_PYTHON"] = sys.executable
+    env.pop("PAXINI_PYTHON", None)
     proc = subprocess.run(
         [str(launcher_path), "--dry-run"],
         env=env,
@@ -370,3 +370,101 @@ def test_worker_cli_subcommands_parse_cleanly():
 
     prov_script = _load_script_module("scripts/provision_worker.py", "provision_worker_script")
     assert "--device-id" in prov_script.build_parser().format_help()
+
+
+def test_hf_sync_skips_duplicate_release_preserves_previous_and_installs_new_model(tmp_path: Path):
+    paths = WorkerPaths.resolve(tmp_path / "worker_home")
+    provision_worker(
+        paths,
+        device_id="glove_hf_01",
+        site_id="bakery_a",
+        hf_model_repo="org/paxini-private-model",
+        hf_token="test_private_factory_credential_002",
+    )
+    mgr = ModelReleaseManager(paths)
+    assert mgr.install_release(version_id="v1_old", model_path=REAL_SOFT_MODEL_NPZ).ok
+    assert mgr.install_release(version_id="v2_active", model_path=REAL_MODEL_NPZ, meta_path=REAL_MODEL_META).ok
+    assert mgr.active_version_id() == "v2_active"
+    assert mgr.previous_version_id() == "v1_old"
+    releases_before = sorted(p.name for p in paths.releases_dir.iterdir() if p.is_dir())
+
+    # Remote HF returns byte-identical model -> must NOT create a duplicate release or clobber previous!
+    def fake_pull_identical(*, model_repo, local_model_path, token):
+        shutil.copy2(REAL_MODEL_NPZ, local_model_path)
+        return {"updated": True, "model_generation": 9, "path": str(local_model_path)}
+
+    res_same = mgr.load_active_model(pull_from_hf=True, hf_pull_fn=fake_pull_identical)
+    assert res_same.ok is True
+    assert res_same.version_id == "v2_active"
+    assert res_same.source == "release_current"
+    assert mgr.active_version_id() == "v2_active"
+    assert mgr.previous_version_id() == "v1_old"
+    assert sorted(p.name for p in paths.releases_dir.iterdir() if p.is_dir()) == releases_before
+
+    # Rollback still restores the genuine previous model (v1_old).
+    rb = mgr.rollback()
+    assert rb.ok is True and rb.active_version == "v1_old"
+    # Restore v2_active as current so we can test a genuinely new remote model.
+    assert mgr.rollback(target_version="v2_active").ok is True
+
+    # Genuinely different remote model -> installs cleanly and preserves v2_active as previous.
+    def fake_pull_new(*, model_repo, local_model_path, token):
+        shutil.copy2(REAL_SOFT_MODEL_NPZ, local_model_path)
+        return {"updated": True, "model_generation": 10, "path": str(local_model_path)}
+
+    res_new = mgr.load_active_model(pull_from_hf=True, hf_pull_fn=fake_pull_new)
+    assert res_new.ok is True
+    assert res_new.source == "hf_sync"
+    assert res_new.version_id is not None and res_new.version_id.startswith("hf_gen_10_")
+    assert mgr.active_version_id() == res_new.version_id
+    assert mgr.previous_version_id() == "v2_active"
+
+
+def test_load_active_model_catches_valid_npz_tampering_via_manifest_sha256(tmp_path: Path):
+    paths = WorkerPaths.resolve(tmp_path / "worker_home")
+    mgr = ModelReleaseManager(paths)
+    assert mgr.install_release(version_id="v1_soft", model_path=REAL_SOFT_MODEL_NPZ).ok
+    assert mgr.install_release(version_id="v2_paper", model_path=REAL_MODEL_NPZ, meta_path=REAL_MODEL_META).ok
+
+    # Replace active model on disk with another *structurally valid* TacNet91Hz .npz (different SHA-256).
+    cur_model = mgr.active_release_dir() / "paper_bag_tacnet.npz"  # type: ignore[operator]
+    shutil.copy2(REAL_SOFT_MODEL_NPZ, cur_model)
+
+    loaded = mgr.load_active_model(fallback_model_path=REAL_MODEL_NPZ, pull_from_hf=False)
+    assert loaded.ok is True
+    assert loaded.source == "rolled_back"
+    assert loaded.version_id == "v1_soft"
+
+
+def test_reprovisioning_without_token_preserves_keychain_credential_backend(tmp_path: Path, monkeypatch):
+    import paxini_grip.worker_lifecycle as wl
+
+    stored = {}
+    monkeypatch.setattr(wl, "_store_keychain_secret", lambda account, secret: (stored.__setitem__(account, secret) or True))
+    monkeypatch.setattr(wl, "_read_keychain_secret", lambda account: stored.get(account))
+
+    paths = WorkerPaths.resolve(tmp_path / "worker_home")
+    r1 = provision_worker(
+        paths,
+        device_id="glove_kc_01",
+        site_id="bakery_a",
+        default_language="en",
+        hf_model_repo="org/model",
+        hf_token="test_keychain_cred_999",
+        use_macos_keychain=True,
+    )
+    assert r1["credential_backend"] == "macos_keychain"
+    assert load_worker_secret_token(paths) == "test_keychain_cred_999"
+
+    # Re-run provisioning without hf_token (e.g. changing language/site) -> must keep macos_keychain backend!
+    r2 = provision_worker(
+        paths,
+        device_id="glove_kc_01",
+        site_id="bakery_b",
+        default_language="ms",
+        hf_model_repo="org/model",
+    )
+    assert r2["credential_backend"] == "macos_keychain"
+    cfg = load_worker_config(paths)
+    assert cfg is not None and cfg.credential_backend == "macos_keychain"
+    assert load_worker_secret_token(paths) == "test_keychain_cred_999"

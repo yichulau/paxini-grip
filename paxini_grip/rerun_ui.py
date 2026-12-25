@@ -1825,7 +1825,11 @@ class WorkerRerunHud:
                 misses = 0
             except Exception:
                 misses += 1
-                if misses >= 4 or self._closing.wait(1.0):
+                if misses >= 4:
+                    if not self._closing.is_set():
+                        self._events.put("quit")
+                    return
+                if self._closing.wait(1.0):
                     return
                 continue
             path = getattr(items[0], "entity_path", "").strip("/") if len(items) == 1 else ""

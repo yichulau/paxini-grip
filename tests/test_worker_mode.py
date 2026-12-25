@@ -585,6 +585,13 @@ def test_macos_launcher_starts_worker_mode_with_zero_args(tmp_path: Path):
     assert proc2.returncode == 0, proc2.stderr
     args2 = out.read_text(encoding="utf-8").split()
     assert args2[-3:] == ["--lang", "zh", "--admin-diagnostics"]
+    # LaunchServices -psn_* arguments must be stripped before forwarding to paxini-grip worker.
+    proc3 = subprocess.run(["/bin/bash", str(launcher), "-psn_0_123456"], env=env,
+                           capture_output=True, text=True, timeout=30)
+    assert proc3.returncode == 0, proc3.stderr
+    args3 = out.read_text(encoding="utf-8").split()
+    assert args3[:3] == ["-m", "paxini_grip.cli", "worker"]
+    assert all(not a.startswith("-psn_") for a in args3)
     assert (tmp_path / "home" / "logs" / "launcher.log").exists()
 
 
@@ -627,3 +634,434 @@ def test_pending_sync_queue_survives_restart(tmp_path: Path):
     assert {k: n for k, _, n in q2.items()} == {"20261224_glove_01": 3, "20261225_glove_01": 1}
     q2.clear("20261224_glove_01", 3)
     assert PendingSyncQueue(tmp_path / "sync_queue.json").total() == 1
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for review findings (metrics, masked faults, HF round-trip,
+# HUD quit on viewer close, recalibration guidance, HUD init order)
+# ---------------------------------------------------------------------------
+
+
+def test_worker_mode_records_nonzero_contact_metrics_from_calibrated_readings_preserving_raw(tmp_path: Path):
+    from paxini_grip.blind_classifier import extract_episode_tensors
+    from paxini_grip.rerun_ui import resolve_surface_coords
+    from paxini_grip.worker_mode import make_contact_metrics_fn
+
+    coords_by_name = {n: resolve_surface_coords(85, None)[0] for n in FINGERS}
+    n_pts_by_name = {n: 85 for n in FINGERS}
+    sink = WorkerDatasetSink(tmp_path / "shift")
+    session = BatchCollectionSession(tmp_path / "batch", worker_id="glove_01")
+    ctrl = WorkerModeController(
+        session,
+        audio=AudioFeedback(enabled=False),
+        episode_sink=sink,
+        metrics_fn=make_contact_metrics_fn(coords_by_name, n_pts_by_name),
+    )
+    ctrl.on_glove_connected(FINGERS, ports=["/dev/cu.usbmodemTEST"], now=0.0)
+
+    # Calibrate with a small resting offset (fz=0.12 N, taxel z=2 LSB across all 85 taxels).
+    t = 0.0
+    rest_pts = [(0, 0, 2)] * 85
+    for _ in range(int(2.5 / DT)):
+        t += DT
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.05, 0.0, 0.12) for n in FINGERS},
+                distributed_lsb={n: list(rest_pts) for n in FINGERS},
+            ),
+            t,
+        )
+    assert ctrl.calibration_status == "ready"
+    ctrl.handle_scan(CODE.format(target=2), now=t)
+    for _ in range(int(2.0 / DT)):
+        t += DT
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.05, 0.0, 0.12) for n in FINGERS},
+                distributed_lsb={n: list(rest_pts) for n in FINGERS},
+            ),
+            t,
+        )
+
+    # Pinch with 20 active taxels at 12 LSB (65 resting taxels remain at 2 LSB).
+    pinch_pts = [(0, 0, 12)] * 20 + [(0, 0, 2)] * 65
+    for _ in range(int(0.6 / DT)):
+        t += DT
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.45, 0.0, 2.12) for n in FINGERS},
+                distributed_lsb={n: list(pinch_pts) for n in FINGERS},
+            ),
+            t,
+        )
+    for _ in range(int(0.5 / DT)):
+        t += DT
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.05, 0.0, 0.12) for n in FINGERS},
+                distributed_lsb={n: list(rest_pts) for n in FINGERS},
+            ),
+            t,
+        )
+
+    eps = session.episodes()
+    assert len(eps) == 1 and eps[0].accepted is True
+    npz = Path(eps[0].data_ref)
+    with np.load(npz) as z:
+        metrics = z["contact_metrics"]
+        wrench = z["resultant_wrench"]
+        taxels = z["tactile_taxels"]
+        ts = z["timestamps_s"]
+
+    # Contact metrics must be non-zero for contact frames and reflect calibrated (20 active taxels, not 85).
+    assert float(metrics[:, :, 0].max()) > 0.0
+    assert float(metrics[:, :, 1].max()) > 0.0
+    assert float(metrics[:, :, 2].max()) > 0.0
+    # 20/85 of FINGERTIP_AREA_M2 (2.25e-4 m^2 = 225 mm^2) ~= 52.9 mm^2 (definitely < 100 mm^2, unlike 225 mm^2 raw).
+    assert 40.0 < float(metrics[:, :, 0].max()) < 70.0
+    # Raw measurements in .npz MUST remain preserved verbatim (un-tared).
+    assert float(wrench[0, 0, 2]) == pytest.approx(2.12, abs=1e-4)
+    assert int(taxels[0, 0, 0, 2]) == 12
+    assert int(taxels[0, 0, 84, 2]) == 2
+
+    # Downstream feature extractor reads non-zero area and pressure from saved contact_metrics.
+    extracted = extract_episode_tensors(ts, taxels, wrench, metrics, finger_names=FINGERS)
+    assert extracted.x_phys[1] > 0.0   # peak_compliance_mm2_per_n
+    assert extracted.x_phys[19] > 0.0  # peak_kpa_per_n
+    assert float(extracted.x_seq[3].max()) > 0.0  # area_norm channel
+    assert float(extracted.x_seq[4].max()) > 0.0  # kpa_norm channel
+
+
+def test_masked_saturated_fpc_fault_refuses_calibration_and_rejects_multifinger_pinch(tmp_path: Path):
+    from paxini_grip.worker_hardware import evaluate_frame_sensor_health
+    from paxini_grip.worker_mode import _frame_from_workers
+
+    class _FakeWorker:
+        def __init__(self, faults):
+            self._faults = tuple(faults)
+
+        def snapshot_faults(self):
+            return self._faults
+
+    # 1. _frame_from_workers maps worker module faults to display names via finger_binding.
+    w1 = _FakeWorker(faults=("Ring-Tip",))
+    w2 = _FakeWorker(faults=())
+    snaps = [
+        (w1, (1, {"Ring-Tip": (0.0, 0.0, 0.0), "Little-Tip": (0.0, 0.0, 0.02)},
+              {"Ring-Tip": [(0, 0, 0)] * 85, "Little-Tip": [(0, 0, 0)] * 85})),
+        (w2, (1, {"Ring-Tip": (0.0, 0.0, 0.02), "Little-Tip": (0.0, 0.0, 0.02)},
+              {"Ring-Tip": [(0, 0, 0)] * 85, "Little-Tip": [(0, 0, 0)] * 85})),
+    ]
+    binding = {
+        "B1-Ring-Tip": (w1, "Ring-Tip"),
+        "B1-Little-Tip": (w1, "Little-Tip"),
+        "B2-Ring-Tip": (w2, "Ring-Tip"),
+        "B2-Little-Tip": (w2, "Little-Tip"),
+    }
+    mapped = _frame_from_workers(snaps, binding, 1.0, faults_by_worker={id(w1): w1.snapshot_faults(), id(w2): w2.snapshot_faults()})
+    assert mapped.faulted_fingers == ("B1-Ring-Tip",)
+    health = evaluate_frame_sensor_health(mapped, expected_fingers=tuple(binding.keys()))
+    assert health["B1-Ring-Tip"].ok is False and health["B1-Ring-Tip"].issue == "saturated"
+    assert health["B2-Ring-Tip"].ok is True
+
+    # 2. During open-hand calibration, a saturated-and-masked fingertip (clamped to 0 N) MUST NOT pass calibration.
+    four_fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip")
+    rig = Rig(tmp_path / "cal", connect=False, scan=False)
+    rig.c.on_glove_connected(four_fingers, now=0.0)
+    t = 0.0
+    for _ in range(int(2.5 / DT)):
+        t += DT
+        rig.c.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.0) for n in four_fingers},
+                distributed_lsb={n: [(0, 0, 0)] * 85 for n in four_fingers},
+                faulted_fingers=("Little-Tip",),
+            ),
+            t,
+        )
+    assert rig.c.calibration.active_calibration is None
+    assert rig.c.phase == WorkerPhase.CALIBRATING
+    assert rig.c.guidance_key == "sensor_fault_check"
+
+    # 3. On a 4-finger glove (min_fingers_in_contact=2), a pinch with 3 clean fingers and 1 masked faulted finger
+    #    MUST be rejected with quality_sensor_fault rather than accepted as ground truth.
+    for _ in range(int(2.5 / DT)):
+        t += DT
+        rig.c.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.0) for n in four_fingers},
+                distributed_lsb={n: [(0, 0, 0)] * 85 for n in four_fingers},
+            ),
+            t,
+        )
+    assert rig.c.calibration_status == "ready"
+    rig.c.handle_scan(CODE.format(target=3), now=t)
+    for _ in range(int(2.0 / DT)):
+        t += DT
+        rig.c.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.0) for n in four_fingers},
+                distributed_lsb={n: [(0, 0, 0)] * 85 for n in four_fingers},
+            ),
+            t,
+        )
+    for _ in range(int(0.6 / DT)):
+        t += DT
+        rig.c.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={
+                    "Thumb-Tip": (0.0, 0.0, 2.0),
+                    "Index-Tip": (0.0, 0.0, 2.0),
+                    "Middle-Tip": (0.0, 0.0, 2.0),
+                    "Little-Tip": (0.0, 0.0, 0.0),
+                },
+                distributed_lsb={
+                    "Thumb-Tip": [(0, 0, 8)] * 85,
+                    "Index-Tip": [(0, 0, 8)] * 85,
+                    "Middle-Tip": [(0, 0, 8)] * 85,
+                    "Little-Tip": [(0, 0, 0)] * 85,
+                },
+                faulted_fingers=("Little-Tip",),
+            ),
+            t,
+        )
+    for _ in range(int(0.5 / DT)):
+        t += DT
+        rig.c.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.0) for n in four_fingers},
+                distributed_lsb={n: [(0, 0, 0)] * 85 for n in four_fingers},
+            ),
+            t,
+        )
+    assert rig.c.guidance_key == "quality_sensor_fault"
+    assert rig.session.progress().accepted == 0 and rig.session.progress().rejected == 1
+    assert rig.saved == []
+
+
+def test_worker_shift_roundtrip_pack_unpack_merge_excludes_undone_and_preserves_flat_archives(tmp_path: Path):
+    import zipfile
+    from paxini_grip.blind_classifier import merge_and_export_colab_bundle
+    from paxini_grip.dataset_recorder import VisuoTactileDatasetRecorder
+    from paxini_grip.hf_sync import pack_shift_archive, unpack_shift_archives
+    from paxini_grip.rerun_ui import resolve_surface_coords
+    from paxini_grip.worker_mode import make_contact_metrics_fn
+
+    coords_by_name = {n: resolve_surface_coords(85, None)[0] for n in FINGERS}
+    n_pts_by_name = {n: 85 for n in FINGERS}
+    shift_dir = tmp_path / "worker_shift"
+    sink = WorkerDatasetSink(shift_dir)
+    rig = Rig(
+        tmp_path / "session",
+        episode_sink=sink,
+        target=5,
+        metrics_fn=make_contact_metrics_fn(coords_by_name, n_pts_by_name),
+    )
+    rig.c.on_undo = sink.mark_undone
+
+    # Record 3 distinct accepted pinches, then undo the 3rd.
+    rig.pinch(peak=1.8, hold_s=0.5, z=6)
+    rig.pinch(peak=2.4, hold_s=0.5, z=10)
+    rig.pinch(peak=3.1, hold_s=0.5, z=14)
+    undone_ep = rig.c.undo(now=rig.t)
+    assert undone_ep is not None and undone_ep.specimen_id == "B20261225-01-S0003"
+
+    # Verify trust_tier & undo metadata on disk.
+    eps = rig.session.episodes()
+    accepted_meta = json.loads(Path(eps[0].data_ref).with_name("ep_0001_meta.json").read_text(encoding="utf-8"))
+    assert accepted_meta["trust_tier"] == "GOLD"
+    assert accepted_meta["verified_condition"] == "verified_fresh"
+    assert accepted_meta["label_provenance"] == "independent_batch_verification"
+    undone_meta = json.loads(Path(eps[2].data_ref).with_name("ep_0003_meta.json").read_text(encoding="utf-8"))
+    assert undone_meta["trust_tier"] == "UNVERIFIED"
+    assert undone_meta["ground_truth_status"] == "undone"
+    assert undone_meta["excluded_from_training"] is True
+
+    # Pack -> Unpack -> Merge round-trip for nested Worker Mode shift directory.
+    zip_out = tmp_path / "inbox" / "worker_shift.zip"
+    pack_meta = pack_shift_archive(shift_dir, zip_out, worker_id="glove_01", shift_id="worker_shift", mode="worker_batch")
+    assert pack_meta["episode_count"] == 3
+
+    unpacked = unpack_shift_archives([zip_out], tmp_path / "unpacked")
+    assert len(unpacked) == 1
+    assert (unpacked[0] / "manifest.json").is_file()
+
+    merged_zip = tmp_path / "merged_worker.zip"
+    merge_res = merge_and_export_colab_bundle(unpacked, merged_zip)
+    assert merge_res["total_episodes"] == 2
+    assert merge_res["skipped_unverified"] == 1
+    with zipfile.ZipFile(merged_zip, "r") as zf:
+        m = json.loads(zf.read("merged_manifest.json"))
+        assert m["episode_count"] == 2
+        sids = sorted(ep["sample_id"] for ep in m["episodes"])
+        assert sids == ["B20261225-01-S0001", "B20261225-01-S0002"]
+
+    # Defense-in-depth: even if trust_tier were still GOLD, excluded_from_training / undone MUST be skipped.
+    guard_dir = tmp_path / "guard_ds"
+    rec = VisuoTactileDatasetRecorder(guard_dir, finger_names=FINGERS, n_taxels=85)
+    ts = np.linspace(0.0, 0.5, 20, dtype=np.float64)
+    tax = np.zeros((20, 2, 85, 3), dtype=np.int16)
+    tax[:, :, :10, 2] = 8
+    wr = np.zeros((20, 2, 3), dtype=np.float32)
+    wr[:, :, 2] = 2.0
+    met = np.full((20, 2, 3), 10.0, dtype=np.float32)
+    rec.save_episode(timestamps_s=ts, taxels_seq=tax, wrench_seq=wr, metrics_seq=met,
+                     metadata={"object_label": "baguette", "sample_id": "G1", "trust_tier": "GOLD"})
+    rec.save_episode(timestamps_s=ts, taxels_seq=tax + 1, wrench_seq=wr + 0.2, metrics_seq=met,
+                     metadata={"object_label": "baguette", "sample_id": "G2", "trust_tier": "GOLD",
+                               "excluded_from_training": True})
+    rec.save_episode(timestamps_s=ts, taxels_seq=tax + 2, wrench_seq=wr + 0.4, metrics_seq=met,
+                     metadata={"object_label": "baguette", "sample_id": "G3", "trust_tier": "GOLD",
+                               "ground_truth_status": "undone"})
+    guard_zip = tmp_path / "guard_merged.zip"
+    guard_res = merge_and_export_colab_bundle([guard_dir], guard_zip)
+    assert guard_res["total_episodes"] == 1
+    assert guard_res["skipped_unverified"] == 2
+
+    # Regression check: existing flat shift archives (top-level manifest.json) still round-trip unchanged.
+    flat_zip = tmp_path / "inbox" / "flat_shift.zip"
+    flat_meta = pack_shift_archive(guard_dir, flat_zip, worker_id="w_flat", shift_id="flat_shift", mode="collect")
+    assert flat_meta["episode_count"] == 3
+    flat_unpacked = unpack_shift_archives([flat_zip], tmp_path / "unpacked_flat")
+    assert len(flat_unpacked) == 1 and (flat_unpacked[0] / "manifest.json").is_file()
+
+
+def test_worker_rerun_hud_enqueues_quit_when_viewer_closes_but_not_on_deliberate_close():
+    from paxini_grip.rerun_ui import WorkerRerunHud
+
+    class _InstantEvent:
+        def __init__(self):
+            self._set = False
+
+        def set(self):
+            self._set = True
+
+        def is_set(self):
+            return self._set
+
+        def wait(self, _timeout=None):
+            return self._set
+
+    class _ClosedViewer:
+        def __init__(self, on_call=None):
+            self.calls = 0
+            self._on_call = on_call
+
+        def get_selection(self):
+            self.calls += 1
+            if self._on_call:
+                self._on_call(self.calls)
+            raise RuntimeError("viewer window closed")
+
+    # Case 1: Viewer closes unexpectedly -> after 4 misses, "quit" is enqueued.
+    hud = WorkerRerunHud(FakeRR(), controls=True)
+    hud._closing = _InstantEvent()
+    hud._viewer = _ClosedViewer()
+    hud._listen()
+    assert hud._viewer.calls == 4
+    assert hud.poll_action() == "quit"
+
+    # Case 2: Deliberate hud.close() -> _listen() exits cleanly without enqueueing "quit".
+    hud2 = WorkerRerunHud(FakeRR(), controls=True)
+    hud2._closing = _InstantEvent()
+    hud2._viewer = _ClosedViewer(on_call=lambda n: hud2.close() if n == 2 else None)
+    hud2._listen()
+    assert hud2.poll_action() is None
+
+
+def test_recalibration_refusal_preserves_localized_guidance_key_for_missing_and_fault(tmp_path: Path):
+    from paxini_grip.i18n import t as tr
+
+    rig = Rig(tmp_path)
+    # Missing finger on last frame -> guidance_key must be "missing_finger", not pressure alert.
+    rig.c.process_frame(
+        HardwareFrameSample(
+            timestamp_s=rig.t + DT,
+            forces_n={"Thumb-Tip": (0.0, 0.0, 0.0)},
+            distributed_lsb={"Thumb-Tip": [(0, 0, 0)] * 85},
+        ),
+        rig.t + DT,
+    )
+    assert rig.c.request_recalibration(now=rig.t + DT) is False
+    assert rig.c.guidance_key == "missing_finger"
+    assert "alert_recalibration_refused_under_load" not in rig.c.alerts
+    for lang in ("en", "zh", "ms"):
+        assert tr(rig.c.guidance_key, lang)
+
+    # Sensor fault (masked saturation) on last frame -> guidance_key must be "sensor_fault_check".
+    rig.c.process_frame(
+        HardwareFrameSample(
+            timestamp_s=rig.t + 2 * DT,
+            forces_n={n: (0.0, 0.0, 0.0) for n in FINGERS},
+            distributed_lsb={n: [(0, 0, 0)] * 85 for n in FINGERS},
+            faulted_fingers=("Index-Tip",),
+        ),
+        rig.t + 2 * DT,
+    )
+    assert rig.c.request_recalibration(now=rig.t + 2 * DT) is False
+    assert rig.c.guidance_key == "sensor_fault_check"
+    assert "alert_recalibration_refused_under_load" not in rig.c.alerts
+    for lang in ("en", "zh", "ms"):
+        assert tr(rig.c.guidance_key, lang)
+
+
+def test_live_runner_calls_hud_listen_before_set_fingers_and_wires_metrics_fn(tmp_path: Path, monkeypatch):
+    import paxini_grip.rerun_ui as ui
+    import paxini_grip.tactile_mapper as tm
+    import paxini_grip.worker_hardware as wh
+    import paxini_grip.worker_mode as wm
+
+    def headless(rr, app_id, *, spawn, no_viewer):
+        rr.init(app_id, spawn=False)
+        rr.memory_recording()
+
+    call_order = []
+    controls_at_set_fingers = []
+    captured_controllers = []
+
+    orig_listen = ui.WorkerRerunHud.listen
+    orig_set_fingers = ui.WorkerRerunHud.set_fingers
+    orig_ctrl_init = wm.WorkerModeController.__init__
+
+    def tracked_listen(self, *a, **kw):
+        call_order.append("listen")
+        # Simulate failed Viewer.connect (as happens in headless or non-gRPC environments).
+        self.controls_enabled = False
+        return False
+
+    def tracked_set_fingers(self, *a, **kw):
+        call_order.append("set_fingers")
+        controls_at_set_fingers.append(self.controls_enabled)
+        return orig_set_fingers(self, *a, **kw)
+
+    def tracked_ctrl_init(self, *a, **kw):
+        orig_ctrl_init(self, *a, **kw)
+        captured_controllers.append(self)
+
+    monkeypatch.setattr(ui, "_connect_or_spawn_rerun", headless)
+    monkeypatch.setattr(tm, "detect_paxini_ports", lambda: [])
+    monkeypatch.setattr(wh, "list_ports", lambda: [])
+    monkeypatch.setattr(ui.WorkerRerunHud, "listen", tracked_listen)
+    monkeypatch.setattr(ui.WorkerRerunHud, "set_fingers", tracked_set_fingers)
+    monkeypatch.setattr(wm.WorkerModeController, "__init__", tracked_ctrl_init)
+
+    rc = wm.run_worker_mode(
+        worker_home=tmp_path / "home",
+        no_sync=True,
+        audio=False,
+        controls=True,
+        duration=0.2,
+    )
+    assert rc == 0
+    assert call_order[:2] == ["listen", "set_fingers"]
+    assert controls_at_set_fingers == [False]
+    assert captured_controllers and captured_controllers[0].metrics_fn is not wm._default_metrics

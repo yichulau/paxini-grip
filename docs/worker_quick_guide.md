@@ -8,22 +8,23 @@ You do **not** need a keyboard, a terminal, or any passwords. Keep your gloves o
 flowchart LR
     A["1 · Plug in glove<br/>(USB data cable)"] --> B["2 · Double-click<br/>Paxini Grip"]
     B --> C["3 · Hold hand open<br/>keep still ~1 s"]
-    C --> D["4 · Scan batch QR<br/>(or press N)"]
+    C --> D["4 · Click Next task<br/>(or scan QR in terminal)"]
     D --> E["5 · Pinch bread gently<br/>then release"]
     E -->|"✅ beep · next specimen"| E
     E -->|"Batch complete 🎉"| D
 ```
 
 ```text
- [1] PLUG IN  ──▶  [2] DOUBLE-CLICK  ──▶  [3] HAND OPEN  ──▶  [4] SCAN BATCH  ──▶  [5] PINCH ▸ RELEASE
-   glove USB        Paxini Grip.app        keep still           once per batch       repeat until done
+ [1] PLUG IN  ──▶  [2] DOUBLE-CLICK  ──▶  [3] HAND OPEN  ──▶  [4] NEXT TASK / SCAN  ──▶  [5] PINCH ▸ RELEASE
+   glove USB        Paxini Grip.app        keep still           once per batch            repeat until done
 ```
 
 1. **Plug in the glove** with the labelled USB *data* cable (never a phone-charging cable).
 2. **Double-click `Paxini Grip`** in the Dock or Applications. The big screen opens by itself.
 3. **Hold your hand open and keep still** — no bread in your hand. Calibration takes about one second.
-4. **Scan the batch QR code / barcode** on the rack tag (or press **N** for the next assigned task).
-   You only scan **once per batch** — every sample after that is filed automatically.
+4. **Select the batch once:**
+   - When launched from **`Paxini Grip.app`** (zero-terminal mode), click the on-screen **Next task** button to load the next preassigned batch from `batch_tasks.json`.
+   - If you use a **USB HID barcode / QR scanner**, launch `paxini-grip worker` in a focused terminal window first (when launched from `Paxini Grip.app`, stdin is detached so USB HID scanners and keyboard shortcuts do not reach the app). Scan the rack tag **once per batch** — every sample after that is filed automatically.
 5. **Gently pinch the bread, then release.** Wait for the beep and the green message, then pick up the next specimen.
    The screen counts for you: `12 / 50 specimens`.
 
@@ -48,16 +49,19 @@ flowchart LR
 | **A fingertip sensor is missing** / *Sensor problem* | Check the glove cables are clicked in. Tell your supervisor if it repeats. |
 | **Sensor baseline has drifted** (amber *Drift warning*) | Put the bread down, open your hand, press **R**. |
 | **The pinch was too light / too short / too hard / one fingertip** | Just pinch the same specimen again — nothing was counted. |
-| **Scan the batch QR code** / *No batch selected* | Scan the rack tag before pinching. Pinches without a batch are not saved. |
+| **Scan the batch QR code** / *No batch selected* | Click **Next task** (`.app` mode with preassigned `batch_tasks.json`), or scan the rack tag in a focused terminal (`paxini-grip worker`). Pinches without a batch are not saved. |
 | **Batch code not recognised** / *conflicts with the verified batch record* | Do not guess — call your supervisor. |
-| **Batch complete!** | Move to the next rack and scan its tag. |
+| **Batch complete!** | Click **Next task** for the next preassigned rack (or scan the next rack tag in terminal mode). |
 | **Queued offline (n)** | Fine — samples are safe on this computer and upload later. |
 
-## Shortcut keys (optional — also shown as big buttons on screen)
+## On-screen controls & terminal shortcuts
 
-| Key | Action |
+- **Zero-terminal `Paxini Grip.app` mode:** use the big clickable buttons on screen (**Next task**, **Undo**, **Recalibrate**, **Pause**, **Language**, **Confirm**) with preassigned tasks in `batch_tasks.json`.
+- **Focused terminal mode (`paxini-grip worker`):** keyboard shortcuts and USB HID barcode / QR scanners work while the terminal window has focus (stdin is detached when launched from `Paxini Grip.app`).
+
+| Key (terminal focus) | Action |
 | :---: | :--- |
-| **S** | Scan / type a batch code (a USB scanner works without pressing S) |
+| **S** | Scan / type a batch code (a USB HID scanner works directly when the terminal has focus) |
 | **N** | Next assigned task |
 | **U** | **Undo** the last sample (it will be recorded again) |
 | **R** | Recalibrate (hand open, no bread) |

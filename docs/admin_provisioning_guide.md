@@ -75,7 +75,14 @@ condition and is the only source of `ground_truth_label`:
 
 `verified_fresh` · `verified_stale` · `verified_underproofed` · `verified_overproofed` · `verified_soft` · `verified_firm`
 
-### QR / barcode formats (any USB HID scanner; it types the payload + Enter)
+### QR / barcode formats (requires terminal focus)
+
+> **Important (`.app` vs terminal):** A USB HID barcode/QR scanner types into standard input (`stdin`).
+> When workers double-click **`Paxini Grip.app`**, `stdin` is detached (no terminal window), so USB HID
+> scanning and keyboard shortcuts do **not** reach the process. For zero-terminal `.app` workstations,
+> deploy a preassigned `batch_tasks.json` schedule so workers use the clickable **Next task** tile in Rerun.
+> To use a USB HID QR/barcode scanner interactively, run `paxini-grip worker` in a focused terminal window
+> (or pass `--batch-qr` / `--task-id` at launch).
 
 ```text
 PROD=white_sandwich_bread|BATCH=B20261225-01|COND=verified_fresh|TARGET=50
@@ -94,11 +101,12 @@ Accepted keys (case-insensitive): `PROD|PRODUCT|PRODUCT_ID`, `NAME|PRODUCT_NAME`
 `self_training`, any `model*`) is refused with `ValueError`. Model outputs are only ever stored as
 `model_prediction_before_update` for evaluation.
 
-### Preassigned task schedule
+### Preassigned task schedule (required for zero-terminal `Paxini Grip.app` use)
 
 Place the day's plan at `~/Library/Application Support/PaxiniGrip/config/batch_tasks.json`
-(or pass `paxini-grip worker --task-schedule <file>`). Workers press **N** (or the *Next task* tile) to
-step through tasks with no scanner at all.
+(or pass `paxini-grip worker --task-schedule <file>`). Zero-terminal **`Paxini Grip.app`** operation relies
+on this schedule and the clickable **Next task** control tile in Rerun (no keyboard, terminal, or USB HID
+scanner required; in terminal mode, key **N** triggers the same action).
 
 ```json
 {

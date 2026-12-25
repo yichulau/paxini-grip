@@ -454,6 +454,28 @@ def _default_metrics(name: str, force: Tuple[float, float, float], pts: Sequence
     return (0.0, 0.0, float(math.hypot(force[0], force[1])))
 
 
+def make_contact_metrics_fn(
+    coords_by_name: Mapping[str, np.ndarray],
+    n_pts_by_name: Mapping[str, int],
+) -> MetricsFn:
+    """Build a canonical ``metrics_fn`` delegating to ``rerun_ui.compute_contact_metrics``."""
+    from .rerun_ui import compute_contact_metrics
+
+    def _compute(
+        name: str,
+        force: Tuple[float, float, float],
+        pts: Sequence[Tuple[int, int, int]],
+    ) -> Tuple[float, float, float]:
+        coords = coords_by_name.get(name)
+        if coords is None:
+            return (0.0, 0.0, float(math.hypot(force[0], force[1])))
+        n_total = int(n_pts_by_name.get(name, len(pts) or len(coords)))
+        m = compute_contact_metrics(coords, force[0], force[1], force[2], pts, n_total)
+        return (float(m["area_mm2"]), float(m["peak_kpa"]), float(m["shear_n"]))
+
+    return _compute
+
+
 class WorkerModeController:
     """Hands-free Worker Mode state machine driven by tactile contact & release events."""
 
@@ -685,7 +707,11 @@ class WorkerModeController:
             p.cal_forces.append(dict(reading.calibrated_forces_n))
             p.metrics.append(
                 {
-                    n: self.metrics_fn(n, reading.raw_forces_n.get(n, (0.0, 0.0, 0.0)), reading.raw_distributed_lsb.get(n, ()))
+                    n: self.metrics_fn(
+                        n,
+                        reading.calibrated_forces_n.get(n, (0.0, 0.0, 0.0)),
+                        reading.calibrated_distributed_lsb.get(n, ()),
+                    )
                     for n in self.fingers
                 }
             )
@@ -940,17 +966,22 @@ class WorkerModeController:
         if self.glove_status != "connected":
             return False
         frame = self._last_frame
+        guidance_key = "pressure_detected_release"
+        reason = "recalibration refused under load"
         if self.phase == WorkerPhase.PINCHING:
             allowed = False
         elif frame is not None:
-            allowed, _, _ = self.calibration.can_recalibrate(frame)
+            allowed, reason, guidance_key = self.calibration.can_recalibrate(frame)
         else:
             allowed = True
         if not allowed:
-            self.alerts.add("alert_recalibration_refused_under_load")
-            self._set_guidance("pressure_detected_release")
+            if guidance_key == "pressure_detected_release":
+                self.alerts.add("alert_recalibration_refused_under_load")
+            else:
+                self.alerts.discard("alert_recalibration_refused_under_load")
+            self._set_guidance(guidance_key)
             self.audio.play("error")
-            self._event("recalibration refused under load")
+            self._event(f"recalibration refused: {reason}")
             return False
         self.alerts.discard("alert_recalibration_refused_under_load")
         self._pinch = None
@@ -1106,7 +1137,7 @@ class WorkerDatasetSink:
                 "object_label": meta.get("product_identity", "bread"),
                 "sample_id": meta.get("specimen_id"),
                 "operator_id": meta.get("worker_id", ""),
-                "trust_tier": "verified_batch",
+                "trust_tier": "GOLD",
                 "calibrated_wrench_n": [[list(fr.get(n, (0.0, 0.0, 0.0))) for n in names] for fr in pinch.cal_forces],
             },
         )
@@ -1123,7 +1154,12 @@ class WorkerDatasetSink:
 
             rec = VisuoTactileDatasetRecorder(root_dir=root)
             self._recorders[root] = rec
-        rec.mark_episode(path.stem, ground_truth_status="undone", excluded_from_training=True)
+        rec.mark_episode(
+            path.stem,
+            ground_truth_status="undone",
+            excluded_from_training=True,
+            trust_tier="UNVERIFIED",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1131,9 +1167,15 @@ class WorkerDatasetSink:
 # ---------------------------------------------------------------------------
 
 
-def _frame_from_workers(snaps, finger_binding, t_now: float) -> HardwareFrameSample:
+def _frame_from_workers(
+    snaps,
+    finger_binding,
+    t_now: float,
+    faults_by_worker: Optional[Mapping[int, Sequence[str]]] = None,
+) -> HardwareFrameSample:
     forces: Dict[str, Tuple[float, float, float]] = {}
     dist: Dict[str, List[Tuple[int, int, int]]] = {}
+    faulted: List[str] = []
     by_worker = {id(w): s for w, s in snaps}
     for display, (w, module) in finger_binding.items():
         _, f_map, d_map = by_worker[id(w)]
@@ -1141,7 +1183,19 @@ def _frame_from_workers(snaps, finger_binding, t_now: float) -> HardwareFrameSam
             fx, fy, fz = f_map[module]
             forces[display] = (float(fx), float(fy), float(fz))
             dist[display] = [(int(p[0]), int(p[1]), int(p[2])) for p in d_map.get(module, [])]
-    return HardwareFrameSample(timestamp_s=t_now, forces_n=forces, distributed_lsb=dist)
+        w_faults = (
+            faults_by_worker.get(id(w), ())
+            if faults_by_worker is not None
+            else (w.snapshot_faults() if hasattr(w, "snapshot_faults") else ())
+        )
+        if module in w_faults:
+            faulted.append(display)
+    return HardwareFrameSample(
+        timestamp_s=t_now,
+        forces_n=forces,
+        distributed_lsb=dist,
+        faulted_fingers=tuple(sorted(set(faulted))),
+    )
 
 
 def run_worker_mode(
@@ -1237,6 +1291,10 @@ def run_worker_mode(
     def _persist_calibration(_meta: CalibrationMetadata) -> None:
         supervisor.save_active_state()
 
+    coords_by_name: Dict[str, np.ndarray] = {}
+    normals_by_name: Dict[str, np.ndarray] = {}
+    n_pts_by_name: Dict[str, int] = {}
+
     controller = WorkerModeController(
         session,
         lang=lang_code,
@@ -1245,6 +1303,7 @@ def run_worker_mode(
         sync=sync,
         schedule=schedule,
         episode_sink=_queued_sink,
+        metrics_fn=make_contact_metrics_fn(coords_by_name, n_pts_by_name),
         on_calibrated=_persist_calibration,
         on_batch_complete=lambda _bid: sync_request.set(),
         on_undo=_on_undo,
@@ -1312,16 +1371,13 @@ def run_worker_mode(
     rr, _ = _import_rerun()
     _connect_or_spawn_rerun(rr, "paxini_worker_mode", spawn=spawn, no_viewer=False)
     hud = WorkerRerunHud(rr, lang=controller.lang, admin_diagnostics=admin_diagnostics, controls=controls)
-    hud.set_fingers([])
     hud.listen()
+    hud.set_fingers([])
     keybuf = ScannerKeyBuffer()
 
     workers: List[Any] = []
     finger_specs: List[Tuple[str, str]] = []
     finger_binding: Dict[str, Tuple[Any, str]] = {}
-    coords_by_name: Dict[str, np.ndarray] = {}
-    normals_by_name: Dict[str, np.ndarray] = {}
-    n_pts_by_name: Dict[str, int] = {}
     last_seqs: List[int] = []
     had_connection = False
     next_connect_t = 0.0
@@ -1354,7 +1410,9 @@ def run_worker_mode(
                     candidates = list(ports) if ports else detect_paxini_ports()
                     if candidates:
                         try:
-                            new_workers, finger_specs, finger_binding, n_pts_by_name = _open_boards(candidates, baud, False)
+                            new_workers, finger_specs, finger_binding, new_n_pts = _open_boards(candidates, baud, False)
+                            n_pts_by_name.clear()
+                            n_pts_by_name.update(new_n_pts)
                             workers.extend(new_workers)
                         except (Exception, SystemExit) as exc:
                             controller._event(f"open boards failed: {exc}")
@@ -1389,12 +1447,13 @@ def run_worker_mode(
                         next_connect_t = now + 1.0
                     else:
                         snaps = [(w, w.snapshot()) for w in workers]
+                        faults_by_worker = {id(w): w.snapshot_faults() for w in workers}
                         seqs = [s[0] for _, s in snaps]
                         if seqs != last_seqs:
                             last_seqs = seqs
                             new_data = True
                             frames_seen += 1
-                            frame = _frame_from_workers(snaps, finger_binding, now)
+                            frame = _frame_from_workers(snaps, finger_binding, now, faults_by_worker=faults_by_worker)
                             reading = controller.process_frame(frame, now)
                             if reading is not None and now - last_viz_t >= 1.0 / 45.0:
                                 last_viz_t = now
@@ -1418,7 +1477,8 @@ def run_worker_mode(
                 action = hud.poll_action()
                 if action:
                     events.append(("key", action))
-                    hud.repaint_after_click(action)
+                    if action != "quit":
+                        hud.repaint_after_click(action)
                 for kind, value in events:
                     if kind == "scan":
                         controller.handle_scan(value, now)
@@ -1470,5 +1530,6 @@ __all__ = [
     "WorkerPhase",
     "WorkerQualityConfig",
     "assess_pinch_quality",
+    "make_contact_metrics_fn",
     "run_worker_mode",
 ]

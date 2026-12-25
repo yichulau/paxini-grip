@@ -107,14 +107,13 @@ def pack_shift_archive(
     if not src.exists():
         raise FileNotFoundError(f"Shift directory does not exist: {src}")
 
-    manifest_p = src / "manifest.json"
     ep_count = 0
-    if manifest_p.exists():
+    for manifest_p in sorted(p for p in src.rglob("manifest.json") if p.is_file()):
         try:
             man = json.loads(manifest_p.read_text(encoding="utf-8"))
-            ep_count = len(man.get("episodes", []))
+            ep_count += len(man.get("episodes", []))
         except Exception:
-            ep_count = 0
+            pass
 
     out_zip = Path(out_zip)
     out_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -177,6 +176,13 @@ def unpack_shift_archives(
         elif (dest / "merged_manifest.json").exists():
             # Convert merged bundle layout cleanly if a Colab bundle zip was placed in inbox
             dataset_dirs.append(dest)
+        else:
+            nested_dirs = sorted(
+                p.parent
+                for p in dest.rglob("manifest.json")
+                if p.is_file() and p.parent != dest
+            )
+            dataset_dirs.extend(nested_dirs)
     return dataset_dirs
 
 

@@ -292,6 +292,7 @@ class HardwareFrameSample:
     forces_n: Dict[str, Tuple[float, float, float]]
     distributed_lsb: Dict[str, List[Tuple[int, int, int]]]
     error_code: int = 0
+    faulted_fingers: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -383,15 +384,32 @@ def evaluate_frame_sensor_health(
     saturation_threshold_n: float = DEFAULT_SATURATION_THRESHOLD_N,
 ) -> Dict[str, SensorHealthStatus]:
     """Inspect a single raw frame for missing, NaN, saturated, or malformed fingertips."""
+    faulted_set = set(frame.faulted_fingers)
     fingers_to_check: List[str] = []
     if expected_fingers:
         fingers_to_check.extend(expected_fingers)
     for name in frame.forces_n:
         if name not in fingers_to_check:
             fingers_to_check.append(name)
+    for name in frame.faulted_fingers:
+        if name not in fingers_to_check:
+            fingers_to_check.append(name)
 
     results: Dict[str, SensorHealthStatus] = {}
     for name in fingers_to_check:
+        if name in faulted_set:
+            pts = frame.distributed_lsb.get(name, [])
+            fz_val = float(frame.forces_n[name][2]) if name in frame.forces_n else 0.0
+            results[name] = SensorHealthStatus(
+                finger_name=name,
+                ok=False,
+                issue="saturated",
+                peak_fz_n=fz_val,
+                n_taxels=len(pts),
+                detail=f"{name} saturation-masked by board worker (loose/pinched FPC cable)",
+            )
+            continue
+
         if name not in frame.forces_n:
             results[name] = SensorHealthStatus(
                 finger_name=name,

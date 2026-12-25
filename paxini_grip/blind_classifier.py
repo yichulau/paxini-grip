@@ -2684,6 +2684,13 @@ def merge_and_export_colab_bundle(
     candidates: List[Dict[str, Any]] = []
     for d in existing_dirs:
         for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
+            if bool(meta.get("excluded_from_training", False)):
+                skipped_unverified += 1
+                continue
+            gt_status = str(meta.get("ground_truth_status", "")).strip().lower()
+            if gt_status == "undone":
+                skipped_unverified += 1
+                continue
             trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
             if trust_tier == "UNVERIFIED" or trust_tier not in ("GOLD", "SILVER"):
                 skipped_unverified += 1
