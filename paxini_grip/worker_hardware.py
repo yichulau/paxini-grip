@@ -293,6 +293,9 @@ class HardwareFrameSample:
     distributed_lsb: Dict[str, List[Tuple[int, int, int]]]
     error_code: int = 0
     faulted_fingers: Tuple[str, ...] = ()
+    is_replay: bool = False
+    source_provenance: Optional[str] = None
+    source_specimen_id: Optional[str] = None
 
 
 @dataclass(frozen=True)

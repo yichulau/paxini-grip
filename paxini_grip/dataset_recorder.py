@@ -34,12 +34,16 @@ from .episode_qc import (
     QC_STATUS_UNLABELLED,
     RETENTION_BUCKETS,
     SILVER_GT_SOURCES,
+    SourceProvenance,
     build_episode_record,
     compute_raw_tactile_sha256,
     evaluate_episode_qc,
     normalize_legacy_episode_meta,
+    normalize_source_provenance,
     pseudonymize_identifier,
+    resolve_provenance_fields,
     segment_six_phases,
+    validate_source_provenance,
 )
 
 DEFAULT_DATASET_DIR = Path("data/datasets/wearable_qa")
@@ -136,6 +140,8 @@ class VisuoTactileDatasetRecorder:
         model_version: str = "none",
         pseudonymize_ids: bool = False,
         qc_config: Optional[QCConfig] = None,
+        source_provenance: str | SourceProvenance = SourceProvenance.ORIGINAL_PHYSICAL,
+        replay_mode: bool = False,
     ):
         self.root_dir = Path(root_dir)
         self.episodes_dir = self.root_dir / "episodes"
@@ -153,6 +159,11 @@ class VisuoTactileDatasetRecorder:
         self.model_version = str(model_version)
         self.pseudonymize_ids = bool(pseudonymize_ids)
         self.qc_config = qc_config or QCConfig()
+        self.replay_mode = bool(replay_mode)
+        if self.replay_mode:
+            self.source_provenance = SourceProvenance.RECORDED_REPLAY.value
+        else:
+            self.source_provenance = validate_source_provenance(source_provenance)
         self.episode_count = 0
         self.total_frames = 0
         self._episodes_index: List[Dict[str, object]] = []
@@ -265,6 +276,9 @@ class VisuoTactileDatasetRecorder:
         sensor_comm_ok: bool = True,
         sensor_faults: Sequence[str] = (),
         camera_enabled: bool = False,
+        source_provenance: Optional[str | SourceProvenance] = None,
+        original_source_provenance: Optional[str | SourceProvenance] = None,
+        source_specimen_id: Optional[str] = None,
     ) -> Dict[str, object]:
         """Persist one synchronized tactile episode to `.npz` + 22-field `_meta.json` + manifest.
 
@@ -387,6 +401,40 @@ class VisuoTactileDatasetRecorder:
             else (dict(meta_in.get("summary")) if isinstance(meta_in.get("summary"), dict) else {})
         )
 
+        # Immutable source provenance resolution: replay mode ALWAYS stamps recorded_replay
+        is_replay_flag = bool(self.replay_mode or meta_in.get("is_replay", False))
+        if is_replay_flag:
+            eff_src_prov: str | SourceProvenance = SourceProvenance.RECORDED_REPLAY.value
+            eff_orig_prov: Optional[str | SourceProvenance] = SourceProvenance.RECORDED_REPLAY.value
+        else:
+            raw_prov = (
+                source_provenance
+                if source_provenance is not None
+                else meta_in.get("source_provenance", self.source_provenance)
+            )
+            raw_orig_prov = (
+                original_source_provenance
+                if original_source_provenance is not None
+                else meta_in.get("original_source_provenance")
+            )
+            eff_src_prov = raw_prov if raw_prov not in (None, "") else self.source_provenance
+            eff_orig_prov = raw_orig_prov if raw_orig_prov not in (None, "") else None
+
+        eff_src_spec = (
+            source_specimen_id
+            if source_specimen_id not in (None, "")
+            else (
+                str(meta_in.get("source_specimen_id")).strip()
+                if meta_in.get("source_specimen_id") not in (None, "")
+                else None
+            )
+        )
+        resolved_src_prov, resolved_orig_prov, resolved_src_spec = resolve_provenance_fields(
+            source_provenance=eff_src_prov,
+            original_source_provenance=eff_orig_prov,
+            source_specimen_id=eff_src_spec,
+        )
+
         clean_meta = build_episode_record(
             episode_id=ep_id,
             timestamps_s=ts_rel,
@@ -417,6 +465,9 @@ class VisuoTactileDatasetRecorder:
             phase_segmentation=seg,
             camera_enabled=eff_camera,
             pseudonymize=self.pseudonymize_ids,
+            source_provenance=resolved_src_prov,
+            original_source_provenance=resolved_orig_prov,
+            source_specimen_id=resolved_src_spec,
             extra={
                 "task": self.task,
                 "keyframes": saved_kf,
@@ -462,8 +513,14 @@ class VisuoTactileDatasetRecorder:
             "npz_file": npz_rel,
             "meta_file": meta_rel,
             "content_sha256": content_sha,
+            "raw_tactile_sha256": content_sha,
+            "active_contact_tactile_sha256": str(clean_meta.get("active_contact_tactile_sha256") or ""),
+            "source_provenance": clean_meta["source_provenance"],
+            "original_source_provenance": clean_meta["original_source_provenance"],
             "synchronisation_status": clean_meta["synchronisation_status"]["state"],
         }
+        if clean_meta.get("source_specimen_id"):
+            index_entry["source_specimen_id"] = clean_meta["source_specimen_id"]
         for opt_key in (
             "sample_id",
             "physical_specimen_id",
@@ -531,6 +588,10 @@ class VisuoTactileDatasetRecorder:
         actor: str,
         supervisor_id: str = "",
         reason: str = "",
+        raw_tactile_sha256: str = "",
+        source_provenance: Optional[str] = None,
+        original_source_provenance: Optional[str] = None,
+        physical_specimen_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         act = str(action).strip().lower()
         if act not in VALID_CORRECTION_ACTIONS:
@@ -539,11 +600,13 @@ class VisuoTactileDatasetRecorder:
             )
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.isoformat(timespec="milliseconds")
+        eff_raw_sha = str(raw_tactile_sha256 or content_sha256 or "")
         rec: Dict[str, Any] = {
             "schema": CORRECTION_AUDIT_SCHEMA,
             "correction_id": f"corr_{now_dt.strftime('%Y%m%dT%H%M%S')}_{uuid4().hex[:8]}",
             "episode_id": str(episode_id),
-            "content_sha256": str(content_sha256 or ""),
+            "content_sha256": str(content_sha256 or eff_raw_sha),
+            "raw_tactile_sha256": eff_raw_sha,
             "action": act,
             "old_label": old_label,
             "new_label": new_label,
@@ -552,6 +615,12 @@ class VisuoTactileDatasetRecorder:
             "reason": str(reason or ""),
             "timestamp_utc": now_iso,
         }
+        if source_provenance:
+            rec["source_provenance"] = str(source_provenance)
+        if original_source_provenance:
+            rec["original_source_provenance"] = str(original_source_provenance)
+        if physical_specimen_id:
+            rec["physical_specimen_id"] = str(physical_specimen_id)
         _append_jsonl_durable(self.corrections_path, rec)
         return rec
 
@@ -689,11 +758,34 @@ class VisuoTactileDatasetRecorder:
         old_label = meta.get("ground_truth_label") or meta.get("object_label")
         old_label_str = str(old_label) if old_label not in (None, "") else None
         content_sha = str(
-            meta.get("content_sha256")
+            meta.get("raw_tactile_sha256")
+            or meta.get("content_sha256")
+            or (meta.get("raw_tactile_measurements") or {}).get("raw_tactile_sha256")
             or (meta.get("raw_tactile_measurements") or {}).get("content_sha256")
+            or entry.get("raw_tactile_sha256")
             or entry.get("content_sha256")
             or ""
         )
+        orig_prov = normalize_source_provenance(
+            meta.get("original_source_provenance")
+            or entry.get("original_source_provenance")
+            or meta.get("source_provenance")
+            or entry.get("source_provenance")
+        )
+        if not orig_prov or orig_prov == SourceProvenance.CORRECTED_LABEL.value:
+            orig_prov = SourceProvenance.ORIGINAL_PHYSICAL.value
+        orig_spec_id = str(
+            meta.get("physical_specimen_id")
+            or entry.get("physical_specimen_id")
+            or meta.get("sample_id")
+            or entry.get("sample_id")
+            or episode_id
+        ).strip()
+        orig_src_spec = str(
+            meta.get("source_specimen_id")
+            or entry.get("source_specimen_id")
+            or orig_spec_id
+        ).strip()
         now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
         history = list(meta.get("correction_history") or [])
@@ -713,6 +805,11 @@ class VisuoTactileDatasetRecorder:
             "ground_truth_label": clean_new,
             "ground_truth_source": gt_src,
             "ground_truth_status": "corrected",
+            "source_provenance": SourceProvenance.CORRECTED_LABEL.value,
+            "original_source_provenance": orig_prov,
+            "raw_tactile_sha256": content_sha,
+            "physical_specimen_id": orig_spec_id,
+            "source_specimen_id": orig_src_spec,
             "was_correction": True,
             "excluded_from_training": False,
             "trust_tier": "GOLD",
@@ -743,6 +840,11 @@ class VisuoTactileDatasetRecorder:
             "ground_truth_label": clean_new,
             "ground_truth_source": gt_src,
             "ground_truth_status": "corrected",
+            "source_provenance": SourceProvenance.CORRECTED_LABEL.value,
+            "original_source_provenance": orig_prov,
+            "raw_tactile_sha256": content_sha,
+            "physical_specimen_id": orig_spec_id,
+            "source_specimen_id": orig_src_spec,
             "was_correction": True,
             "excluded_from_training": False,
             "trust_tier": "GOLD",
@@ -762,6 +864,10 @@ class VisuoTactileDatasetRecorder:
         audit = self._append_correction_record(
             episode_id=episode_id,
             content_sha256=content_sha,
+            raw_tactile_sha256=content_sha,
+            source_provenance=SourceProvenance.CORRECTED_LABEL.value,
+            original_source_provenance=orig_prov,
+            physical_specimen_id=orig_spec_id,
             action="correct_label",
             old_label=old_label_str,
             new_label=clean_new,

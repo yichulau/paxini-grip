@@ -425,6 +425,8 @@ def cmd_export_colab(a):
         benchmark_split_path=a.benchmark_split,
         test_fraction=a.test_fraction,
         seed=a.seed,
+        allow_non_physical_provenance=bool(getattr(a, "allow_non_physical_provenance", False)),
+        trusted_legacy_base_dirs=(list(a.trusted_legacy_base) if getattr(a, "trusted_legacy_base", None) else None),
     )
     print(f"Exported Colab bundle -> {summary['out_zip']}")
     if summary.get("benchmark_split_path"):
@@ -1244,6 +1246,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="holdout fraction of specimen sample_ids per class (default: 0.2 = 20%%)",
     )
     p.add_argument("--seed", type=int, default=42, help="deterministic split RNG seed (default: 42)")
+    p.add_argument(
+        "--trusted-legacy-base",
+        type=Path,
+        action="append",
+        default=None,
+        help="explicit legacy base physical dataset dir(s) whose pre-provenance records may be tagged as original_physical",
+    )
+    p.add_argument(
+        "--allow-non-physical-staging-ONLY",
+        dest="allow_non_physical_provenance",
+        action="store_true",
+        default=False,
+        help="STAGING ONLY: allow non-physical provenance (recorded_replay/synthetic_fixture/derived/augmented); default False",
+    )
     p.set_defaults(func=cmd_export_colab)
 
     p = sub.add_parser(

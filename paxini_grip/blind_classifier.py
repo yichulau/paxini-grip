@@ -2926,14 +2926,10 @@ class EvaluationSessionTracker:
 
 
 def _episode_content_sha256(npz_path: Path) -> str:
-    """Deterministic content digest of raw tactile taxels + resultant wrench."""
-    h = hashlib.sha256()
-    with np.load(npz_path) as data:
-        if "tactile_taxels" in data.files:
-            h.update(np.ascontiguousarray(data["tactile_taxels"]).tobytes())
-        if "resultant_wrench" in data.files:
-            h.update(np.ascontiguousarray(data["resultant_wrench"]).tobytes())
-    return h.hexdigest()
+    """Deterministic canonical content digest of raw tactile taxels + resultant wrench."""
+    from .episode_qc import compute_raw_tactile_sha256_from_npz
+
+    return compute_raw_tactile_sha256_from_npz(npz_path)
 
 
 def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path], Dict[str, Any]]]:
@@ -3102,13 +3098,28 @@ def _apply_authoritative_correction(meta: Dict[str, Any], corr: Dict[str, Any]) 
             out["invalidated_at_utc"] = corr_ts
         out["invalidation_reason"] = str(corr.get("reason") or out.get("invalidation_reason") or "invalidated")
     elif action == "correct_label":
+        from .episode_qc import SourceProvenance, normalize_source_provenance
+
         new_lbl = str(corr.get("new_label") or "").strip()
         if new_lbl:
+            orig_prov = normalize_source_provenance(
+                out.get("original_source_provenance")
+                or corr.get("original_source_provenance")
+                or out.get("source_provenance")
+            )
+            if orig_prov == SourceProvenance.CORRECTED_LABEL.value:
+                orig_prov = SourceProvenance.ORIGINAL_PHYSICAL.value
             out["ground_truth_label"] = new_lbl
             out["object_label"] = new_lbl
             if "verified_condition" in out:
                 out["verified_condition"] = new_lbl
             out["ground_truth_status"] = "corrected"
+            out["source_provenance"] = SourceProvenance.CORRECTED_LABEL.value
+            if orig_prov:
+                out["original_source_provenance"] = orig_prov
+            orig_spec = str(out.get("physical_specimen_id") or out.get("sample_id") or "").strip()
+            if orig_spec and not out.get("source_specimen_id"):
+                out["source_specimen_id"] = orig_spec
             out["was_correction"] = True
             out["excluded_from_training"] = False
             out["trust_tier"] = "GOLD"
@@ -3127,30 +3138,92 @@ def _apply_authoritative_correction(meta: Dict[str, Any], corr: Dict[str, Any]) 
     return out
 
 
+_LEGACY_V1_ARCHIVE_SCHEMAS: frozenset[str] = frozenset({
+    "paxini_visuo_tactile_v1",
+    "paxini_paper_bag_bundle_v1",
+})
+
+
+def _read_dir_manifest_schema(d: Path) -> str:
+    for fname in ("manifest.json", "merged_manifest.json"):
+        mp = d / fname
+        if mp.exists():
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return str(raw.get("schema") or "").strip()
+            except Exception:
+                return ""
+    return ""
+
+
+def _is_shift_dataset_dir(d: Path) -> bool:
+    if (d / "shift_meta.json").exists() or (d.parent / "shift_meta.json").exists():
+        return True
+    return "shifts" in d.parts
+
+
 def merge_and_export_colab_bundle(
     dataset_dirs: Sequence[Path | str],
     out_zip: Path | str,
     benchmark_split_path: Optional[Path | str] = None,
     test_fraction: float = 0.2,
     seed: int = 42,
+    *,
+    allow_non_physical_provenance: bool = False,
+    trusted_legacy_base_dirs: Optional[Sequence[Path | str]] = None,
 ) -> Dict[str, object]:
-    """Merge datasets, reconcile updates/corrections/undos, deduplicate, apply trust weights, lock split, and zip.
+    """Merge datasets, enforce source provenance & raw tactile deduplication, lock split, and zip.
 
-    - Reconciles multiple incremental archives of the same shift by ``content_sha256`` and
+    - Fail-closed provenance enforcement (production default ``allow_non_physical_provenance=False``):
+      ONLY ``original_physical`` and ``corrected_label`` (with ``original_source_provenance ==
+      "original_physical"``) are eligible. Replays (``recorded_replay``), ``synthetic_fixture``,
+      ``derived``, ``augmented``, unknown values, and missing provenance on shift/uploaded datasets
+      are hard-blocked unless ``allow_non_physical_provenance=True`` (staging/test opt-in only).
+      Historical legacy base archives (e.g. ``paper_bag_joint_391.zip``) passed via
+      ``trusted_legacy_base_dirs`` have missing provenance tagged explicitly as ``original_physical``.
+    - Deduplicates episodes across ALL sources by canonical ``raw_tactile_sha256``,
+      ``active_contact_tactile_sha256`` (catches re-segmented replays), and globally-unique
+      ``episode_id`` — preventing episode inflation, unique physical specimen inflation, and
+      train/val/test split leakage.
+    - Reconciles multiple incremental archives of the same shift by canonical raw tactile hash and
       authoritative ``corrections.jsonl`` audit logs so the latest ground-truth correction or
       undo ALWAYS wins and stale pre-correction or undone copies can NEVER enter training.
     - Preserves full append-only ``corrections.jsonl`` audit history inside the exported bundle.
     - Skips any episode with ``excluded_from_training``, ``undone``/``invalidated``, bad QC,
       forbidden GT source, or ``trust_tier == "UNVERIFIED"``.
-    - Deduplicates episodes by sha256 of ``tactile_taxels`` + ``resultant_wrench`` and globally-unique ``episode_id``.
     - Assigns ``sample_weight``: ``2.0`` if ``was_correction``, ``1.0`` for ``GOLD``, ``0.7`` for ``SILVER``.
     - Preserves existing ``sample_id -> train|test`` assignments from ``benchmark_split_path`` so
       Gen 1 -> Gen 2 -> Gen 3 holdout comparisons are strictly apples-to-apples.
     """
+    from .episode_qc import (
+        FORBIDDEN_GT_SOURCES,
+        SourceProvenance,
+        compute_active_contact_tactile_sha256_from_npz,
+        compute_raw_tactile_sha256_from_npz,
+        is_production_eligible_provenance,
+        normalize_source_provenance,
+    )
+
     dirs = [Path(d) for d in dataset_dirs]
     existing_dirs = [d for d in dirs if d.exists()]
     if not existing_dirs:
         raise FileNotFoundError(f"None of the dataset directories exist: {[str(d) for d in dirs]}")
+
+    trusted_resolved: Optional[set[Path]] = (
+        {Path(p).resolve() for p in trusted_legacy_base_dirs}
+        if trusted_legacy_base_dirs is not None
+        else None
+    )
+
+    def _dir_trusts_legacy_missing(d: Path) -> bool:
+        if trusted_resolved is not None:
+            return d.resolve() in trusted_resolved
+        # Direct backwards-compatible caller: only allow missing provenance on explicit
+        # historical v1 archives that are NOT worker shift uploads.
+        if _is_shift_dataset_dir(d):
+            return False
+        return _read_dir_manifest_schema(d) in _LEGACY_V1_ARCHIVE_SCHEMAS
 
     # Load existing locked benchmark split if present
     split_path = Path(benchmark_split_path) if benchmark_split_path is not None else None
@@ -3175,32 +3248,52 @@ def merge_and_export_colab_bundle(
     latest_corr_by_sha: Dict[str, Dict[str, Any]] = {}
     latest_corr_by_dir_ep: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for corr in all_corrections:
-        c_sha = str(corr.get("content_sha256") or "").strip().lower()
+        for sha_key in ("raw_tactile_sha256", "content_sha256"):
+            c_sha = str(corr.get(sha_key) or "").strip().lower()
+            if c_sha:
+                latest_corr_by_sha[c_sha] = corr
         c_eid = str(corr.get("episode_id") or "").strip()
         c_dir = str(corr.get("_source_dir") or "")
-        if c_sha:
-            latest_corr_by_sha[c_sha] = corr
         if c_dir and c_eid:
             latest_corr_by_dir_ep[(c_dir, c_eid)] = corr
 
-    # Pass 2: Discover all occurrences across all dirs and reconcile duplicates by content_sha256
-    # BEFORE applying eligibility filters so a newer undo/correction ALWAYS supersedes an older archive copy.
+    # Pass 2: Discover all occurrences across all dirs and deduplicate by canonical raw_tactile_sha256
+    # AND active_contact_tactile_sha256 (catches re-segmented replays) BEFORE applying eligibility filters
+    # so a newer undo/correction supersedes an older archive copy AND physical captures always outrank replays.
     by_digest: Dict[str, List[Dict[str, Any]]] = {}
+    active_to_primary: Dict[str, str] = {}
     digest_order: List[str] = []
+    duplicate_reasons: Dict[str, int] = {}
     order_idx = 0
     for d in existing_dirs:
         man_ts, pack_ts = _read_dir_timestamps(d)
+        trust_legacy = _dir_trusts_legacy_missing(d)
         for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
-            digest = _episode_content_sha256(npz_path)
-            if digest not in by_digest:
-                by_digest[digest] = []
-                digest_order.append(digest)
-            by_digest[digest].append(
+            raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
+            active_sha = compute_active_contact_tactile_sha256_from_npz(npz_path)
+            dup_reason: Optional[str] = None
+            if raw_sha in by_digest:
+                group_key = raw_sha
+                dup_reason = "raw_tactile_sha256"
+            elif active_sha and active_sha in active_to_primary:
+                group_key = active_to_primary[active_sha]
+                dup_reason = "active_contact_tactile_sha256"
+            else:
+                group_key = raw_sha
+                by_digest[group_key] = []
+                digest_order.append(group_key)
+                if active_sha:
+                    active_to_primary[active_sha] = group_key
+
+            by_digest[group_key].append(
                 {
                     "npz_path": npz_path,
                     "source_dir": d,
                     "meta": dict(meta),
-                    "digest": digest,
+                    "digest": raw_sha,
+                    "active_contact_sha": active_sha,
+                    "dup_reason": dup_reason,
+                    "trust_legacy_missing": trust_legacy,
                     "manifest_updated_at": man_ts,
                     "archive_packed_at": pack_ts,
                     "order_idx": order_idx,
@@ -3208,8 +3301,13 @@ def merge_and_export_colab_bundle(
             )
             order_idx += 1
 
-    def _occurrence_rank(occ: Dict[str, Any]) -> Tuple[int, str, int, int, int, str, str, int]:
+    def _occurrence_rank(occ: Dict[str, Any]) -> Tuple[int, int, str, int, int, int, int]:
         m = occ["meta"]
+        prod_prov_ok, _ = is_production_eligible_provenance(
+            m,
+            trust_legacy_missing=bool(occ["trust_legacy_missing"]),
+            allow_non_physical=False,
+        )
         mut_ts = max(
             str(m.get("corrected_at_utc") or ""),
             str(m.get("undone_at_utc") or ""),
@@ -3218,23 +3316,28 @@ def merge_and_export_colab_bundle(
         gt_st = str(m.get("ground_truth_status", "")).strip().lower()
         is_explicit_excl = bool(m.get("excluded_from_training", False)) or gt_st in ("undone", "invalidated")
         is_corrected = bool(m.get("was_correction", False)) or gt_st == "corrected"
+        is_mutated = bool(mut_ts or is_explicit_excl or is_corrected)
         is_gold_silver = str(m.get("trust_tier", "GOLD")).strip().upper() in ("GOLD", "SILVER")
+        # For mutated copies (undo/correction/invalidation), newer order/timestamp wins;
+        # for unmutated identical raw tactile duplicates, the earliest original recording wins
+        # so a later clone with a newly minted physical_specimen_id never hijacks the original.
+        tie_order = int(occ["order_idx"]) if is_mutated else -int(occ["order_idx"])
         return (
-            1 if (mut_ts or is_explicit_excl or is_corrected) else 0,
+            1 if prod_prov_ok else 0,
+            1 if is_mutated else 0,
             mut_ts,
             1 if is_explicit_excl else 0,
             1 if is_corrected else 0,
             1 if is_gold_silver else 0,
-            str(occ["manifest_updated_at"]),
-            str(occ["archive_packed_at"]),
-            int(occ["order_idx"]),
+            tie_order,
         )
 
     skipped_unverified = 0
+    skipped_non_physical = 0
+    skipped_provenance_reasons: Dict[str, int] = {}
     skipped_duplicates = 0
     seen_global_ep_ids: set[str] = set()
-
-    from .episode_qc import FORBIDDEN_GT_SOURCES
+    seen_raw_tactile_hashes: set[str] = set()
 
     forbidden_sources = set(FORBIDDEN_GT_SOURCES) | {"unlabelled"}
 
@@ -3260,17 +3363,31 @@ def merge_and_export_colab_bundle(
             return True
         return False
 
+    def _record_dup_reasons(occs_list: Sequence[Dict[str, Any]], winner_occ: Dict[str, Any]) -> None:
+        win_digest = str(winner_occ.get("digest") or "")
+        for o in occs_list:
+            if o is winner_occ:
+                continue
+            r = "raw_tactile_sha256" if str(o.get("digest") or "") == win_digest else "active_contact_tactile_sha256"
+            duplicate_reasons[r] = duplicate_reasons.get(r, 0) + 1
+
     candidates: List[Dict[str, Any]] = []
-    for digest in digest_order:
-        occs = by_digest[digest]
+    for group_key in digest_order:
+        occs = by_digest[group_key]
         winner = max(occs, key=_occurrence_rank)
         npz_path = winner["npz_path"]
         d = winner["source_dir"]
         meta = dict(winner["meta"])
+        digest = str(winner["digest"])
+        active_sha = str(winner.get("active_contact_sha") or "")
         src_ep_id = str(meta.get("episode_id") or npz_path.stem)
 
         # Apply latest authoritative correction record from corrections.jsonl if present
-        auth_corr = latest_corr_by_sha.get(digest.lower()) or latest_corr_by_dir_ep.get((str(d), src_ep_id))
+        auth_corr = (
+            latest_corr_by_sha.get(digest.lower())
+            or latest_corr_by_sha.get(str(meta.get("content_sha256") or "").strip().lower())
+            or latest_corr_by_dir_ep.get((str(d), src_ep_id))
+        )
         if auth_corr is not None:
             corr_ts = str(auth_corr.get("timestamp_utc") or "")
             meta_mut_ts = max(
@@ -3281,6 +3398,21 @@ def merge_and_export_colab_bundle(
             if not meta_mut_ts or not corr_ts or corr_ts >= meta_mut_ts:
                 meta = _apply_authoritative_correction(meta, auth_corr)
 
+        # Fail-closed provenance check BEFORE admission
+        prov_ok, prov_reason = is_production_eligible_provenance(
+            meta,
+            trust_legacy_missing=bool(winner["trust_legacy_missing"]),
+            allow_non_physical=bool(allow_non_physical_provenance),
+        )
+        if not prov_ok:
+            skipped_non_physical += 1
+            skipped_provenance_reasons[prov_reason] = skipped_provenance_reasons.get(prov_reason, 0) + 1
+            if len(occs) > 1:
+                skipped_duplicates += len(occs) - 1
+                _record_dup_reasons(occs, winner)
+            skipped_unverified += 1
+            continue
+
         if _is_ineligible_meta(meta):
             distinct_dirs = {str(o["source_dir"]) for o in occs}
             if len(occs) > 1 and len(distinct_dirs) == 1 and all(_is_ineligible_meta(o["meta"]) for o in occs):
@@ -3288,11 +3420,18 @@ def merge_and_export_colab_bundle(
             else:
                 if len(occs) > 1:
                     skipped_duplicates += len(occs) - 1
+                    _record_dup_reasons(occs, winner)
                 skipped_unverified += 1
             continue
 
         if len(occs) > 1:
             skipped_duplicates += len(occs) - 1
+            _record_dup_reasons(occs, winner)
+
+        if digest in seen_raw_tactile_hashes:
+            skipped_duplicates += 1
+            duplicate_reasons["raw_tactile_sha256"] = duplicate_reasons.get("raw_tactile_sha256", 0) + 1
+            continue
 
         gt_status = str(meta.get("ground_truth_status", "")).strip().lower()
         trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
@@ -3301,8 +3440,29 @@ def merge_and_export_colab_bundle(
         if src_ep_id and not _is_legacy_local_ep_id(src_ep_id):
             if src_ep_id in seen_global_ep_ids:
                 skipped_duplicates += 1
+                duplicate_reasons["episode_id"] = duplicate_reasons.get("episode_id", 0) + 1
                 continue
             seen_global_ep_ids.add(src_ep_id)
+
+        seen_raw_tactile_hashes.add(digest)
+
+        # Normalize final provenance fields on admitted episode
+        eff_src_prov = normalize_source_provenance(meta.get("source_provenance"))
+        eff_orig_prov = normalize_source_provenance(meta.get("original_source_provenance"))
+        inferred_legacy = False
+        if prov_reason == "legacy_base_original_physical":
+            eff_src_prov = SourceProvenance.ORIGINAL_PHYSICAL.value
+            eff_orig_prov = SourceProvenance.ORIGINAL_PHYSICAL.value
+            inferred_legacy = True
+        else:
+            if not eff_src_prov:
+                eff_src_prov = eff_orig_prov or "missing"
+            if not eff_orig_prov:
+                eff_orig_prov = (
+                    SourceProvenance.ORIGINAL_PHYSICAL.value
+                    if eff_src_prov == SourceProvenance.CORRECTED_LABEL.value
+                    else eff_src_prov
+                )
 
         was_correction = bool(meta.get("was_correction", False))
         if was_correction:
@@ -3321,7 +3481,13 @@ def merge_and_export_colab_bundle(
                 meta.get("object_label") or meta.get("ground_truth_label") or meta.get("label") or "unknown"
             ).strip()
         label = _sanitize_slug(raw_label)
-        sample_id = str(meta.get("sample_id") or f"{label}_{src_ep_id}").strip()
+        sample_id = str(meta.get("sample_id") or meta.get("physical_specimen_id") or f"{label}_{src_ep_id}").strip()
+        phys_spec_id = str(meta.get("physical_specimen_id") or sample_id).strip()
+        src_spec_id = (
+            str(meta.get("source_specimen_id")).strip()
+            if meta.get("source_specimen_id") not in (None, "")
+            else None
+        )
 
         candidates.append(
             {
@@ -3332,10 +3498,17 @@ def merge_and_export_colab_bundle(
                 "meta": meta,
                 "label": label,
                 "sample_id": sample_id,
+                "physical_specimen_id": phys_spec_id,
+                "source_specimen_id": src_spec_id,
+                "source_provenance": eff_src_prov,
+                "original_source_provenance": eff_orig_prov,
+                "provenance_inferred_legacy_base": inferred_legacy,
                 "trust_tier": trust_tier,
                 "was_correction": was_correction,
                 "sample_weight": sample_weight,
                 "content_sha256": digest,
+                "raw_tactile_sha256": digest,
+                "active_contact_tactile_sha256": active_sha,
             }
         )
 
@@ -3379,6 +3552,7 @@ def merge_and_export_colab_bundle(
     test_ep_ids: List[str] = []
     class_counts: Dict[str, int] = {}
     tier_counts: Dict[str, int] = {"GOLD": 0, "SILVER": 0}
+    provenance_counts: Dict[str, int] = {}
     correction_count = 0
 
     with zipfile.ZipFile(out_zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -3393,6 +3567,8 @@ def merge_and_export_colab_bundle(
             lbl = item["label"]
             class_counts[lbl] = class_counts.get(lbl, 0) + 1
             tier_counts[item["trust_tier"]] = tier_counts.get(item["trust_tier"], 0) + 1
+            prov_key = str(item["source_provenance"])
+            provenance_counts[prov_key] = provenance_counts.get(prov_key, 0) + 1
             if item["was_correction"]:
                 correction_count += 1
 
@@ -3418,11 +3594,18 @@ def merge_and_export_colab_bundle(
                     "source_episode_id": item["source_episode_id"],
                     "object_label": lbl,
                     "sample_id": item["sample_id"],
+                    "physical_specimen_id": item["physical_specimen_id"],
+                    "source_specimen_id": item["source_specimen_id"],
+                    "source_provenance": item["source_provenance"],
+                    "original_source_provenance": item["original_source_provenance"],
+                    "provenance_inferred_legacy_base": bool(item["provenance_inferred_legacy_base"]),
                     "trust_tier": item["trust_tier"],
                     "was_correction": item["was_correction"],
                     "sample_weight": item["sample_weight"],
                     "split": split_name,
                     "content_sha256": item["content_sha256"],
+                    "raw_tactile_sha256": item["raw_tactile_sha256"],
+                    "active_contact_tactile_sha256": item["active_contact_tactile_sha256"],
                     "npz_file": npz_arc,
                     "meta_file": meta_arc,
                     "peak_keyframe": peak_kf_arc,
@@ -3439,11 +3622,16 @@ def merge_and_export_colab_bundle(
                     "source_episode_id": item["source_episode_id"],
                     "object_label": lbl,
                     "sample_id": item["sample_id"],
+                    "source_provenance": item["source_provenance"],
+                    "original_source_provenance": item["original_source_provenance"],
+                    "source_specimen_id": item["source_specimen_id"],
                     "trust_tier": item["trust_tier"],
                     "was_correction": item["was_correction"],
                     "sample_weight": item["sample_weight"],
                     "split": split_name,
                     "content_sha256": item["content_sha256"],
+                    "raw_tactile_sha256": item["raw_tactile_sha256"],
+                    "active_contact_tactile_sha256": item["active_contact_tactile_sha256"],
                     "n_frames": int(merged_meta.get("n_frames", 0)),
                     "duration_s": float(merged_meta.get("duration_s", 0.0) or 0.0),
                     "finger_names": list(merged_meta.get("finger_names", [])),
@@ -3460,9 +3648,25 @@ def merge_and_export_colab_bundle(
                     "device_id": str(merged_meta.get("device_id") or ""),
                     "site_id": str(merged_meta.get("site_id") or ""),
                     "timestamp": str(merged_meta.get("timestamp") or merged_meta.get("recorded_at_utc") or ""),
-                    "physical_specimen_id": str(merged_meta.get("physical_specimen_id") or item["sample_id"]),
+                    "physical_specimen_id": item["physical_specimen_id"],
                 }
             )
+
+        # Hard zero-leakage invariant across train/test on both physical_specimen_id and raw_tactile_sha256
+        train_hashes = {e["raw_tactile_sha256"] for e in merged_episodes if e["split"] != "test"}
+        test_hashes = {e["raw_tactile_sha256"] for e in merged_episodes if e["split"] == "test"}
+        if train_hashes & test_hashes:
+            raise AssertionError(
+                f"raw_tactile_sha256 leakage detected between train and test splits: {sorted(train_hashes & test_hashes)[:3]}"
+            )
+        train_specs = {e["physical_specimen_id"] for e in merged_episodes if e["split"] != "test"}
+        test_specs = {e["physical_specimen_id"] for e in merged_episodes if e["split"] == "test"}
+        if train_specs & test_specs:
+            raise AssertionError(
+                f"physical_specimen_id leakage detected between train and test splits: {sorted(train_specs & test_specs)[:3]}"
+            )
+
+        unique_physical_specimens = len({e["physical_specimen_id"] for e in merged_episodes})
 
         benchmark_split_obj = {
             "schema": BENCHMARK_SPLIT_SCHEMA,
@@ -3481,12 +3685,18 @@ def merge_and_export_colab_bundle(
             "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "source_dirs": [str(d) for d in existing_dirs],
             "episode_count": len(merged_episodes),
+            "unique_physical_specimens": unique_physical_specimens,
             "train_episodes": len(train_ep_ids),
             "test_episodes": len(test_ep_ids),
             "skipped_unverified": skipped_unverified,
+            "skipped_non_physical": skipped_non_physical,
+            "skipped_provenance_reasons": dict(sorted(skipped_provenance_reasons.items())),
             "skipped_duplicates": skipped_duplicates,
+            "duplicate_reasons": dict(sorted(duplicate_reasons.items())),
+            "allow_non_physical_provenance": bool(allow_non_physical_provenance),
             "class_counts": dict(sorted(class_counts.items())),
             "trust_tier_counts": tier_counts,
+            "provenance_counts": dict(sorted(provenance_counts.items())),
             "correction_count": correction_count,
             "correction_audit_count": len(all_corrections),
             "episodes": merged_episodes,
@@ -3509,12 +3719,18 @@ def merge_and_export_colab_bundle(
         "out_zip": str(out_zip_path),
         "benchmark_split_path": str(split_path) if split_path is not None else None,
         "total_episodes": len(merged_episodes),
+        "unique_physical_specimens": unique_physical_specimens,
         "train_episodes": len(train_ep_ids),
         "test_episodes": len(test_ep_ids),
         "skipped_unverified": skipped_unverified,
+        "skipped_non_physical": skipped_non_physical,
+        "skipped_provenance_reasons": dict(sorted(skipped_provenance_reasons.items())),
         "skipped_duplicates": skipped_duplicates,
+        "duplicate_reasons": dict(sorted(duplicate_reasons.items())),
+        "allow_non_physical_provenance": bool(allow_non_physical_provenance),
         "class_counts": dict(sorted(class_counts.items())),
         "trust_tier_counts": tier_counts,
+        "provenance_counts": dict(sorted(provenance_counts.items())),
         "correction_count": correction_count,
         "correction_audit_count": len(all_corrections),
         "source_dirs": [str(d) for d in existing_dirs],

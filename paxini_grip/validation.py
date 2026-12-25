@@ -69,6 +69,8 @@ class ForcePromoteForbiddenError(PermissionError):
 def _item_group_value(item: Dict[str, Any], dim: str) -> str:
     if dim == "physical_specimen_id":
         return str(item.get("physical_specimen_id") or item.get("sample_id") or "").strip()
+    if dim == "raw_tactile_sha256":
+        return str(item.get("raw_tactile_sha256") or item.get("content_sha256") or "").strip().lower()
     if dim == "collection_date":
         raw = str(item.get("collection_date") or "").strip()
         if raw:
@@ -128,14 +130,24 @@ def assert_zero_group_leakage(
 ) -> Dict[str, Any]:
     """Assert zero overlap across train / val / benchmark splits on every specified dimension.
 
-    Always verifies `physical_specimen_id` (repeated pinches of the same specimen MUST
-    never cross splits) plus every other specified dimension that is populated across items.
+    Always verifies ``physical_specimen_id`` (repeated pinches of the same specimen MUST
+    never cross splits) AND ``raw_tactile_sha256`` (identical raw tactile arrays MUST never
+    cross splits even under different specimen IDs) plus every other specified dimension.
     """
     split_names = sorted(splits.keys())
     checked: Dict[str, Dict[str, int]] = {}
     violations: List[str] = []
 
-    for dim in dimensions:
+    check_dims = list(dict.fromkeys(["physical_specimen_id", *dimensions]))
+    has_raw_hashes = any(
+        bool(_item_group_value(it, "raw_tactile_sha256"))
+        for sp in split_names
+        for it in splits[sp]
+    )
+    if has_raw_hashes and "raw_tactile_sha256" not in check_dims:
+        check_dims.append("raw_tactile_sha256")
+
+    for dim in check_dims:
         sets_by_split: Dict[str, Set[str]] = {}
         for sp in split_names:
             vals = {_item_group_value(it, dim) for it in splits[sp]}
@@ -170,11 +182,14 @@ def build_strict_group_splits(
     """Assign items to strictly disjoint `train`, `val`, and `benchmark` (test) splits.
 
     - Preserves any locked `protected_benchmark_specimens` strictly inside `benchmark`.
-    - Clusters episodes by all `enforce_dimensions` (at minimum `physical_specimen_id`) so
-      no enforced group can ever straddle two splits.
+    - Clusters episodes by all `enforce_dimensions` (at minimum `physical_specimen_id` and
+      `raw_tactile_sha256` when present) so no enforced group or identical raw tactile
+      recording can ever straddle two splits.
     - Runs `assert_zero_group_leakage` before returning.
     """
     dims = list(dict.fromkeys(["physical_specimen_id", *enforce_dimensions]))
+    if any(_item_group_value(it, "raw_tactile_sha256") for it in items) and "raw_tactile_sha256" not in dims:
+        dims.append("raw_tactile_sha256")
     comps = _disjoint_group_components(items, enforce_dimensions=dims)
 
     locked_bench = set(protected_benchmark_specimens or set())

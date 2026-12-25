@@ -46,6 +46,7 @@ from .batch_collection import (
     TaskSchedule,
     load_task_schedule,
 )
+from .episode_qc import SourceProvenance, normalize_source_provenance
 from .features import count_drops
 from .i18n import DEFAULT_LANGUAGE, next_language, normalize_language, prompt_overrides_for, t
 from .rerun_ui import WorkerHudSnapshot
@@ -416,6 +417,9 @@ class CapturedPinch:
     contact_fingers: Set[str] = field(default_factory=set)
     sensor_faults: Set[str] = field(default_factory=set)
     last_contact_s: Optional[float] = None
+    is_replay: bool = False
+    source_provenance: Optional[str] = None
+    source_specimen_id: Optional[str] = None
 
     @property
     def duration_s(self) -> float:
@@ -536,6 +540,7 @@ class WorkerModeController:
         validate_undo: Optional[Callable[[EpisodeRecord], None]] = None,
         online_worker: Optional[Any] = None,
         admin_diagnostics: bool = False,
+        replay_mode: bool = False,
     ) -> None:
         self.session = session
         self.lang = normalize_language(lang)
@@ -556,6 +561,7 @@ class WorkerModeController:
         self.on_undo = on_undo
         self.validate_undo = validate_undo
         self.admin_diagnostics = bool(admin_diagnostics)
+        self.replay_mode = bool(replay_mode)
 
         self.phase = WorkerPhase.DISCONNECTED
         self.glove_status = "disconnected"
@@ -774,8 +780,22 @@ class WorkerModeController:
 
         if self.phase in (WorkerPhase.READY, WorkerPhase.NEEDS_BATCH, WorkerPhase.BATCH_COMPLETE):
             if any_contact:
+                frame_prov = normalize_source_provenance(getattr(frame, "source_provenance", None))
+                frame_is_replay = bool(
+                    self.replay_mode
+                    or getattr(frame, "is_replay", False)
+                    or frame_prov == SourceProvenance.RECORDED_REPLAY.value
+                )
                 self._pinch = CapturedPinch(
-                    finger_names=self.fingers, calibration_id=reading.calibration_id
+                    finger_names=self.fingers,
+                    calibration_id=reading.calibration_id,
+                    is_replay=frame_is_replay,
+                    source_provenance=(
+                        SourceProvenance.RECORDED_REPLAY.value
+                        if frame_is_replay
+                        else (frame_prov or SourceProvenance.ORIGINAL_PHYSICAL.value)
+                    ),
+                    source_specimen_id=getattr(frame, "source_specimen_id", None),
                 )
                 self._pinch_start_t = t_now
                 self._release_t = None
@@ -785,6 +805,14 @@ class WorkerModeController:
 
         if self.phase == WorkerPhase.PINCHING and self._pinch is not None:
             p = self._pinch
+            frame_prov = normalize_source_provenance(getattr(frame, "source_provenance", None))
+            if self.replay_mode or getattr(frame, "is_replay", False) or frame_prov == SourceProvenance.RECORDED_REPLAY.value:
+                p.is_replay = True
+                p.source_provenance = SourceProvenance.RECORDED_REPLAY.value
+            elif frame_prov and not p.is_replay and p.source_provenance == SourceProvenance.ORIGINAL_PHYSICAL.value:
+                p.source_provenance = frame_prov
+            if not p.source_specimen_id and getattr(frame, "source_specimen_id", None):
+                p.source_specimen_id = getattr(frame, "source_specimen_id", None)
             p.timestamps_s.append(t_now)
             p.raw_forces.append(dict(reading.raw_forces_n))
             p.raw_taxels.append(dict(reading.raw_distributed_lsb))
@@ -947,6 +975,12 @@ class WorkerModeController:
         if accepted and self.episode_sink is not None:
             task = self.session.active_task
             assert task is not None
+            eff_is_replay = bool(self.replay_mode or pinch.is_replay)
+            eff_prov = (
+                SourceProvenance.RECORDED_REPLAY.value
+                if eff_is_replay
+                else (pinch.source_provenance or SourceProvenance.ORIGINAL_PHYSICAL.value)
+            )
             meta = {
                 **task.to_dict(),
                 "specimen_id": progress.next_specimen_id,
@@ -956,6 +990,10 @@ class WorkerModeController:
                 "model_prediction_before_update": prediction,
                 "calibration_id": pinch.calibration_id,
                 "worker_id": self.session.worker_id,
+                "is_replay": eff_is_replay,
+                "source_provenance": eff_prov,
+                "original_source_provenance": eff_prov,
+                "source_specimen_id": pinch.source_specimen_id,
             }
             try:
                 data_ref = self.episode_sink(pinch, meta)
@@ -1305,6 +1343,8 @@ class WorkerDatasetSink:
         session_id: str = "",
         model_version: str = "none",
         run_qc: bool = False,
+        replay_mode: bool = False,
+        source_provenance: Optional[str | SourceProvenance] = None,
     ) -> None:
         self.shift_dir = Path(shift_dir)
         self.device_id = str(device_id or "")
@@ -1312,6 +1352,15 @@ class WorkerDatasetSink:
         self.session_id = str(session_id or self.shift_dir.name)
         self.model_version = str(model_version or "none")
         self.run_qc = bool(run_qc)
+        self.replay_mode = bool(replay_mode)
+        self.source_provenance = (
+            SourceProvenance.RECORDED_REPLAY.value
+            if self.replay_mode
+            else (
+                normalize_source_provenance(source_provenance)
+                or SourceProvenance.ORIGINAL_PHYSICAL.value
+            )
+        )
         self._recorders: Dict[Path, Any] = {}
         self.last_qc_status: Optional[str] = None
         self.last_qc_training_eligible: Optional[bool] = None
@@ -1461,6 +1510,8 @@ class WorkerDatasetSink:
                 device_id=self.device_id or "dev_worker",
                 session_id=self.session_id,
                 model_version=self.model_version,
+                source_provenance=self.source_provenance,
+                replay_mode=self.replay_mode,
             )
             self._recorders[root] = rec
         return rec
@@ -1471,6 +1522,32 @@ class WorkerDatasetSink:
         rec = self._recorder(names, n_tax)
         pred_obj = meta.get("model_prediction_before_update")
         conf_val = pred_obj.get("confidence") if isinstance(pred_obj, Mapping) else None
+        eff_is_replay = bool(
+            self.replay_mode
+            or pinch.is_replay
+            or meta.get("is_replay", False)
+            or normalize_source_provenance(meta.get("source_provenance")) == SourceProvenance.RECORDED_REPLAY.value
+            or normalize_source_provenance(pinch.source_provenance) == SourceProvenance.RECORDED_REPLAY.value
+        )
+        eff_src_prov = (
+            SourceProvenance.RECORDED_REPLAY.value
+            if eff_is_replay
+            else (
+                normalize_source_provenance(meta.get("source_provenance"))
+                or normalize_source_provenance(pinch.source_provenance)
+                or self.source_provenance
+                or SourceProvenance.ORIGINAL_PHYSICAL.value
+            )
+        )
+        eff_orig_prov = (
+            SourceProvenance.RECORDED_REPLAY.value
+            if eff_is_replay
+            else (
+                normalize_source_provenance(meta.get("original_source_provenance"))
+                or eff_src_prov
+            )
+        )
+        eff_src_spec = meta.get("source_specimen_id") or pinch.source_specimen_id
         saved = rec.save_episode(
             timestamps_s=pinch.timestamps_s,
             taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
@@ -1494,9 +1571,13 @@ class WorkerDatasetSink:
                 "derived_features": dict(meta.get("quality") or {}),
                 "trust_tier": "GOLD",
                 "calibrated_wrench_n": [[list(fr.get(n, (0.0, 0.0, 0.0))) for n in names] for fr in pinch.cal_forces],
+                "is_replay": eff_is_replay,
             },
             run_qc=self.run_qc,
             camera_enabled=False,
+            source_provenance=eff_src_prov,
+            original_source_provenance=eff_orig_prov,
+            source_specimen_id=str(eff_src_spec) if eff_src_spec not in (None, "") else None,
         )
         dq = saved.get("data_quality_status")
         if isinstance(dq, Mapping):

@@ -25,9 +25,12 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 import hashlib
+import io
 import math
-from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -61,6 +64,169 @@ REQUIRED_EPISODE_FIELDS: Tuple[str, ...] = (
     "data_quality_status",      # 21. data quality status (GOLD/SILVER/UNLABELLED/REJECTED/REVIEW)
     "synchronisation_status",   # 22. synchronisation status
 )
+
+# Provenance & anti-contamination metadata fields (stored alongside the 22 required fields)
+PROVENANCE_EPISODE_FIELDS: Tuple[str, ...] = (
+    "source_provenance",
+    "original_source_provenance",
+    "raw_tactile_sha256",
+    "source_specimen_id",
+)
+
+
+class SourceProvenance(str, Enum):
+    """Immutable source provenance for every tactile recording.
+
+    In production training & evaluation, ONLY ``original_physical`` and ``corrected_label``
+    (whose ``original_source_provenance == "original_physical"``) are eligible by default.
+    """
+
+    ORIGINAL_PHYSICAL = "original_physical"
+    RECORDED_REPLAY = "recorded_replay"
+    DERIVED = "derived"
+    AUGMENTED = "augmented"
+    CORRECTED_LABEL = "corrected_label"
+    SYNTHETIC_FIXTURE = "synthetic_fixture"
+
+
+VALID_SOURCE_PROVENANCES: Tuple[str, ...] = tuple(m.value for m in SourceProvenance)
+PRODUCTION_ELIGIBLE_PROVENANCES: frozenset[str] = frozenset({
+    SourceProvenance.ORIGINAL_PHYSICAL.value,
+    SourceProvenance.CORRECTED_LABEL.value,
+})
+NON_PHYSICAL_PROVENANCES: frozenset[str] = frozenset({
+    SourceProvenance.RECORDED_REPLAY.value,
+    SourceProvenance.DERIVED.value,
+    SourceProvenance.AUGMENTED.value,
+    SourceProvenance.SYNTHETIC_FIXTURE.value,
+})
+
+
+def normalize_source_provenance(value: Optional[str | SourceProvenance]) -> Optional[str]:
+    """Return canonical lowercase provenance value, or ``None`` if absent/empty."""
+    if value is None:
+        return None
+    if isinstance(value, SourceProvenance):
+        return value.value
+    s = str(value).strip().lower()
+    return s if s else None
+
+
+def validate_source_provenance(value: str | SourceProvenance) -> str:
+    """Validate and return a canonical ``SourceProvenance`` string; raises ``ValueError`` otherwise."""
+    norm = normalize_source_provenance(value)
+    if norm is None or norm not in VALID_SOURCE_PROVENANCES:
+        raise ValueError(
+            f"Invalid source_provenance={value!r}; expected one of {VALID_SOURCE_PROVENANCES}"
+        )
+    return norm
+
+
+def resolve_provenance_fields(
+    *,
+    source_provenance: Optional[str | SourceProvenance] = None,
+    original_source_provenance: Optional[str | SourceProvenance] = None,
+    source_specimen_id: Optional[str] = None,
+    default_source_provenance: str | SourceProvenance = SourceProvenance.ORIGINAL_PHYSICAL,
+) -> Tuple[str, str, Optional[str]]:
+    """Resolve immutable provenance fields while preventing provenance laundering.
+
+    - Validates ``source_provenance`` and ``original_source_provenance`` against ``SourceProvenance``.
+    - Forbids promoting a non-physical ``original_source_provenance`` (e.g. ``recorded_replay`` or
+      ``synthetic_fixture``) into ``source_provenance == "original_physical"``.
+    - Returns ``(source_provenance, original_source_provenance, source_specimen_id_or_None)``.
+    """
+    src_norm = normalize_source_provenance(source_provenance)
+    if src_norm is None:
+        src_norm = validate_source_provenance(default_source_provenance)
+    else:
+        src_norm = validate_source_provenance(src_norm)
+
+    orig_norm = normalize_source_provenance(original_source_provenance)
+    if orig_norm is not None:
+        orig_norm = validate_source_provenance(orig_norm)
+    elif src_norm == SourceProvenance.CORRECTED_LABEL.value:
+        orig_norm = SourceProvenance.ORIGINAL_PHYSICAL.value
+    else:
+        orig_norm = src_norm
+
+    if (
+        src_norm == SourceProvenance.ORIGINAL_PHYSICAL.value
+        and orig_norm != SourceProvenance.ORIGINAL_PHYSICAL.value
+    ):
+        raise ValueError(
+            f"Cannot mark recording as source_provenance='original_physical' when "
+            f"original_source_provenance={orig_norm!r}."
+        )
+    if orig_norm == SourceProvenance.CORRECTED_LABEL.value:
+        raise ValueError(
+            "original_source_provenance must identify the underlying capture provenance "
+            "(e.g. 'original_physical'), not 'corrected_label'."
+        )
+
+    src_spec = str(source_specimen_id).strip() if source_specimen_id not in (None, "") else None
+    return src_norm, orig_norm, src_spec
+
+
+def is_production_eligible_provenance(
+    meta: Mapping[str, Any],
+    *,
+    trust_legacy_missing: bool = False,
+    allow_non_physical: bool = False,
+) -> Tuple[bool, str]:
+    """Fail-closed provenance eligibility check for production training & evaluation.
+
+    - By default (``allow_non_physical=False``), ONLY ``original_physical`` and ``corrected_label``
+      with ``original_source_provenance == "original_physical"`` are eligible.
+    - ``recorded_replay``, ``derived``, ``augmented``, ``synthetic_fixture``, unknown values,
+      and missing provenance (unless ``trust_legacy_missing=True`` for an explicitly declared
+      historical base archive) are hard-blocked.
+    """
+    src = normalize_source_provenance(meta.get("source_provenance"))
+    orig = normalize_source_provenance(meta.get("original_source_provenance"))
+
+    if src is None:
+        if orig in NON_PHYSICAL_PROVENANCES:
+            if allow_non_physical:
+                return True, f"staging_override_allowed:{orig}"
+            return False, f"non_physical_original_provenance:{orig}"
+        if orig is not None and orig not in VALID_SOURCE_PROVENANCES:
+            return False, f"unknown_original_provenance:{orig}"
+        if trust_legacy_missing:
+            return True, "legacy_base_original_physical"
+        if allow_non_physical:
+            return True, "staging_override_allowed:missing_source_provenance"
+        return False, "missing_source_provenance"
+
+    if src not in VALID_SOURCE_PROVENANCES:
+        return False, f"unknown_source_provenance:{src}"
+
+    if orig is not None and orig not in VALID_SOURCE_PROVENANCES:
+        return False, f"unknown_original_provenance:{orig}"
+
+    if src in NON_PHYSICAL_PROVENANCES:
+        if allow_non_physical:
+            return True, f"staging_override_allowed:{src}"
+        return False, f"non_physical_provenance:{src}"
+
+    if src == SourceProvenance.ORIGINAL_PHYSICAL.value:
+        if orig is not None and orig != SourceProvenance.ORIGINAL_PHYSICAL.value:
+            if allow_non_physical and orig in NON_PHYSICAL_PROVENANCES:
+                return True, f"staging_override_allowed:{orig}"
+            return False, f"non_physical_original_provenance:{orig}"
+        return True, SourceProvenance.ORIGINAL_PHYSICAL.value
+
+    if src == SourceProvenance.CORRECTED_LABEL.value:
+        if orig == SourceProvenance.ORIGINAL_PHYSICAL.value:
+            return True, SourceProvenance.CORRECTED_LABEL.value
+        if orig is None and trust_legacy_missing:
+            return True, SourceProvenance.CORRECTED_LABEL.value
+        if allow_non_physical and orig in NON_PHYSICAL_PROVENANCES:
+            return True, f"staging_override_allowed:corrected_{orig}"
+        return False, f"corrected_non_physical_origin:{orig or 'missing'}"
+
+    return False, f"unknown_source_provenance:{src}"
+
 
 # 6 required tactile interaction phases (Section 11)
 SIX_PHASES: Tuple[str, ...] = (
@@ -189,15 +355,101 @@ def pseudonymize_identifier(raw_id: Optional[str], *, namespace: str = "paxini",
     return f"{namespace}_{digest}"
 
 
+def _canonical_tactile_arrays(
+    taxels_arr: np.ndarray,
+    wrench_arr: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Normalize raw tactile arrays to deterministic C-contiguous float32 with +0.0 canonicalization.
+
+    IEEE-754 float32 represents every int16 taxel value (-32768..32767) losslessly, so
+    identical raw tactile readings hash identically regardless of int16/int32/float32/float64
+    storage dtype, memory strides, or signed zeros.
+    """
+    tax_c = np.ascontiguousarray(
+        np.nan_to_num(np.asarray(taxels_arr), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+    )
+    if np.any(tax_c == 0.0):
+        tax_c = tax_c.copy()
+        tax_c[tax_c == 0.0] = 0.0
+
+    wr_c = np.ascontiguousarray(
+        np.nan_to_num(np.asarray(wrench_arr), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+    )
+    if np.any(wr_c == 0.0):
+        wr_c = wr_c.copy()
+        wr_c[wr_c == 0.0] = 0.0
+    return tax_c, wr_c
+
+
 def compute_raw_tactile_sha256(
     taxels_arr: np.ndarray,
     wrench_arr: np.ndarray,
 ) -> str:
-    """Deterministic SHA-256 content hash of raw tactile arrays (identical to blind_classifier)."""
+    """Deterministic canonical SHA-256 hash of raw tactile sensor arrays (taxels + wrench).
+
+    Independent of filename, episode_id, physical_specimen_id, recording wall-clock timestamps,
+    zip compression headers, array memory order, dtype widening (int16/float32/float64), or
+    metadata wrapper fields.
+    """
+    tax_c, wr_c = _canonical_tactile_arrays(taxels_arr, wrench_arr)
     h = hashlib.sha256()
-    h.update(np.ascontiguousarray(taxels_arr).tobytes())
-    h.update(np.ascontiguousarray(wrench_arr).tobytes())
+    h.update(b"paxini_raw_tactile_v1\0")
+    h.update(f"taxels:{tax_c.shape}:f32\0".encode("ascii"))
+    h.update(tax_c.tobytes())
+    h.update(f"wrench:{wr_c.shape}:f32\0".encode("ascii"))
+    h.update(wr_c.tobytes())
     return h.hexdigest()
+
+
+def compute_active_contact_tactile_sha256(
+    taxels_arr: np.ndarray,
+    wrench_arr: np.ndarray,
+    *,
+    contact_fz_threshold_n: float = 0.35,
+    min_active_frames: int = 5,
+) -> str:
+    """Canonical SHA-256 of the trimmed active-contact core slice `[first_active..last_active]`.
+
+    Catches replayed recordings even when a replay re-segmenter (e.g. WorkerModeController)
+    strips pre-contact baseline frames or alters post-release debounce padding. Returns ``""``
+    if fewer than ``min_active_frames`` frames meet the contact threshold.
+    """
+    tax_c, wr_c = _canonical_tactile_arrays(taxels_arr, wrench_arr)
+    if wr_c.ndim != 3 or tax_c.ndim != 4 or wr_c.shape[0] != tax_c.shape[0] or wr_c.shape[0] < min_active_frames:
+        return ""
+    fz_max = np.max(np.clip(wr_c[:, :, 2], 0.0, None), axis=1)
+    active = np.flatnonzero(fz_max >= float(contact_fz_threshold_n))
+    if active.size < min_active_frames:
+        return ""
+    s_idx = int(active[0])
+    e_idx = int(active[-1]) + 1
+    if (e_idx - s_idx) < min_active_frames:
+        return ""
+    sub_tax = np.ascontiguousarray(tax_c[s_idx:e_idx])
+    sub_wr = np.ascontiguousarray(wr_c[s_idx:e_idx])
+    h = hashlib.sha256()
+    h.update(b"paxini_active_contact_tactile_v1\0")
+    h.update(f"taxels:{sub_tax.shape}:f32\0".encode("ascii"))
+    h.update(sub_tax.tobytes())
+    h.update(f"wrench:{sub_wr.shape}:f32\0".encode("ascii"))
+    h.update(sub_wr.tobytes())
+    return h.hexdigest()
+
+
+def compute_raw_tactile_sha256_from_npz(npz_source: Path | str | io.BytesIO) -> str:
+    """Compute canonical ``raw_tactile_sha256`` directly from an `.npz` file path or BytesIO."""
+    with np.load(npz_source) as data:
+        tax = data["tactile_taxels"] if "tactile_taxels" in data.files else np.zeros((0,), dtype=np.float32)
+        wr = data["resultant_wrench"] if "resultant_wrench" in data.files else np.zeros((0,), dtype=np.float32)
+        return compute_raw_tactile_sha256(tax, wr)
+
+
+def compute_active_contact_tactile_sha256_from_npz(npz_source: Path | str | io.BytesIO) -> str:
+    """Compute canonical active-contact core SHA-256 directly from an `.npz` path or BytesIO."""
+    with np.load(npz_source) as data:
+        if "tactile_taxels" not in data.files or "resultant_wrench" not in data.files:
+            return ""
+        return compute_active_contact_tactile_sha256(data["tactile_taxels"], data["resultant_wrench"])
 
 
 def generate_episode_id(prefix: str = "ep", seq_num: Optional[int] = None) -> str:
@@ -833,9 +1085,12 @@ def build_episode_record(
     phase_segmentation: Optional[SixPhaseSegmentation] = None,
     camera_enabled: bool = False,
     pseudonymize: bool = True,
+    source_provenance: str | SourceProvenance = SourceProvenance.ORIGINAL_PHYSICAL,
+    original_source_provenance: Optional[str | SourceProvenance] = None,
+    source_specimen_id: Optional[str] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build a complete, durable 22-field tactile episode metadata dictionary."""
+    """Build a complete, durable 22-field + immutable provenance tactile episode metadata dictionary."""
     pred_lbl = None
     if isinstance(prediction, dict):
         pred_lbl = prediction.get("predicted_class") or prediction.get("label")
@@ -843,6 +1098,11 @@ def build_episode_record(
         ground_truth_label,
         ground_truth_source,
         prediction_label=str(pred_lbl) if pred_lbl is not None else None,
+    )
+    resolved_prov, resolved_orig_prov, resolved_src_spec = resolve_provenance_fields(
+        source_provenance=source_provenance,
+        original_source_provenance=original_source_provenance,
+        source_specimen_id=source_specimen_id,
     )
 
     ts_iso = timestamp_utc or datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -854,6 +1114,7 @@ def build_episode_record(
     dur_s = float(ts_rel[-1]) if t_len >= 2 else 0.0
     hz = float((t_len - 1) / dur_s) if dur_s > 1e-4 else 0.0
     content_sha = compute_raw_tactile_sha256(taxels_arr, wrench_arr)
+    active_contact_sha = compute_active_contact_tactile_sha256(taxels_arr, wrench_arr)
 
     n_fingers = len(finger_names)
     n_taxels_per_finger = int(taxels_arr.shape[2]) if taxels_arr.ndim >= 3 else 85
@@ -922,6 +1183,8 @@ def build_episode_record(
             "wrench_shape": list(wrench_arr.shape),
             "wrench_dtype": str(wrench_arr.dtype),
             "content_sha256": content_sha,
+            "raw_tactile_sha256": content_sha,
+            "active_contact_tactile_sha256": active_contact_sha,
             "native_full_stream_preserved": True,
             "six_phase_segmentation": seg.to_metadata(),
         },
@@ -950,12 +1213,25 @@ def build_episode_record(
         "sample_rate_hz": round(hz, 1),
         "npz_file": str(npz_rel_path),
         "content_sha256": content_sha,
+        "raw_tactile_sha256": content_sha,
+        "active_contact_tactile_sha256": active_contact_sha,
+        "source_provenance": resolved_prov,
+        "original_source_provenance": resolved_orig_prov,
+        "source_specimen_id": resolved_src_spec,
         "camera_enabled": bool(camera_enabled),
     }
     if extra:
         for k, v in extra.items():
-            # Never allow extra metadata to overwrite ground-truth integrity or required core fields silently
-            if k in ("ground_truth_label", "ground_truth_source"):
+            # Never allow extra metadata to overwrite ground-truth or provenance integrity silently
+            if k in (
+                "ground_truth_label",
+                "ground_truth_source",
+                "source_provenance",
+                "original_source_provenance",
+                "raw_tactile_sha256",
+                "active_contact_tactile_sha256",
+                "source_specimen_id",
+            ):
                 continue
             record.setdefault(k, v)
     return record
@@ -1047,7 +1323,8 @@ def normalize_legacy_episode_meta(legacy_meta: Dict[str, Any]) -> Dict[str, Any]
         "raw_tactile_measurements": m.get("raw_tactile_measurements") or {
             "npz_file": str(m.get("npz_file") or ""),
             "tensors": m.get("tensors") or {},
-            "content_sha256": str(m.get("content_sha256") or ""),
+            "content_sha256": str(m.get("raw_tactile_sha256") or m.get("content_sha256") or ""),
+            "raw_tactile_sha256": str(m.get("raw_tactile_sha256") or m.get("content_sha256") or ""),
             "native_full_stream_preserved": True,
         },
         "sampling_timestamps": m.get("sampling_timestamps") or {

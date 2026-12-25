@@ -400,10 +400,22 @@ def _episode_logical_state_sha256(entry: Dict[str, Any], meta_path: Optional[Pat
     payload = {
         "episode_id": str(merged.get("episode_id") or ""),
         "content_sha256": str(
-            merged.get("content_sha256")
+            merged.get("raw_tactile_sha256")
+            or merged.get("content_sha256")
+            or (merged.get("raw_tactile_measurements") or {}).get("raw_tactile_sha256")
             or (merged.get("raw_tactile_measurements") or {}).get("content_sha256")
             or ""
         ),
+        "raw_tactile_sha256": str(
+            merged.get("raw_tactile_sha256")
+            or merged.get("content_sha256")
+            or (merged.get("raw_tactile_measurements") or {}).get("raw_tactile_sha256")
+            or (merged.get("raw_tactile_measurements") or {}).get("content_sha256")
+            or ""
+        ),
+        "source_provenance": str(merged.get("source_provenance") or ""),
+        "original_source_provenance": str(merged.get("original_source_provenance") or ""),
+        "source_specimen_id": str(merged.get("source_specimen_id") or ""),
         "ground_truth_label": merged.get("ground_truth_label"),
         "object_label": merged.get("object_label"),
         "verified_condition": merged.get("verified_condition"),
@@ -437,7 +449,9 @@ def pack_shift_archive(
     ep_count = 0
     episode_ids: List[str] = []
     content_hashes: List[str] = []
+    raw_tactile_hashes: List[str] = []
     episode_state_hashes: List[str] = []
+    source_provenance_counts: Dict[str, int] = {}
     for manifest_p in sorted(p for p in src.rglob("manifest.json") if p.is_file()):
         try:
             man = json.loads(manifest_p.read_text(encoding="utf-8"))
@@ -449,9 +463,12 @@ def pack_shift_archive(
                 eid = e.get("episode_id")
                 if eid:
                     episode_ids.append(f"{prefix}{eid}" if prefix else str(eid))
-                ch = e.get("content_sha256")
+                ch = e.get("raw_tactile_sha256") or e.get("content_sha256")
                 if ch:
                     content_hashes.append(str(ch))
+                    raw_tactile_hashes.append(str(ch))
+                prov = str(e.get("source_provenance") or "missing").strip().lower() or "missing"
+                source_provenance_counts[prov] = source_provenance_counts.get(prov, 0) + 1
                 meta_rel = e.get("meta_file")
                 meta_p = (manifest_p.parent / str(meta_rel)) if meta_rel else None
                 episode_state_hashes.append(_episode_logical_state_sha256(e, meta_p))
@@ -510,6 +527,8 @@ def pack_shift_archive(
                 "episode_count": int(ep_count),
                 "episode_ids": episode_ids,
                 "content_hashes": content_hashes,
+                "raw_tactile_hashes": raw_tactile_hashes,
+                "source_provenance_counts": dict(sorted(source_provenance_counts.items())),
                 "episode_state_hashes": episode_state_hashes,
                 "corrections_count": int(corrections_count),
                 "corrections_sha256": corrections_sha256,

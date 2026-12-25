@@ -70,6 +70,10 @@ from paxini_grip.blind_classifier import (
     extract_episode_tensors,
     merge_and_export_colab_bundle,
 )
+from paxini_grip.episode_qc import (
+    compute_raw_tactile_sha256,
+    is_production_eligible_provenance,
+)
 from paxini_grip.hf_sync import (
     CredentialRole,
     _atomic_write_json,
@@ -115,28 +119,47 @@ def _prepare_bundle_sources(
     seed_bundles: Sequence[Path],
     extra_datasets: Sequence[Path],
     unpack_root: Path,
-) -> List[Path]:
-    """Assemble all dataset directories (converting any merged_manifest zips cleanly)."""
+) -> Tuple[List[Path], List[Path]]:
+    """Assemble all dataset directories and explicitly identify trusted legacy base seed dirs.
+
+    Returns ``(all_dataset_dirs, trusted_legacy_base_dirs)`` where ``trusted_legacy_base_dirs``
+    contains ONLY explicitly declared base seed bundles (e.g. ``paper_bag_joint_391.zip``) so
+    historical seed archives that predate ``source_provenance`` can be safely tagged as
+    ``original_physical``, while every worker shift / uploaded dataset remains strictly fail-closed.
+    """
     dirs: List[Path] = []
-    zips_to_unpack: List[Path] = []
+    trusted_base_dirs: List[Path] = []
+    seed_zips: List[Path] = []
+    shift_zips: List[Path] = []
+
     for sb in seed_bundles:
         if Path(sb).exists():
-            zips_to_unpack.append(Path(sb))
-    for sub in ("seed", "shifts"):
-        sd = Path(inbox_dir) / sub
-        if sd.exists():
-            zips_to_unpack.extend(sorted(sd.rglob("*.zip")))
+            seed_zips.append(Path(sb))
+    seed_inbox = Path(inbox_dir) / "seed"
+    if seed_inbox.exists():
+        seed_zips.extend(sorted(seed_inbox.rglob("*.zip")))
+    shifts_inbox = Path(inbox_dir) / "shifts"
+    if shifts_inbox.exists():
+        shift_zips.extend(sorted(shifts_inbox.rglob("*.zip")))
 
-    unpacked = unpack_shift_archives(zips_to_unpack, unpack_root)
-    for d in unpacked:
-        # Ensure merged_manifest bundles also expose a standard manifest.json for merge_and_export_colab_bundle
-        m_std = d / "manifest.json"
-        m_merged = d / "merged_manifest.json"
-        if not m_std.exists() and m_merged.exists():
-            raw = json.loads(m_merged.read_text(encoding="utf-8"))
-            m_std.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-        if m_std.exists():
-            dirs.append(d)
+    def _normalize_unpacked(unpacked_list: Sequence[Path]) -> List[Path]:
+        ready: List[Path] = []
+        for d in unpacked_list:
+            m_std = d / "manifest.json"
+            m_merged = d / "merged_manifest.json"
+            if not m_std.exists() and m_merged.exists():
+                raw = json.loads(m_merged.read_text(encoding="utf-8"))
+                m_std.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+            if m_std.exists():
+                ready.append(d)
+        return ready
+
+    unpacked_seed = _normalize_unpacked(unpack_shift_archives(seed_zips, unpack_root / "seed"))
+    trusted_base_dirs.extend(unpacked_seed)
+    dirs.extend(unpacked_seed)
+
+    unpacked_shifts = _normalize_unpacked(unpack_shift_archives(shift_zips, unpack_root / "shifts"))
+    dirs.extend(unpacked_shifts)
 
     for ed in extra_datasets:
         dirs.extend(_discover_dataset_dirs(Path(ed)))
@@ -149,32 +172,65 @@ def _prepare_bundle_sources(
         if rp not in seen:
             seen.add(rp)
             unique.append(d)
-    return unique
+
+    seen_base: set[Path] = set()
+    unique_base: List[Path] = []
+    for d in trusted_base_dirs:
+        rp = d.resolve()
+        if rp not in seen_base:
+            seen_base.add(rp)
+            unique_base.append(d)
+    return unique, unique_base
 
 
-def _load_tensors_from_bundle(bundle_zip: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Extract EpisodeTensors & metadata for every train/test episode in the merged bundle."""
+def _load_tensors_from_bundle(
+    bundle_zip: Path,
+    *,
+    allow_non_physical_provenance: bool = False,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Extract EpisodeTensors & metadata for every eligible episode in the merged bundle.
+
+    Enforces defense-in-depth provenance & raw tactile hash deduplication even at load time.
+    """
     items: List[Dict[str, Any]] = []
+    seen_raw_hashes: set[str] = set()
     with zipfile.ZipFile(bundle_zip, "r") as zf:
         manifest = json.loads(zf.read("merged_manifest.json"))
         for rec in manifest.get("episodes", []):
+            prov_ok, _prov_reason = is_production_eligible_provenance(
+                rec,
+                trust_legacy_missing=False,
+                allow_non_physical=bool(allow_non_physical_provenance),
+            )
+            if not prov_ok:
+                continue
             with np.load(io.BytesIO(zf.read(rec["npz_file"]))) as d:
+                tax = d["tactile_taxels"]
+                wr = d["resultant_wrench"]
+                raw_sha = compute_raw_tactile_sha256(tax, wr)
+                if raw_sha in seen_raw_hashes:
+                    continue
                 ep = extract_episode_tensors(
                     d["timestamps_s"],
-                    d["tactile_taxels"],
-                    d["resultant_wrench"],
+                    tax,
+                    wr,
                     d["contact_metrics"],
                     finger_names=rec.get("finger_names") or None,
                 )
             # Filter obvious sensor-faulted/empty episodes automatically
             if ep.n_frames < 5 or ep.peak_fz_n < 0.15:
                 continue
+            seen_raw_hashes.add(raw_sha)
             items.append({
                 "episode_id": str(rec["episode_id"]),
                 "label": str(rec["object_label"]),
                 "object_label": str(rec["object_label"]),
                 "sample_id": str(rec.get("sample_id") or rec["episode_id"]),
                 "physical_specimen_id": str(rec.get("physical_specimen_id") or rec.get("sample_id") or rec["episode_id"]),
+                "raw_tactile_sha256": raw_sha,
+                "content_sha256": raw_sha,
+                "source_provenance": str(rec.get("source_provenance") or ""),
+                "original_source_provenance": str(rec.get("original_source_provenance") or ""),
                 "split": str(rec.get("split", "train")),
                 "sample_weight": float(rec.get("sample_weight", 1.0)),
                 "operator_id": str(rec.get("operator_id") or ""),
@@ -655,10 +711,11 @@ class TrainingRunLock:
 def _dataset_fingerprint(manifest: Dict[str, Any], *, epochs: int, prefer_torch: bool) -> str:
     entries = sorted(
         (
-            str(e.get("content_sha256") or e.get("episode_id")),
+            str(e.get("raw_tactile_sha256") or e.get("content_sha256") or e.get("episode_id")),
             str(e.get("object_label") or ""),
             round(float(e.get("sample_weight", 1.0)), 4),
             bool(e.get("was_correction", False)),
+            str(e.get("source_provenance") or ""),
         )
         for e in manifest.get("episodes", [])
     )
@@ -769,6 +826,7 @@ def run_continuous_training(
     production_mode: bool = True,
     manual_override_nonprod: bool = False,
     override_reason: str = "",
+    allow_non_physical_provenance: bool = False,
     prevent_duplicate_runs: bool = True,
     enforce_group_dimensions: Optional[Sequence[str]] = None,
     pull_hf: bool = False,
@@ -820,7 +878,7 @@ def run_continuous_training(
         protected_bench_path = state_dir / "protected_benchmark_split.json"
         merged_zip = state_dir / "factory_merged_latest.zip"
 
-        dataset_dirs = _prepare_bundle_sources(
+        dataset_dirs, trusted_legacy_base_dirs = _prepare_bundle_sources(
             inbox_dir=inbox_dir,
             seed_bundles=seed_bundles,
             extra_datasets=extra_datasets,
@@ -835,10 +893,19 @@ def run_continuous_training(
             benchmark_split_path=split_path,
             test_fraction=0.25,
             seed=42,
+            allow_non_physical_provenance=bool(allow_non_physical_provenance),
+            trusted_legacy_base_dirs=trusted_legacy_base_dirs,
         )
-        items, merged_manifest = _load_tensors_from_bundle(merged_zip)
+        items, merged_manifest = _load_tensors_from_bundle(
+            merged_zip,
+            allow_non_physical_provenance=bool(allow_non_physical_provenance),
+        )
         if not items:
-            raise RuntimeError("Merged dataset has 0 valid episodes.")
+            raise RuntimeError(
+                "Merged dataset has 0 eligible episodes "
+                f"(skipped_non_physical={merge_summary.get('skipped_non_physical', 0)}, "
+                f"skipped_unverified={merge_summary.get('skipped_unverified', 0)})."
+            )
 
         # Idempotent duplicate training prevention
         ds_fp = _dataset_fingerprint(merged_manifest, epochs=epochs, prefer_torch=prefer_torch)
@@ -892,8 +959,9 @@ def run_continuous_training(
         if not train_items:
             raise RuntimeError("Merged dataset has 0 training episodes after strict group split.")
 
-        # Final zero-leakage assertion across train / val / benchmark
-        assert_zero_group_leakage(splits, dimensions=resolved_dims)
+        # Final zero-leakage assertion across train / val / benchmark (incl. physical_specimen_id & raw_tactile_sha256)
+        leakage_check_dims = tuple(dict.fromkeys([*resolved_dims, "raw_tactile_sha256"]))
+        assert_zero_group_leakage(splits, dimensions=leakage_check_dims)
 
         # Fail closed when protected final benchmark split is empty — NEVER substitute `val`!
         if not bench_items:
@@ -1032,6 +1100,7 @@ def run_continuous_training(
                 merged_zip,
                 split="test",
                 eval_episode_ids=bench_ep_ids,
+                allow_non_physical_provenance=bool(allow_non_physical_provenance),
             )
             matrix_md = format_matrix_markdown(matrix_report)
 
@@ -1204,6 +1273,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--non-prod-manual-override", action="store_true", help="explicit non-production manual override guard required for --force-promote")
     p.add_argument("--override-reason", default="", help="documented reason for non-production manual override")
     p.add_argument(
+        "--allow-non-physical-staging-ONLY",
+        dest="allow_non_physical_provenance",
+        action="store_true",
+        default=False,
+        help="STAGING ONLY: allow non-physical provenance (recorded_replay/synthetic_fixture/derived/augmented) into training; disabled by default in production",
+    )
+    p.add_argument(
         "--enforce-group-dimensions",
         default="auto",
         help=(
@@ -1242,6 +1318,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         production_mode=(not args.non_prod_manual_override),
         manual_override_nonprod=args.non_prod_manual_override,
         override_reason=args.override_reason,
+        allow_non_physical_provenance=bool(args.allow_non_physical_provenance),
         enforce_group_dimensions=enforced_dims,
         pull_hf=args.pull_hf,
         push_hf=args.push_hf,
