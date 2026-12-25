@@ -741,6 +741,7 @@ def cmd_worker(a):
         controls=not a.no_controls,
         duration=a.duration,
         sensor_part=a.sensor_part,
+        pilot_collection=a.pilot_collection,
     )
     if rc:
         sys.exit(rc)
@@ -1455,6 +1456,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--connect", action="store_true", help="connect to an already-open Rerun viewer instead of spawning one")
     p.add_argument("--duration", type=float, default=None, help="stop after N seconds (default: until quit)")
     p.add_argument("--sensor-part", default=None, help="override 3D fingertip layout")
+    p.add_argument(
+        "--pilot-collection",
+        dest="pilot_collection",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Collection-First Pilot Mode (default: on). Collect clean, independently labelled "
+            "recordings; live model predictions are EXPERIMENTAL FEEDBACK ONLY and never "
+            "autonomous production pass/fail decisions"
+        ),
+    )
     p.set_defaults(func=cmd_worker)
 
     p = sub.add_parser(

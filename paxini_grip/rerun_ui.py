@@ -1341,6 +1341,54 @@ class WorkerHudSnapshot:
     batch_complete: bool = False
     alerts: Tuple[str, ...] = ()
     diagnostics: Dict[str, object] = _dc_field(default_factory=dict)
+    # Section 6 Collection-First Pilot Mode (safe defaults: experimental feedback only)
+    pilot_collection: bool = True
+    autonomous_decision_allowed: bool = False
+    decision_mode: str = "experimental_feedback_only"
+    model_feedback: Optional[Dict[str, object]] = None
+
+
+def format_worker_pilot_banner_markdown(s: WorkerHudSnapshot) -> str:
+    """Localised Collection-First Pilot banner / experimental-feedback disclaimer (blockquote).
+
+    Shown whenever pilot collection mode is on OR autonomous decisions are not allowed.
+    Returns ``""`` only for an explicitly production-certified, non-pilot session.
+    """
+    from .i18n import t
+
+    if not s.pilot_collection and s.autonomous_decision_allowed:
+        return ""
+    lines = []
+    if s.pilot_collection:
+        lines += [f"> ### {t('pilot_banner_title', s.lang)}", ">",
+                  f"> 🎯 {t('pilot_banner_objective', s.lang)}", ">"]
+    lines.append(f"> ⚠️ **{t('pilot_banner_disclaimer', s.lang)}**")
+    return "\n".join(lines)
+
+
+def format_worker_model_feedback(s: WorkerHudSnapshot) -> Optional[str]:
+    """Last model prediction framed as experimental feedback (never a PASS / FAIL gate verdict)."""
+    from .i18n import has_key, t
+
+    fb = s.model_feedback
+    if not isinstance(fb, dict):
+        return None
+    label = str(fb.get("predicted_class") or fb.get("label") or t("value_none", s.lang))
+    if has_key("condition_" + label):
+        label = t("condition_" + label, s.lang)
+    conf = fb.get("confidence")
+    try:
+        conf_pct = f"{float(conf) * 100:.0f}" if conf is not None else "?"
+    except (TypeError, ValueError):
+        conf_pct = "?"
+    experimental = (
+        not s.autonomous_decision_allowed
+        or not bool(fb.get("autonomous_decision_allowed", False))
+        or fb.get("decision_mode") != "production_certified"
+    )
+    if experimental:
+        return t("model_feedback_value", s.lang, label=label, confidence=conf_pct)
+    return f"{label} · {conf_pct}%"
 
 
 def worker_progress_bar(done: int, target: int, width: int = 20) -> str:
@@ -1401,7 +1449,13 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
         ("📅", t("hud_today", lang), t("today_progress", lang, accepted=s.today_accepted, rejected=s.today_rejected)),
         ("☁️", t("hud_sync", lang), sync),
     ]
+    feedback = format_worker_model_feedback(s)
+    if feedback is not None:
+        rows.append(("🧪", t("hud_model_feedback", lang), feedback))
     out = [f"## {t('app_title', lang)}"]
+    banner = format_worker_pilot_banner_markdown(s)
+    if banner:
+        out += ["", banner, ""]
     if s.paused:
         out.append(f"### ⏸️ {t('status_paused', lang)}")
     out += ["", "| | | |", "| :---: | :--- | :--- |"]
@@ -1424,6 +1478,7 @@ def format_worker_admin_markdown(s: WorkerHudSnapshot) -> str:
         "frame_rate_hz", "calibration_id", "calibration_phase", "model_version", "model_sha256",
         "model_source", "app_version", "batch_journal", "recovered_events", "dataset_dir",
         "sync_last_error", "sync_last_ok_utc", "startup_issues",
+        "pilot_collection_mode", "decision_mode", "autonomous_decision_allowed", "model_production_certified",
     )
     for key in simple_keys:
         if key in d and d[key] not in (None, "", [], ()):

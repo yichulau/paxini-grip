@@ -182,6 +182,19 @@ _EN: Dict[str, str] = {
     "button_language": "Language",
     "button_confirm": "Confirm",
     "scan_manual_prompt": "Scan or type the batch code, then press Enter: ",
+    # ---- Section 6 Collection-First Pilot Mode banner / experimental feedback ----
+    "pilot_banner_title": "🧪 PILOT DATA COLLECTION MODE",
+    "pilot_banner_objective": (
+        "Objective: collect clean, independently labelled physical recordings."
+    ),
+    "pilot_banner_disclaimer": (
+        "Live model predictions are EXPERIMENTAL FEEDBACK ONLY. "
+        "Never use them for production pass/fail quality decisions."
+    ),
+    "hud_model_feedback": "Model feedback (experimental)",
+    "model_feedback_value": (
+        "{label} · {confidence}% — experimental feedback only, not a production decision"
+    ),
     # ---- Language names ----
     "language_name": "English",
 }
@@ -298,6 +311,11 @@ _ZH: Dict[str, str] = {
     "button_language": "语言",
     "button_confirm": "确认",
     "scan_manual_prompt": "请扫描或输入批次码，然后按回车：",
+    "pilot_banner_title": "🧪 试点数据采集模式",
+    "pilot_banner_objective": "当前目标：采集干净、经独立标注的真实物理记录。",
+    "pilot_banner_disclaimer": "实时模型预测仅为实验性反馈，绝不能用于生产合格/不合格质量判定。",
+    "hud_model_feedback": "模型反馈（实验性）",
+    "model_feedback_value": "{label} · {confidence}%——仅为实验性反馈，并非生产判定",
     "language_name": "中文",
 }
 
@@ -427,6 +445,18 @@ _MS: Dict[str, str] = {
     "button_language": "Bahasa",
     "button_confirm": "Sahkan",
     "scan_manual_prompt": "Imbas atau taip kod kelompok, kemudian tekan Enter: ",
+    "pilot_banner_title": "🧪 MOD PENGUMPULAN DATA PERINTIS",
+    "pilot_banner_objective": (
+        "Objektif: kumpul rakaman fizikal yang bersih dan dilabel secara bebas."
+    ),
+    "pilot_banner_disclaimer": (
+        "Ramalan model secara langsung ialah MAKLUM BALAS PERCUBAAN SAHAJA. "
+        "Jangan sekali-kali gunakannya untuk keputusan kualiti lulus/gagal pengeluaran."
+    ),
+    "hud_model_feedback": "Maklum balas model (percubaan)",
+    "model_feedback_value": (
+        "{label} · {confidence}% — maklum balas percubaan sahaja, bukan keputusan pengeluaran"
+    ),
     "language_name": "Bahasa Melayu",
 }
 

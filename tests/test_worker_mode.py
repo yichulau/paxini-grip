@@ -273,7 +273,14 @@ def test_model_prediction_logged_separately_never_as_ground_truth(tmp_path: Path
     rig = Rig(tmp_path, predictor=lambda pinch: {"label": "verified_stale", "p": 0.9})
     rig.pinch()
     ep = rig.session.episodes()[0]
-    assert ep.model_prediction_before_update == {"label": "verified_stale", "p": 0.9}
+    # Raw model output preserved verbatim; Section 6 pilot policy stamp added alongside it.
+    assert ep.model_prediction_before_update == {
+        "label": "verified_stale",
+        "p": 0.9,
+        "pilot_collection_mode": True,
+        "autonomous_decision_allowed": False,
+        "decision_mode": "experimental_feedback_only",
+    }
     assert ep.ground_truth_label == "verified_fresh"
     assert rig.saved[0][1]["model_prediction_before_update"]["label"] == "verified_stale"
     assert rig.saved[0][1]["ground_truth_label"] == "verified_fresh"

@@ -492,6 +492,122 @@ Predictor = Callable[[CapturedPinch], Optional[Dict[str, Any]]]
 MetricsFn = Callable[[str, Tuple[float, float, float], Sequence[Tuple[int, int, int]]], Tuple[float, float, float]]
 
 
+# ---------------------------------------------------------------------------
+# Collection-First Pilot Mode (Section 6): hard guard against autonomous decisions
+# ---------------------------------------------------------------------------
+
+DECISION_MODE_EXPERIMENTAL = "experimental_feedback_only"
+DECISION_MODE_PRODUCTION_CERTIFIED = "production_certified"
+SESSION_POLICY_FILENAME = "pilot_session_policy.json"
+
+# Prediction fields that could be read as a production PASS / FAIL gate verdict.
+# They are stripped from every prediction unless autonomous decisions are allowed.
+PRODUCTION_VERDICT_KEYS: Tuple[str, ...] = (
+    "qa_status",
+    "verdict",
+    "gate_verdict",
+    "production_verdict",
+    "factory_verdict",
+    "quality_verdict",
+    "pass_fail",
+)
+
+
+@dataclass(frozen=True)
+class PredictionDecisionPolicy:
+    """Fail-closed policy deciding whether live model predictions may drive production decisions.
+
+    Autonomous production PASS / FAIL decisions are allowed ONLY when pilot collection
+    mode is explicitly disabled AND the active model is production-certified. During the
+    pilot (``pilot_collection=True``, the default) or with any unverified model, every
+    prediction is framed as ``decision_mode="experimental_feedback_only"`` with
+    ``autonomous_decision_allowed=False`` and production verdict fields are suppressed.
+    """
+
+    pilot_collection: bool = True
+    model_production_certified: bool = False
+
+    @property
+    def autonomous_decision_allowed(self) -> bool:
+        return (not bool(self.pilot_collection)) and bool(self.model_production_certified)
+
+    @property
+    def decision_mode(self) -> str:
+        return DECISION_MODE_PRODUCTION_CERTIFIED if self.autonomous_decision_allowed else DECISION_MODE_EXPERIMENTAL
+
+    def to_metadata(self) -> Dict[str, Any]:
+        return {
+            "pilot_collection_mode": bool(self.pilot_collection),
+            "autonomous_decision_allowed": self.autonomous_decision_allowed,
+            "decision_mode": self.decision_mode,
+            "model_production_certified": bool(self.model_production_certified),
+        }
+
+    def merged_with(self, meta: Optional[Mapping[str, Any]]) -> "PredictionDecisionPolicy":
+        """Combine with policy fields found in ``meta``; any restrictive signal wins (fail-closed)."""
+        if not isinstance(meta, Mapping):
+            return self
+        pilot = bool(self.pilot_collection) or bool(meta.get("pilot_collection_mode", False))
+        certified = bool(self.model_production_certified) and bool(meta.get("model_production_certified", True))
+        if meta.get("autonomous_decision_allowed") is False or (
+            "decision_mode" in meta and meta.get("decision_mode") != DECISION_MODE_PRODUCTION_CERTIFIED
+        ):
+            certified = False
+        return PredictionDecisionPolicy(pilot_collection=pilot, model_production_certified=certified)
+
+    def frame_prediction(self, prediction: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Return a copy of ``prediction`` stamped with this policy (``None`` stays ``None``).
+
+        The raw model output (class, confidence, OOD flag, generation) is preserved for
+        offline evaluation; only production verdict fields are removed when autonomous
+        decisions are not allowed, and the policy stamp always overrides predictor output.
+        """
+        if prediction is None:
+            return None
+        out: Dict[str, Any] = dict(prediction) if isinstance(prediction, Mapping) else {"raw_output": prediction}
+        allowed = self.autonomous_decision_allowed
+        if not allowed:
+            suppressed = sorted(
+                set(str(k) for k in out.get("suppressed_production_verdict_fields") or ())
+                | {k for k in PRODUCTION_VERDICT_KEYS if k in out}
+            )
+            for k in PRODUCTION_VERDICT_KEYS:
+                out.pop(k, None)
+            if suppressed:
+                out["suppressed_production_verdict_fields"] = suppressed
+        out["pilot_collection_mode"] = bool(self.pilot_collection)
+        out["autonomous_decision_allowed"] = allowed
+        out["decision_mode"] = self.decision_mode
+        return out
+
+
+def write_session_policy(
+    shift_dir: Path,
+    policy: PredictionDecisionPolicy,
+    *,
+    session_id: str = "",
+    worker_id: str = "",
+    model_version: str = "",
+) -> Path:
+    """Atomically record the session-level decision policy next to the shift's datasets."""
+    import json
+
+    shift_dir = Path(shift_dir)
+    shift_dir.mkdir(parents=True, exist_ok=True)
+    path = shift_dir / SESSION_POLICY_FILENAME
+    payload = {
+        **policy.to_metadata(),
+        "session_id": str(session_id or shift_dir.name),
+        "worker_id": str(worker_id or ""),
+        "model_version": str(model_version or ""),
+        "written_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
 def _default_metrics(name: str, force: Tuple[float, float, float], pts: Sequence[Tuple[int, int, int]]) -> Tuple[float, float, float]:
     return (0.0, 0.0, float(math.hypot(force[0], force[1])))
 
@@ -541,6 +657,8 @@ class WorkerModeController:
         online_worker: Optional[Any] = None,
         admin_diagnostics: bool = False,
         replay_mode: bool = False,
+        pilot_collection: bool = True,
+        model_production_certified: bool = False,
     ) -> None:
         self.session = session
         self.lang = normalize_language(lang)
@@ -562,6 +680,11 @@ class WorkerModeController:
         self.validate_undo = validate_undo
         self.admin_diagnostics = bool(admin_diagnostics)
         self.replay_mode = bool(replay_mode)
+        self.decision_policy = PredictionDecisionPolicy(
+            pilot_collection=bool(pilot_collection),
+            model_production_certified=bool(model_production_certified),
+        )
+        self.last_model_feedback: Optional[Dict[str, Any]] = None
 
         self.phase = WorkerPhase.DISCONNECTED
         self.glove_status = "disconnected"
@@ -969,6 +1092,15 @@ class WorkerModeController:
                 prediction = self.predictor(pinch)
             except Exception as exc:
                 self._event(f"predictor failed: {exc}")
+        # Section 6 hard guard: predictions are framed by the decision policy BEFORE they reach
+        # the journal, the dataset sink, the HUD or the event log (never a production gate verdict).
+        prediction = self.decision_policy.frame_prediction(prediction)
+        if prediction is not None:
+            self._event(
+                f"model feedback {prediction.get('predicted_class', prediction.get('label', '?'))} "
+                f"(decision_mode={prediction['decision_mode']}, "
+                f"autonomous_decision_allowed={prediction['autonomous_decision_allowed']})"
+            )
         data_ref: Optional[str] = None
         qc_info: Optional[Dict[str, Any]] = None
         progress = self.session.progress()
@@ -994,6 +1126,7 @@ class WorkerModeController:
                 "source_provenance": eff_prov,
                 "original_source_provenance": eff_prov,
                 "source_specimen_id": pinch.source_specimen_id,
+                **self.decision_policy.to_metadata(),
             }
             try:
                 data_ref = self.episode_sink(pinch, meta)
@@ -1050,6 +1183,7 @@ class WorkerModeController:
                     )
                 except Exception as exc:
                     self._event(f"tier1 online submit failed: {exc}")
+            self.last_model_feedback = dict(prediction) if prediction is not None else None
             self.calibration.mark_sample_recorded()
             self.sync.mark_new_data(1)
             self.audio.play("sample_accepted")
@@ -1162,6 +1296,7 @@ class WorkerModeController:
             self._event(f"undo {res.undone.episode_id} errors={list(res.hook_errors)}")
             return res.undone
         self.audio.play("undo")
+        self.last_model_feedback = None
         if res.undone.specimen_id:
             self._show_feedback("warning", "undo_done", t_now, specimen_id=res.undone.specimen_id)
         else:
@@ -1294,6 +1429,7 @@ class WorkerModeController:
             diag["batch_journal"] = str(self.session.journal_path)
             diag["recovered_events"] = self.session.recovered_events
             diag["fingers"] = list(self.fingers)
+            diag.update(self.decision_policy.to_metadata())
         return WorkerHudSnapshot(
             lang=self.lang,
             instruction_key=self.instruction_key,
@@ -1323,6 +1459,10 @@ class WorkerModeController:
             batch_complete=prog.complete,
             alerts=tuple(sorted(self.alerts)),
             diagnostics=diag,
+            pilot_collection=self.decision_policy.pilot_collection,
+            autonomous_decision_allowed=self.decision_policy.autonomous_decision_allowed,
+            decision_mode=self.decision_policy.decision_mode,
+            model_feedback=dict(self.last_model_feedback) if self.last_model_feedback else None,
         )
 
 
@@ -1345,8 +1485,14 @@ class WorkerDatasetSink:
         run_qc: bool = False,
         replay_mode: bool = False,
         source_provenance: Optional[str | SourceProvenance] = None,
+        pilot_collection: bool = True,
+        model_production_certified: bool = False,
     ) -> None:
         self.shift_dir = Path(shift_dir)
+        self.decision_policy = PredictionDecisionPolicy(
+            pilot_collection=bool(pilot_collection),
+            model_production_certified=bool(model_production_certified),
+        )
         self.device_id = str(device_id or "")
         self.site_id = str(site_id or "")
         self.session_id = str(session_id or self.shift_dir.name)
@@ -1520,7 +1666,8 @@ class WorkerDatasetSink:
         names = list(pinch.finger_names)
         n_tax = max((len(fr.get(n, ())) for fr in pinch.raw_taxels for n in names), default=85) or 85
         rec = self._recorder(names, n_tax)
-        pred_obj = meta.get("model_prediction_before_update")
+        policy = self.decision_policy.merged_with(meta)
+        pred_obj = policy.frame_prediction(meta.get("model_prediction_before_update"))
         conf_val = pred_obj.get("confidence") if isinstance(pred_obj, Mapping) else None
         eff_is_replay = bool(
             self.replay_mode
@@ -1555,6 +1702,8 @@ class WorkerDatasetSink:
             metrics_seq=[[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics],
             metadata={
                 **meta,
+                "model_prediction_before_update": pred_obj,
+                **policy.to_metadata(),
                 "object_label": meta.get("ground_truth_label") or meta.get("product_identity", "bread"),
                 "product_id": meta.get("product_identity", "bread"),
                 "sample_id": meta.get("specimen_id"),
@@ -1824,8 +1973,16 @@ def run_worker_mode(
     duration: Optional[float] = None,
     sensor_part: Optional[str] = None,
     sync_interval_s: float = 600.0,
+    pilot_collection: bool = True,
 ) -> int:
-    """Launch the dedicated real-hardware Worker Mode in Rerun (blocks until quit / Ctrl+C)."""
+    """Launch the dedicated real-hardware Worker Mode in Rerun (blocks until quit / Ctrl+C).
+
+    ``pilot_collection=True`` (default, CLI ``--pilot-collection``) runs the Collection-First
+    Pilot: the objective is clean, independently labelled physical recordings and live model
+    predictions are EXPERIMENTAL FEEDBACK ONLY. No production-certification path exists for
+    worker models yet, so autonomous production PASS / FAIL decisions stay disabled even with
+    ``--no-pilot-collection`` (fail-closed).
+    """
     from .challenge_runner import _TerminalKeyReader
     from .rerun_ui import (
         WorkerRerunHud,
@@ -1877,7 +2034,19 @@ def run_worker_mode(
         session_id=shift_id,
         model_version=str(report.model.version_id or "none"),
         run_qc=True,
+        pilot_collection=pilot_collection,
+        model_production_certified=False,
     )
+    try:
+        write_session_policy(
+            shift_dir,
+            sink.decision_policy,
+            session_id=shift_id,
+            worker_id=worker_id,
+            model_version=str(report.model.version_id or "none"),
+        )
+    except OSError as exc:
+        print(f"[worker] Could not write session policy metadata: {exc}")
     session = BatchCollectionSession(paths.state_dir / "batch_collection", worker_id=worker_id)
 
     # Local Tier-1 non-blocking online learning worker (strictly reconciled against active backbone)
@@ -1950,6 +2119,8 @@ def run_worker_mode(
         validate_undo=sink.validate_undo,
         online_worker=online_worker,
         admin_diagnostics=admin_diagnostics,
+        pilot_collection=pilot_collection,
+        model_production_certified=False,
     )
     controller.diagnostics.update(
         {
@@ -2021,6 +2192,13 @@ def run_worker_mode(
 
     t0 = time.monotonic()
     print(f"[worker] Worker Mode ({controller.lang}) | home={paths.root} | Ctrl+C to quit", flush=True)
+    _pol = controller.decision_policy
+    print(
+        f"[worker] pilot_collection_mode={_pol.pilot_collection} | decision_mode={_pol.decision_mode} | "
+        f"autonomous_decision_allowed={_pol.autonomous_decision_allowed} -- live model predictions are "
+        "EXPERIMENTAL FEEDBACK ONLY, never production pass/fail decisions",
+        flush=True,
+    )
     try:
         with _TerminalKeyReader() as keys:
             while not controller.quit_requested:
@@ -2151,7 +2329,12 @@ __all__ = [
     "AUDIO_CUES",
     "AudioFeedback",
     "CapturedPinch",
+    "DECISION_MODE_EXPERIMENTAL",
+    "DECISION_MODE_PRODUCTION_CERTIFIED",
+    "PRODUCTION_VERDICT_KEYS",
     "PendingSyncQueue",
+    "PredictionDecisionPolicy",
+    "SESSION_POLICY_FILENAME",
     "ScannerKeyBuffer",
     "SyncStatusTracker",
     "WORKER_KEY_ACTIONS",
@@ -2162,4 +2345,5 @@ __all__ = [
     "assess_pinch_quality",
     "make_contact_metrics_fn",
     "run_worker_mode",
+    "write_session_policy",
 ]
