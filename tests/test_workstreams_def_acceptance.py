@@ -1106,3 +1106,344 @@ class TestAcceptanceE_FailureRecovery:
         # Also verify real soft_bread_tacnet.npz checkpoint passes candidate self-test
         soft_p = REPO_ROOT / "models" / "soft_bread_tacnet.npz"
         assert run_candidate_self_test(soft_p)["passed"] is True
+
+
+# ===========================================================================
+# 7. Independent Review Regressions (Findings #1 - #8)
+# ===========================================================================
+
+
+class TestReviewFindingsRegressions:
+    def test_finding_1_factory_shift_startup_fails_closed_and_reconciles_online_state(self, tmp_path: Path):
+        from paxini_grip.cli import _sync_worker_model_at_startup, build_parser
+
+        # CLI exposes --online-state on factory-shift
+        args = build_parser().parse_args([
+            "factory-shift", "--worker", "w1", "--online-state", str(tmp_path / "custom_state.npz"),
+        ])
+        assert args.online_state == tmp_path / "custom_state.npz"
+
+        staging = LocalStagingHFBackend(tmp_path / "staging_f1")
+        model_repo = "YiChuLau/paxini-factory-model"
+        staging.create_repo(repo_id=model_repo, repo_type="model", private=True)
+
+        active_p = tmp_path / "worker" / "paper_bag_tacnet.npz"
+        online_p = tmp_path / "worker" / "online_state.npz"
+        gen3 = TacNet91Hz.load(REPO_ROOT / "models" / "paper_bag_tacnet.npz")
+        gen3.save(active_p)
+
+        # Save Gen-3 online state
+        ts_h, tax_h, wr_h, met_h = _make_six_phase_episode(n_fingers=4, stiff=False, seed=31)
+        ep_h = extract_episode_tensors(ts_h, tax_h, wr_h, met_h, finger_names=FINGERS_4)
+        ad3 = OnlineRecursiveAdapter(gen3)
+        ad3.update(ep_h, "fresh_soft_bun", trust_tier="GOLD")
+        ad3.save_state(online_p)
+
+        # Publish Gen-4 candidate
+        cand_m = TacNet91Hz.load(REPO_ROOT / "models" / "paper_bag_tacnet.npz")
+        cand_m.model_generation = 4
+        cand_m.head_b = (cand_m.head_b + 0.03).astype(np.float32)
+        cand_p, cand_meta = cand_m.save(tmp_path / "cand" / "paper_bag_tacnet.npz")
+        reg_p = tmp_path / "cand" / "model_registry.json"
+        CentralModelRegistry(reg_p).register_generation(
+            generation=4, model_path=cand_p, model=cand_m,
+            parent_model="tacnet91_gen_003", training_dataset_version="ds_f1",
+            training_code_commit="abc", training_configuration={},
+            unique_episode_count=100, unique_physical_specimen_count=20,
+            class_distribution={"fresh_soft_bun": 50, "stale_baguette": 50},
+            evaluation_metrics={"accuracy": 0.92},
+            promotion_decision={"promoted": True, "decision_code": "PROMOTED", "reasons": ["ok"]},
+        )
+        publish_promoted_model(
+            model_repo=model_repo, model_path=cand_p, meta_path=cand_meta,
+            generation=4, registry_path=reg_p, role=CredentialRole.MODEL_PUBLICATION, api_client=staging,
+        )
+
+        # Corrupt .npz download -> startup sync MUST fail closed and NEVER fall back to unverified pull!
+        orig_dl = staging.download_file
+
+        def _corrupt_npz(*, repo_id, repo_type, filename):
+            if filename.endswith(".npz"):
+                staging.corrupt_next_download = True
+            return orig_dl(repo_id=repo_id, repo_type=repo_type, filename=filename)
+
+        staging.download_file = _corrupt_npz  # type: ignore[method-assign]
+        res_bad = _sync_worker_model_at_startup(
+            model_repo=model_repo,
+            local_model_path=active_p,
+            online_state_path=online_p,
+            api_client=staging,
+        )
+        assert res_bad["updated"] is False
+        assert res_bad["rejected"] is True
+        assert res_bad["error_type"] == "IntegrityCheckError"
+        assert TacNet91Hz.load(active_p).model_generation == 3
+
+        # Restore clean download -> startup sync upgrades to Gen-4 AND reconciles online_state_path!
+        staging.download_file = orig_dl  # type: ignore[method-assign]
+        res_ok = _sync_worker_model_at_startup(
+            model_repo=model_repo,
+            local_model_path=active_p,
+            online_state_path=online_p,
+            api_client=staging,
+        )
+        assert res_ok["updated"] is True and res_ok["generation"] == 4
+        assert res_ok["adaptive_state"]["rebuilt"] is True
+        assert OnlineRecursiveAdapter(TacNet91Hz.load(active_p)).check_state_compatibility(online_p)["compatible"] is True
+
+    def test_finding_2_sync_queue_never_overwrites_staged_zip_and_quarantines_corrupt_entry(self, tmp_path: Path):
+        staging = LocalStagingHFBackend(tmp_path / "staging_f2")
+        ds_repo = "YiChuLau/paxini-factory-shifts"
+        staging.create_repo(repo_id=ds_repo, repo_type="dataset", private=True)
+
+        shift_dir = _write_verified_shift(
+            tmp_path / "shift_f2",
+            [("fresh_soft_bun", "f2_bun_1", False, "b1", "op1", "dev1", "site1")],
+            touches_per_specimen=2,
+            seed_base=10,
+        )
+        mgr = IncrementalSyncManager(
+            tmp_path / "q_f2", dataset_repo=ds_repo, worker_id="w_f2", api_client=staging
+        )
+        r1 = mgr.enqueue_shift_batch(shift_dir, shift_id="same_shift_id", mode="collect")
+        assert r1["enqueued"] is True
+        p1 = Path(mgr.entries()[0].local_path)
+        assert p1.name == f"same_shift_id_{r1['zip_sha256'][:12]}.zip"
+        p1_bytes_before = p1.read_bytes()
+
+        # Re-enqueuing identical shift is duplicate and NEVER overwrites or deletes p1
+        r_dup = mgr.enqueue_shift_batch(shift_dir, shift_id="same_shift_id", mode="collect")
+        assert r_dup["enqueued"] is False and r_dup["duplicate"] is True
+        assert p1.exists() and p1.read_bytes() == p1_bytes_before
+
+        # Add a fresh episode into shift_dir and re-enqueue with the SAME shift_id -> new distinct staged zip!
+        rec = VisuoTactileDatasetRecorder(shift_dir, finger_names=FINGERS_4)
+        ts, tax, wr, met = _make_six_phase_episode(n_fingers=4, stiff=True, seed=999)
+        rec.save_episode(
+            timestamps_s=ts, taxels_seq=tax, wrench_seq=wr, metrics_seq=met, run_qc=True,
+            metadata={"ground_truth_label": "stale_baguette", "ground_truth_source": "human_confirmed", "sample_id": "f2_bag_2"},
+        )
+        r2 = mgr.enqueue_shift_batch(shift_dir, shift_id="same_shift_id", mode="collect")
+        assert r2["enqueued"] is True
+        assert r2["item_id"] != r1["item_id"]
+        assert p1.read_bytes() == p1_bytes_before  # First staged archive was NEVER overwritten!
+
+        # Corrupt p1 on disk -> flush() MUST quarantine p1 and STILL sync healthy r2!
+        p1.write_bytes(b"corrupted-zip-bytes")
+        fl = mgr.flush()
+        assert r2["item_id"] in fl["synced"]
+        assert any(f["item_id"] == r1["item_id"] and f.get("quarantined") for f in fl["failed"])
+        e1 = [e for e in mgr.entries() if e.item_id == r1["item_id"]][0]
+        assert e1.status == "failed" and "quarantined_corrupt_local" in e1.last_error
+
+    def test_finding_3_legacy_online_state_missing_fingerprint_fails_closed(self, tmp_path: Path):
+        backbone = TacNet91Hz.load(REPO_ROOT / "models" / "paper_bag_tacnet.npz")
+        legacy_p = tmp_path / "legacy_online_state.npz"
+        # Legacy state missing `backbone_fingerprint`
+        legacy_meta = {
+            "schema": "paxini_online_adapter_v1",
+            "base_classes": list(backbone.class_names),
+            "enrolled_classes": [],
+            "online_updates": 2,
+            "sample_meta": [],
+        }
+        np.savez_compressed(
+            legacy_p,
+            sample_phis=np.zeros((0, 60), dtype=np.float32),
+            sample_zs=np.zeros((0, 32), dtype=np.float32),
+            state_json=np.array(json.dumps(legacy_meta), dtype=np.str_),
+        )
+        compat = OnlineRecursiveAdapter(backbone).check_state_compatibility(legacy_p)
+        assert compat["compatible"] is False
+        assert "Missing backbone_fingerprint" in compat["reason"]
+
+    def test_finding_4_new_class_zero_recall_blocks_promotion(self):
+        cfg = NoRegressionGateConfig(min_per_class_recall=0.40)
+        prod_m = {
+            "n": 20, "unique_specimens": 6, "accuracy": 0.90, "macro_f1": 0.90,
+            "false_acceptance_rate": 0.05, "calibration": {"ece": 0.05, "brier_score": 0.07},
+            "per_class": {
+                "fresh_soft_bun": {"precision": 0.90, "recall": 0.90, "f1": 0.90, "support": 10},
+                "stale_baguette": {"precision": 0.90, "recall": 0.90, "f1": 0.90, "support": 10},
+            },
+        }
+        # Overlap metrics look great (100% on existing classes!)
+        cand_overlap_m = {
+            "n": 20, "unique_specimens": 6, "accuracy": 1.00, "macro_f1": 1.00,
+            "false_acceptance_rate": 0.00, "calibration": {"ece": 0.02, "brier_score": 0.03},
+            "per_class": {
+                "fresh_soft_bun": {"precision": 1.00, "recall": 1.00, "f1": 1.00, "support": 10},
+                "stale_baguette": {"precision": 1.00, "recall": 1.00, "f1": 1.00, "support": 10},
+            },
+        }
+        # Full candidate metrics include newly added class `pretzel` at 0.0% recall!
+        cand_full_m = {
+            "n": 24, "unique_specimens": 8, "accuracy": 0.8333, "macro_f1": 0.6667,
+            "false_acceptance_rate": 0.00, "calibration": {"ece": 0.04, "brier_score": 0.06},
+            "per_class": {
+                "fresh_soft_bun": {"precision": 1.00, "recall": 1.00, "f1": 1.00, "support": 10},
+                "stale_baguette": {"precision": 1.00, "recall": 1.00, "f1": 1.00, "support": 10},
+                "pretzel": {"precision": 0.00, "recall": 0.00, "f1": 0.00, "support": 4},
+            },
+        }
+        dec = evaluate_promotion_gate(
+            cand_full_m,
+            prod_m,
+            cand_overlap_metrics=cand_overlap_m,
+            config=cfg,
+            cand_classes=["fresh_soft_bun", "stale_baguette", "pretzel"],
+            prod_classes=["fresh_soft_bun", "stale_baguette"],
+        )
+        assert dec.promoted is False
+        assert dec.decision_code == "HELD_REGRESSION"
+        assert any("pretzel" in r for r in dec.reasons)
+
+    def test_finding_5_and_6_matrix_split_alignment_no_val_fallback_cli_dims_and_locked_bench(self, tmp_path: Path):
+        from scripts.continuous_train import build_parser as ct_build_parser
+
+        # Finding #6: CLI exposes --enforce-group-dimensions
+        parsed = ct_build_parser().parse_args([
+            "--enforce-group-dimensions",
+            "physical_specimen_id,batch_id,collection_date,operator_id,device_id,site_id",
+        ])
+        assert "site_id" in parsed.enforce_group_dimensions
+
+        # Finding #6: When enforced dimensions leave 0 benchmark specimens, fail closed (NEVER substitute val!)
+        single_site_ds = _write_verified_shift(
+            tmp_path / "single_site",
+            [
+                ("fresh_soft_bun", "ss_bun_1", False, "b1", "op1", "dev1", "only_site"),
+                ("fresh_soft_bun", "ss_bun_2", False, "b2", "op2", "dev2", "only_site"),
+                ("stale_baguette", "ss_bag_1", True, "b3", "op3", "dev3", "only_site"),
+                ("stale_baguette", "ss_bag_2", True, "b4", "op4", "dev4", "only_site"),
+            ],
+            seed_base=50,
+        )
+        res_empty_bench = run_continuous_training(
+            prod_model_path=tmp_path / "m_empty" / "paper_bag_tacnet.npz",
+            state_dir=tmp_path / "st_empty",
+            inbox_dir=tmp_path / "in_empty",
+            extra_datasets=[single_site_ds],
+            archive_dir=tmp_path / "m_empty" / "archive",
+            evolution_log_path=tmp_path / "m_empty" / "evo.json",
+            report_md_path=tmp_path / "m_empty" / "REPORT.md",
+            enforce_group_dimensions=("physical_specimen_id", "site_id"),
+            prefer_torch=False,
+        )
+        assert res_empty_bench["promoted"] is False
+        assert res_empty_bench["decision_code"] == "HELD_INSUFFICIENT_DATA"
+        assert res_empty_bench["test_episodes"] == 0
+        assert "refusing to substitute val split" in res_empty_bench["gate_reason"]
+
+        # Finding #5 & #6: Aligned matrix split (ZERO train/val specimens) + locked benchmark immutability without new classes
+        ds1 = _write_verified_shift(
+            tmp_path / "aligned_ds1",
+            [
+                ("fresh_soft_bun", "al_bun_1", False, "b1", "op1", "dev1", "site1"),
+                ("fresh_soft_bun", "al_bun_2", False, "b2", "op2", "dev2", "site2"),
+                ("fresh_soft_bun", "al_bun_3", False, "b3", "op3", "dev3", "site3"),
+                ("stale_baguette", "al_bag_1", True, "b4", "op4", "dev4", "site4"),
+                ("stale_baguette", "al_bag_2", True, "b5", "op5", "dev5", "site5"),
+                ("stale_baguette", "al_bag_3", True, "b6", "op6", "dev6", "site6"),
+            ],
+            seed_base=10,
+        )
+        state_d = tmp_path / "st_aligned"
+        r1 = run_continuous_training(
+            prod_model_path=tmp_path / "m_al" / "paper_bag_tacnet.npz",
+            state_dir=state_d,
+            inbox_dir=tmp_path / "in_al",
+            extra_datasets=[ds1],
+            archive_dir=tmp_path / "m_al" / "archive",
+            evolution_log_path=tmp_path / "m_al" / "evo.json",
+            report_md_path=tmp_path / "m_al" / "REPORT.md",
+            prefer_torch=False,
+        )
+        assert r1["promoted"] is True
+        assert r1["matrix_report"]["audit"]["specimen_leakage_count"] == 0
+        assert r1["matrix_report"]["audit"]["n_episodes"] == r1["test_episodes"]
+
+        # Verify merged_zip's test episodes strictly match protected_benchmark_split.json
+        pb_before = json.loads((state_d / "protected_benchmark_split.json").read_text(encoding="utf-8"))
+        with zipfile.ZipFile(state_d / "factory_merged_latest.zip", "r") as zf:
+            man = json.loads(zf.read("merged_manifest.json"))
+        test_sids_in_zip = {e["physical_specimen_id"] for e in man["episodes"] if e["split"] == "test"}
+        non_test_sids_in_zip = {e["physical_specimen_id"] for e in man["episodes"] if e["split"] != "test"}
+        assert test_sids_in_zip == set(pb_before["benchmark_specimen_ids"])
+        assert test_sids_in_zip.isdisjoint(non_test_sids_in_zip)
+
+        # Add more specimens of the SAME existing classes -> locked benchmark MUST NOT mutate (version stays v1!)
+        ds2 = _write_verified_shift(
+            tmp_path / "aligned_ds2",
+            [
+                ("fresh_soft_bun", "al_bun_4", False, "b7", "op7", "dev7", "site7"),
+                ("stale_baguette", "al_bag_4", True, "b8", "op8", "dev8", "site8"),
+            ],
+            seed_base=400,
+        )
+        r2 = run_continuous_training(
+            prod_model_path=tmp_path / "m_al" / "paper_bag_tacnet.npz",
+            state_dir=state_d,
+            inbox_dir=tmp_path / "in_al",
+            extra_datasets=[ds1, ds2],
+            archive_dir=tmp_path / "m_al" / "archive",
+            evolution_log_path=tmp_path / "m_al" / "evo.json",
+            report_md_path=tmp_path / "m_al" / "REPORT.md",
+            prefer_torch=False,
+        )
+        assert r2["promoted"] is True
+        pb_after = json.loads((state_d / "protected_benchmark_split.json").read_text(encoding="utf-8"))
+        assert pb_after["benchmark_specimen_ids"] == pb_before["benchmark_specimen_ids"]
+        assert pb_after["benchmark_sha256"] == pb_before["benchmark_sha256"]
+        assert pb_after["version"] == "v1"
+
+    def test_finding_7_worker_rejects_dotenv_role_and_privileged_server_tokens(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from paxini_grip.hf_sync import validate_token_not_admin_for_worker
+
+        monkeypatch.delenv("PAXINI_HF_TOKEN_ROLE", raising=False)
+        monkeypatch.delenv("PAXINI_HF_MODEL_PUBLISH_TOKEN", raising=False)
+        monkeypatch.delenv("PAXINI_HF_CENTRAL_TRAINING_TOKEN", raising=False)
+
+        # 1. PAXINI_HF_TOKEN_ROLE=admin in .env rejected in worker context
+        (tmp_path / ".env").write_text("PAXINI_HF_TOKEN_ROLE=admin\n", encoding="utf-8")
+        with pytest.raises(CredentialPermissionError, match=r"\.env"):
+            validate_token_not_admin_for_worker("worker_tok_1234567890", repo_root=tmp_path)
+
+        # 2. Privileged server tokens (MODEL_PUBLISH & CENTRAL_TRAINING) in .env / env rejected in worker context
+        pub_tok = "tok_publish_server_0011223344"
+        train_tok = "tok_central_train_5566778899"
+        (tmp_path / ".env").write_text(
+            f"PAXINI_HF_MODEL_PUBLISH_TOKEN={pub_tok}\nPAXINI_HF_CENTRAL_TRAINING_TOKEN={train_tok}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(CredentialPermissionError, match="privileged server"):
+            validate_token_not_admin_for_worker(pub_tok, repo_root=tmp_path)
+        with pytest.raises(CredentialPermissionError, match="privileged server"):
+            validate_token_not_admin_for_worker(train_tok, repo_root=tmp_path)
+
+    def test_finding_8_merge_bundle_reuses_forbidden_gt_sources_including_auto_model(self, tmp_path: Path):
+        ds_dir = tmp_path / "auto_model_ds"
+        ep_dir = ds_dir / "episodes"
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        ts, tax, wr, met = _make_six_phase_episode(n_fingers=4, seed=55)
+        np.savez_compressed(
+            ep_dir / "ep_0001.npz",
+            timestamps_s=ts, tactile_taxels=tax, resultant_wrench=wr, contact_metrics=met,
+        )
+        meta = {
+            "episode_id": "ep_0001",
+            "object_label": "fresh_soft_bun",
+            "sample_id": "spec_auto_1",
+            "trust_tier": "GOLD",
+            "ground_truth_source": "auto_model",
+            "npz_file": "episodes/ep_0001.npz",
+            "meta_file": "episodes/ep_0001_meta.json",
+        }
+        (ep_dir / "ep_0001_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        (ds_dir / "manifest.json").write_text(json.dumps({"episodes": [meta]}), encoding="utf-8")
+
+        summary = merge_and_export_colab_bundle([ds_dir], tmp_path / "out.zip")
+        assert summary["total_episodes"] == 0
+        assert summary["skipped_unverified"] == 1

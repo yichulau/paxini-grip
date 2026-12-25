@@ -171,15 +171,23 @@ def _is_valid_token_value(val: str) -> bool:
     return bool(s and len(s) >= 10 and not s.lower().startswith(("paste_", "your_")))
 
 
-def _read_admin_tokens(repo_root: Optional[Path] = None) -> Set[str]:
+PRIVILEGED_SERVER_TOKEN_ENV_VARS: Tuple[str, ...] = (
+    "PAXINI_HF_MODEL_PUBLISH_TOKEN",
+    "HF_MODEL_PUBLISH_TOKEN",
+    "PAXINI_HF_CENTRAL_TRAINING_TOKEN",
+    "HF_CENTRAL_TRAINING_TOKEN",
+)
+
+
+def _read_privileged_tokens(repo_root: Optional[Path] = None) -> Set[str]:
     dotenv = _read_dotenv(repo_root)
-    admin_tokens: Set[str] = set()
-    for name in ADMIN_TOKEN_ENV_VARS:
+    privileged: Set[str] = set()
+    for name in ADMIN_TOKEN_ENV_VARS + PRIVILEGED_SERVER_TOKEN_ENV_VARS:
         for src in (os.environ, dotenv):
             v = str(src.get(name, "")).strip()
             if _is_valid_token_value(v):
-                admin_tokens.add(v)
-    return admin_tokens
+                privileged.add(v)
+    return privileged
 
 
 def validate_token_not_admin_for_worker(
@@ -187,19 +195,24 @@ def validate_token_not_admin_for_worker(
     *,
     repo_root: Optional[Path] = None,
 ) -> None:
-    """Reject admin/master tokens in worker contexts (by value, env role tag, or prefix marker)."""
-    env_role = os.environ.get("PAXINI_HF_TOKEN_ROLE", "").strip().lower()
-    if env_role in ("admin", "master", "root", "model_publication"):
-        raise CredentialPermissionError(
-            f"PAXINI_HF_TOKEN_ROLE={env_role!r} is forbidden in a worker context."
-        )
+    """Reject admin/master and privileged server tokens in worker contexts (env + .env)."""
+    dotenv = _read_dotenv(repo_root)
+    for src_name, raw_role in (
+        ("os.environ", os.environ.get("PAXINI_HF_TOKEN_ROLE", "")),
+        (".env", dotenv.get("PAXINI_HF_TOKEN_ROLE", "")),
+    ):
+        env_role = str(raw_role or "").strip().lower()
+        if env_role in ("admin", "master", "root", "model_publication", "central_training"):
+            raise CredentialPermissionError(
+                f"PAXINI_HF_TOKEN_ROLE={env_role!r} (from {src_name}) is forbidden in a worker context."
+            )
     if token:
         tok_s = str(token).strip()
         if tok_s.lower().startswith(("admin_", "master_")):
             raise CredentialPermissionError("Admin/master token marker rejected in worker context.")
-        if tok_s in _read_admin_tokens(repo_root=repo_root):
+        if tok_s in _read_privileged_tokens(repo_root=repo_root):
             raise CredentialPermissionError(
-                "Token matches an admin/master credential and is strictly rejected in worker contexts."
+                "Token matches an admin/master or privileged server credential and is strictly rejected in worker contexts."
             )
 
 
@@ -828,48 +841,50 @@ class IncrementalSyncManager:
                 "cannot stage new sync archive safely."
             )
 
-        staged_zip = self.staged_dir / f"{shift_id}.zip"
-        meta = pack_shift_archive(
-            shift_dir,
-            staged_zip,
-            worker_id=self.worker_id,
-            shift_id=shift_id,
-            mode=mode,
-            extra_files=extra_files,
-        )
-        ep_ids = [str(e) for e in meta.get("episode_ids", [])]
-        c_hashes = [str(h) for h in meta.get("content_hashes", [])]
-        zip_sha = str(meta["zip_sha256"])
+        # Pack into a unique temporary file first so we NEVER overwrite an existing queued archive in place
+        with tempfile.TemporaryDirectory(prefix="paxini_stage_", dir=str(self.staged_dir)) as td:
+            tmp_zip = Path(td) / f"{shift_id}.zip"
+            meta = pack_shift_archive(
+                shift_dir,
+                tmp_zip,
+                worker_id=self.worker_id,
+                shift_id=shift_id,
+                mode=mode,
+                extra_files=extra_files,
+            )
+            ep_ids = [str(e) for e in meta.get("episode_ids", [])]
+            c_hashes = [str(h) for h in meta.get("content_hashes", [])]
+            zip_sha = str(meta["zip_sha256"])
 
-        # Duplicate prevention by archive checksum, raw tactile content hashes,
-        # or globally-unique episode IDs (namespacing legacy short local `ep_0001` IDs by shift_id)
-        def _is_legacy_local_ep_id(eid: str) -> bool:
-            return eid.startswith("ep_") and len(eid) <= 8 and eid[3:].isdigit()
+            # Duplicate prevention by archive checksum, raw tactile content hashes,
+            # or globally-unique episode IDs (namespacing legacy short local `ep_0001` IDs by shift_id)
+            def _is_legacy_local_ep_id(eid: str) -> bool:
+                return eid.startswith("ep_") and len(eid) <= 8 and eid[3:].isdigit()
 
-        scoped_ep_ids = [
-            f"{shift_id}:{eid}" if _is_legacy_local_ep_id(eid) else eid for eid in ep_ids
-        ]
+            scoped_ep_ids = [
+                f"{shift_id}:{eid}" if _is_legacy_local_ep_id(eid) else eid for eid in ep_ids
+            ]
 
-        is_dup = False
-        if zip_sha in self._seen_content_hashes:
-            is_dup = True
-        elif c_hashes and all(ch in self._seen_content_hashes for ch in c_hashes):
-            is_dup = True
-        elif scoped_ep_ids and all(eid in self._seen_episode_ids for eid in scoped_ep_ids):
-            is_dup = True
+            is_dup = False
+            if zip_sha in self._seen_content_hashes:
+                is_dup = True
+            elif c_hashes and all(ch in self._seen_content_hashes for ch in c_hashes):
+                is_dup = True
+            elif scoped_ep_ids and all(eid in self._seen_episode_ids for eid in scoped_ep_ids):
+                is_dup = True
 
-        if is_dup:
-            # Remove redundant staged copy only (never touch original shift_dir!)
-            if staged_zip.exists():
-                existing_paths = {e.local_path for e in self._entries.values()}
-                if str(staged_zip) not in existing_paths:
-                    staged_zip.unlink()
-            return {
-                "enqueued": False,
-                "duplicate": True,
-                "reason": "Duplicate archive/episodes already queued or synced",
-                "zip_sha256": zip_sha,
-            }
+            if is_dup:
+                return {
+                    "enqueued": False,
+                    "duplicate": True,
+                    "reason": "Duplicate archive/episodes already queued or synced",
+                    "zip_sha256": zip_sha,
+                }
+
+            # Persist atomically under a unique content-addressed filename so re-enqueuing
+            # the same shift_id with new episodes can never collide with an earlier queued batch
+            staged_zip = self.staged_dir / f"{shift_id}_{zip_sha[:12]}.zip"
+            os.replace(tmp_zip, staged_zip)
 
         day = day_tag or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         remote_path = f"shifts/{day}/{shift_id}_{zip_sha[:12]}.zip"
@@ -939,8 +954,16 @@ class IncrementalSyncManager:
                 failed_now.append({"item_id": entry.item_id, "error": entry.last_error})
                 continue
 
-            # Verify local integrity before uploading
-            verify_file_sha256(local_p, entry.archive_sha256)
+            # Verify local integrity before uploading; quarantine corrupt entry so healthy items continue
+            try:
+                verify_file_sha256(local_p, entry.archive_sha256)
+            except IntegrityCheckError as exc:
+                entry.status = "failed"
+                entry.attempts = max(entry.attempts, self.max_retries)
+                entry.last_error = f"quarantined_corrupt_local: {exc}"
+                self._persist_queue()
+                failed_now.append({"item_id": entry.item_id, "error": entry.last_error, "quarantined": True})
+                continue
 
             # Remote idempotency check: if identical remote_path already exists with matching sha256, mark synced
             if entry.remote_path in remote_existing:

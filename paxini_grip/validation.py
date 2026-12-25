@@ -265,14 +265,17 @@ class ProtectedBenchmarkSplit:
         self,
         *,
         benchmark_specimen_ids: Iterable[str],
+        benchmark_classes: Optional[Iterable[str]] = None,
         version: Optional[str] = None,
         allow_append_new_classes: bool = False,
     ) -> Dict[str, Any]:
         """Lock benchmark specimen IDs; refuses to drop or mutate already-locked specimens."""
         new_sids = sorted({str(s).strip() for s in benchmark_specimen_ids if str(s).strip()})
+        new_classes = sorted({str(c).strip() for c in (benchmark_classes or ()) if str(c).strip()})
         existing = self.load()
         if existing is not None:
             old_sids = sorted(str(s) for s in existing.get("benchmark_specimen_ids", []))
+            old_classes = sorted(str(c) for c in existing.get("benchmark_classes", []))
             missing = set(old_sids) - set(new_sids)
             if missing:
                 raise ValueError(
@@ -283,13 +286,15 @@ class ProtectedBenchmarkSplit:
             if not allow_append_new_classes:
                 raise ValueError(
                     "Protected benchmark split is LOCKED; refusing to alter benchmark specimens "
-                    "(pass allow_append_new_classes=True only for deliberate version bump)."
+                    "(pass allow_append_new_classes=True only when genuinely new classes are added)."
                 )
             ver = version or f"v{int(str(existing.get('version', 'v1')).lstrip('v')) + 1}"
             merged = sorted(set(old_sids) | set(new_sids))
+            merged_classes = sorted(set(old_classes) | set(new_classes))
         else:
             ver = version or "v1"
             merged = new_sids
+            merged_classes = new_classes
 
         sha = hashlib.sha256(json.dumps(merged).encode("utf-8")).hexdigest()
         payload = {
@@ -298,6 +303,7 @@ class ProtectedBenchmarkSplit:
             "locked": True,
             "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "benchmark_specimen_ids": merged,
+            "benchmark_classes": merged_classes,
             "specimen_count": len(merged),
             "benchmark_sha256": sha,
         }
@@ -679,6 +685,7 @@ def evaluate_promotion_gate(
     cand_metrics: Dict[str, Any],
     prod_metrics: Optional[Dict[str, Any]],
     *,
+    cand_overlap_metrics: Optional[Dict[str, Any]] = None,
     config: Optional[NoRegressionGateConfig] = None,
     cand_unique_specimens_total: Optional[int] = None,
     prod_unique_specimens_total: Optional[int] = None,
@@ -688,7 +695,14 @@ def evaluate_promotion_gate(
     manual_override_nonprod: bool = False,
     override_reason: str = "",
 ) -> PromotionDecision:
-    """Apply the hardened Section 17 No-Regression Gate."""
+    """Apply the hardened Section 17 No-Regression Gate.
+
+    - Enforces minimum evidence (`min_eval_episodes`, `min_eval_specimens`) and
+      per-class recall floor (`min_per_class_recall`) across ALL candidate classes
+      in `cand_metrics` (including newly added classes!).
+    - Compares `cand_overlap_metrics` (falling back to `cand_metrics` when omitted)
+      against `prod_metrics` for aggregate and per-class regression deltas on existing classes.
+    """
     cfg = config or NoRegressionGateConfig()
 
     # Check force-promote guard first (fail-closed in production/automated mode)
@@ -705,7 +719,7 @@ def evaluate_promotion_gate(
             reasons=[f"Non-production manual override applied: {override_reason}"],
         )
 
-    # 1. Minimum sample & unique specimen evidence check
+    # 1. Minimum sample & unique specimen evidence check against FULL candidate benchmark metrics
     n_eval = int(cand_metrics.get("n", 0))
     n_spec = int(cand_metrics.get("unique_specimens", 0))
     if n_eval < cfg.min_eval_episodes or n_spec < cfg.min_eval_specimens:
@@ -718,10 +732,10 @@ def evaluate_promotion_gate(
             ],
         )
 
-    # 2. Per-class recall floor on candidate (even for initial production model!)
-    cand_pc = dict(cand_metrics.get("per_class", {}))
+    # 2. Per-class recall floor across ALL candidate classes (including newly added classes!)
+    cand_full_pc = dict(cand_metrics.get("per_class", {}))
     floor_failures: List[str] = []
-    for cls_name, stats in sorted(cand_pc.items()):
+    for cls_name, stats in sorted(cand_full_pc.items()):
         if int(stats.get("support", 0)) > 0 and float(stats.get("recall", 0.0)) < cfg.min_per_class_recall:
             floor_failures.append(
                 f"class '{cls_name}' recall {float(stats['recall'])*100:.1f}% < floor {cfg.min_per_class_recall*100:.1f}%"
@@ -744,13 +758,14 @@ def evaluate_promotion_gate(
             ],
         )
 
-    # 3. Compare candidate against active production model
-    acc_delta = float(cand_metrics["accuracy"]) - float(prod_metrics["accuracy"])
-    f1_delta = float(cand_metrics["macro_f1"]) - float(prod_metrics["macro_f1"])
-    far_delta = float(cand_metrics.get("false_acceptance_rate", 0.0)) - float(
+    # 3. Compare candidate overlap metrics against active production model on shared classes
+    cmp_metrics = cand_overlap_metrics if cand_overlap_metrics is not None else cand_metrics
+    acc_delta = float(cmp_metrics["accuracy"]) - float(prod_metrics["accuracy"])
+    f1_delta = float(cmp_metrics["macro_f1"]) - float(prod_metrics["macro_f1"])
+    far_delta = float(cmp_metrics.get("false_acceptance_rate", 0.0)) - float(
         prod_metrics.get("false_acceptance_rate", 0.0)
     )
-    ece_cand = float(cand_metrics.get("calibration", {}).get("ece", 0.0))
+    ece_cand = float(cmp_metrics.get("calibration", {}).get("ece", 0.0))
     ece_prod = float(prod_metrics.get("calibration", {}).get("ece", 0.0))
     ece_delta = ece_cand - ece_prod  # negative is better
 
@@ -779,13 +794,14 @@ def evaluate_promotion_gate(
 
     # Per-class regression check across overlapping classes
     prod_pc = dict(prod_metrics.get("per_class", {}))
+    cand_cmp_pc = dict(cmp_metrics.get("per_class", {}))
     rec_drop_lim = float(cfg.max_per_class_recall_drop_pp) / 100.0
     f1_drop_lim = float(cfg.max_per_class_f1_drop_pp) / 100.0
-    for cls_name in sorted(set(prod_pc.keys()) & set(cand_pc.keys())):
-        if int(prod_pc[cls_name].get("support", 0)) == 0 or int(cand_pc[cls_name].get("support", 0)) == 0:
+    for cls_name in sorted(set(prod_pc.keys()) & set(cand_cmp_pc.keys())):
+        if int(prod_pc[cls_name].get("support", 0)) == 0 or int(cand_cmp_pc[cls_name].get("support", 0)) == 0:
             continue
-        r_drop = float(prod_pc[cls_name]["recall"]) - float(cand_pc[cls_name]["recall"])
-        f_drop = float(prod_pc[cls_name]["f1"]) - float(cand_pc[cls_name]["f1"])
+        r_drop = float(prod_pc[cls_name]["recall"]) - float(cand_cmp_pc[cls_name]["recall"])
+        f_drop = float(prod_pc[cls_name]["f1"]) - float(cand_cmp_pc[cls_name]["f1"])
         if r_drop > rec_drop_lim + 1e-9:
             regressions.append(
                 f"class '{cls_name}' recall dropped by -{r_drop*100:.1f} pp (limit -{cfg.max_per_class_recall_drop_pp:.1f} pp)"
@@ -832,10 +848,10 @@ def evaluate_promotion_gate(
         promoted=True,
         decision_code="PROMOTED",
         reasons=[
-            f"PASS: acc {float(prod_metrics['accuracy'])*100:.1f}% -> {float(cand_metrics['accuracy'])*100:.1f}%, "
-            f"macro_f1 {float(prod_metrics['macro_f1'])*100:.1f}% -> {float(cand_metrics['macro_f1'])*100:.1f}%, "
+            f"PASS: acc {float(prod_metrics['accuracy'])*100:.1f}% -> {float(cmp_metrics['accuracy'])*100:.1f}%, "
+            f"macro_f1 {float(prod_metrics['macro_f1'])*100:.1f}% -> {float(cmp_metrics['macro_f1'])*100:.1f}%, "
             f"FAR {float(prod_metrics.get('false_acceptance_rate', 0.0))*100:.1f}% -> "
-            f"{float(cand_metrics.get('false_acceptance_rate', 0.0))*100:.1f}%, "
+            f"{float(cmp_metrics.get('false_acceptance_rate', 0.0))*100:.1f}%, "
             f"ECE {ece_prod:.4f} -> {ece_cand:.4f}"
         ],
         metrics_delta=deltas,

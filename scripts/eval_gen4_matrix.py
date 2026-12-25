@@ -101,18 +101,32 @@ def _load_bundle_episodes(
     bundle_zip: Path,
     *,
     split: str = "test",
+    eval_episode_ids: Optional[Sequence[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Load raw episode arrays & specimen-split audit metadata from a Colab bundle zip."""
     records: List[Dict[str, Any]] = []
+    explicit_ep_set = {str(e) for e in eval_episode_ids} if eval_episode_ids is not None else None
     with zipfile.ZipFile(bundle_zip, "r") as zf:
         manifest = json.loads(zf.read("merged_manifest.json"))
         all_eps = list(manifest.get("episodes", []))
 
-        train_sids = {str(e.get("sample_id", "")) for e in all_eps if e.get("split") != "test" and e.get("sample_id")}
-        test_sids = {str(e.get("sample_id", "")) for e in all_eps if e.get("split") == "test" and e.get("sample_id")}
+        if explicit_ep_set is not None:
+            train_sids = {
+                str(e.get("sample_id", ""))
+                for e in all_eps
+                if str(e.get("episode_id", "")) not in explicit_ep_set and e.get("sample_id")
+            }
+            test_sids = {
+                str(e.get("sample_id", ""))
+                for e in all_eps
+                if str(e.get("episode_id", "")) in explicit_ep_set and e.get("sample_id")
+            }
+            selected = [e for e in all_eps if str(e.get("episode_id", "")) in explicit_ep_set]
+        else:
+            train_sids = {str(e.get("sample_id", "")) for e in all_eps if e.get("split") != "test" and e.get("sample_id")}
+            test_sids = {str(e.get("sample_id", "")) for e in all_eps if e.get("split") == "test" and e.get("sample_id")}
+            selected = [e for e in all_eps if (split == "all" or e.get("split") == split)]
         overlap_sids = sorted(train_sids & test_sids)
-
-        selected = [e for e in all_eps if (split == "all" or e.get("split") == split)]
         n_4f_native = 0
         for rec in selected:
             npz_bytes = zf.read(rec["npz_file"])
@@ -388,10 +402,11 @@ def run_gen4_validation_matrix(
     min_touches: int = 3,
     max_touches: int = 5,
     only_native_4f: bool = False,
+    eval_episode_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Run Experiments A-E on unseen specimens and return structured results."""
     model = TacNet91Hz.load(model_path)
-    episodes, audit = _load_bundle_episodes(bundle_zip, split=split)
+    episodes, audit = _load_bundle_episodes(bundle_zip, split=split, eval_episode_ids=eval_episode_ids)
     if only_native_4f:
         episodes = [e for e in episodes if e["n_fingers_raw"] >= 4]
 

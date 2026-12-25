@@ -512,6 +512,85 @@ def cmd_factory_setup(a):
     print("  PAXINI_HF_MODEL_PUBLISH_TOKEN=<model-write-only-token>")
 
 
+def _sync_worker_model_at_startup(
+    *,
+    model_repo: str,
+    local_model_path: Path,
+    online_state_path: Optional[Path] = None,
+    api_client=None,
+    token: Optional[str] = None,
+) -> dict:
+    """Safely check & apply a verified central model at worker startup (fail-closed).
+
+    NEVER falls back to unverified `pull_latest_model` on integrity, provenance,
+    compatibility, self-test, privacy, or credential failures: retains the known-good
+    local model and logs the rejection clearly.
+    """
+    from .hf_sync import (
+        CredentialPermissionError,
+        CredentialRole,
+        IntegrityCheckError,
+        RepoPrivacyError,
+    )
+    from .model_registry import (
+        ModelCompatibilityError,
+        ModelSelfTestError,
+        ProvenanceValidationError,
+        WorkerModelUpdater,
+    )
+
+    try:
+        updater = WorkerModelUpdater(
+            model_repo=model_repo,
+            active_model_path=local_model_path,
+            backup_dir=Path(local_model_path).parent / "backup",
+            online_state_path=online_state_path,
+            role=CredentialRole.WORKER_MODEL_DOWNLOAD,
+            token=token,
+            api_client=api_client,
+        )
+        upd = updater.check_and_apply_update(is_pinch_active=False)
+        if upd.get("updated"):
+            print(
+                f"[FACTORY SYNC] Verified & activated Gen {upd.get('generation')} "
+                f"(sha256={str(upd.get('sha256', ''))[:12]}) from {model_repo}"
+            )
+            adap = upd.get("adaptive_state") or {}
+            if adap.get("rebuilt"):
+                print(
+                    f"[FACTORY SYNC] Rebuilt Tier-1 adaptive state from authorised history "
+                    f"(replayed={adap.get('replayed_count', 0)}, reason={adap.get('incompatibility_reason')})"
+                )
+        else:
+            print(f"[FACTORY SYNC] {upd.get('reason')}")
+        return upd
+    except (
+        IntegrityCheckError,
+        ProvenanceValidationError,
+        ModelCompatibilityError,
+        ModelSelfTestError,
+        RepoPrivacyError,
+        CredentialPermissionError,
+    ) as exc:
+        msg = f"REJECTED candidate model update ({type(exc).__name__}): {exc} — retaining known-good local model {local_model_path}"
+        print(f"[FACTORY SYNC SECURITY] {msg}")
+        return {
+            "updated": False,
+            "rejected": True,
+            "error_type": type(exc).__name__,
+            "reason": msg,
+        }
+    except Exception as exc:
+        msg = f"Offline/sync unavailable ({type(exc).__name__}: {exc}) — retaining known-good local model {local_model_path}"
+        print(f"[FACTORY SYNC] {msg}")
+        return {
+            "updated": False,
+            "rejected": False,
+            "error_type": type(exc).__name__,
+            "reason": msg,
+        }
+
+
 def cmd_factory_shift(a):
     from datetime import datetime
     from . import challenge_runner
@@ -519,9 +598,7 @@ def cmd_factory_shift(a):
         CredentialRole,
         IncrementalSyncManager,
         load_hf_repo_config,
-        pull_latest_model,
     )
-    from .model_registry import WorkerModelUpdater
 
     worker = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(a.worker).strip()) or "worker"
     shift_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{worker}_{a.mode}"
@@ -531,31 +608,11 @@ def cmd_factory_shift(a):
 
     cfg = load_hf_repo_config(model_repo=a.model_repo, dataset_repo=a.dataset_repo)
     if not a.no_sync and cfg["model_repo"]:
-        try:
-            updater = WorkerModelUpdater(
-                model_repo=cfg["model_repo"],
-                active_model_path=a.model,
-                backup_dir=Path(a.model).parent / "backup",
-                role=CredentialRole.WORKER_MODEL_DOWNLOAD,
-            )
-            upd = updater.check_and_apply_update(is_pinch_active=False)
-            if upd.get("updated"):
-                print(
-                    f"[FACTORY SYNC] Verified & activated Gen {upd.get('generation')} "
-                    f"(sha256={str(upd.get('sha256', ''))[:12]}) from {cfg['model_repo']}"
-                )
-            else:
-                print(f"[FACTORY SYNC] {upd.get('reason')}")
-        except Exception:
-            pull_res = pull_latest_model(
-                model_repo=cfg["model_repo"],
-                local_model_path=a.model,
-                role=CredentialRole.WORKER_MODEL_DOWNLOAD,
-            )
-            if pull_res.get("updated"):
-                print(f"[FACTORY SYNC] Pulled latest model Gen {pull_res.get('model_generation')} from {cfg['model_repo']}")
-            else:
-                print(f"[FACTORY SYNC] {pull_res.get('reason')}")
+        _sync_worker_model_at_startup(
+            model_repo=cfg["model_repo"],
+            local_model_path=a.model,
+            online_state_path=a.online_state,
+        )
 
     ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
     print(f"\n=== PaXini Factory Shift ({a.mode.upper()}) | worker={worker} | shift={shift_id} ===")
@@ -1124,6 +1181,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sample-id", default=None, help="optional starting sample ID for --mode collect")
     p.add_argument("--explorations", type=int, default=5, help="rounds per sample in --mode collect (default: 5)")
     p.add_argument("--model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="local model path refreshed from private HF at shift start")
+    p.add_argument("--online-state", type=Path, default=Path("models/paper_bag_online_state.npz"), help="Tier-1 online adaptive state path checked/reconciled on model upgrades")
     p.add_argument("--shift-root", type=Path, default=Path("data/datasets/factory_shifts"), help="local root folder for per-shift recordings")
     p.add_argument("--model-repo", default=None, help="private HF model repo ID (defaults to PAXINI_HF_MODEL_REPO)")
     p.add_argument("--dataset-repo", default=None, help="private HF dataset repo ID (defaults to PAXINI_HF_DATASET_REPO)")

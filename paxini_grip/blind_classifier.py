@@ -2297,15 +2297,20 @@ class OnlineRecursiveAdapter:
         except Exception as exc:
             return {"compatible": False, "reason": f"Corrupted/unreadable online state: {exc}"}
 
-        saved_fp = str(meta.get("backbone_fingerprint") or "")
+        saved_fp = str(meta.get("backbone_fingerprint") or "").strip()
         cur_fp = self.backbone.backbone_fingerprint()
         saved_base = list(meta.get("base_classes", []))
-        if saved_base and saved_base != list(self.base_classes):
+        if not saved_fp:
             return {
                 "compatible": False,
-                "reason": f"Base class list changed ({saved_base} != {self.base_classes})",
+                "reason": "Missing backbone_fingerprint in legacy online state (fail-closed rebuild required)",
             }
-        if saved_fp and saved_fp != cur_fp:
+        if not saved_base or saved_base != list(self.base_classes):
+            return {
+                "compatible": False,
+                "reason": f"Base class list mismatch ({saved_base} != {self.base_classes})",
+            }
+        if saved_fp != cur_fp:
             return {
                 "compatible": False,
                 "reason": f"Backbone weights fingerprint changed ({saved_fp[:12]} != {cur_fp[:12]})",
@@ -3013,6 +3018,10 @@ def merge_and_export_colab_bundle(
     skipped_unverified = 0
     skipped_duplicates = 0
 
+    from .episode_qc import FORBIDDEN_GT_SOURCES
+
+    forbidden_sources = set(FORBIDDEN_GT_SOURCES) | {"unlabelled"}
+
     candidates: List[Dict[str, Any]] = []
     for d in existing_dirs:
         for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
@@ -3023,7 +3032,7 @@ def merge_and_export_colab_bundle(
                     skipped_unverified += 1
                     continue
             gt_src = str(meta.get("ground_truth_source", "")).strip().lower()
-            if gt_src in ("model_prediction", "predicted", "self_label", "pseudo_label", "unlabelled"):
+            if gt_src in forbidden_sources:
                 skipped_unverified += 1
                 continue
             trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()

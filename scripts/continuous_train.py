@@ -660,6 +660,83 @@ def _dataset_fingerprint(manifest: Dict[str, Any], *, epochs: int, prefer_torch:
     return h.hexdigest()
 
 
+def _resolve_enforced_group_dimensions(
+    items: Sequence[Dict[str, Any]],
+    requested: Optional[Sequence[str]],
+) -> Tuple[str, ...]:
+    """Resolve enforced Section 17 group dimensions.
+
+    - When ``requested`` is explicitly specified, enforces all requested dimensions
+      (always including ``physical_specimen_id``).
+    - When ``requested is None`` (auto mode), enforces ``physical_specimen_id`` plus every
+      other Section 17 dimension (`batch_id`, `collection_date`, `operator_id`, `device_id`,
+      `site_id`) that has >= 3 distinct populated values across the dataset so multi-group
+      factory datasets strictly prevent leakage across all populated dimensions.
+    """
+    if requested is not None:
+        return tuple(dict.fromkeys(["physical_specimen_id", *[str(d).strip() for d in requested if str(d).strip()]]))
+
+    enforced: List[str] = ["physical_specimen_id"]
+    for dim in GROUP_SPLIT_DIMENSIONS:
+        if dim == "physical_specimen_id":
+            continue
+        vals = set()
+        for it in items:
+            if dim == "collection_date":
+                v = str(it.get("collection_date") or str(it.get("timestamp") or "")[:10]).strip()
+            else:
+                v = str(it.get(dim) or "").strip()
+            if v:
+                vals.add(v)
+        if len(vals) >= 3:
+            enforced.append(dim)
+    return tuple(enforced)
+
+
+def _rewrite_bundle_splits(
+    bundle_zip: Path,
+    *,
+    train_ep_ids: Sequence[str],
+    val_ep_ids: Sequence[str],
+    bench_ep_ids: Sequence[str],
+) -> None:
+    """Align `merged_manifest.json` splits inside `bundle_zip` with the locked benchmark split."""
+    ep_split_map: Dict[str, str] = {}
+    for eid in train_ep_ids:
+        ep_split_map[str(eid)] = "train"
+    for eid in val_ep_ids:
+        ep_split_map[str(eid)] = "val"
+    for eid in bench_ep_ids:
+        ep_split_map[str(eid)] = "test"
+
+    tmp_zip = bundle_zip.with_suffix(".aligned.zip.tmp")
+    try:
+        with zipfile.ZipFile(bundle_zip, "r") as zin, zipfile.ZipFile(
+            tmp_zip, "w", compression=zipfile.ZIP_DEFLATED
+        ) as zout:
+            for info in zin.infolist():
+                raw = zin.read(info.filename)
+                if info.filename == "merged_manifest.json":
+                    man = json.loads(raw.decode("utf-8"))
+                    for rec in man.get("episodes", []):
+                        eid = str(rec.get("episode_id", ""))
+                        if eid in ep_split_map:
+                            rec["split"] = ep_split_map[eid]
+                    man["train_episodes"] = len(train_ep_ids)
+                    man["val_episodes"] = len(val_ep_ids)
+                    man["test_episodes"] = len(bench_ep_ids)
+                    zout.writestr(info.filename, json.dumps(man, indent=2, default=str))
+                else:
+                    zout.writestr(info, raw)
+        os.replace(tmp_zip, bundle_zip)
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+
+
 def run_continuous_training(
     *,
     prod_model_path: Path = Path("models/paper_bag_tacnet.npz"),
@@ -685,7 +762,7 @@ def run_continuous_training(
     manual_override_nonprod: bool = False,
     override_reason: str = "",
     prevent_duplicate_runs: bool = True,
-    enforce_group_dimensions: Sequence[str] = ("physical_specimen_id",),
+    enforce_group_dimensions: Optional[Sequence[str]] = None,
     pull_hf: bool = False,
     push_hf: bool = False,
     model_repo: Optional[str] = None,
@@ -776,7 +853,8 @@ def run_continuous_training(
                 "candidate_generation": prev_run.get("candidate_generation"),
             }
 
-        # Strict group-based train / val / protected benchmark separation
+        # Strict group-based train / val / protected benchmark separation across all enforced dimensions
+        resolved_dims = _resolve_enforced_group_dimensions(items, enforce_group_dimensions)
         prot_bench = ProtectedBenchmarkSplit(protected_bench_path)
         existing_bench = prot_bench.load()
         locked_bench_sids = (
@@ -784,13 +862,21 @@ def run_continuous_training(
             if existing_bench is not None
             else None
         )
+        existing_bench_classes: set[str] = set()
+        if existing_bench is not None:
+            existing_bench_classes = set(existing_bench.get("benchmark_classes", []))
+            if not existing_bench_classes and locked_bench_sids:
+                existing_bench_classes = {
+                    str(it["label"]) for it in items if it.get("physical_specimen_id") in locked_bench_sids
+                }
+
         splits, leakage_audit = build_strict_group_splits(
             items,
             protected_benchmark_specimens=locked_bench_sids,
             val_fraction=0.15,
             test_fraction=0.25,
             seed=42,
-            enforce_dimensions=enforce_group_dimensions,
+            enforce_dimensions=resolved_dims,
         )
         train_items = splits["train"]
         val_items = splits["val"]
@@ -798,15 +884,52 @@ def run_continuous_training(
         if not train_items:
             raise RuntimeError("Merged dataset has 0 training episodes after strict group split.")
 
-        # Lock protected final benchmark split on first creation (or verify untouched on subsequent runs)
-        bench_sids = {it["physical_specimen_id"] for it in bench_items if it.get("physical_specimen_id")}
-        bench_meta = prot_bench.save_or_verify(
-            benchmark_specimen_ids=bench_sids,
-            allow_append_new_classes=True,
+        # Final zero-leakage assertion across train / val / benchmark
+        assert_zero_group_leakage(splits, dimensions=resolved_dims)
+
+        # Fail closed when protected final benchmark split is empty — NEVER substitute `val`!
+        if not bench_items:
+            return {
+                "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "candidate_generation": (
+                    (TacNet91Hz.load(prod_model_path).model_generation + 1)
+                    if Path(prod_model_path).exists()
+                    else 1
+                ),
+                "skipped_duplicate": False,
+                "promoted": False,
+                "decision_code": "HELD_INSUFFICIENT_DATA",
+                "gate_reason": (
+                    "Protected final benchmark split is empty after strict group separation "
+                    f"(enforced dimensions={list(resolved_dims)}); refusing to substitute val split."
+                ),
+                "train_episodes": len(train_items),
+                "val_episodes": len(val_items),
+                "test_episodes": 0,
+                "leakage_audit": leakage_audit,
+                "enforced_group_dimensions": list(resolved_dims),
+            }
+
+        # Align merged_zip manifest splits strictly with train / val / protected benchmark so
+        # ZERO training or validation specimens can ever leak into run_gen4_validation_matrix.
+        bench_ep_ids = [str(it["episode_id"]) for it in bench_items]
+        _rewrite_bundle_splits(
+            merged_zip,
+            train_ep_ids=[str(it["episode_id"]) for it in train_items],
+            val_ep_ids=[str(it["episode_id"]) for it in val_items],
+            bench_ep_ids=bench_ep_ids,
         )
 
-        # Final zero-leakage assertion across train / val / benchmark
-        assert_zero_group_leakage(splits, dimensions=enforce_group_dimensions)
+        # Lock protected final benchmark split; ONLY allow appending when genuinely new classes exist
+        all_dataset_classes = {str(it["label"]) for it in items}
+        has_new_classes = bool(existing_bench is not None and (all_dataset_classes - existing_bench_classes))
+        bench_sids = {it["physical_specimen_id"] for it in bench_items if it.get("physical_specimen_id")}
+        bench_classes = {str(it["label"]) for it in bench_items}
+        bench_meta = prot_bench.save_or_verify(
+            benchmark_specimen_ids=bench_sids,
+            benchmark_classes=bench_classes,
+            allow_append_new_classes=has_new_classes,
+        )
 
         class_names = sorted({it["label"] for it in train_items})
         if len(class_names) < 2:
@@ -842,9 +965,8 @@ def run_continuous_training(
         cand_model.model_generation = next_gen
         cand_model.total_episodes = len(items)
 
-        # Evaluate candidate & current production model on the PROTECTED FINAL BENCHMARK split
-        eval_pool = bench_items if bench_items else val_items
-        cand_metrics = compute_comprehensive_metrics(cand_model, eval_pool, train_items=train_items)
+        # Evaluate candidate & current production model STRICTLY on the PROTECTED FINAL BENCHMARK split
+        cand_metrics = compute_comprehensive_metrics(cand_model, bench_items, train_items=train_items)
 
         prod_metrics: Optional[Dict[str, Any]] = None
         cand_overlap_metrics: Optional[Dict[str, Any]] = None
@@ -852,10 +974,10 @@ def run_continuous_training(
             overlap_classes = sorted(set(prod_model.class_names) & set(class_names))
             if overlap_classes:
                 prod_metrics = compute_comprehensive_metrics(
-                    prod_model, eval_pool, train_items=train_items, allowed_classes=overlap_classes
+                    prod_model, bench_items, train_items=train_items, allowed_classes=overlap_classes
                 )
                 cand_overlap_metrics = compute_comprehensive_metrics(
-                    cand_model, eval_pool, train_items=train_items, allowed_classes=overlap_classes
+                    cand_model, bench_items, train_items=train_items, allowed_classes=overlap_classes
                 )
 
         total_unique_specimens = len({it["physical_specimen_id"] for it in items})
@@ -875,9 +997,12 @@ def run_continuous_training(
             allow_unchanged_only=bool(allow_unchanged_only),
             production_mode=bool(production_mode),
         )
+        # Pass FULL cand_metrics (enforcing per-class recall floor on ALL classes incl. new classes)
+        # AND cand_overlap_metrics (for regression deltas on existing classes vs prod_metrics)
         decision = evaluate_promotion_gate(
-            cand_overlap_metrics or cand_metrics,
+            cand_metrics,
             prod_metrics,
+            cand_overlap_metrics=cand_overlap_metrics,
             config=gate_cfg,
             cand_unique_specimens_total=total_unique_specimens,
             prod_unique_specimens_total=prev_total_specimens,
@@ -890,13 +1015,16 @@ def run_continuous_training(
         promoted = bool(decision.promoted)
         gate_reason = "; ".join(decision.reasons)
 
-        # Save candidate to temp path to run Winnie's Gen-4 A-E Matrix + compute registry entry
+        # Save candidate to temp path to run Winnie's Gen-4 A-E Matrix STRICTLY on locked benchmark episodes
         with tempfile.TemporaryDirectory(prefix="paxini_cand_") as td:
             cand_tmp = Path(td) / "cand_tacnet.npz"
             cand_model.holdout_accuracy = cand_metrics["accuracy"]
             cand_model.save(cand_tmp)
             matrix_report = run_gen4_validation_matrix(
-                cand_tmp, merged_zip, split=("test" if any(it["split"] == "test" for it in items) else "all")
+                cand_tmp,
+                merged_zip,
+                split="test",
+                eval_episode_ids=bench_ep_ids,
             )
             matrix_md = format_matrix_markdown(matrix_report)
 
@@ -992,7 +1120,7 @@ def run_continuous_training(
                     "max_macro_f1_drop_pp": float(max_macro_f1_drop_pp),
                     "min_eval_episodes": int(min_eval_episodes),
                     "min_eval_specimens": int(min_eval_specimens),
-                    "enforce_group_dimensions": list(enforce_group_dimensions),
+                    "enforce_group_dimensions": list(resolved_dims),
                 },
                 unique_episode_count=len(items),
                 unique_physical_specimen_count=total_unique_specimens,
@@ -1068,6 +1196,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force-promote", action="store_true", help="bypass No-Regression Gate (STRICTLY BLOCKED in automated production mode)")
     p.add_argument("--non-prod-manual-override", action="store_true", help="explicit non-production manual override guard required for --force-promote")
     p.add_argument("--override-reason", default="", help="documented reason for non-production manual override")
+    p.add_argument(
+        "--enforce-group-dimensions",
+        default="auto",
+        help=(
+            "comma-separated Section 17 group dimensions to enforce across train/val/benchmark "
+            "(default: 'auto' enforces physical_specimen_id plus all populated batch/date/operator/device/site dims; "
+            "or pass 'physical_specimen_id,batch_id,collection_date,operator_id,device_id,site_id')"
+        ),
+    )
     p.add_argument("--pull-hf", action="store_true", help="pull new shift zips from private HF Dataset repo before training")
     p.add_argument("--push-hf", action="store_true", help="publish promoted Gen-(N+1) weights to private HF Model repo")
     p.add_argument("--model-repo", default=None, help="override PAXINI_HF_MODEL_REPO")
@@ -1077,6 +1214,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    raw_dims = str(args.enforce_group_dimensions or "auto").strip()
+    enforced_dims = (
+        None
+        if raw_dims.lower() in ("", "auto")
+        else tuple(d.strip() for d in raw_dims.split(",") if d.strip())
+    )
     res = run_continuous_training(
         prod_model_path=args.prod_model,
         state_dir=args.state_dir,
@@ -1092,6 +1235,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         production_mode=(not args.non_prod_manual_override),
         manual_override_nonprod=args.non_prod_manual_override,
         override_reason=args.override_reason,
+        enforce_group_dimensions=enforced_dims,
         pull_hf=args.pull_hf,
         push_hf=args.push_hf,
         model_repo=args.model_repo,
