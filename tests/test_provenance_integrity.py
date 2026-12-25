@@ -769,3 +769,470 @@ def test_cli_staging_opt_in_flags_default_false():
     assert e_def.allow_non_physical_provenance is False
     e_opt = cli_parser.parse_args(["export-colab", "--allow-non-physical-staging-ONLY"])
     assert e_opt.allow_non_physical_provenance is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Independent Review Regression Tests (Blocking Findings #1-#5 + Nit #6)
+# ---------------------------------------------------------------------------
+
+
+def test_finding1_no_provenance_laundering_via_correct_label_or_authoritative_correction(tmp_path: Path):
+    """Blocking Finding #1:
+    - resolve_provenance_fields refuses bare corrected_label without explicit original_source_provenance.
+    - correct_episode_label on a missing-provenance shift episode NEVER defaults origin to original_physical.
+    - _apply_authoritative_correction NEVER lets a correction record overwrite recorded_replay or missing origin.
+    """
+    from paxini_grip.blind_classifier import _apply_authoritative_correction
+
+    # 1a. resolve_provenance_fields must fail closed on bare corrected_label
+    with pytest.raises(ValueError, match="original_source_provenance"):
+        resolve_provenance_fields(source_provenance="corrected_label")
+
+    # 1b. correct_episode_label on a missing-provenance shift episode must NOT launder into original_physical
+    shift_dir = tmp_path / "shifts" / "20261225_missing_origin"
+    _rec, saved = _write_physical_dataset(
+        shift_dir,
+        [("fresh_soft_bun", "MISS_ORIG_01", False, 801)],
+        source_provenance=SourceProvenance.ORIGINAL_PHYSICAL,
+    )
+    # Strip provenance from manifest and _meta.json to simulate untrusted missing-provenance shift
+    man_p = shift_dir / "manifest.json"
+    man_obj = json.loads(man_p.read_text(encoding="utf-8"))
+    for ep in man_obj["episodes"]:
+        ep.pop("source_provenance", None)
+        ep.pop("original_source_provenance", None)
+        mp = shift_dir / ep["meta_file"]
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        m.pop("source_provenance", None)
+        m.pop("original_source_provenance", None)
+        mp.write_text(json.dumps(m, indent=2), encoding="utf-8")
+    man_p.write_text(json.dumps(man_obj, indent=2), encoding="utf-8")
+
+    res = correct_episode_label(
+        shift_dir,
+        saved[0]["episode_id"],
+        "stale_baguette",
+        supervisor_id="sup_bob",
+        reason="attempt_correct_missing_provenance",
+    )
+    assert res["episode"]["source_provenance"] == SourceProvenance.CORRECTED_LABEL.value
+    assert res["episode"]["original_source_provenance"] is None
+
+    # Merging this corrected missing-provenance shift MUST fail closed (0 episodes admitted!)
+    merged = merge_and_export_colab_bundle([shift_dir], tmp_path / "launder_attempt.zip")
+    assert merged["total_episodes"] == 0
+    assert merged["skipped_non_physical"] == 1
+    assert "corrected_non_physical_origin:missing" in merged["skipped_provenance_reasons"]
+
+    # 1c. _apply_authoritative_correction must NEVER let corr overwrite recorded_replay or missing origin
+    replay_meta = {
+        "episode_id": "ep_0001",
+        "source_provenance": "recorded_replay",
+        "original_source_provenance": "recorded_replay",
+        "physical_specimen_id": "REP_1",
+    }
+    forged_corr = {
+        "action": "correct_label",
+        "new_label": "stale_baguette",
+        "original_source_provenance": "original_physical",
+        "supervisor_id": "sup_x",
+        "timestamp_utc": "2026-12-25T20:00:00Z",
+    }
+    updated_replay = _apply_authoritative_correction(replay_meta, forged_corr)
+    assert updated_replay["source_provenance"] == "corrected_label"
+    assert updated_replay["original_source_provenance"] == "recorded_replay"
+
+    missing_meta = {"episode_id": "ep_0002", "physical_specimen_id": "MISS_2"}
+    updated_missing = _apply_authoritative_correction(missing_meta, forged_corr)
+    assert updated_missing["source_provenance"] == "corrected_label"
+    assert updated_missing["original_source_provenance"] is None
+
+
+def test_finding2_eval_gen4_matrix_fails_closed_on_missing_provenance_and_trimmed_replay_leakage(tmp_path: Path):
+    """Blocking Finding #2:
+    - _load_bundle_episodes must NOT infer trust_legacy_missing=True just from schema=='paxini_paper_bag_bundle_v1'.
+    - Must detect trimmed/padded replay duplicates across train/test via active_contact_tactile_sha256
+      and raise ValueError by default (fail_on_leakage=True).
+    """
+    from scripts.eval_gen4_matrix import _load_bundle_episodes
+
+    # 2a. Missing-provenance bundle with paxini_paper_bag_bundle_v1 schema MUST fail closed by default
+    ts1, tax1, wr1, met1 = _make_episode_arrays(810, stiff=False)
+    missing_zip = tmp_path / "missing_prov_v1.zip"
+    with zipfile.ZipFile(missing_zip, "w") as zf:
+        np.savez_compressed(tmp_path / "m1.npz", timestamps_s=ts1, tactile_taxels=tax1, resultant_wrench=wr1, contact_metrics=met1)
+        zf.write(tmp_path / "m1.npz", arcname="episodes/ep_0001.npz")
+        zf.writestr(
+            "merged_manifest.json",
+            json.dumps({
+                "schema": "paxini_paper_bag_bundle_v1",
+                "episodes": [{
+                    "episode_id": "ep_0001",
+                    "object_label": "fresh_soft_bun",
+                    "sample_id": "S1",
+                    "physical_specimen_id": "S1",
+                    "split": "test",
+                    "npz_file": "episodes/ep_0001.npz",
+                }],
+            }),
+        )
+
+    recs_default, audit_default = _load_bundle_episodes(missing_zip, split="test")
+    assert len(recs_default) == 0
+    assert audit_default["skipped_non_physical"] == 1
+
+    # Explicit trust_legacy_bundle=True works ONLY when provenance_enforced is absent/False
+    recs_legacy, audit_legacy = _load_bundle_episodes(missing_zip, split="test", trust_legacy_bundle=True)
+    assert len(recs_legacy) == 1
+    assert audit_legacy["skipped_non_physical"] == 0
+
+    # If provenance_enforced=True is stamped, even trust_legacy_bundle=True still fails closed!
+    enforced_missing_zip = tmp_path / "enforced_missing.zip"
+    with zipfile.ZipFile(enforced_missing_zip, "w") as zf:
+        zf.write(tmp_path / "m1.npz", arcname="episodes/ep_0001.npz")
+        zf.writestr(
+            "merged_manifest.json",
+            json.dumps({
+                "schema": "paxini_paper_bag_bundle_v1",
+                "provenance_enforced": True,
+                "episodes": [{
+                    "episode_id": "ep_0001",
+                    "object_label": "fresh_soft_bun",
+                    "sample_id": "S1",
+                    "physical_specimen_id": "S1",
+                    "split": "test",
+                    "npz_file": "episodes/ep_0001.npz",
+                }],
+            }),
+        )
+    recs_enf, audit_enf = _load_bundle_episodes(enforced_missing_zip, split="test", trust_legacy_bundle=True)
+    assert len(recs_enf) == 0
+    assert audit_enf["skipped_non_physical"] == 1
+
+    # 2b. Trimmed replay of a train episode placed into test with a new specimen_id & spoofed original_physical
+    # MUST be caught by active_contact_tactile_sha256 and raise ValueError!
+    leaked_zip = tmp_path / "trimmed_replay_leaked.zip"
+    np.savez_compressed(tmp_path / "train_orig.npz", timestamps_s=ts1, tactile_taxels=tax1, resultant_wrench=wr1, contact_metrics=met1)
+    np.savez_compressed(
+        tmp_path / "test_trimmed.npz",
+        timestamps_s=ts1[6:-4],
+        tactile_taxels=tax1[6:-4],
+        resultant_wrench=wr1[6:-4],
+        contact_metrics=met1[6:-4],
+    )
+    with zipfile.ZipFile(leaked_zip, "w") as zf:
+        zf.write(tmp_path / "train_orig.npz", arcname="episodes/ep_0001.npz")
+        zf.write(tmp_path / "test_trimmed.npz", arcname="episodes/ep_0002.npz")
+        zf.writestr(
+            "merged_manifest.json",
+            json.dumps({
+                "schema": "paxini_paper_bag_bundle_v1",
+                "provenance_enforced": True,
+                "episodes": [
+                    {
+                        "episode_id": "ep_0001",
+                        "object_label": "fresh_soft_bun",
+                        "sample_id": "ORIG_SPEC_1",
+                        "physical_specimen_id": "ORIG_SPEC_1",
+                        "source_provenance": "original_physical",
+                        "original_source_provenance": "original_physical",
+                        "split": "train",
+                        "npz_file": "episodes/ep_0001.npz",
+                    },
+                    {
+                        "episode_id": "ep_0002",
+                        "object_label": "fresh_soft_bun",
+                        "sample_id": "B20261225-01-S0001",
+                        "physical_specimen_id": "B20261225-01-S0001",
+                        "source_provenance": "original_physical",
+                        "original_source_provenance": "original_physical",
+                        "split": "test",
+                        "npz_file": "episodes/ep_0002.npz",
+                    },
+                ],
+            }),
+        )
+
+    with pytest.raises(ValueError, match="active_contact_hash_leakage_count=1"):
+        _load_bundle_episodes(leaked_zip, split="test")
+
+
+def test_finding3_active_contact_hash_onset_matches_worker_mode_and_downstream_guards(tmp_path: Path):
+    """Blocking Finding #3:
+    - Initial-touch ramp frames where fz >= 0.35 precedes max(z) >= 4 produce the EXACT same
+      active_contact_tactile_sha256 before and after replay through WorkerModeController.
+    - continuous_train._load_tensors_from_bundle deduplicates trimmed replays by active_contact_tactile_sha256.
+    - validation.assert_zero_group_leakage & build_strict_group_splits enforce active_contact_tactile_sha256.
+    """
+    from scripts.continuous_train import _load_tensors_from_bundle
+
+    # Construct an episode with 3 ramp frames where fz = 0.50 >= 0.35 but max(z) = 3 (< 4 onset!)
+    ts, tax, wr, met = _make_episode_arrays(820, stiff=False, n_pre=8, n_contact=36, n_post=12)
+    # Inject sub-onset ramp at frames 5, 6, 7 (fz=0.50 N, taxel z=3 -> is_fingertip_contact(holding=False) is False!)
+    for k in (5, 6, 7):
+        wr[k, :, 2] = 0.50
+        tax[k, :, :10, 2] = 3
+
+    orig_active_sha = compute_active_contact_tactile_sha256(tax, wr)
+    assert len(orig_active_sha) == 64
+
+    # Replay this exact episode through WorkerModeController
+    replay_dir = tmp_path / "onset_replay_shift"
+    sink = WorkerDatasetSink(replay_dir, device_id="dev_r", run_qc=True, replay_mode=True)
+    session = BatchCollectionSession(tmp_path / "onset_batch_state", worker_id="dev_r")
+    ctrl = WorkerModeController(session, audio=AudioFeedback(enabled=False), episode_sink=sink, replay_mode=True)
+    dt = 1.0 / 91.0
+    t = 0.0
+    ctrl.on_glove_connected(FINGERS_2, now=t)
+    for _ in range(int(2.4 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.0) for n in FINGERS_2},
+                distributed_lsb={n: [(0, 0, 0)] * 85 for n in FINGERS_2},
+                is_replay=True,
+            ),
+            t,
+        )
+    assert ctrl.handle_scan("PROD=white_sandwich_bread|BATCH=B20261225-09|COND=verified_fresh|TARGET=5", now=t)
+    for _ in range(int(2.0 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.0) for n in FINGERS_2},
+                distributed_lsb={n: [(0, 0, 0)] * 85 for n in FINGERS_2},
+                is_replay=True,
+            ),
+            t,
+        )
+    _run_worker_pinch_sequence(ctrl, ts, tax, wr, t_offset=t, is_replay_frame=True, source_specimen_id="ORIG_RAMP")
+    accepted = [e for e in session.episodes() if e.status == "accepted"]
+    assert len(accepted) == 1
+    with np.load(accepted[0].data_ref) as replayed_npz:
+        replayed_active_sha = compute_active_contact_tactile_sha256(
+            replayed_npz["tactile_taxels"], replayed_npz["resultant_wrench"]
+        )
+    # Exact match despite sub-onset fz>=0.35 / max(z)==3 ramp frames being skipped by WorkerModeController!
+    assert replayed_active_sha == orig_active_sha
+
+    # Downstream defense-in-depth: _load_tensors_from_bundle deduplicates trimmed clone by active_contact_tactile_sha256
+    dup_bundle = tmp_path / "dup_active_bundle.zip"
+    np.savez_compressed(tmp_path / "orig_ramp.npz", timestamps_s=ts, tactile_taxels=tax, resultant_wrench=wr, contact_metrics=met)
+    with zipfile.ZipFile(dup_bundle, "w") as zf:
+        zf.write(tmp_path / "orig_ramp.npz", arcname="episodes/ep_0001.npz")
+        zf.write(accepted[0].data_ref, arcname="episodes/ep_0002.npz")
+        zf.writestr(
+            "merged_manifest.json",
+            json.dumps({
+                "schema": "paxini_paper_bag_bundle_v1",
+                "provenance_enforced": True,
+                "episodes": [
+                    {
+                        "episode_id": "ep_0001",
+                        "object_label": "fresh_soft_bun",
+                        "sample_id": "SPEC_A",
+                        "physical_specimen_id": "SPEC_A",
+                        "source_provenance": "original_physical",
+                        "original_source_provenance": "original_physical",
+                        "split": "train",
+                        "npz_file": "episodes/ep_0001.npz",
+                    },
+                    {
+                        "episode_id": "ep_0002",
+                        "object_label": "fresh_soft_bun",
+                        "sample_id": "SPEC_B_CLONE",
+                        "physical_specimen_id": "SPEC_B_CLONE",
+                        "source_provenance": "original_physical",
+                        "original_source_provenance": "original_physical",
+                        "split": "test",
+                        "npz_file": "episodes/ep_0002.npz",
+                    },
+                ],
+            }),
+        )
+    loaded_items, _ = _load_tensors_from_bundle(dup_bundle)
+    assert len(loaded_items) == 1
+    assert loaded_items[0]["active_contact_tactile_sha256"] == orig_active_sha
+
+    # validation.assert_zero_group_leakage & build_strict_group_splits catch active_contact_tactile_sha256 overlap
+    bad_active_splits = {
+        "train": [{
+            "episode_id": "ep_1",
+            "physical_specimen_id": "S_ORIG",
+            "raw_tactile_sha256": "1" * 64,
+            "active_contact_tactile_sha256": orig_active_sha,
+        }],
+        "benchmark": [{
+            "episode_id": "ep_2",
+            "physical_specimen_id": "S_REPLAY",
+            "raw_tactile_sha256": "2" * 64,
+            "active_contact_tactile_sha256": orig_active_sha,
+        }],
+    }
+    with pytest.raises(GroupLeakageError, match="active_contact_tactile_sha256"):
+        assert_zero_group_leakage(bad_active_splits, dimensions=("physical_specimen_id",))
+
+
+def test_finding4_replay_undo_or_correction_cannot_hijack_original_physical_episode(tmp_path: Path):
+    """Blocking Finding #4:
+    An undo, invalidation, or label correction recorded in a recorded_replay shift MUST record
+    provenance in corrections.jsonl and MUST NEVER hijack, exclude, or relabel the matching
+    original_physical episode during merge_and_export_colab_bundle.
+    """
+    from paxini_grip.dataset_recorder import invalidate_recorded_episode, undo_recorded_episode
+
+    # 1. Physical shift with 2 original_physical episodes
+    phys_dir = tmp_path / "shift_physical"
+    _rec_p, saved_p = _write_physical_dataset(
+        phys_dir,
+        [
+            ("fresh_soft_bun", "PHYS_PROTECTED_01", False, 840),
+            ("stale_baguette", "PHYS_PROTECTED_02", True, 841),
+        ],
+        source_provenance=SourceProvenance.ORIGINAL_PHYSICAL,
+    )
+
+    # 2. Replay shift with exact clones of the same 2 tactile recordings
+    replay_dir = tmp_path / "shift_replay"
+    _rec_r, saved_r = _write_physical_dataset(
+        replay_dir,
+        [
+            ("fresh_soft_bun", "B20261225-REP-S0001", False, 840),
+            ("stale_baguette", "B20261225-REP-S0002", True, 841),
+        ],
+        source_provenance=SourceProvenance.RECORDED_REPLAY,
+        replay_mode=True,
+    )
+    # Undo replay episode 1 AND correct/invalidate replay episode 2!
+    undo_res = undo_recorded_episode(replay_dir, saved_r[0]["episode_id"], actor="tester", reason="replay_undo")
+    assert undo_res["audit"]["raw_tactile_sha256"] == saved_p[0]["raw_tactile_sha256"]
+    assert undo_res["audit"]["source_provenance"] == SourceProvenance.RECORDED_REPLAY.value
+    assert undo_res["audit"]["original_source_provenance"] == SourceProvenance.RECORDED_REPLAY.value
+    assert undo_res["audit"]["physical_specimen_id"] == "B20261225-REP-S0001"
+
+    corr_res = correct_episode_label(
+        replay_dir, saved_r[1]["episode_id"], "fresh_soft_bun", supervisor_id="sup_replay", reason="replay_relabel"
+    )
+    assert corr_res["audit"]["original_source_provenance"] == SourceProvenance.RECORDED_REPLAY.value
+
+    inv_res = invalidate_recorded_episode(
+        replay_dir, saved_r[1]["episode_id"], supervisor_id="sup_replay", reason="replay_invalid"
+    )
+    assert inv_res["audit"]["original_source_provenance"] == SourceProvenance.RECORDED_REPLAY.value
+
+    # Merge physical shift + replay shift -> BOTH original_physical episodes MUST survive completely intact!
+    merged_zip = tmp_path / "merged_no_hijack.zip"
+    summary = merge_and_export_colab_bundle([phys_dir, replay_dir], merged_zip)
+    assert summary["total_episodes"] == 2
+    assert summary["unique_physical_specimens"] == 2
+    with zipfile.ZipFile(merged_zip, "r") as zf:
+        man = json.loads(zf.read("merged_manifest.json"))
+    by_spec = {e["physical_specimen_id"]: e for e in man["episodes"]}
+    assert set(by_spec.keys()) == {"PHYS_PROTECTED_01", "PHYS_PROTECTED_02"}
+    assert by_spec["PHYS_PROTECTED_01"]["object_label"] == "fresh_soft_bun"
+    assert by_spec["PHYS_PROTECTED_02"]["object_label"] == "stale_baguette"
+    assert by_spec["PHYS_PROTECTED_01"]["source_provenance"] == SourceProvenance.ORIGINAL_PHYSICAL.value
+    assert by_spec["PHYS_PROTECTED_02"]["source_provenance"] == SourceProvenance.ORIGINAL_PHYSICAL.value
+
+
+def test_finding5_worker_mode_replay_does_not_mutate_tier1_online_learning(tmp_path: Path):
+    """Blocking Finding #5:
+    Replaying pinches through WorkerModeController MUST NOT call online_worker.submit_update()
+    or mutate worker_online_state.npz by default (allow_replay_online_learning=False).
+    """
+    from paxini_grip.blind_classifier import AsyncOnlineLearningWorker, OnlineRecursiveAdapter, TacNet91Hz
+
+    backbone = TacNet91Hz.load(Path("models/paper_bag_tacnet.npz"))
+    adapter = OnlineRecursiveAdapter(backbone)
+    online_state = tmp_path / "worker_online_state.npz"
+    online_worker = AsyncOnlineLearningWorker(adapter, state_path=online_state)
+
+    try:
+        sink = WorkerDatasetSink(tmp_path / "replay_tier1_shift", device_id="dev_rep", run_qc=True, replay_mode=True)
+        session = BatchCollectionSession(tmp_path / "replay_tier1_state", worker_id="dev_rep")
+        ctrl = WorkerModeController(
+            session,
+            audio=AudioFeedback(enabled=False),
+            episode_sink=sink,
+            online_worker=online_worker,
+            replay_mode=True,
+        )
+        dt = 1.0 / 91.0
+        t = 0.0
+        ctrl.on_glove_connected(FINGERS_2, now=t)
+        for _ in range(int(2.4 / dt)):
+            t += dt
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=t,
+                    forces_n={n: (0.0, 0.0, 0.0) for n in FINGERS_2},
+                    distributed_lsb={n: [(0, 0, 0)] * 85 for n in FINGERS_2},
+                    is_replay=True,
+                ),
+                t,
+            )
+        assert ctrl.handle_scan("PROD=white_sandwich_bread|BATCH=B20261225-11|COND=verified_fresh|TARGET=5", now=t)
+        for _ in range(int(2.0 / dt)):
+            t += dt
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=t,
+                    forces_n={n: (0.0, 0.0, 0.0) for n in FINGERS_2},
+                    distributed_lsb={n: [(0, 0, 0)] * 85 for n in FINGERS_2},
+                    is_replay=True,
+                ),
+                t,
+            )
+
+        ts, tax, wr, _met = _make_episode_arrays(860, stiff=False)
+        t = _run_worker_pinch_sequence(ctrl, ts, tax, wr, t_offset=t, is_replay_frame=True, source_specimen_id="ORIG_860")
+        assert online_worker.flush(timeout=5.0)
+        assert len([e for e in session.episodes() if e.status == "accepted"]) == 1
+        # Replay pinch MUST NOT train Tier-1 online adapter or persist worker_online_state.npz!
+        assert adapter.online_updates == 0
+        assert not online_state.exists()
+    finally:
+        online_worker.close(timeout=2.0)
+
+
+def test_nit6_merge_groups_split_by_physical_specimen_id_when_sample_id_differs(tmp_path: Path):
+    """Nit #6: Episodes sharing physical_specimen_id with different sample_id values stay in one split."""
+    rec = VisuoTactileDatasetRecorder(
+        tmp_path / "ds_nit6",
+        finger_names=FINGERS_2,
+        source_provenance=SourceProvenance.ORIGINAL_PHYSICAL,
+    )
+    # 4 distinct episodes across 2 physical specimens, where specimen 1 has two different sample_id aliases
+    specs = [
+        ("fresh_soft_bun", "ALIAS_1A", "PHYS_SHARED_1", False, 870),
+        ("fresh_soft_bun", "ALIAS_1B", "PHYS_SHARED_1", False, 871),
+        ("fresh_soft_bun", "ALIAS_2A", "PHYS_SHARED_2", False, 872),
+        ("fresh_soft_bun", "ALIAS_3A", "PHYS_SHARED_3", False, 873),
+    ]
+    for label, sid, phys_sid, stiff, seed in specs:
+        ts, tax, wr, met = _make_episode_arrays(seed, stiff=stiff)
+        rec.save_episode(
+            timestamps_s=ts,
+            taxels_seq=tax,
+            wrench_seq=wr,
+            metrics_seq=met,
+            run_qc=True,
+            metadata={
+                "object_label": label,
+                "ground_truth_label": label,
+                "ground_truth_source": "independent_batch_verification",
+                "sample_id": sid,
+                "physical_specimen_id": phys_sid,
+                "trust_tier": "GOLD",
+            },
+        )
+    out_zip = tmp_path / "nit6_merged.zip"
+    summary = merge_and_export_colab_bundle([tmp_path / "ds_nit6"], out_zip, test_fraction=0.33, seed=42)
+    assert summary["total_episodes"] == 4
+    assert summary["unique_physical_specimens"] == 3
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        man = json.loads(zf.read("merged_manifest.json"))
+    shared_splits = {e["split"] for e in man["episodes"] if e["physical_specimen_id"] == "PHYS_SHARED_1"}
+    assert len(shared_splits) == 1

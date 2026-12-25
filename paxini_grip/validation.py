@@ -71,6 +71,8 @@ def _item_group_value(item: Dict[str, Any], dim: str) -> str:
         return str(item.get("physical_specimen_id") or item.get("sample_id") or "").strip()
     if dim == "raw_tactile_sha256":
         return str(item.get("raw_tactile_sha256") or item.get("content_sha256") or "").strip().lower()
+    if dim == "active_contact_tactile_sha256":
+        return str(item.get("active_contact_tactile_sha256") or "").strip().lower()
     if dim == "collection_date":
         raw = str(item.get("collection_date") or "").strip()
         if raw:
@@ -139,13 +141,14 @@ def assert_zero_group_leakage(
     violations: List[str] = []
 
     check_dims = list(dict.fromkeys(["physical_specimen_id", *dimensions]))
-    has_raw_hashes = any(
-        bool(_item_group_value(it, "raw_tactile_sha256"))
-        for sp in split_names
-        for it in splits[sp]
-    )
-    if has_raw_hashes and "raw_tactile_sha256" not in check_dims:
-        check_dims.append("raw_tactile_sha256")
+    for hash_dim in ("raw_tactile_sha256", "active_contact_tactile_sha256"):
+        has_vals = any(
+            bool(_item_group_value(it, hash_dim))
+            for sp in split_names
+            for it in splits[sp]
+        )
+        if has_vals and hash_dim not in check_dims:
+            check_dims.append(hash_dim)
 
     for dim in check_dims:
         sets_by_split: Dict[str, Set[str]] = {}
@@ -188,8 +191,9 @@ def build_strict_group_splits(
     - Runs `assert_zero_group_leakage` before returning.
     """
     dims = list(dict.fromkeys(["physical_specimen_id", *enforce_dimensions]))
-    if any(_item_group_value(it, "raw_tactile_sha256") for it in items) and "raw_tactile_sha256" not in dims:
-        dims.append("raw_tactile_sha256")
+    for hash_dim in ("raw_tactile_sha256", "active_contact_tactile_sha256"):
+        if any(_item_group_value(it, hash_dim) for it in items) and hash_dim not in dims:
+            dims.append(hash_dim)
     comps = _disjoint_group_components(items, enforce_dimensions=dims)
 
     locked_bench = set(protected_benchmark_specimens or set())

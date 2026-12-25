@@ -639,6 +639,41 @@ class VisuoTactileDatasetRecorder:
             raise ValueError(f"Episode metadata at {meta_path} is not a JSON object")
         return entry, meta_path, meta
 
+    def _extract_provenance_for_audit(
+        self,
+        episode_id: str,
+        entry: Dict[str, object],
+        meta: Dict[str, Any],
+    ) -> Tuple[str, Optional[str], Optional[str], str]:
+        """Extract ``(raw_sha, source_provenance, original_source_provenance, physical_specimen_id)`` fail-closed."""
+        raw_sha = str(
+            meta.get("raw_tactile_sha256")
+            or meta.get("content_sha256")
+            or (meta.get("raw_tactile_measurements") or {}).get("raw_tactile_sha256")
+            or (meta.get("raw_tactile_measurements") or {}).get("content_sha256")
+            or entry.get("raw_tactile_sha256")
+            or entry.get("content_sha256")
+            or ""
+        )
+        src_prov = normalize_source_provenance(
+            meta.get("source_provenance") or entry.get("source_provenance")
+        )
+        orig_prov = normalize_source_provenance(
+            meta.get("original_source_provenance") or entry.get("original_source_provenance")
+        )
+        if orig_prov == SourceProvenance.CORRECTED_LABEL.value:
+            orig_prov = None
+        if orig_prov is None and src_prov and src_prov != SourceProvenance.CORRECTED_LABEL.value:
+            orig_prov = src_prov
+        phys_spec = str(
+            meta.get("physical_specimen_id")
+            or entry.get("physical_specimen_id")
+            or meta.get("sample_id")
+            or entry.get("sample_id")
+            or episode_id
+        ).strip()
+        return raw_sha, src_prov, orig_prov, phys_spec
+
     def undo_episode(
         self,
         episode_id: str,
@@ -650,12 +685,7 @@ class VisuoTactileDatasetRecorder:
         entry, meta_path, meta = self._read_episode_meta_strict(episode_id)
         old_label = meta.get("ground_truth_label") or meta.get("object_label")
         old_label_str = str(old_label) if old_label not in (None, "") else None
-        content_sha = str(
-            meta.get("content_sha256")
-            or (meta.get("raw_tactile_measurements") or {}).get("content_sha256")
-            or entry.get("content_sha256")
-            or ""
-        )
+        content_sha, src_prov, orig_prov, phys_spec = self._extract_provenance_for_audit(episode_id, entry, meta)
         now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         updates: Dict[str, Any] = {
             "ground_truth_status": "undone",
@@ -672,6 +702,10 @@ class VisuoTactileDatasetRecorder:
         audit = self._append_correction_record(
             episode_id=episode_id,
             content_sha256=content_sha,
+            raw_tactile_sha256=content_sha,
+            source_provenance=src_prov,
+            original_source_provenance=orig_prov,
+            physical_specimen_id=phys_spec,
             action="undo",
             old_label=old_label_str,
             new_label=None,
@@ -696,12 +730,7 @@ class VisuoTactileDatasetRecorder:
         entry, meta_path, meta = self._read_episode_meta_strict(episode_id)
         old_label = meta.get("ground_truth_label") or meta.get("object_label")
         old_label_str = str(old_label) if old_label not in (None, "") else None
-        content_sha = str(
-            meta.get("content_sha256")
-            or (meta.get("raw_tactile_measurements") or {}).get("content_sha256")
-            or entry.get("content_sha256")
-            or ""
-        )
+        content_sha, src_prov, orig_prov, phys_spec = self._extract_provenance_for_audit(episode_id, entry, meta)
         now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         updates: Dict[str, Any] = {
             "ground_truth_status": "invalidated",
@@ -718,6 +747,10 @@ class VisuoTactileDatasetRecorder:
         audit = self._append_correction_record(
             episode_id=episode_id,
             content_sha256=content_sha,
+            raw_tactile_sha256=content_sha,
+            source_provenance=src_prov,
+            original_source_provenance=orig_prov,
+            physical_specimen_id=phys_spec,
             action="invalidate",
             old_label=old_label_str,
             new_label=None,
@@ -757,30 +790,7 @@ class VisuoTactileDatasetRecorder:
         entry, meta_path, meta = self._read_episode_meta_strict(episode_id)
         old_label = meta.get("ground_truth_label") or meta.get("object_label")
         old_label_str = str(old_label) if old_label not in (None, "") else None
-        content_sha = str(
-            meta.get("raw_tactile_sha256")
-            or meta.get("content_sha256")
-            or (meta.get("raw_tactile_measurements") or {}).get("raw_tactile_sha256")
-            or (meta.get("raw_tactile_measurements") or {}).get("content_sha256")
-            or entry.get("raw_tactile_sha256")
-            or entry.get("content_sha256")
-            or ""
-        )
-        orig_prov = normalize_source_provenance(
-            meta.get("original_source_provenance")
-            or entry.get("original_source_provenance")
-            or meta.get("source_provenance")
-            or entry.get("source_provenance")
-        )
-        if not orig_prov or orig_prov == SourceProvenance.CORRECTED_LABEL.value:
-            orig_prov = SourceProvenance.ORIGINAL_PHYSICAL.value
-        orig_spec_id = str(
-            meta.get("physical_specimen_id")
-            or entry.get("physical_specimen_id")
-            or meta.get("sample_id")
-            or entry.get("sample_id")
-            or episode_id
-        ).strip()
+        content_sha, _src_prov, orig_prov, orig_spec_id = self._extract_provenance_for_audit(episode_id, entry, meta)
         orig_src_spec = str(
             meta.get("source_specimen_id")
             or entry.get("source_specimen_id")

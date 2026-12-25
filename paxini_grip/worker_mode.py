@@ -657,6 +657,7 @@ class WorkerModeController:
         online_worker: Optional[Any] = None,
         admin_diagnostics: bool = False,
         replay_mode: bool = False,
+        allow_replay_online_learning: bool = False,
         pilot_collection: bool = True,
         model_production_certified: bool = False,
     ) -> None:
@@ -680,6 +681,8 @@ class WorkerModeController:
         self.validate_undo = validate_undo
         self.admin_diagnostics = bool(admin_diagnostics)
         self.replay_mode = bool(replay_mode)
+        self.allow_replay_online_learning = bool(allow_replay_online_learning)
+        self._tier1_skipped_episode_ids: Set[str] = set()
         self.decision_policy = PredictionDecisionPolicy(
             pilot_collection=bool(pilot_collection),
             model_production_certified=bool(model_production_certified),
@@ -1104,15 +1107,15 @@ class WorkerModeController:
         data_ref: Optional[str] = None
         qc_info: Optional[Dict[str, Any]] = None
         progress = self.session.progress()
+        eff_is_replay = bool(self.replay_mode or pinch.is_replay)
+        eff_prov = (
+            SourceProvenance.RECORDED_REPLAY.value
+            if eff_is_replay
+            else (pinch.source_provenance or SourceProvenance.ORIGINAL_PHYSICAL.value)
+        )
         if accepted and self.episode_sink is not None:
             task = self.session.active_task
             assert task is not None
-            eff_is_replay = bool(self.replay_mode or pinch.is_replay)
-            eff_prov = (
-                SourceProvenance.RECORDED_REPLAY.value
-                if eff_is_replay
-                else (pinch.source_provenance or SourceProvenance.ORIGINAL_PHYSICAL.value)
-            )
             meta = {
                 **task.to_dict(),
                 "specimen_id": progress.next_specimen_id,
@@ -1166,23 +1169,36 @@ class WorkerModeController:
                     and str(qc_info.get("status", "")).strip().upper() in ("GOLD", "SILVER")
                 )
             )
+            prov_ok_for_tier1 = self.allow_replay_online_learning or (
+                not eff_is_replay
+                and eff_prov in (
+                    SourceProvenance.ORIGINAL_PHYSICAL.value,
+                    SourceProvenance.CORRECTED_LABEL.value,
+                )
+            )
             if self.online_worker is not None and self.session.active_task is not None and qc_ok_for_tier1:
-                try:
-                    ep_tensors = self._pinch_to_episode_tensors(pinch)
-                    qc_tier = (
-                        str(qc_info.get("status", "GOLD")).strip().upper()
-                        if qc_info is not None
-                        else "GOLD"
+                if not prov_ok_for_tier1:
+                    self._tier1_skipped_episode_ids.add(rec.episode_id)
+                    self._event(
+                        f"tier1 online update skipped (replay={eff_is_replay}, provenance={eff_prov})"
                     )
-                    self.online_worker.submit_update(
-                        ep_tensors,
-                        self.session.active_task.ground_truth_label,
-                        trust_tier=qc_tier if qc_tier in ("GOLD", "SILVER") else "GOLD",
-                        was_correction=False,
-                        episode_id=rec.episode_id,
-                    )
-                except Exception as exc:
-                    self._event(f"tier1 online submit failed: {exc}")
+                else:
+                    try:
+                        ep_tensors = self._pinch_to_episode_tensors(pinch)
+                        qc_tier = (
+                            str(qc_info.get("status", "GOLD")).strip().upper()
+                            if qc_info is not None
+                            else "GOLD"
+                        )
+                        self.online_worker.submit_update(
+                            ep_tensors,
+                            self.session.active_task.ground_truth_label,
+                            trust_tier=qc_tier if qc_tier in ("GOLD", "SILVER") else "GOLD",
+                            was_correction=False,
+                            episode_id=rec.episode_id,
+                        )
+                    except Exception as exc:
+                        self._event(f"tier1 online submit failed: {exc}")
             self.last_model_feedback = dict(prediction) if prediction is not None else None
             self.calibration.mark_sample_recorded()
             self.sync.mark_new_data(1)
@@ -1307,7 +1323,7 @@ class WorkerModeController:
     def _undo_hook(self, ep: EpisodeRecord) -> None:
         if ep.status == "undone" and ep.specimen_id:
             self.sync.mark_removed(1)
-            if self.online_worker is not None:
+            if self.online_worker is not None and ep.episode_id not in self._tier1_skipped_episode_ids:
                 try:
                     self.online_worker.submit_undo()
                 except Exception as exc:

@@ -146,7 +146,10 @@ def resolve_provenance_fields(
     if orig_norm is not None:
         orig_norm = validate_source_provenance(orig_norm)
     elif src_norm == SourceProvenance.CORRECTED_LABEL.value:
-        orig_norm = SourceProvenance.ORIGINAL_PHYSICAL.value
+        raise ValueError(
+            "source_provenance='corrected_label' requires explicit original_source_provenance "
+            "(fail-closed; never defaults to 'original_physical')."
+        )
     else:
         orig_norm = src_norm
 
@@ -406,23 +409,49 @@ def compute_active_contact_tactile_sha256(
     wrench_arr: np.ndarray,
     *,
     contact_fz_threshold_n: float = 0.35,
+    contact_threshold_lsb: int = 3,
     min_active_frames: int = 5,
 ) -> str:
     """Canonical SHA-256 of the trimmed active-contact core slice `[first_active..last_active]`.
 
-    Catches replayed recordings even when a replay re-segmenter (e.g. WorkerModeController)
-    strips pre-contact baseline frames or alters post-release debounce padding. Returns ``""``
-    if fewer than ``min_active_frames`` frames meet the contact threshold.
+    Uses canonical ``paxini_grip.voxel_map.is_fingertip_contact`` (strict mode with per-finger
+    hysteresis, matching ``WorkerModeController`` onset/hold thresholds) so initial-touch ramp
+    frames where ``fz >= 0.35`` precedes ``max(z) >= 4`` produce the exact same active-contact
+    digest before and after replay through ``WorkerModeController``. Returns ``""`` if fewer
+    than ``min_active_frames`` frames are in active contact.
     """
     tax_c, wr_c = _canonical_tactile_arrays(taxels_arr, wrench_arr)
     if wr_c.ndim != 3 or tax_c.ndim != 4 or wr_c.shape[0] != tax_c.shape[0] or wr_c.shape[0] < min_active_frames:
         return ""
-    fz_max = np.max(np.clip(wr_c[:, :, 2], 0.0, None), axis=1)
-    active = np.flatnonzero(fz_max >= float(contact_fz_threshold_n))
-    if active.size < min_active_frames:
+    t_len = int(wr_c.shape[0])
+    n_fingers = int(wr_c.shape[1])
+    if n_fingers <= 0 or tax_c.shape[1] != n_fingers:
         return ""
-    s_idx = int(active[0])
-    e_idx = int(active[-1]) + 1
+
+    holding = [False] * n_fingers
+    active_indices: List[int] = []
+    for ti in range(t_len):
+        any_contact = False
+        for fi in range(n_fingers):
+            fz = float(wr_c[ti, fi, 2])
+            touching = is_fingertip_contact(
+                fz,
+                tax_c[ti, fi],
+                threshold_n=contact_fz_threshold_n,
+                threshold_lsb=contact_threshold_lsb,
+                holding=holding[fi],
+                relaxed=False,
+            )
+            holding[fi] = touching
+            if touching:
+                any_contact = True
+        if any_contact:
+            active_indices.append(ti)
+
+    if len(active_indices) < min_active_frames:
+        return ""
+    s_idx = active_indices[0]
+    e_idx = active_indices[-1] + 1
     if (e_idx - s_idx) < min_active_frames:
         return ""
     sub_tax = np.ascontiguousarray(tax_c[s_idx:e_idx])

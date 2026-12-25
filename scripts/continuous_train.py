@@ -71,6 +71,7 @@ from paxini_grip.blind_classifier import (
     merge_and_export_colab_bundle,
 )
 from paxini_grip.episode_qc import (
+    compute_active_contact_tactile_sha256,
     compute_raw_tactile_sha256,
     is_production_eligible_provenance,
 )
@@ -194,6 +195,7 @@ def _load_tensors_from_bundle(
     """
     items: List[Dict[str, Any]] = []
     seen_raw_hashes: set[str] = set()
+    seen_active_hashes: set[str] = set()
     with zipfile.ZipFile(bundle_zip, "r") as zf:
         manifest = json.loads(zf.read("merged_manifest.json"))
         for rec in manifest.get("episodes", []):
@@ -208,7 +210,10 @@ def _load_tensors_from_bundle(
                 tax = d["tactile_taxels"]
                 wr = d["resultant_wrench"]
                 raw_sha = compute_raw_tactile_sha256(tax, wr)
+                active_sha = compute_active_contact_tactile_sha256(tax, wr)
                 if raw_sha in seen_raw_hashes:
+                    continue
+                if active_sha and active_sha in seen_active_hashes:
                     continue
                 ep = extract_episode_tensors(
                     d["timestamps_s"],
@@ -221,6 +226,8 @@ def _load_tensors_from_bundle(
             if ep.n_frames < 5 or ep.peak_fz_n < 0.15:
                 continue
             seen_raw_hashes.add(raw_sha)
+            if active_sha:
+                seen_active_hashes.add(active_sha)
             items.append({
                 "episode_id": str(rec["episode_id"]),
                 "label": str(rec["object_label"]),
@@ -228,6 +235,7 @@ def _load_tensors_from_bundle(
                 "sample_id": str(rec.get("sample_id") or rec["episode_id"]),
                 "physical_specimen_id": str(rec.get("physical_specimen_id") or rec.get("sample_id") or rec["episode_id"]),
                 "raw_tactile_sha256": raw_sha,
+                "active_contact_tactile_sha256": active_sha,
                 "content_sha256": raw_sha,
                 "source_provenance": str(rec.get("source_provenance") or ""),
                 "original_source_provenance": str(rec.get("original_source_provenance") or ""),
@@ -959,8 +967,11 @@ def run_continuous_training(
         if not train_items:
             raise RuntimeError("Merged dataset has 0 training episodes after strict group split.")
 
-        # Final zero-leakage assertion across train / val / benchmark (incl. physical_specimen_id & raw_tactile_sha256)
-        leakage_check_dims = tuple(dict.fromkeys([*resolved_dims, "raw_tactile_sha256"]))
+        # Final zero-leakage assertion across train / val / benchmark (incl. physical_specimen_id,
+        # raw_tactile_sha256, and active_contact_tactile_sha256)
+        leakage_check_dims = tuple(
+            dict.fromkeys([*resolved_dims, "raw_tactile_sha256", "active_contact_tactile_sha256"])
+        )
         assert_zero_group_leakage(splits, dimensions=leakage_check_dims)
 
         # Fail closed when protected final benchmark split is empty — NEVER substitute `val`!

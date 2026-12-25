@@ -50,6 +50,7 @@ from paxini_grip.blind_classifier import (
 )
 from paxini_grip.challenge_runner import MultiTouchVoter, assess_prediction_confidence
 from paxini_grip.episode_qc import (
+    compute_active_contact_tactile_sha256,
     compute_raw_tactile_sha256,
     is_production_eligible_provenance,
 )
@@ -107,21 +108,26 @@ def _load_bundle_episodes(
     split: str = "test",
     eval_episode_ids: Optional[Sequence[str]] = None,
     allow_non_physical_provenance: bool = False,
+    trust_legacy_bundle: bool = False,
+    fail_on_leakage: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Load raw episode arrays & specimen/hash split audit metadata from a Colab bundle zip."""
+    """Load raw episode arrays & fail-closed provenance/specimen/tactile-hash split audit from a bundle zip."""
     records: List[Dict[str, Any]] = []
     explicit_ep_set = {str(e) for e in eval_episode_ids} if eval_episode_ids is not None else None
     with zipfile.ZipFile(bundle_zip, "r") as zf:
         manifest = json.loads(zf.read("merged_manifest.json"))
         all_eps = list(manifest.get("episodes", []))
-        is_legacy_bundle_schema = str(manifest.get("schema") or "") == "paxini_paper_bag_bundle_v1"
+        # Fail closed on missing provenance by default: NEVER infer legacy trust merely from schema.
+        # Only allow missing provenance when caller explicitly opts in via trust_legacy_bundle=True
+        # AND the bundle does NOT declare provenance_enforced=True.
+        allow_legacy_missing = bool(trust_legacy_bundle and not bool(manifest.get("provenance_enforced", False)))
 
         eligible_eps: List[Dict[str, Any]] = []
         skipped_non_physical = 0
         for e in all_eps:
             prov_ok, _ = is_production_eligible_provenance(
                 e,
-                trust_legacy_missing=is_legacy_bundle_schema,
+                trust_legacy_missing=allow_legacy_missing,
                 allow_non_physical=bool(allow_non_physical_provenance),
             )
             if not prov_ok:
@@ -129,55 +135,18 @@ def _load_bundle_episodes(
                 continue
             eligible_eps.append(e)
 
-        if explicit_ep_set is not None:
-            train_sids = {
-                str(e.get("physical_specimen_id") or e.get("sample_id") or "")
-                for e in eligible_eps
-                if str(e.get("episode_id", "")) not in explicit_ep_set and (e.get("physical_specimen_id") or e.get("sample_id"))
-            }
-            test_sids = {
-                str(e.get("physical_specimen_id") or e.get("sample_id") or "")
-                for e in eligible_eps
-                if str(e.get("episode_id", "")) in explicit_ep_set and (e.get("physical_specimen_id") or e.get("sample_id"))
-            }
-            train_hashes = {
-                str(e.get("raw_tactile_sha256") or e.get("content_sha256") or "")
-                for e in eligible_eps
-                if str(e.get("episode_id", "")) not in explicit_ep_set and (e.get("raw_tactile_sha256") or e.get("content_sha256"))
-            }
-            test_hashes = {
-                str(e.get("raw_tactile_sha256") or e.get("content_sha256") or "")
-                for e in eligible_eps
-                if str(e.get("episode_id", "")) in explicit_ep_set and (e.get("raw_tactile_sha256") or e.get("content_sha256"))
-            }
-            selected = [e for e in eligible_eps if str(e.get("episode_id", "")) in explicit_ep_set]
-        else:
-            train_sids = {
-                str(e.get("physical_specimen_id") or e.get("sample_id") or "")
-                for e in eligible_eps
-                if e.get("split") != "test" and (e.get("physical_specimen_id") or e.get("sample_id"))
-            }
-            test_sids = {
-                str(e.get("physical_specimen_id") or e.get("sample_id") or "")
-                for e in eligible_eps
-                if e.get("split") == "test" and (e.get("physical_specimen_id") or e.get("sample_id"))
-            }
-            train_hashes = {
-                str(e.get("raw_tactile_sha256") or e.get("content_sha256") or "")
-                for e in eligible_eps
-                if e.get("split") != "test" and (e.get("raw_tactile_sha256") or e.get("content_sha256"))
-            }
-            test_hashes = {
-                str(e.get("raw_tactile_sha256") or e.get("content_sha256") or "")
-                for e in eligible_eps
-                if e.get("split") == "test" and (e.get("raw_tactile_sha256") or e.get("content_sha256"))
-            }
-            selected = [e for e in eligible_eps if (split == "all" or e.get("split") == split)]
-        overlap_sids = sorted(train_sids & test_sids)
-        overlap_hashes = sorted(train_hashes & test_hashes)
-        n_4f_native = 0
-        seen_raw_hashes: set[str] = set()
-        for rec in selected:
+        # Compute authoritative raw_tactile_sha256 & active_contact_tactile_sha256 from .npz tensors
+        # across ALL eligible episodes (both train and test) so trimmed/padded replays or spoofed
+        # manifest hashes cannot evade cross-split leakage detection.
+        train_sids: set[str] = set()
+        test_sids: set[str] = set()
+        train_raw_hashes: set[str] = set()
+        test_raw_hashes: set[str] = set()
+        train_active_hashes: set[str] = set()
+        test_active_hashes: set[str] = set()
+        selected_rows: List[Tuple[Dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, str]] = []
+
+        for rec in eligible_eps:
             npz_bytes = zf.read(rec["npz_file"])
             with np.load(io.BytesIO(npz_bytes)) as d:
                 ts = np.asarray(d["timestamps_s"], dtype=np.float64)
@@ -185,9 +154,56 @@ def _load_bundle_episodes(
                 wr = np.asarray(d["resultant_wrench"], dtype=np.float32)
                 met = np.asarray(d["contact_metrics"], dtype=np.float32)
             raw_sha = compute_raw_tactile_sha256(tax, wr)
+            active_sha = compute_active_contact_tactile_sha256(tax, wr)
+            spec_id = str(rec.get("physical_specimen_id") or rec.get("sample_id") or "").strip()
+
+            if explicit_ep_set is not None:
+                is_eval_side = str(rec.get("episode_id", "")) in explicit_ep_set
+                is_selected = is_eval_side
+            else:
+                is_eval_side = rec.get("split") == "test"
+                is_selected = split == "all" or rec.get("split") == split
+
+            if is_eval_side:
+                if spec_id:
+                    test_sids.add(spec_id)
+                test_raw_hashes.add(raw_sha)
+                if active_sha:
+                    test_active_hashes.add(active_sha)
+            else:
+                if spec_id:
+                    train_sids.add(spec_id)
+                train_raw_hashes.add(raw_sha)
+                if active_sha:
+                    train_active_hashes.add(active_sha)
+
+            if is_selected:
+                selected_rows.append((rec, ts, tax, wr, met, raw_sha, active_sha))
+
+        overlap_sids = sorted(train_sids & test_sids)
+        overlap_raw_hashes = sorted(train_raw_hashes & test_raw_hashes)
+        overlap_active_hashes = sorted(train_active_hashes & test_active_hashes)
+        all_overlap_hashes = sorted(set(overlap_raw_hashes) | set(overlap_active_hashes))
+
+        if fail_on_leakage and (overlap_sids or all_overlap_hashes):
+            raise ValueError(
+                f"Evaluation split leakage detected in {bundle_zip}: "
+                f"specimen_leakage_count={len(overlap_sids)} ({overlap_sids[:3]}), "
+                f"raw_tactile_hash_leakage_count={len(overlap_raw_hashes)}, "
+                f"active_contact_hash_leakage_count={len(overlap_active_hashes)}"
+            )
+
+        n_4f_native = 0
+        seen_raw_hashes: set[str] = set()
+        seen_active_hashes: set[str] = set()
+        for rec, ts, tax, wr, met, raw_sha, active_sha in selected_rows:
             if raw_sha in seen_raw_hashes:
                 continue
+            if active_sha and active_sha in seen_active_hashes:
+                continue
             seen_raw_hashes.add(raw_sha)
+            if active_sha:
+                seen_active_hashes.add(active_sha)
             n_fingers_raw = int(wr.shape[1]) if wr.ndim >= 2 else 1
             if n_fingers_raw >= 4:
                 n_4f_native += 1
@@ -203,6 +219,7 @@ def _load_bundle_episodes(
                 "sample_id": str(rec.get("sample_id") or rec.get("episode_id", "unknown")),
                 "physical_specimen_id": str(rec.get("physical_specimen_id") or rec.get("sample_id") or rec.get("episode_id", "unknown")),
                 "raw_tactile_sha256": raw_sha,
+                "active_contact_tactile_sha256": active_sha,
                 "source_provenance": str(rec.get("source_provenance") or ""),
                 "exploration_id": str(rec.get("exploration_id") or "").strip(),
                 "step_index": int(rec.get("step_index") or 0),
@@ -221,8 +238,10 @@ def _load_bundle_episodes(
         "n_test_specimens": len({r["physical_specimen_id"] for r in records}),
         "specimen_leakage_count": len(overlap_sids),
         "specimen_leakage_ids": overlap_sids,
-        "tactile_hash_leakage_count": len(overlap_hashes),
-        "tactile_hash_leakage_ids": overlap_hashes,
+        "tactile_hash_leakage_count": len(all_overlap_hashes),
+        "tactile_hash_leakage_ids": all_overlap_hashes,
+        "raw_tactile_hash_leakage_count": len(overlap_raw_hashes),
+        "active_contact_hash_leakage_count": len(overlap_active_hashes),
         "skipped_non_physical": skipped_non_physical,
         "n_native_4f_episodes": n_4f_native,
         "n_native_2f_episodes": len(records) - n_4f_native,
@@ -463,6 +482,8 @@ def run_gen4_validation_matrix(
     only_native_4f: bool = False,
     eval_episode_ids: Optional[Sequence[str]] = None,
     allow_non_physical_provenance: bool = False,
+    trust_legacy_bundle: bool = False,
+    fail_on_leakage: bool = True,
 ) -> Dict[str, Any]:
     """Run Experiments A-E on unseen specimens and return structured results."""
     model = TacNet91Hz.load(model_path)
@@ -471,6 +492,8 @@ def run_gen4_validation_matrix(
         split=split,
         eval_episode_ids=eval_episode_ids,
         allow_non_physical_provenance=allow_non_physical_provenance,
+        trust_legacy_bundle=trust_legacy_bundle,
+        fail_on_leakage=fail_on_leakage,
     )
     if only_native_4f:
         episodes = [e for e in episodes if e["n_fingers_raw"] >= 4]
