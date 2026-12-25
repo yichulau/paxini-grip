@@ -148,7 +148,30 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
     assert report_md.exists()
     assert "Paxini Gen-4 Validation Matrix" in report_md.read_text(encoding="utf-8")
 
-    # Run 2: Retrain on same clean data -> matches 100%, promotes Gen 2 & archives Gen 1
+    # Run 1b: Re-running on identical unchanged data is prevented (duplicate-training prevention)
+    r_dup = run_continuous_training(
+        prod_model_path=prod_model,
+        state_dir=state_dir,
+        inbox_dir=inbox,
+        archive_dir=archive_dir,
+        evolution_log_path=evo_log,
+        report_md_path=report_md,
+        prefer_torch=False,
+    )
+    assert r_dup["skipped_duplicate"] is True
+    assert r_dup["promoted"] is False
+    assert r_dup["decision_code"] == "SKIPPED_DUPLICATE"
+
+    # Run 2: Add new clean verified specimens -> expands specimen evidence at 100%, promotes Gen 2 & archives Gen 1
+    s2b = _write_shift_dataset(
+        tmp_path / "s2b",
+        [
+            ("fresh_soft_bun", "bun_5", False),
+            ("stale_baguette", "bag_5", True),
+        ],
+        seed_base=500,
+    )
+    pack_shift_archive(s2b, inbox / "shifts" / "shift_2b.zip", worker_id="w2", shift_id="shift_2b")
     r2 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -164,7 +187,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
     loaded_prod = TacNet91Hz.load(prod_model)
     assert loaded_prod.model_generation == 2
 
-    # Run 3: Poison a new shift with flipped labels -> No-Regression Gate MUST hold Gen 2 in production!
+    # Run 3: Poison a new shift with flipped labels -> Hardened No-Regression Gate MUST hold Gen 2 in production!
     s_bad = _write_shift_dataset(
         tmp_path / "s_bad",
         [
@@ -187,7 +210,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         archive_dir=archive_dir,
         evolution_log_path=evo_log,
         report_md_path=report_md,
-        max_drop_pp=1.0,
+        max_drop_pp=0.0,
         prefer_torch=False,
     )
     # Prod Gen 2 stays untouched when candidate degrades on locked test specimens

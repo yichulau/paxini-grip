@@ -501,29 +501,61 @@ def cmd_factory_setup(a):
     print(f"Private HF Model Repo  : https://huggingface.co/{res['model_repo']} (private=True)")
     print(f"Private HF Dataset Repo: https://huggingface.co/datasets/{res['dataset_repo']} (private=True)")
     print(f"Seeded files           : {res['uploaded']}")
-    print("\nAdd these lines to `.env` on BOTH the worker MacBook and AWS server:")
+    print("\nConfigure least-privilege role-scoped tokens in `.env`:")
     print(f"  PAXINI_HF_MODEL_REPO={res['model_repo']}")
     print(f"  PAXINI_HF_DATASET_REPO={res['dataset_repo']}")
-    print("  HF_TOKEN=<your_fine_grained_hf_token>")
+    print("  # Worker laptop (NEVER place admin or model_publication tokens on workers):")
+    print("  PAXINI_HF_WORKER_UPLOAD_TOKEN=<dataset-write-only-token>")
+    print("  PAXINI_HF_WORKER_DOWNLOAD_TOKEN=<model-read-only-token>")
+    print("  # Central training / publication server:")
+    print("  PAXINI_HF_CENTRAL_TRAINING_TOKEN=<dataset-and-model-read-token>")
+    print("  PAXINI_HF_MODEL_PUBLISH_TOKEN=<model-write-only-token>")
 
 
 def cmd_factory_shift(a):
     from datetime import datetime
     from . import challenge_runner
-    from .hf_sync import load_hf_repo_config, pull_latest_model, push_shift_dataset
+    from .hf_sync import (
+        CredentialRole,
+        IncrementalSyncManager,
+        load_hf_repo_config,
+        pull_latest_model,
+    )
+    from .model_registry import WorkerModelUpdater
 
     worker = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(a.worker).strip()) or "worker"
     shift_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{worker}_{a.mode}"
     shift_dir = Path(a.shift_root) / shift_id
     shift_dir.mkdir(parents=True, exist_ok=True)
+    sync_queue_dir = Path(a.shift_root).parent / "factory_sync_queue"
 
     cfg = load_hf_repo_config(model_repo=a.model_repo, dataset_repo=a.dataset_repo)
     if not a.no_sync and cfg["model_repo"]:
-        pull_res = pull_latest_model(model_repo=cfg["model_repo"], local_model_path=a.model)
-        if pull_res.get("updated"):
-            print(f"[FACTORY SYNC] Pulled latest model Gen {pull_res.get('model_generation')} from {cfg['model_repo']}")
-        else:
-            print(f"[FACTORY SYNC] {pull_res.get('reason')}")
+        try:
+            updater = WorkerModelUpdater(
+                model_repo=cfg["model_repo"],
+                active_model_path=a.model,
+                backup_dir=Path(a.model).parent / "backup",
+                role=CredentialRole.WORKER_MODEL_DOWNLOAD,
+            )
+            upd = updater.check_and_apply_update(is_pinch_active=False)
+            if upd.get("updated"):
+                print(
+                    f"[FACTORY SYNC] Verified & activated Gen {upd.get('generation')} "
+                    f"(sha256={str(upd.get('sha256', ''))[:12]}) from {cfg['model_repo']}"
+                )
+            else:
+                print(f"[FACTORY SYNC] {upd.get('reason')}")
+        except Exception:
+            pull_res = pull_latest_model(
+                model_repo=cfg["model_repo"],
+                local_model_path=a.model,
+                role=CredentialRole.WORKER_MODEL_DOWNLOAD,
+            )
+            if pull_res.get("updated"):
+                print(f"[FACTORY SYNC] Pulled latest model Gen {pull_res.get('model_generation')} from {cfg['model_repo']}")
+            else:
+                print(f"[FACTORY SYNC] {pull_res.get('reason')}")
 
     ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
     print(f"\n=== PaXini Factory Shift ({a.mode.upper()}) | worker={worker} | shift={shift_id} ===")
@@ -559,22 +591,28 @@ def cmd_factory_shift(a):
 
     if not a.no_sync and cfg["dataset_repo"]:
         try:
-            push_res = push_shift_dataset(
-                shift_dir,
+            sync_mgr = IncrementalSyncManager(
+                sync_queue_dir,
                 dataset_repo=cfg["dataset_repo"],
                 worker_id=worker,
-                shift_id=shift_id,
-                mode=a.mode,
+                role=CredentialRole.WORKER_UPLOAD,
             )
-            if push_res.get("uploaded"):
+            enq = sync_mgr.enqueue_shift_batch(shift_dir, shift_id=shift_id, mode=a.mode)
+            flush_res = sync_mgr.flush()
+            if flush_res.get("synced"):
                 print(
-                    f"[FACTORY SYNC] Uploaded {push_res['episode_count']} episodes -> "
-                    f"{cfg['dataset_repo']}/{push_res['remote_path']}"
+                    f"[FACTORY SYNC] Durably queued & synced {enq.get('episode_count', 0)} episodes -> "
+                    f"{cfg['dataset_repo']}/{enq.get('remote_path')}"
                 )
+            elif flush_res.get("deduplicated_remote"):
+                print(f"[FACTORY SYNC] Shift already synced remotely (idempotent dedup).")
             else:
-                print(f"[FACTORY SYNC] Skipped upload: {push_res.get('reason')}")
+                print(
+                    f"[FACTORY SYNC] Queued locally in {sync_queue_dir} "
+                    f"(pending={flush_res.get('pending_count', 0)}); will retry automatically."
+                )
         except Exception as exc:
-            print(f"[FACTORY SYNC WARN] Upload failed ({exc}) — data safely preserved locally at {shift_dir}")
+            print(f"[FACTORY SYNC WARN] Sync deferred ({exc}) — data safely preserved locally at {shift_dir}")
     else:
         print(f"[FACTORY SHIFT] Saved locally -> {shift_dir}")
     if rc:
@@ -1091,7 +1129,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dataset-repo", default=None, help="private HF dataset repo ID (defaults to PAXINI_HF_DATASET_REPO)")
     p.add_argument("--ports", default=None, help="comma-separated Paxini serial ports (auto-detects 4-tip boards if omitted)")
     p.add_argument("--baud", type=int, default=921600)
-    p.add_argument("--camera", type=int, default=0, help="webcam index for --mode collect (default: 0)")
+    p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="optional webcam index for --mode collect (disabled by default)")
     p.add_argument("--calibrate", action="store_true", default=True, help="zero sensors on launch (default: True)")
     p.add_argument("--audio", action="store_true", help="enable macOS voice prompts and chimes")
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")

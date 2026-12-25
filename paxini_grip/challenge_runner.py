@@ -965,21 +965,61 @@ def _save_captured_episode(
     recorder: VisuoTactileDatasetRecorder,
     cap: _CapturedEpisode,
     *,
-    object_label: str,
+    object_label: Optional[str],
     sample_id: str,
     trust_tier: str,
     was_correction: bool,
     qa_code: str,
     extra_meta: Optional[Dict[str, object]] = None,
+    ground_truth_source: Optional[str] = None,
+    prediction: Optional[BlindPrediction] = None,
+    run_qc: bool = True,
+    sensor_faults: Sequence[str] = (),
+    calibration_valid: bool = True,
 ) -> Dict[str, object]:
+    tier_u = str(trust_tier or "").strip().upper()
+    if ground_truth_source is None:
+        if tier_u == "GOLD":
+            gt_src = "human_corrected" if was_correction else "human_confirmed"
+        elif tier_u == "SILVER":
+            gt_src = "cross_modal_vlm_agreed"
+        else:
+            gt_src = "unlabelled"
+    else:
+        gt_src = str(ground_truth_source)
+
+    gt_lbl = object_label if gt_src != "unlabelled" else None
+    pred_dict = None
+    conf_val = None
+    if prediction is not None:
+        pred_dict = {
+            "predicted_class": prediction.predicted_class,
+            "display_name": prediction.display_name,
+            "probabilities": dict(prediction.probabilities),
+            "qa_status": prediction.qa_status,
+            "is_ood": bool(prediction.is_ood),
+            "ood_distance": float(prediction.ood_distance),
+            "source": prediction.source,
+        }
+        conf_val = float(prediction.confidence)
+
     meta: Dict[str, object] = {
-        "object_label": object_label,
+        "object_label": object_label if object_label is not None else "unlabelled",
         "sample_id": sample_id,
-        "trust_tier": trust_tier,
+        "physical_specimen_id": sample_id,
+        "trust_tier": tier_u or "UNVERIFIED",
+        "ground_truth_label": gt_lbl,
+        "ground_truth_source": gt_src,
         "was_correction": bool(was_correction),
         "qa_code": qa_code,
-        "local_state": object_label,
+        "local_state": object_label if object_label is not None else "unlabelled",
         "summary": dict(cap.tensors.summary),
+        "derived_features": {
+            "summary": dict(cap.tensors.summary),
+            "x_phys": [float(v) for v in cap.tensors.x_phys.tolist()],
+        },
+        "prediction": pred_dict,
+        "confidence": conf_val,
     }
     if extra_meta:
         meta.update(extra_meta)
@@ -990,6 +1030,11 @@ def _save_captured_episode(
         metrics_seq=cap.metrics_seq,
         keyframes_bgr=cap.keyframes_bgr,
         metadata=meta,
+        run_qc=run_qc,
+        calibration_valid=calibration_valid,
+        sensor_comm_ok=(len(sensor_faults) == 0),
+        sensor_faults=sensor_faults,
+        camera_enabled=bool(any(v is not None for v in (cap.keyframes_bgr or {}).values())),
     )
 
 

@@ -1,0 +1,842 @@
+"""Tier-2 Validation Integrity, Group-Split Anti-Leakage & Hardened No-Regression Gate (Section 17).
+
+Enforces:
+  1. Strict group-based train / val / protected-benchmark separation across:
+       - physical_specimen_id (mandatory: repeated pinches NEVER split across train/val/test)
+       - batch_id
+       - collection_date
+       - operator_id
+       - device_id (glove device)
+       - site_id
+     with explicit zero-leakage assertions (`assert_zero_group_leakage`).
+  2. Versioned, locked protected final benchmark split strictly separate from `val` selection
+     and temperature calibration (`ProtectedBenchmarkSplit`).
+  3. Comprehensive evaluation metrics suite (`compute_comprehensive_metrics`):
+       - overall accuracy, Macro F1
+       - per-class precision, recall, F1, support
+       - confusion matrix
+       - false acceptance rate (FAR), false rejection rate (FRR)
+       - unknown-object (OOD) detection metrics
+       - confidence calibration (ECE, Brier score)
+       - unseen operator metrics & unseen glove metrics
+       - inference latency (p50, p95, mean ms)
+       - prediction stability (within-specimen & perturbation consistency)
+  4. Hardened No-Regression Gate (`evaluate_promotion_gate`):
+       - default tolerated accuracy drop = 0.0 pp
+       - minimum episode & unique physical specimen evidence requirements
+       - per-class recall/F1 floor & max-drop enforcement
+       - forbids promotion solely on unchanged aggregate accuracy
+       - blocks `--force-promote` in automated/production mode (fail-closed)
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import time
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+from .blind_classifier import DEFAULT_QA_STATUS_MAP, EpisodeTensors, TacNet91Hz
+
+GROUP_SPLIT_DIMENSIONS: Tuple[str, ...] = (
+    "physical_specimen_id",
+    "batch_id",
+    "collection_date",
+    "operator_id",
+    "device_id",
+    "site_id",
+)
+
+BENCHMARK_LOCK_SCHEMA = "paxini_protected_benchmark_v2"
+
+
+class GroupLeakageError(AssertionError):
+    """Raised when any protected group overlaps across train / val / benchmark splits."""
+
+
+class ForcePromoteForbiddenError(PermissionError):
+    """Raised when `--force-promote` is attempted in automated or production mode."""
+
+
+def _item_group_value(item: Dict[str, Any], dim: str) -> str:
+    if dim == "physical_specimen_id":
+        return str(item.get("physical_specimen_id") or item.get("sample_id") or "").strip()
+    if dim == "collection_date":
+        raw = str(item.get("collection_date") or "").strip()
+        if raw:
+            return raw
+        ts = str(item.get("timestamp") or item.get("recorded_at_utc") or "").strip()
+        return ts[:10] if len(ts) >= 10 else ""
+    if dim == "device_id":
+        return str(item.get("device_id") or item.get("glove_id") or "").strip()
+    return str(item.get(dim) or "").strip()
+
+
+def _disjoint_group_components(
+    items: Sequence[Dict[str, Any]],
+    *,
+    enforce_dimensions: Sequence[str] = GROUP_SPLIT_DIMENSIONS,
+) -> List[List[int]]:
+    """Cluster episodes into connected components that share ANY enforced group attribute.
+
+    Uses union-find so episodes sharing the same physical specimen, batch, date, operator,
+    glove, or site (for dimensions present & configured) stay atomically in one split.
+    """
+    n = len(items)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for dim in enforce_dimensions:
+        by_val: Dict[str, List[int]] = defaultdict(list)
+        for idx, it in enumerate(items):
+            v = _item_group_value(it, dim)
+            if v:
+                by_val[v].append(idx)
+        for idxs in by_val.values():
+            first = idxs[0]
+            for other in idxs[1:]:
+                union(first, other)
+
+    comps: Dict[int, List[int]] = defaultdict(list)
+    for idx in range(n):
+        comps[find(idx)].append(idx)
+    return [comps[k] for k in sorted(comps.keys())]
+
+
+def assert_zero_group_leakage(
+    splits: Dict[str, Sequence[Dict[str, Any]]],
+    *,
+    dimensions: Sequence[str] = GROUP_SPLIT_DIMENSIONS,
+) -> Dict[str, Any]:
+    """Assert zero overlap across train / val / benchmark splits on every specified dimension.
+
+    Always verifies `physical_specimen_id` (repeated pinches of the same specimen MUST
+    never cross splits) plus every other specified dimension that is populated across items.
+    """
+    split_names = sorted(splits.keys())
+    checked: Dict[str, Dict[str, int]] = {}
+    violations: List[str] = []
+
+    for dim in dimensions:
+        sets_by_split: Dict[str, Set[str]] = {}
+        for sp in split_names:
+            vals = {_item_group_value(it, dim) for it in splits[sp]}
+            vals.discard("")
+            sets_by_split[sp] = vals
+        checked[dim] = {sp: len(v) for sp, v in sets_by_split.items()}
+
+        for i in range(len(split_names)):
+            for j in range(i + 1, len(split_names)):
+                s1, s2 = split_names[i], split_names[j]
+                overlap = sorted(sets_by_split[s1] & sets_by_split[s2])
+                if overlap:
+                    violations.append(
+                        f"Group leakage on '{dim}' between '{s1}' and '{s2}': {overlap[:5]} "
+                        f"(total {len(overlap)} overlapping groups)"
+                    )
+
+    if violations:
+        raise GroupLeakageError("; ".join(violations))
+    return {"leakage_count": 0, "checked_dimensions": checked}
+
+
+def build_strict_group_splits(
+    items: Sequence[Dict[str, Any]],
+    *,
+    protected_benchmark_specimens: Optional[Set[str]] = None,
+    val_fraction: float = 0.15,
+    test_fraction: float = 0.20,
+    seed: int = 42,
+    enforce_dimensions: Sequence[str] = ("physical_specimen_id",),
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Any]]:
+    """Assign items to strictly disjoint `train`, `val`, and `benchmark` (test) splits.
+
+    - Preserves any locked `protected_benchmark_specimens` strictly inside `benchmark`.
+    - Clusters episodes by all `enforce_dimensions` (at minimum `physical_specimen_id`) so
+      no enforced group can ever straddle two splits.
+    - Runs `assert_zero_group_leakage` before returning.
+    """
+    dims = list(dict.fromkeys(["physical_specimen_id", *enforce_dimensions]))
+    comps = _disjoint_group_components(items, enforce_dimensions=dims)
+
+    locked_bench = set(protected_benchmark_specimens or set())
+    train_items: List[Dict[str, Any]] = []
+    val_items: List[Dict[str, Any]] = []
+    bench_items: List[Dict[str, Any]] = []
+
+    locked_comps: List[List[int]] = []
+    free_comps: List[List[int]] = []
+    for comp in comps:
+        comp_sids = {_item_group_value(items[i], "physical_specimen_id") for i in comp}
+        if comp_sids & locked_bench:
+            locked_comps.append(comp)
+        else:
+            free_comps.append(comp)
+
+    for comp in locked_comps:
+        for i in comp:
+            bench_items.append(items[i])
+
+    # Group free components by dominant label for stratified class coverage
+    by_label: Dict[str, List[List[int]]] = defaultdict(list)
+    for comp in free_comps:
+        lbl_counts = Counter(str(items[i].get("label") or items[i].get("object_label") or "") for i in comp)
+        dom = lbl_counts.most_common(1)[0][0] if lbl_counts else ""
+        by_label[dom].append(comp)
+
+    rng = random.Random(int(seed))
+    for lbl in sorted(by_label.keys()):
+        c_list = list(by_label[lbl])
+        rng.shuffle(c_list)
+        n_c = len(c_list)
+
+        # Count how many benchmark components already cover this class
+        bench_has_lbl = any(
+            str(it.get("label") or it.get("object_label") or "") == lbl for it in bench_items
+        )
+        n_bench = 0
+        if not bench_has_lbl and test_fraction > 0.0 and n_c >= 2:
+            n_bench = max(1, int(round(n_c * test_fraction)))
+            n_bench = min(n_bench, max(1, n_c - 1))
+        elif test_fraction > 0.0 and n_c >= 3 and not locked_bench:
+            n_bench = max(1, int(round(n_c * test_fraction)))
+            n_bench = min(n_bench, n_c - 2)
+
+        rem_after_bench = n_c - n_bench
+        n_val = 0
+        if val_fraction > 0.0 and rem_after_bench >= 2:
+            n_val = max(1, int(round(rem_after_bench * val_fraction)))
+            n_val = min(n_val, rem_after_bench - 1)
+
+        for idx, comp in enumerate(c_list):
+            if idx < n_bench:
+                bench_items.extend(items[i] for i in comp)
+            elif idx < n_bench + n_val:
+                val_items.extend(items[i] for i in comp)
+            else:
+                train_items.extend(items[i] for i in comp)
+
+    splits = {"train": train_items, "val": val_items, "benchmark": bench_items}
+    audit = assert_zero_group_leakage(splits, dimensions=dims)
+    return splits, audit
+
+
+class ProtectedBenchmarkSplit:
+    """Versioned, locked final benchmark split persisted on disk strictly separate from `val`."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def load(self) -> Optional[Dict[str, Any]]:
+        if not self.path.exists():
+            return None
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        # Verify checksum integrity if present
+        expected = data.get("benchmark_sha256")
+        if expected:
+            sids = sorted(str(s) for s in data.get("benchmark_specimen_ids", []))
+            actual = hashlib.sha256(json.dumps(sids).encode("utf-8")).hexdigest()
+            if actual != expected:
+                raise ValueError(
+                    f"Protected benchmark split integrity check failed ({self.path}): "
+                    f"expected {expected}, got {actual}"
+                )
+        return data
+
+    def save_or_verify(
+        self,
+        *,
+        benchmark_specimen_ids: Iterable[str],
+        version: Optional[str] = None,
+        allow_append_new_classes: bool = False,
+    ) -> Dict[str, Any]:
+        """Lock benchmark specimen IDs; refuses to drop or mutate already-locked specimens."""
+        new_sids = sorted({str(s).strip() for s in benchmark_specimen_ids if str(s).strip()})
+        existing = self.load()
+        if existing is not None:
+            old_sids = sorted(str(s) for s in existing.get("benchmark_specimen_ids", []))
+            missing = set(old_sids) - set(new_sids)
+            if missing:
+                raise ValueError(
+                    f"Protected benchmark split is LOCKED; cannot remove locked specimens: {sorted(missing)}"
+                )
+            if set(new_sids) == set(old_sids):
+                return existing
+            if not allow_append_new_classes:
+                raise ValueError(
+                    "Protected benchmark split is LOCKED; refusing to alter benchmark specimens "
+                    "(pass allow_append_new_classes=True only for deliberate version bump)."
+                )
+            ver = version or f"v{int(str(existing.get('version', 'v1')).lstrip('v')) + 1}"
+            merged = sorted(set(old_sids) | set(new_sids))
+        else:
+            ver = version or "v1"
+            merged = new_sids
+
+        sha = hashlib.sha256(json.dumps(merged).encode("utf-8")).hexdigest()
+        payload = {
+            "schema": BENCHMARK_LOCK_SCHEMA,
+            "version": ver,
+            "locked": True,
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "benchmark_specimen_ids": merged,
+            "specimen_count": len(merged),
+            "benchmark_sha256": sha,
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, self.path)
+        return payload
+
+
+# ---------------------------------------------------------------------------
+# Comprehensive Validation Metrics Suite (Section 17)
+# ---------------------------------------------------------------------------
+
+
+def _compute_ece_and_brier(
+    probs_list: Sequence[Dict[str, float]],
+    y_true: Sequence[str],
+    y_pred: Sequence[str],
+    classes: Sequence[str],
+    *,
+    n_bins: int = 10,
+) -> Tuple[float, float]:
+    n = len(y_true)
+    if n == 0:
+        return 0.0, 0.0
+
+    confs = np.zeros((n,), dtype=np.float64)
+    accs = np.zeros((n,), dtype=np.float64)
+    brier_sum = 0.0
+    cls_list = list(classes)
+
+    for i, (pmap, yt, yp) in enumerate(zip(probs_list, y_true, y_pred)):
+        confs[i] = float(pmap.get(yp, max(pmap.values()) if pmap else 0.0))
+        accs[i] = 1.0 if yt == yp else 0.0
+        for c in cls_list:
+            p_c = float(pmap.get(c, 0.0))
+            y_c = 1.0 if yt == c else 0.0
+            brier_sum += (p_c - y_c) ** 2
+
+    brier = float(brier_sum / max(1, n * max(1, len(cls_list))))
+
+    ece = 0.0
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    for bi in range(n_bins):
+        lo, hi = edges[bi], edges[bi + 1]
+        if bi == n_bins - 1:
+            mask = (confs >= lo) & (confs <= hi)
+        else:
+            mask = (confs >= lo) & (confs < hi)
+        cnt = int(np.sum(mask))
+        if cnt > 0:
+            ece += (cnt / n) * abs(float(np.mean(accs[mask])) - float(np.mean(confs[mask])))
+    return round(float(ece), 5), round(float(brier), 5)
+
+
+def _compute_basic_classification_metrics(
+    y_true: Sequence[str],
+    y_pred: Sequence[str],
+    classes: Sequence[str],
+) -> Dict[str, Any]:
+    n = len(y_true)
+    if n == 0:
+        return {
+            "n": 0,
+            "accuracy": 0.0,
+            "macro_f1": 0.0,
+            "per_class": {},
+            "confusion_matrix": {},
+        }
+    cls_sorted = sorted(set(classes) | set(y_true))
+    acc = sum(1 for a, b in zip(y_true, y_pred) if a == b) / n
+    per_class: Dict[str, Dict[str, Any]] = {}
+    cm: Dict[str, Dict[str, int]] = {c: {c2: 0 for c2 in sorted(set(cls_sorted) | set(y_pred))} for c in cls_sorted}
+    for yt, yp in zip(y_true, y_pred):
+        cm.setdefault(yt, {})[yp] = cm.get(yt, {}).get(yp, 0) + 1
+
+    f1s: List[float] = []
+    for c in cls_sorted:
+        tp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == c and yp == c)
+        fp = sum(1 for yt, yp in zip(y_true, y_pred) if yt != c and yp == c)
+        fn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == c and yp != c)
+        support = tp + fn
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / support if support > 0 else 0.0
+        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        if support > 0:
+            f1s.append(f1)
+        per_class[c] = {
+            "precision": round(float(prec), 4),
+            "recall": round(float(rec), 4),
+            "f1": round(float(f1), 4),
+            "support": int(support),
+        }
+
+    return {
+        "n": n,
+        "accuracy": round(float(acc), 4),
+        "macro_f1": round(float(np.mean(f1s)) if f1s else 0.0, 4),
+        "per_class": per_class,
+        "per_class_recall": {c: per_class[c]["recall"] for c in cls_sorted},
+        "confusion_matrix": cm,
+    }
+
+
+def compute_comprehensive_metrics(
+    model: TacNet91Hz,
+    eval_items: Sequence[Dict[str, Any]],
+    *,
+    train_items: Optional[Sequence[Dict[str, Any]]] = None,
+    unknown_items: Optional[Sequence[Dict[str, Any]]] = None,
+    allowed_classes: Optional[Sequence[str]] = None,
+    pass_qa_statuses: Set[str] = frozenset({"PASS"}),
+    stability_noise_std: float = 0.015,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Compute every required Section 17 evaluation metric deterministically."""
+    allowed = set(allowed_classes) if allowed_classes is not None else None
+    items = [
+        it for it in eval_items
+        if allowed is None or str(it.get("label") or it.get("object_label")) in allowed
+    ]
+    if not items:
+        return {
+            "n": 0,
+            "unique_specimens": 0,
+            "accuracy": 0.0,
+            "macro_f1": 0.0,
+            "per_class": {},
+            "per_class_recall": {},
+            "confusion_matrix": {},
+            "false_acceptance_rate": 0.0,
+            "false_rejection_rate": 0.0,
+            "unknown_object_detection": {
+                "n_known": 0,
+                "n_unknown": 0,
+                "false_ood_alarm_rate": 0.0,
+                "unknown_detection_rate": None,
+                "mean_known_ood_distance": 0.0,
+                "mean_unknown_ood_distance": None,
+            },
+            "calibration": {"ece": 0.0, "brier_score": 0.0},
+            "unseen_operator_metrics": {"n": 0, "operators": [], "accuracy": None, "macro_f1": None},
+            "unseen_glove_metrics": {"n": 0, "devices": [], "accuracy": None, "macro_f1": None},
+            "inference_latency_ms": {"p50": 0.0, "p95": 0.0, "mean": 0.0},
+            "prediction_stability": {"within_specimen_agreement": None, "perturbation_agreement": 0.0},
+        }
+
+    qa_map = dict(DEFAULT_QA_STATUS_MAP)
+    qa_map.update(model.qa_status_map)
+
+    y_true: List[str] = []
+    y_pred: List[str] = []
+    probs_list: List[Dict[str, float]] = []
+    latencies_ms: List[float] = []
+    known_ood_flags: List[bool] = []
+    known_ood_dists: List[float] = []
+    by_specimen_preds: Dict[str, List[str]] = defaultdict(list)
+
+    # Stability perturbation RNG
+    rng = np.random.default_rng(seed)
+    pert_agreements: List[float] = []
+
+    # FAR / FRR counters (industrial QA pass/reject perspective)
+    n_true_reject = 0
+    n_false_accept = 0
+    n_true_pass = 0
+    n_false_reject = 0
+
+    train_ops = {_item_group_value(it, "operator_id") for it in (train_items or ())} - {""}
+    train_devs = {_item_group_value(it, "device_id") for it in (train_items or ())} - {""}
+    unseen_op_true: List[str] = []
+    unseen_op_pred: List[str] = []
+    unseen_op_ids: Set[str] = set()
+    unseen_dev_true: List[str] = []
+    unseen_dev_pred: List[str] = []
+    unseen_dev_ids: Set[str] = set()
+
+    specimens: Set[str] = set()
+
+    for it in items:
+        ep: EpisodeTensors = it["tensors"]
+        yt = str(it.get("label") or it.get("object_label"))
+        sid = _item_group_value(it, "physical_specimen_id") or str(it.get("episode_id") or "")
+        if sid:
+            specimens.add(sid)
+
+        t0 = time.perf_counter()
+        pred = model.predict(ep)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        latencies_ms.append(dt_ms)
+
+        yp = str(pred.predicted_class)
+        y_true.append(yt)
+        y_pred.append(yp)
+        probs_list.append(dict(pred.probabilities))
+        known_ood_flags.append(bool(pred.is_ood))
+        known_ood_dists.append(float(pred.ood_distance))
+        if sid:
+            by_specimen_preds[sid].append(yp)
+
+        # QA Pass vs Reject/Non-Bread FAR & FRR
+        true_is_pass = qa_map.get(yt, "PASS") in pass_qa_statuses
+        pred_is_pass = (not pred.is_ood) and (qa_map.get(yp, "PASS") in pass_qa_statuses)
+        if true_is_pass:
+            n_true_pass += 1
+            if not pred_is_pass:
+                n_false_reject += 1
+        else:
+            n_true_reject += 1
+            if pred_is_pass:
+                n_false_accept += 1
+
+        # Unseen operator / unseen glove tracking
+        op = _item_group_value(it, "operator_id")
+        if op and train_ops and op not in train_ops:
+            unseen_op_true.append(yt)
+            unseen_op_pred.append(yp)
+            unseen_op_ids.add(op)
+        dev = _item_group_value(it, "device_id")
+        if dev and train_devs and dev not in train_devs:
+            unseen_dev_true.append(yt)
+            unseen_dev_pred.append(yp)
+            unseen_dev_ids.add(dev)
+
+        # Tiny input perturbation stability check
+        noisy_phys = ep.x_phys + rng.normal(0.0, stability_noise_std, size=ep.x_phys.shape).astype(np.float32) * np.maximum(np.abs(ep.x_phys), 1e-2)
+        noisy_seq = ep.x_seq + rng.normal(0.0, stability_noise_std, size=ep.x_seq.shape).astype(np.float32)
+        _, p_noisy, _, _, _ = model.forward(noisy_phys, noisy_seq)
+        yp_noisy = model.class_names[int(np.argmax(p_noisy))]
+        pert_agreements.append(1.0 if yp_noisy == yp else 0.0)
+
+    classes = sorted(set(model.class_names) | set(y_true))
+    basic = _compute_basic_classification_metrics(y_true, y_pred, classes)
+    ece, brier = _compute_ece_and_brier(probs_list, y_true, y_pred, classes)
+
+    far = round(n_false_accept / n_true_reject, 4) if n_true_reject > 0 else 0.0
+    frr = round(n_false_reject / n_true_pass, 4) if n_true_pass > 0 else 0.0
+
+    # Unknown-object (OOD) detection metrics
+    unk_flags: List[bool] = []
+    unk_dists: List[float] = []
+    if unknown_items:
+        for uit in unknown_items:
+            upred = model.predict(uit["tensors"])
+            unk_flags.append(bool(upred.is_ood))
+            unk_dists.append(float(upred.ood_distance))
+
+    ood_metrics = {
+        "n_known": len(known_ood_flags),
+        "n_unknown": len(unk_flags),
+        "false_ood_alarm_rate": round(float(np.mean(known_ood_flags)), 4) if known_ood_flags else 0.0,
+        "unknown_detection_rate": round(float(np.mean(unk_flags)), 4) if unk_flags else None,
+        "mean_known_ood_distance": round(float(np.mean(known_ood_dists)), 4) if known_ood_dists else 0.0,
+        "mean_unknown_ood_distance": round(float(np.mean(unk_dists)), 4) if unk_dists else None,
+    }
+
+    # Unseen operator & unseen glove slices
+    if unseen_op_true:
+        op_m = _compute_basic_classification_metrics(unseen_op_true, unseen_op_pred, classes)
+        unseen_op_summary = {
+            "n": op_m["n"],
+            "operators": sorted(unseen_op_ids),
+            "accuracy": op_m["accuracy"],
+            "macro_f1": op_m["macro_f1"],
+        }
+    else:
+        unseen_op_summary = {"n": 0, "operators": [], "accuracy": None, "macro_f1": None}
+
+    if unseen_dev_true:
+        dev_m = _compute_basic_classification_metrics(unseen_dev_true, unseen_dev_pred, classes)
+        unseen_dev_summary = {
+            "n": dev_m["n"],
+            "devices": sorted(unseen_dev_ids),
+            "accuracy": dev_m["accuracy"],
+            "macro_f1": dev_m["macro_f1"],
+        }
+    else:
+        unseen_dev_summary = {"n": 0, "devices": [], "accuracy": None, "macro_f1": None}
+
+    # Within-specimen prediction stability (for specimens with >= 2 pinches)
+    spec_consistencies: List[float] = []
+    for preds_s in by_specimen_preds.values():
+        if len(preds_s) >= 2:
+            top_cnt = Counter(preds_s).most_common(1)[0][1]
+            spec_consistencies.append(top_cnt / len(preds_s))
+
+    lat_arr = np.asarray(latencies_ms, dtype=np.float64)
+    return {
+        **basic,
+        "unique_specimens": len(specimens),
+        "false_acceptance_rate": far,
+        "false_rejection_rate": frr,
+        "unknown_object_detection": ood_metrics,
+        "calibration": {
+            "ece": ece,
+            "brier_score": brier,
+        },
+        "unseen_operator_metrics": unseen_op_summary,
+        "unseen_glove_metrics": unseen_dev_summary,
+        "inference_latency_ms": {
+            "p50": round(float(np.percentile(lat_arr, 50)), 4),
+            "p95": round(float(np.percentile(lat_arr, 95)), 4),
+            "mean": round(float(np.mean(lat_arr)), 4),
+        },
+        "prediction_stability": {
+            "within_specimen_agreement": (
+                round(float(np.mean(spec_consistencies)), 4) if spec_consistencies else None
+            ),
+            "perturbation_agreement": round(float(np.mean(pert_agreements)), 4) if pert_agreements else 0.0,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Hardened No-Regression Gate (Section 17)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class NoRegressionGateConfig:
+    """Hardened promotion gate thresholds (zero tolerated accuracy drop by default)."""
+
+    max_drop_pp: float = 0.0                    # Hardened from 1.0 pp -> 0.0 pp!
+    max_macro_f1_drop_pp: float = 0.0           # Zero tolerated Macro-F1 drop!
+    min_eval_episodes: int = 8                  # Minimum holdout episode evidence
+    min_eval_specimens: int = 2                 # Minimum unique physical specimens
+    min_per_class_recall: float = 0.40          # Per-class recall floor
+    max_per_class_recall_drop_pp: float = 5.0   # Max tolerated per-class recall drop
+    max_per_class_f1_drop_pp: float = 5.0       # Max tolerated per-class F1 drop
+    max_far_increase_pp: float = 2.0            # Max tolerated FAR increase
+    allow_unchanged_only: bool = False          # Forbid promoting solely on unchanged aggregate accuracy
+    production_mode: bool = True                # Block --force-promote in production/automated runs
+
+
+@dataclass
+class PromotionDecision:
+    """Structured promotion gate outcome with explicit audit reasons."""
+
+    promoted: bool
+    decision_code: str  # PROMOTED | HELD_REGRESSION | HELD_INSUFFICIENT_DATA | HELD_NO_IMPROVEMENT | FORCED_NONPROD
+    reasons: List[str] = field(default_factory=list)
+    metrics_delta: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "promoted": bool(self.promoted),
+            "decision_code": self.decision_code,
+            "reasons": list(self.reasons),
+            "metrics_delta": dict(self.metrics_delta),
+        }
+
+
+def enforce_force_promote_guard(
+    *,
+    force_promote: bool,
+    production_mode: bool,
+    manual_override_nonprod: bool = False,
+    override_reason: str = "",
+) -> bool:
+    """Fail-closed guard blocking `--force-promote` in automated production training."""
+    if not force_promote:
+        return False
+    automated_env = os.environ.get("PAXINI_AUTOMATED_TRAINING", "").strip().lower() in ("1", "true", "yes")
+    if production_mode or automated_env:
+        raise ForcePromoteForbiddenError(
+            "--force-promote is strictly forbidden in automated/production continuous training. "
+            "Use non-production manual override (`production_mode=False`, `manual_override_nonprod=True`, "
+            "with an explicit documented `override_reason`) only outside automated production runs."
+        )
+    if not manual_override_nonprod or not str(override_reason or "").strip():
+        raise ForcePromoteForbiddenError(
+            "--force-promote requires explicit `manual_override_nonprod=True` and non-empty `override_reason`."
+        )
+    return True
+
+
+def evaluate_promotion_gate(
+    cand_metrics: Dict[str, Any],
+    prod_metrics: Optional[Dict[str, Any]],
+    *,
+    config: Optional[NoRegressionGateConfig] = None,
+    cand_unique_specimens_total: Optional[int] = None,
+    prod_unique_specimens_total: Optional[int] = None,
+    cand_classes: Optional[Sequence[str]] = None,
+    prod_classes: Optional[Sequence[str]] = None,
+    force_promote: bool = False,
+    manual_override_nonprod: bool = False,
+    override_reason: str = "",
+) -> PromotionDecision:
+    """Apply the hardened Section 17 No-Regression Gate."""
+    cfg = config or NoRegressionGateConfig()
+
+    # Check force-promote guard first (fail-closed in production/automated mode)
+    force_allowed = enforce_force_promote_guard(
+        force_promote=force_promote,
+        production_mode=cfg.production_mode,
+        manual_override_nonprod=manual_override_nonprod,
+        override_reason=override_reason,
+    )
+    if force_allowed:
+        return PromotionDecision(
+            promoted=True,
+            decision_code="FORCED_NONPROD",
+            reasons=[f"Non-production manual override applied: {override_reason}"],
+        )
+
+    # 1. Minimum sample & unique specimen evidence check
+    n_eval = int(cand_metrics.get("n", 0))
+    n_spec = int(cand_metrics.get("unique_specimens", 0))
+    if n_eval < cfg.min_eval_episodes or n_spec < cfg.min_eval_specimens:
+        return PromotionDecision(
+            promoted=False,
+            decision_code="HELD_INSUFFICIENT_DATA",
+            reasons=[
+                f"Insufficient evaluation evidence: n={n_eval} (min {cfg.min_eval_episodes}), "
+                f"unique_specimens={n_spec} (min {cfg.min_eval_specimens})."
+            ],
+        )
+
+    # 2. Per-class recall floor on candidate (even for initial production model!)
+    cand_pc = dict(cand_metrics.get("per_class", {}))
+    floor_failures: List[str] = []
+    for cls_name, stats in sorted(cand_pc.items()):
+        if int(stats.get("support", 0)) > 0 and float(stats.get("recall", 0.0)) < cfg.min_per_class_recall:
+            floor_failures.append(
+                f"class '{cls_name}' recall {float(stats['recall'])*100:.1f}% < floor {cfg.min_per_class_recall*100:.1f}%"
+            )
+
+    if prod_metrics is None or int(prod_metrics.get("n", 0)) == 0:
+        if floor_failures:
+            return PromotionDecision(
+                promoted=False,
+                decision_code="HELD_REGRESSION",
+                reasons=["Initial candidate failed per-class recall floor: " + "; ".join(floor_failures)],
+            )
+        return PromotionDecision(
+            promoted=True,
+            decision_code="PROMOTED",
+            reasons=[
+                f"Initial production candidate passed evidence (n={n_eval}, specimens={n_spec}) "
+                f"and per-class recall floor (acc={float(cand_metrics['accuracy'])*100:.1f}%, "
+                f"macro_f1={float(cand_metrics['macro_f1'])*100:.1f}%)."
+            ],
+        )
+
+    # 3. Compare candidate against active production model
+    acc_delta = float(cand_metrics["accuracy"]) - float(prod_metrics["accuracy"])
+    f1_delta = float(cand_metrics["macro_f1"]) - float(prod_metrics["macro_f1"])
+    far_delta = float(cand_metrics.get("false_acceptance_rate", 0.0)) - float(
+        prod_metrics.get("false_acceptance_rate", 0.0)
+    )
+    ece_cand = float(cand_metrics.get("calibration", {}).get("ece", 0.0))
+    ece_prod = float(prod_metrics.get("calibration", {}).get("ece", 0.0))
+    ece_delta = ece_cand - ece_prod  # negative is better
+
+    deltas = {
+        "accuracy_delta": round(acc_delta, 4),
+        "macro_f1_delta": round(f1_delta, 4),
+        "far_delta": round(far_delta, 4),
+        "ece_delta": round(ece_delta, 5),
+    }
+
+    regressions: List[str] = list(floor_failures)
+    acc_tol = float(cfg.max_drop_pp) / 100.0
+    f1_tol = float(cfg.max_macro_f1_drop_pp) / 100.0
+    if acc_delta < -(acc_tol + 1e-9):
+        regressions.append(
+            f"aggregate accuracy regressed by {acc_delta*100:.2f} pp (limit -{cfg.max_drop_pp:.2f} pp)"
+        )
+    if f1_delta < -(f1_tol + 1e-9):
+        regressions.append(
+            f"Macro-F1 regressed by {f1_delta*100:.2f} pp (limit -{cfg.max_macro_f1_drop_pp:.2f} pp)"
+        )
+    if far_delta > (float(cfg.max_far_increase_pp) / 100.0 + 1e-9):
+        regressions.append(
+            f"False Acceptance Rate increased by +{far_delta*100:.2f} pp (limit +{cfg.max_far_increase_pp:.2f} pp)"
+        )
+
+    # Per-class regression check across overlapping classes
+    prod_pc = dict(prod_metrics.get("per_class", {}))
+    rec_drop_lim = float(cfg.max_per_class_recall_drop_pp) / 100.0
+    f1_drop_lim = float(cfg.max_per_class_f1_drop_pp) / 100.0
+    for cls_name in sorted(set(prod_pc.keys()) & set(cand_pc.keys())):
+        if int(prod_pc[cls_name].get("support", 0)) == 0 or int(cand_pc[cls_name].get("support", 0)) == 0:
+            continue
+        r_drop = float(prod_pc[cls_name]["recall"]) - float(cand_pc[cls_name]["recall"])
+        f_drop = float(prod_pc[cls_name]["f1"]) - float(cand_pc[cls_name]["f1"])
+        if r_drop > rec_drop_lim + 1e-9:
+            regressions.append(
+                f"class '{cls_name}' recall dropped by -{r_drop*100:.1f} pp (limit -{cfg.max_per_class_recall_drop_pp:.1f} pp)"
+            )
+        if f_drop > f1_drop_lim + 1e-9:
+            regressions.append(
+                f"class '{cls_name}' F1 dropped by -{f_drop*100:.1f} pp (limit -{cfg.max_per_class_f1_drop_pp:.1f} pp)"
+            )
+
+    if regressions:
+        return PromotionDecision(
+            promoted=False,
+            decision_code="HELD_REGRESSION",
+            reasons=regressions,
+            metrics_delta=deltas,
+        )
+
+    # 4. Forbid promoting solely on unchanged aggregate accuracy with zero evidence of real gain
+    if not cfg.allow_unchanged_only:
+        improved_acc = acc_delta > 1e-6
+        improved_f1 = f1_delta > 1e-6
+        improved_cal = ece_delta < -1e-4
+        improved_far = far_delta < -1e-4
+        expanded_classes = bool(
+            cand_classes is not None and prod_classes is not None and (set(cand_classes) - set(prod_classes))
+        )
+        expanded_specimens = bool(
+            cand_unique_specimens_total is not None
+            and prod_unique_specimens_total is not None
+            and cand_unique_specimens_total > prod_unique_specimens_total
+        )
+        if not any((improved_acc, improved_f1, improved_cal, improved_far, expanded_classes, expanded_specimens)):
+            return PromotionDecision(
+                promoted=False,
+                decision_code="HELD_NO_IMPROVEMENT",
+                reasons=[
+                    "Candidate matched aggregate accuracy with zero improvement in Macro-F1, "
+                    "calibration (ECE), FAR, class coverage, or unique verified physical specimens."
+                ],
+                metrics_delta=deltas,
+            )
+
+    return PromotionDecision(
+        promoted=True,
+        decision_code="PROMOTED",
+        reasons=[
+            f"PASS: acc {float(prod_metrics['accuracy'])*100:.1f}% -> {float(cand_metrics['accuracy'])*100:.1f}%, "
+            f"macro_f1 {float(prod_metrics['macro_f1'])*100:.1f}% -> {float(cand_metrics['macro_f1'])*100:.1f}%, "
+            f"FAR {float(prod_metrics.get('false_acceptance_rate', 0.0))*100:.1f}% -> "
+            f"{float(cand_metrics.get('false_acceptance_rate', 0.0))*100:.1f}%, "
+            f"ECE {ece_prod:.4f} -> {ece_cand:.4f}"
+        ],
+        metrics_delta=deltas,
+    )

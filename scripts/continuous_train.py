@@ -37,12 +37,15 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import zipfile
 
@@ -68,10 +71,24 @@ from paxini_grip.blind_classifier import (
     merge_and_export_colab_bundle,
 )
 from paxini_grip.hf_sync import (
+    CredentialRole,
+    _atomic_write_json,
+    _sha256_file,
     load_hf_repo_config,
     publish_promoted_model,
     pull_all_shifts,
     unpack_shift_archives,
+)
+from paxini_grip.model_registry import CentralModelRegistry, get_git_commit_sha
+from paxini_grip.validation import (
+    GROUP_SPLIT_DIMENSIONS,
+    NoRegressionGateConfig,
+    ProtectedBenchmarkSplit,
+    assert_zero_group_leakage,
+    build_strict_group_splits,
+    compute_comprehensive_metrics,
+    enforce_force_promote_guard,
+    evaluate_promotion_gate,
 )
 from scripts.eval_gen4_matrix import format_matrix_markdown, run_gen4_validation_matrix
 
@@ -155,10 +172,16 @@ def _load_tensors_from_bundle(bundle_zip: Path) -> Tuple[List[Dict[str, Any]], D
             items.append({
                 "episode_id": str(rec["episode_id"]),
                 "label": str(rec["object_label"]),
+                "object_label": str(rec["object_label"]),
                 "sample_id": str(rec.get("sample_id") or rec["episode_id"]),
+                "physical_specimen_id": str(rec.get("physical_specimen_id") or rec.get("sample_id") or rec["episode_id"]),
                 "split": str(rec.get("split", "train")),
                 "sample_weight": float(rec.get("sample_weight", 1.0)),
                 "operator_id": str(rec.get("operator_id") or ""),
+                "batch_id": str(rec.get("batch_id") or ""),
+                "device_id": str(rec.get("device_id") or ""),
+                "site_id": str(rec.get("site_id") or ""),
+                "timestamp": str(rec.get("timestamp") or ""),
                 "tensors": ep,
             })
     return items, manifest
@@ -557,6 +580,86 @@ def _write_factory_report(
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+class TrainingRunLock:
+    """File-based exclusive training lock with stale-lock recovery after process crash/interruption."""
+
+    def __init__(self, lock_path: Path, *, stale_after_s: float = 3600.0):
+        self.lock_path = Path(lock_path)
+        self.stale_after_s = float(stale_after_s)
+        self._acquired = False
+
+    def _pid_alive(self, pid: int) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def acquire(self) -> bool:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.lock_path.exists():
+            try:
+                info = json.loads(self.lock_path.read_text(encoding="utf-8"))
+                pid = int(info.get("pid", -1))
+                created = float(info.get("created_epoch", 0.0))
+                is_stale = (not self._pid_alive(pid)) or ((time.time() - created) > self.stale_after_s)
+                if not is_stale:
+                    raise RuntimeError(
+                        f"Concurrent training run already active (pid={pid}, lock={self.lock_path})"
+                    )
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            # Clean stale/corrupted lock from a crashed training process
+            try:
+                self.lock_path.unlink()
+            except OSError:
+                pass
+
+        payload = {
+            "pid": os.getpid(),
+            "created_epoch": time.time(),
+            "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        try:
+            fd = os.open(str(self.lock_path), flags)
+        except FileExistsError as exc:
+            raise RuntimeError(f"Training lock contention at {self.lock_path}") from exc
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        self._acquired = True
+        return True
+
+    def release(self) -> None:
+        if self._acquired and self.lock_path.exists():
+            try:
+                self.lock_path.unlink()
+            except OSError:
+                pass
+        self._acquired = False
+
+    def __enter__(self) -> "TrainingRunLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
+def _dataset_fingerprint(manifest: Dict[str, Any], *, epochs: int, prefer_torch: bool) -> str:
+    hashes = sorted(str(e.get("content_sha256") or e.get("episode_id")) for e in manifest.get("episodes", []))
+    h = hashlib.sha256()
+    h.update(json.dumps(hashes).encode("utf-8"))
+    h.update(f"|epochs={int(epochs)}|torch={bool(prefer_torch)}".encode("utf-8"))
+    return h.hexdigest()
+
+
 def run_continuous_training(
     *,
     prod_model_path: Path = Path("models/paper_bag_tacnet.npz"),
@@ -567,224 +670,385 @@ def run_continuous_training(
     archive_dir: Path = Path("models/archive"),
     evolution_log_path: Path = Path("models/evolution_log.json"),
     report_md_path: Path = Path("models/FACTORY_REPORT.md"),
-    max_drop_pp: float = 1.0,
+    registry_path: Optional[Path] = None,
+    max_drop_pp: float = 0.0,
+    max_macro_f1_drop_pp: float = 0.0,
+    min_eval_episodes: int = 8,
+    min_eval_specimens: int = 2,
+    min_per_class_recall: float = 0.40,
+    max_per_class_recall_drop_pp: float = 5.0,
+    allow_unchanged_only: bool = False,
     epochs: int = 90,
     prefer_torch: bool = True,
     force_promote: bool = False,
+    production_mode: bool = True,
+    manual_override_nonprod: bool = False,
+    override_reason: str = "",
+    prevent_duplicate_runs: bool = True,
+    enforce_group_dimensions: Sequence[str] = ("physical_specimen_id",),
     pull_hf: bool = False,
     push_hf: bool = False,
     model_repo: Optional[str] = None,
     dataset_repo: Optional[str] = None,
+    api_client: Optional[Any] = None,
+    pull_token: Optional[str] = None,
+    publish_token: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Execute one full nightly factory continuous-training & No-Regression Gate cycle."""
-    cfg = load_hf_repo_config(model_repo=model_repo, dataset_repo=dataset_repo)
-    if pull_hf:
-        if not cfg["dataset_repo"]:
-            raise RuntimeError("PAXINI_HF_DATASET_REPO not configured for --pull-hf.")
-        pull_info = pull_all_shifts(dataset_repo=cfg["dataset_repo"], inbox_dir=inbox_dir)
-        print(
-            f"[HF PULL] {len(pull_info['shift_zips'])} shift zips, {len(pull_info['seed_zips'])} seed zips "
-            f"from {cfg['dataset_repo']}"
-        )
+    """Execute one full nightly factory continuous-training & hardened No-Regression Gate cycle."""
+    # Fail-closed check for --force-promote BEFORE doing any work
+    enforce_force_promote_guard(
+        force_promote=force_promote,
+        production_mode=production_mode,
+        manual_override_nonprod=manual_override_nonprod,
+        override_reason=override_reason,
+    )
 
     state_dir = Path(state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
-    unpack_root = state_dir / "unpacked"
-    split_path = state_dir / "benchmark_split.json"
-    merged_zip = state_dir / "factory_merged_latest.zip"
-
-    dataset_dirs = _prepare_bundle_sources(
-        inbox_dir=inbox_dir,
-        seed_bundles=seed_bundles,
-        extra_datasets=extra_datasets,
-        unpack_root=unpack_root,
+    resolved_registry_path = (
+        Path(registry_path)
+        if registry_path is not None
+        else Path(prod_model_path).parent / "model_registry.json"
     )
-    if not dataset_dirs:
-        raise RuntimeError("No factory or seed datasets found. Pass --pull-hf, --seed-bundle, or --extra-datasets.")
+    lock_path = state_dir / "training.lock"
+    runs_state_path = state_dir / "training_runs_state.json"
 
-    prev_locked_test_sids: set[str] = set()
-    if split_path.exists():
-        try:
-            prev_locked_test_sids = set(json.loads(split_path.read_text(encoding="utf-8")).get("test_sample_ids", []))
-        except Exception:
-            prev_locked_test_sids = set()
+    with TrainingRunLock(lock_path):
+        cfg = load_hf_repo_config(model_repo=model_repo, dataset_repo=dataset_repo)
+        if pull_hf:
+            if not cfg["dataset_repo"]:
+                raise RuntimeError("PAXINI_HF_DATASET_REPO not configured for --pull-hf.")
+            pull_info = pull_all_shifts(
+                dataset_repo=cfg["dataset_repo"],
+                inbox_dir=inbox_dir,
+                token=pull_token,
+                role=CredentialRole.CENTRAL_TRAINING,
+                api_client=api_client,
+            )
+            print(
+                f"[HF PULL] {len(pull_info['shift_zips'])} shift zips, {len(pull_info['seed_zips'])} seed zips "
+                f"from {cfg['dataset_repo']}"
+            )
 
-    merge_summary = merge_and_export_colab_bundle(
-        dataset_dirs=dataset_dirs,
-        out_zip=merged_zip,
-        benchmark_split_path=split_path,
-        test_fraction=0.25,
-        seed=42,
-    )
-    items, _ = _load_tensors_from_bundle(merged_zip)
-    train_items = [it for it in items if it["split"] != "test"]
-    test_items = [it for it in items if it["split"] == "test"]
-    if not train_items:
-        raise RuntimeError("Merged dataset has 0 training episodes.")
+        unpack_root = state_dir / "unpacked"
+        split_path = state_dir / "benchmark_split.json"
+        protected_bench_path = state_dir / "protected_benchmark_split.json"
+        merged_zip = state_dir / "factory_merged_latest.zip"
 
-    class_names = sorted({it["label"] for it in train_items})
-    if len(class_names) < 2:
-        raise RuntimeError(f"Need at least 2 classes to train; found {class_names}")
-
-    prod_model: Optional[TacNet91Hz] = None
-    if Path(prod_model_path).exists():
-        prod_model = TacNet91Hz.load(prod_model_path)
-
-    next_gen = (prod_model.model_generation + 1) if prod_model is not None else 1
-
-    # Train candidate using PyTorch when available, else deterministic NumPy/SciPy fallback
-    has_torch = False
-    if prefer_torch:
-        try:
-            import torch  # noqa: F401
-            has_torch = True
-        except ImportError:
-            has_torch = False
-
-    if has_torch:
-        cand_model, backend_name, parity_diff = _train_pytorch_tacnet(
-            train_items, test_items, class_names, epochs=epochs
+        dataset_dirs = _prepare_bundle_sources(
+            inbox_dir=inbox_dir,
+            seed_bundles=seed_bundles,
+            extra_datasets=extra_datasets,
+            unpack_root=unpack_root,
         )
-    else:
-        cand_model, backend_name, parity_diff = _train_numpy_fallback_tacnet(
-            train_items, class_names, base_model=prod_model
+        if not dataset_dirs:
+            raise RuntimeError("No factory or seed datasets found. Pass --pull-hf, --seed-bundle, or --extra-datasets.")
+
+        merge_summary = merge_and_export_colab_bundle(
+            dataset_dirs=dataset_dirs,
+            out_zip=merged_zip,
+            benchmark_split_path=split_path,
+            test_fraction=0.25,
+            seed=42,
+        )
+        items, merged_manifest = _load_tensors_from_bundle(merged_zip)
+        if not items:
+            raise RuntimeError("Merged dataset has 0 valid episodes.")
+
+        # Idempotent duplicate training prevention
+        ds_fp = _dataset_fingerprint(merged_manifest, epochs=epochs, prefer_torch=prefer_torch)
+        runs_state: Dict[str, Any] = {}
+        if runs_state_path.exists():
+            try:
+                runs_state = json.loads(runs_state_path.read_text(encoding="utf-8"))
+            except Exception:
+                runs_state = {}
+        completed_fps = dict(runs_state.get("completed_fingerprints", {}))
+        if prevent_duplicate_runs and ds_fp in completed_fps and Path(prod_model_path).exists():
+            prev_run = completed_fps[ds_fp]
+            return {
+                "skipped_duplicate": True,
+                "dataset_fingerprint": ds_fp,
+                "promoted": False,
+                "decision_code": "SKIPPED_DUPLICATE",
+                "gate_reason": f"Duplicate training prevented: dataset fingerprint {ds_fp[:12]} already processed.",
+                "previous_run": prev_run,
+                "candidate_generation": prev_run.get("candidate_generation"),
+            }
+
+        # Strict group-based train / val / protected benchmark separation
+        prot_bench = ProtectedBenchmarkSplit(protected_bench_path)
+        existing_bench = prot_bench.load()
+        locked_bench_sids = (
+            set(existing_bench.get("benchmark_specimen_ids", []))
+            if existing_bench is not None
+            else None
+        )
+        splits, leakage_audit = build_strict_group_splits(
+            items,
+            protected_benchmark_specimens=locked_bench_sids,
+            val_fraction=0.15,
+            test_fraction=0.25,
+            seed=42,
+            enforce_dimensions=enforce_group_dimensions,
+        )
+        train_items = splits["train"]
+        val_items = splits["val"]
+        bench_items = splits["benchmark"]
+        if not train_items:
+            raise RuntimeError("Merged dataset has 0 training episodes after strict group split.")
+
+        # Lock protected final benchmark split on first creation (or verify untouched on subsequent runs)
+        bench_sids = {it["physical_specimen_id"] for it in bench_items if it.get("physical_specimen_id")}
+        bench_meta = prot_bench.save_or_verify(
+            benchmark_specimen_ids=bench_sids,
+            allow_append_new_classes=True,
         )
 
-    cand_model.model_generation = next_gen
-    cand_model.total_episodes = len(items)
+        # Final zero-leakage assertion across train / val / benchmark
+        assert_zero_group_leakage(splits, dimensions=enforce_group_dimensions)
 
-    # Evaluate on locked holdout split (fall back to train if tiny synthetic dataset has 0 test eps).
-    # Anchor the No-Regression Gate strictly to the previously locked test specimens so a newly
-    # uploaded mislabelled shift can never corrupt the gate's reference yardstick.
-    eval_pool = test_items if test_items else train_items
-    gate_pool = [it for it in eval_pool if it["sample_id"] in prev_locked_test_sids] if prev_locked_test_sids else []
-    if not gate_pool:
-        gate_pool = eval_pool
-    cand_eval = evaluate_model_on_items(cand_model, eval_pool)
+        class_names = sorted({it["label"] for it in train_items})
+        if len(class_names) < 2:
+            raise RuntimeError(f"Need at least 2 classes to train; found {class_names}")
 
-    prod_eval: Optional[Dict[str, Any]] = None
-    overlap_eval_cand: Optional[Dict[str, Any]] = None
-    if prod_model is not None:
-        overlap_classes = sorted(set(prod_model.class_names) & set(class_names))
-        if overlap_classes:
-            prod_eval = evaluate_model_on_items(prod_model, gate_pool, allowed_classes=overlap_classes)
-            overlap_eval_cand = evaluate_model_on_items(cand_model, gate_pool, allowed_classes=overlap_classes)
+        prod_model: Optional[TacNet91Hz] = None
+        if Path(prod_model_path).exists():
+            prod_model = TacNet91Hz.load(prod_model_path)
 
-    # No-Regression Gate
-    drop_limit = float(max_drop_pp) / 100.0
-    if force_promote or prod_eval is None or prod_eval["n"] == 0:
-        promoted = True
-        gate_reason = "Promoted (initial model or --force-promote)"
-    else:
-        cand_cmp = overlap_eval_cand or cand_eval
-        acc_ok = (cand_cmp["accuracy"] + drop_limit) >= prod_eval["accuracy"]
-        f1_ok = (cand_cmp["macro_f1"] + drop_limit + 0.005) >= prod_eval["macro_f1"]
-        promoted = bool(acc_ok and f1_ok)
-        if promoted:
-            gate_reason = (
-                f"PASS: acc {prod_eval['accuracy']*100:.1f}% -> {cand_cmp['accuracy']*100:.1f}%, "
-                f"macro-F1 {prod_eval['macro_f1']*100:.1f}% -> {cand_cmp['macro_f1']*100:.1f}%"
+        registry = CentralModelRegistry(resolved_registry_path)
+        prev_reg_entry = registry.latest_promoted()
+        next_gen = (prod_model.model_generation + 1) if prod_model is not None else 1
+
+        # Train candidate using PyTorch when available, else deterministic NumPy/SciPy fallback.
+        # Temperature calibration strictly uses `val_items` (NEVER the protected final benchmark!).
+        has_torch = False
+        if prefer_torch:
+            try:
+                import torch  # noqa: F401
+                has_torch = True
+            except ImportError:
+                has_torch = False
+
+        if has_torch:
+            cand_model, backend_name, parity_diff = _train_pytorch_tacnet(
+                train_items, val_items, class_names, epochs=epochs
             )
         else:
-            gate_reason = (
-                f"HELD: regression detected (acc {prod_eval['accuracy']*100:.1f}% -> {cand_cmp['accuracy']*100:.1f}%, "
-                f"macro-F1 {prod_eval['macro_f1']*100:.1f}% -> {cand_cmp['macro_f1']*100:.1f}%)"
+            cand_model, backend_name, parity_diff = _train_numpy_fallback_tacnet(
+                train_items, class_names, base_model=prod_model
             )
 
-    # Save candidate to temp path to run Winnie's Gen-4 A-E Matrix
-    with tempfile.TemporaryDirectory(prefix="paxini_cand_") as td:
-        cand_tmp = Path(td) / "cand_tacnet.npz"
-        cand_model.holdout_accuracy = cand_eval["accuracy"]
-        cand_model.save(cand_tmp)
-        matrix_report = run_gen4_validation_matrix(
-            cand_tmp, merged_zip, split=("test" if test_items else "all")
+        cand_model.model_generation = next_gen
+        cand_model.total_episodes = len(items)
+
+        # Evaluate candidate & current production model on the PROTECTED FINAL BENCHMARK split
+        eval_pool = bench_items if bench_items else val_items
+        cand_metrics = compute_comprehensive_metrics(cand_model, eval_pool, train_items=train_items)
+
+        prod_metrics: Optional[Dict[str, Any]] = None
+        cand_overlap_metrics: Optional[Dict[str, Any]] = None
+        if prod_model is not None:
+            overlap_classes = sorted(set(prod_model.class_names) & set(class_names))
+            if overlap_classes:
+                prod_metrics = compute_comprehensive_metrics(
+                    prod_model, eval_pool, train_items=train_items, allowed_classes=overlap_classes
+                )
+                cand_overlap_metrics = compute_comprehensive_metrics(
+                    cand_model, eval_pool, train_items=train_items, allowed_classes=overlap_classes
+                )
+
+        total_unique_specimens = len({it["physical_specimen_id"] for it in items})
+        prev_total_specimens = (
+            int(prev_reg_entry.get("unique_physical_specimen_count", 0))
+            if prev_reg_entry is not None
+            else None
         )
-        matrix_md = format_matrix_markdown(matrix_report)
 
-    # Append to evolution log
-    evo_log: List[Dict[str, Any]] = []
-    if Path(evolution_log_path).exists():
-        try:
-            evo_log = json.loads(Path(evolution_log_path).read_text(encoding="utf-8"))
-        except Exception:
-            evo_log = []
+        gate_cfg = NoRegressionGateConfig(
+            max_drop_pp=float(max_drop_pp),
+            max_macro_f1_drop_pp=float(max_macro_f1_drop_pp),
+            min_eval_episodes=int(min_eval_episodes),
+            min_eval_specimens=int(min_eval_specimens),
+            min_per_class_recall=float(min_per_class_recall),
+            max_per_class_recall_drop_pp=float(max_per_class_recall_drop_pp),
+            allow_unchanged_only=bool(allow_unchanged_only),
+            production_mode=bool(production_mode),
+        )
+        decision = evaluate_promotion_gate(
+            cand_overlap_metrics or cand_metrics,
+            prod_metrics,
+            config=gate_cfg,
+            cand_unique_specimens_total=total_unique_specimens,
+            prod_unique_specimens_total=prev_total_specimens,
+            cand_classes=class_names,
+            prod_classes=(prod_model.class_names if prod_model is not None else None),
+            force_promote=force_promote,
+            manual_override_nonprod=manual_override_nonprod,
+            override_reason=override_reason,
+        )
+        promoted = bool(decision.promoted)
+        gate_reason = "; ".join(decision.reasons)
 
-    run_entry: Dict[str, Any] = {
-        "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "candidate_generation": next_gen,
-        "backend": backend_name,
-        "parity_max_diff": round(float(parity_diff), 8),
-        "classes": class_names,
-        "train_episodes": len(train_items),
-        "test_episodes": len(test_items),
-        "candidate_accuracy": cand_eval["accuracy"],
-        "candidate_macro_f1": cand_eval["macro_f1"],
-        "prod_accuracy": prod_eval["accuracy"] if prod_eval else None,
-        "prod_macro_f1": prod_eval["macro_f1"] if prod_eval else None,
-        "promoted": promoted,
-        "gate_reason": gate_reason,
-    }
-    evo_log.append(run_entry)
-    Path(evolution_log_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(evolution_log_path).write_text(json.dumps(evo_log, indent=2), encoding="utf-8")
+        # Save candidate to temp path to run Winnie's Gen-4 A-E Matrix + compute registry entry
+        with tempfile.TemporaryDirectory(prefix="paxini_cand_") as td:
+            cand_tmp = Path(td) / "cand_tacnet.npz"
+            cand_model.holdout_accuracy = cand_metrics["accuracy"]
+            cand_model.save(cand_tmp)
+            matrix_report = run_gen4_validation_matrix(
+                cand_tmp, merged_zip, split=("test" if any(it["split"] == "test" for it in items) else "all")
+            )
+            matrix_md = format_matrix_markdown(matrix_report)
 
-    archived_path: Optional[Path] = None
-    active_model = prod_model if (prod_model is not None and not promoted) else cand_model
+            # Append to evolution log
+            evo_log: List[Dict[str, Any]] = []
+            if Path(evolution_log_path).exists():
+                try:
+                    evo_log = json.loads(Path(evolution_log_path).read_text(encoding="utf-8"))
+                except Exception:
+                    evo_log = []
 
-    if promoted:
-        # Archive previous production model before replacing atomically
-        if prod_model is not None and Path(prod_model_path).exists():
-            Path(archive_dir).mkdir(parents=True, exist_ok=True)
-            archived_path = Path(archive_dir) / f"gen_{prod_model.model_generation:03d}_tacnet.npz"
-            shutil.copy2(prod_model_path, archived_path)
-            old_meta = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_meta.json")
-            if old_meta.exists():
-                shutil.copy2(old_meta, archived_path.with_name(f"gen_{prod_model.model_generation:03d}_tacnet_meta.json"))
-
-        cand_model.accuracy_history = [
-            {
-                "generation": e["candidate_generation"],
-                "holdout_accuracy": e["candidate_accuracy"],
-                "holdout_macro_f1": e["candidate_macro_f1"],
-                "train_episodes": e["train_episodes"],
-                "test_episodes": e["test_episodes"],
-                "utc": e["utc"],
+            run_entry: Dict[str, Any] = {
+                "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "candidate_generation": next_gen,
+                "backend": backend_name,
+                "parity_max_diff": round(float(parity_diff), 8),
+                "classes": class_names,
+                "train_episodes": len(train_items),
+                "val_episodes": len(val_items),
+                "test_episodes": len(bench_items),
+                "unique_physical_specimens": total_unique_specimens,
+                "dataset_fingerprint": ds_fp,
+                "benchmark_version": bench_meta["version"],
+                "leakage_audit": leakage_audit,
+                "candidate_accuracy": cand_metrics["accuracy"],
+                "candidate_macro_f1": cand_metrics["macro_f1"],
+                "candidate_metrics": cand_metrics,
+                "prod_accuracy": prod_metrics["accuracy"] if prod_metrics else None,
+                "prod_macro_f1": prod_metrics["macro_f1"] if prod_metrics else None,
+                "promoted": promoted,
+                "decision_code": decision.decision_code,
+                "gate_reason": gate_reason,
             }
-            for e in evo_log
-            if e.get("promoted")
-        ]
-        cand_model.save(prod_model_path)
+            evo_log.append(run_entry)
+            _atomic_write_json(Path(evolution_log_path), evo_log)
 
-    _write_factory_report(
-        report_md_path,
-        evolution_log=evo_log,
-        latest_matrix_md=matrix_md,
-        prod_model=active_model,
-    )
+            archived_path: Optional[Path] = None
+            active_model = prod_model if (prod_model is not None and not promoted) else cand_model
+            rollback_ref: Optional[Dict[str, Any]] = None
 
-    publish_info: Optional[Dict[str, Any]] = None
-    if promoted and push_hf:
-        if not cfg["model_repo"]:
-            raise RuntimeError("PAXINI_HF_MODEL_REPO not configured for --push-hf.")
-        meta_p = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_meta.json")
-        publish_info = publish_promoted_model(
-            model_repo=cfg["model_repo"],
-            model_path=Path(prod_model_path),
-            meta_path=meta_p,
-            generation=next_gen,
-            archive_path=archived_path,
-            evolution_log_path=Path(evolution_log_path),
-            report_md_path=Path(report_md_path),
+            if promoted:
+                # Archive previous production model before replacing atomically
+                if prod_model is not None and Path(prod_model_path).exists():
+                    Path(archive_dir).mkdir(parents=True, exist_ok=True)
+                    archived_path = Path(archive_dir) / f"gen_{prod_model.model_generation:03d}_tacnet.npz"
+                    shutil.copy2(prod_model_path, archived_path)
+                    old_meta = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_meta.json")
+                    if old_meta.exists():
+                        shutil.copy2(
+                            old_meta,
+                            archived_path.with_name(f"gen_{prod_model.model_generation:03d}_tacnet_meta.json"),
+                        )
+                    rollback_ref = {
+                        "model_id": f"tacnet91_gen_{prod_model.model_generation:03d}",
+                        "generation": int(prod_model.model_generation),
+                        "archive_path": str(archived_path),
+                        "artifact_checksum": _sha256_file(archived_path),
+                    }
+
+                cand_model.accuracy_history = [
+                    {
+                        "generation": e["candidate_generation"],
+                        "holdout_accuracy": e["candidate_accuracy"],
+                        "holdout_macro_f1": e["candidate_macro_f1"],
+                        "train_episodes": e["train_episodes"],
+                        "test_episodes": e["test_episodes"],
+                        "utc": e["utc"],
+                    }
+                    for e in evo_log
+                    if e.get("promoted")
+                ]
+                cand_model.save(prod_model_path)
+
+            # Register generation with all 13 provenance fields in CentralModelRegistry
+            reg_model_file = Path(prod_model_path) if promoted else cand_tmp
+            class_dist = dict(Counter(it["label"] for it in items))
+            registry_entry = registry.register_generation(
+                generation=next_gen,
+                model_path=reg_model_file,
+                model=cand_model,
+                parent_model=(
+                    f"tacnet91_gen_{prod_model.model_generation:03d}"
+                    if prod_model is not None
+                    else "none"
+                ),
+                training_dataset_version=f"ds_{ds_fp[:12]}_bench_{bench_meta['version']}",
+                training_code_commit=get_git_commit_sha(Path(__file__).resolve().parents[1]),
+                training_configuration={
+                    "backend": backend_name,
+                    "epochs": int(epochs),
+                    "masked_phys_indices": list(MASKED_PHYS_INDICES),
+                    "max_drop_pp": float(max_drop_pp),
+                    "max_macro_f1_drop_pp": float(max_macro_f1_drop_pp),
+                    "min_eval_episodes": int(min_eval_episodes),
+                    "min_eval_specimens": int(min_eval_specimens),
+                    "enforce_group_dimensions": list(enforce_group_dimensions),
+                },
+                unique_episode_count=len(items),
+                unique_physical_specimen_count=total_unique_specimens,
+                class_distribution=class_dist,
+                evaluation_metrics=cand_metrics,
+                promotion_decision=decision.to_dict(),
+                rollback_reference=rollback_ref,
+            )
+
+        _write_factory_report(
+            report_md_path,
+            evolution_log=evo_log,
+            latest_matrix_md=matrix_md,
+            prod_model=active_model,
         )
 
-    return {
-        **run_entry,
-        "merge_summary": merge_summary,
-        "matrix_report": matrix_report,
-        "archived_path": str(archived_path) if archived_path else None,
-        "report_md": str(report_md_path),
-        "publish_info": publish_info,
-    }
+        # Record completed fingerprint atomically for duplicate-training prevention
+        completed_fps[ds_fp] = {
+            "utc": run_entry["utc"],
+            "candidate_generation": next_gen,
+            "promoted": promoted,
+            "decision_code": decision.decision_code,
+        }
+        runs_state["completed_fingerprints"] = completed_fps
+        _atomic_write_json(runs_state_path, runs_state)
+
+        publish_info: Optional[Dict[str, Any]] = None
+        if promoted and push_hf:
+            if not cfg["model_repo"]:
+                raise RuntimeError("PAXINI_HF_MODEL_REPO not configured for --push-hf.")
+            meta_p = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_meta.json")
+            publish_info = publish_promoted_model(
+                model_repo=cfg["model_repo"],
+                model_path=Path(prod_model_path),
+                meta_path=meta_p,
+                generation=next_gen,
+                archive_path=archived_path,
+                evolution_log_path=Path(evolution_log_path),
+                report_md_path=Path(report_md_path),
+                registry_path=resolved_registry_path,
+                token=publish_token,
+                role=CredentialRole.MODEL_PUBLICATION,
+                api_client=api_client,
+            )
+
+        return {
+            **run_entry,
+            "skipped_duplicate": False,
+            "merge_summary": merge_summary,
+            "matrix_report": matrix_report,
+            "archived_path": str(archived_path) if archived_path else None,
+            "registry_entry": registry_entry,
+            "registry_path": str(resolved_registry_path),
+            "report_md": str(report_md_path),
+            "publish_info": publish_info,
+        }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -799,9 +1063,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--archive-dir", type=Path, default=Path("models/archive"), help="generation rollback archive dir")
     p.add_argument("--evolution-log", type=Path, default=Path("models/evolution_log.json"), help="daily metrics JSON log")
     p.add_argument("--report-md", type=Path, default=Path("models/FACTORY_REPORT.md"), help="auto-generated Markdown report")
-    p.add_argument("--max-drop-pp", type=float, default=1.0, help="maximum tolerated accuracy drop in percentage points (default: 1.0)")
+    p.add_argument("--max-drop-pp", type=float, default=0.0, help="maximum tolerated accuracy drop in percentage points (default: 0.0)")
     p.add_argument("--epochs", type=int, default=90, help="PyTorch training epochs (default: 90)")
-    p.add_argument("--force-promote", action="store_true", help="bypass No-Regression Gate (e.g. initial SKU expansion)")
+    p.add_argument("--force-promote", action="store_true", help="bypass No-Regression Gate (STRICTLY BLOCKED in automated production mode)")
+    p.add_argument("--non-prod-manual-override", action="store_true", help="explicit non-production manual override guard required for --force-promote")
+    p.add_argument("--override-reason", default="", help="documented reason for non-production manual override")
     p.add_argument("--pull-hf", action="store_true", help="pull new shift zips from private HF Dataset repo before training")
     p.add_argument("--push-hf", action="store_true", help="publish promoted Gen-(N+1) weights to private HF Model repo")
     p.add_argument("--model-repo", default=None, help="override PAXINI_HF_MODEL_REPO")
@@ -823,15 +1089,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_drop_pp=args.max_drop_pp,
         epochs=args.epochs,
         force_promote=args.force_promote,
+        production_mode=(not args.non_prod_manual_override),
+        manual_override_nonprod=args.non_prod_manual_override,
+        override_reason=args.override_reason,
         pull_hf=args.pull_hf,
         push_hf=args.push_hf,
         model_repo=args.model_repo,
         dataset_repo=args.dataset_repo,
     )
+    if res.get("skipped_duplicate"):
+        print(f"\n=== Continuous Training Skipped (Duplicate Dataset) ===")
+        print(res["gate_reason"])
+        return 0
     print(f"\n=== Continuous Training Summary (Gen {res['candidate_generation']} · {res['backend']}) ===")
-    print(f"Train / Test : {res['train_episodes']} / {res['test_episodes']} eps | Classes: {res['classes']}")
+    print(f"Train / Val / Bench : {res['train_episodes']} / {res['val_episodes']} / {res['test_episodes']} eps | Classes: {res['classes']}")
     print(f"Holdout Acc  : {res['candidate_accuracy']*100:.1f}% | Macro-F1: {res['candidate_macro_f1']*100:.1f}%")
-    print(f"Gate Verdict : {'PROMOTED' if res['promoted'] else 'HELD'} — {res['gate_reason']}")
+    print(f"Gate Verdict : {'PROMOTED' if res['promoted'] else 'HELD'} ({res['decision_code']}) — {res['gate_reason']}")
     print(f"Report saved : {res['report_md']}")
     if res.get("publish_info"):
         print(f"Published HF : {res['publish_info'].get('commit_url') or res['publish_info'].get('repo_id')}")

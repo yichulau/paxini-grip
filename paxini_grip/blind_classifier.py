@@ -29,8 +29,11 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import queue
 import random
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import zipfile
 
@@ -1287,14 +1290,42 @@ class TacNet91Hz:
             "ablation": dict(self.ablation),
         }
 
+    def backbone_fingerprint(self) -> str:
+        """Deterministic SHA-256 fingerprint of backbone weights, schema, and class list."""
+        h = hashlib.sha256()
+        h.update(self.schema.encode("utf-8"))
+        for k in REQUIRED_WEIGHT_KEYS:
+            h.update(k.encode("utf-8"))
+            h.update(np.ascontiguousarray(getattr(self, k)).tobytes())
+        h.update(json.dumps(list(self.class_names)).encode("utf-8"))
+        return h.hexdigest()
+
     def save(self, npz_path: Path | str, meta_path: Optional[Path | str] = None) -> Tuple[Path, Path]:
-        """Persist weights to `.npz` and metadata to sibling `_meta.json`."""
+        """Atomically persist weights to `.npz` and metadata to sibling `_meta.json`."""
         w_path = Path(npz_path)
         m_path = _resolve_meta_path(w_path, meta_path)
         w_path.parent.mkdir(parents=True, exist_ok=True)
         m_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(w_path, **self.weight_dict())
-        m_path.write_text(json.dumps(self.metadata_dict(), indent=2), encoding="utf-8")
+        tmp_w = w_path.with_name(f".{w_path.stem}.tmp.{os.getpid()}.npz")
+        tmp_m = m_path.with_name(f".{m_path.name}.tmp.{os.getpid()}")
+        try:
+            with tmp_w.open("wb") as fh:
+                np.savez_compressed(fh, **self.weight_dict())
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_w, w_path)
+            with tmp_m.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(self.metadata_dict(), indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_m, m_path)
+        finally:
+            for p_tmp in (tmp_w, tmp_m):
+                if p_tmp.exists():
+                    try:
+                        p_tmp.unlink()
+                    except OSError:
+                        pass
         return w_path, m_path
 
     @classmethod
@@ -1550,6 +1581,7 @@ class _AdapterSnapshot:
     gold_updates: int
     silver_updates: int
     corrections: int
+    pre_update_predictions: List[Dict[str, Any]] = field(default_factory=list)
 
 
 _NON_BREAD_CLASS_SLUGS = frozenset({"non_bread", "fake_foam", "water_bottle", "human_hand"})
@@ -1735,8 +1767,10 @@ class OnlineRecursiveAdapter:
     RIDGE_LAMBDA = 1.0
     MAX_UNDO_STACK = 64
 
-    def __init__(self, backbone: TacNet91Hz):
+    def __init__(self, backbone: TacNet91Hz, *, shadow_mode: bool = False):
         self.backbone = backbone
+        self.shadow_mode = bool(shadow_mode)
+        self._lock = threading.RLock()
         self.base_classes: List[str] = list(backbone.class_names)
         self.enrolled_classes: List[str] = []
         self.display_names: Dict[str, str] = dict(backbone.display_names)
@@ -1745,6 +1779,8 @@ class OnlineRecursiveAdapter:
 
         self._samples: List[_OnlineSample] = []
         self._undo_stack: List[_AdapterSnapshot] = []
+        self.pre_update_predictions: List[Dict[str, Any]] = []
+        self.shadow_eval_log: List[Dict[str, Any]] = []
 
         self.online_updates = 0
         self.gold_updates = 0
@@ -1788,6 +1824,7 @@ class OnlineRecursiveAdapter:
             gold_updates=self.gold_updates,
             silver_updates=self.silver_updates,
             corrections=self.corrections,
+            pre_update_predictions=copy.deepcopy(self.pre_update_predictions),
         )
         self._undo_stack.append(snap)
         if len(self._undo_stack) > self.MAX_UNDO_STACK:
@@ -1911,70 +1948,107 @@ class OnlineRecursiveAdapter:
 
         return _softmax(combined_logits)
 
+    def predict_frozen(self, ep: EpisodeTensors) -> BlindPrediction:
+        """Strictly frozen operational QA prediction (zero Tier-1 online contamination)."""
+        return self.backbone.predict(ep)
+
+    def predict_with_shadow(
+        self,
+        ep: EpisodeTensors,
+        *,
+        episode_id: str = "",
+    ) -> Tuple[BlindPrediction, BlindPrediction]:
+        """Run isolated frozen operational QA alongside shadow Tier-1 online prediction.
+
+        Returns ``(operational_pred, online_shadow_pred)``. When ``shadow_mode=True``,
+        ``operational_pred`` is ALWAYS the strictly frozen backbone prediction so Tier-1
+        adaptation never invalidates independent reported QA evaluation metrics.
+        """
+        frozen_pred = self.predict_frozen(ep)
+        online_pred = self.predict(ep)
+        op_pred = frozen_pred if self.shadow_mode else online_pred
+        with self._lock:
+            self.shadow_eval_log.append(
+                {
+                    "episode_id": str(episode_id),
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    "shadow_mode": bool(self.shadow_mode),
+                    "frozen_class": frozen_pred.predicted_class,
+                    "frozen_confidence": round(float(frozen_pred.confidence), 4),
+                    "online_class": online_pred.predicted_class,
+                    "online_confidence": round(float(online_pred.confidence), 4),
+                    "operational_class": op_pred.predicted_class,
+                    "operational_source": op_pred.source,
+                    "online_updates_at_eval": int(self.online_updates),
+                }
+            )
+        return op_pred, online_pred
+
     def predict(self, ep: EpisodeTensors) -> BlindPrediction:
         """Predict class using frozen `TacNet91Hz` blended with Tier-1 online head."""
-        _, p_base, z, ood_dist_base, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+        with self._lock:
+            _, p_base, z, ood_dist_base, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
 
-        # No online updates yet -> pure backbone output
-        if not self._samples:
-            return self.backbone.predict(ep)
+            # No online updates yet -> pure backbone output
+            if not self._samples:
+                return self.backbone.predict(ep)
 
-        all_cls = self.class_names
-        n_base = len(self.base_classes)
-        phi = self._joint_feature(z, ep.x_phys)
-        p_online = self._online_probabilities(phi, z)
+            all_cls = self.class_names
+            n_base = len(self.base_classes)
+            phi = self._joint_feature(z, ep.x_phys)
+            p_online = self._online_probabilities(phi, z)
 
-        p_base_ext = np.zeros((len(all_cls),), dtype=np.float64)
-        p_base_ext[:n_base] = p_base.astype(np.float64)
+            p_base_ext = np.zeros((len(all_cls),), dtype=np.float64)
+            p_base_ext[:n_base] = p_base.astype(np.float64)
 
-        # Standard 0.6 backbone + 0.4 online blend for base classes; smoothly yield
-        # backbone share when an enrolled (post-training) class matches strongly.
-        enrolled_mass = float(np.sum(p_online[n_base:])) if len(all_cls) > n_base else 0.0
-        w_base = self.BACKBONE_BLEND_WEIGHT * max(0.0, 1.0 - enrolled_mass)
-        w_online = 1.0 - w_base
-        probs = w_base * p_base_ext + w_online * p_online
-        p_sum = float(np.sum(probs))
-        if p_sum > 0.0:
-            probs = probs / p_sum
+            # Standard 0.6 backbone + 0.4 online blend for base classes; smoothly yield
+            # backbone share when an enrolled (post-training) class matches strongly.
+            enrolled_mass = float(np.sum(p_online[n_base:])) if len(all_cls) > n_base else 0.0
+            w_base = self.BACKBONE_BLEND_WEIGHT * max(0.0, 1.0 - enrolled_mass)
+            w_online = 1.0 - w_base
+            probs = w_base * p_base_ext + w_online * p_online
+            p_sum = float(np.sum(probs))
+            if p_sum > 0.0:
+                probs = probs / p_sum
 
-        # Check OOD against BOTH base centroids and enrolled prototypes
-        ood_dist = ood_dist_base
-        if self.enrolled_classes:
-            enr_zs = [self._prototypes_z[c] for c in self.enrolled_classes if c in self._prototypes_z]
-            if enr_zs:
-                d_enr = self.backbone.mahalanobis_distance(z, centroids=np.stack(enr_zs, axis=0))
-                ood_dist = min(ood_dist, d_enr)
-        ood_thr = float(self.backbone.ood_threshold[0])
-        is_ood = ood_dist > ood_thr
+            # Check OOD against BOTH base centroids and enrolled prototypes
+            ood_dist = ood_dist_base
+            if self.enrolled_classes:
+                enr_zs = [self._prototypes_z[c] for c in self.enrolled_classes if c in self._prototypes_z]
+                if enr_zs:
+                    d_enr = self.backbone.mahalanobis_distance(z, centroids=np.stack(enr_zs, axis=0))
+                    ood_dist = min(ood_dist, d_enr)
+            ood_thr = float(self.backbone.ood_threshold[0])
+            is_ood = ood_dist > ood_thr
 
-        best_idx = int(np.argmax(probs))
-        best_cls = all_cls[best_idx]
-        conf = float(probs[best_idx])
-        display = self.display_names.get(best_cls, _default_display_name(best_cls))
-        qa = "UNKNOWN" if is_ood else self.qa_status_map.get(best_cls, "PASS")
-        tmpl = self.spoken_templates.get(best_cls, _default_spoken_template(best_cls))
-        spoken = format_spoken_reveal(
-            tmpl,
-            display_name=display,
-            confidence=conf,
-            summary=ep.summary,
-            is_ood=is_ood,
-        )
-        source = "online_enrolled" if best_cls in self.enrolled_classes else "tacnet91+online"
-        return BlindPrediction(
-            predicted_class=best_cls,
-            display_name=display,
-            confidence=conf,
-            probabilities={c: float(probs[i]) for i, c in enumerate(all_cls)},
-            is_ood=is_ood,
-            ood_distance=ood_dist,
-            ood_threshold=ood_thr,
-            qa_status=qa,
-            spoken_text=spoken,
-            embedding=z,
-            summary=dict(ep.summary),
-            source=source,
-        )
+            best_idx = int(np.argmax(probs))
+            best_cls = all_cls[best_idx]
+            conf = float(probs[best_idx])
+            display = self.display_names.get(best_cls, _default_display_name(best_cls))
+            qa = "UNKNOWN" if is_ood else self.qa_status_map.get(best_cls, "PASS")
+            tmpl = self.spoken_templates.get(best_cls, _default_spoken_template(best_cls))
+            spoken = format_spoken_reveal(
+                tmpl,
+                display_name=display,
+                confidence=conf,
+                summary=ep.summary,
+                is_ood=is_ood,
+            )
+            source = "online_enrolled" if best_cls in self.enrolled_classes else "tacnet91+online"
+            return BlindPrediction(
+                predicted_class=best_cls,
+                display_name=display,
+                confidence=conf,
+                probabilities={c: float(probs[i]) for i, c in enumerate(all_cls)},
+                is_ood=is_ood,
+                ood_distance=ood_dist,
+                ood_threshold=ood_thr,
+                qa_status=qa,
+                spoken_text=spoken,
+                embedding=z,
+                summary=dict(ep.summary),
+                source=source,
+            )
 
     def update(
         self,
@@ -1982,8 +2056,11 @@ class OnlineRecursiveAdapter:
         true_label: str,
         trust_tier: str = "GOLD",
         was_correction: bool = False,
+        *,
+        episode_id: str = "",
+        pre_update_prediction: Optional[BlindPrediction] = None,
     ) -> bool:
-        """Apply a single Tier-1 online update (< 5 ms).
+        """Apply a single Tier-1 online update (< 5 ms), logging pre-update prediction first.
 
         Trust tiers:
           - ``GOLD``: ``weight=2.0`` if ``was_correction=True`` else ``1.0``
@@ -1997,59 +2074,37 @@ class OnlineRecursiveAdapter:
         label = _sanitize_slug(true_label)
         weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
 
-        _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
-        phi = self._joint_feature(z, ep.x_phys)
-
-        self._push_undo_snapshot()
-
-        if label not in self.base_classes and label not in self.enrolled_classes:
-            self.enrolled_classes.append(label)
-            self.display_names.setdefault(label, _default_display_name(label))
-            self.qa_status_map.setdefault(label, "PASS")
-            self.spoken_templates.setdefault(label, _default_spoken_template(label))
-
-        self._samples.append(
-            _OnlineSample(
-                phi=phi,
-                z=z.copy(),
-                label=label,
-                weight=weight,
-                trust_tier=tier,
-                was_correction=bool(was_correction),
-            )
-        )
-        self.online_updates += 1
-        if tier == "GOLD":
-            self.gold_updates += 1
-        else:
-            self.silver_updates += 1
-        if was_correction:
-            self.corrections += 1
-
-        self._refit_online_head()
-        return True
-
-    def update_exploration(
-        self,
-        episodes: Sequence[EpisodeTensors],
-        true_label: str,
-        *,
-        trust_tier: str = "GOLD",
-        was_correction: bool = False,
-    ) -> int:
-        """Apply one atomic, undoable Tier-1 update across ALL touches in an exploration sequence."""
-        tier = str(trust_tier or "").strip().upper()
-        if not episodes or tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
-            return 0
-
-        label = _sanitize_slug(true_label)
-        weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
-
-        new_samples: List[_OnlineSample] = []
-        for ep in episodes:
+        with self._lock:
+            # Always record pre-update prediction BEFORE mutating online state
+            pre_pred = pre_update_prediction if pre_update_prediction is not None else self.predict(ep)
+            frozen_pred = self.predict_frozen(ep)
             _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
             phi = self._joint_feature(z, ep.x_phys)
-            new_samples.append(
+
+            self._push_undo_snapshot()
+
+            self.pre_update_predictions.append(
+                {
+                    "episode_id": str(episode_id),
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    "pre_update_class": pre_pred.predicted_class,
+                    "pre_update_confidence": round(float(pre_pred.confidence), 4),
+                    "pre_update_source": pre_pred.source,
+                    "frozen_class": frozen_pred.predicted_class,
+                    "frozen_confidence": round(float(frozen_pred.confidence), 4),
+                    "true_label": label,
+                    "trust_tier": tier,
+                    "was_correction": bool(was_correction),
+                }
+            )
+
+            if label not in self.base_classes and label not in self.enrolled_classes:
+                self.enrolled_classes.append(label)
+                self.display_names.setdefault(label, _default_display_name(label))
+                self.qa_status_map.setdefault(label, "PASS")
+                self.spoken_templates.setdefault(label, _default_spoken_template(label))
+
+            self._samples.append(
                 _OnlineSample(
                     phi=phi,
                     z=z.copy(),
@@ -2059,27 +2114,88 @@ class OnlineRecursiveAdapter:
                     was_correction=bool(was_correction),
                 )
             )
+            self.online_updates += 1
+            if tier == "GOLD":
+                self.gold_updates += 1
+            else:
+                self.silver_updates += 1
+            if was_correction:
+                self.corrections += 1
 
-        self._push_undo_snapshot()
+            self._refit_online_head()
+            return True
 
-        if label not in self.base_classes and label not in self.enrolled_classes:
-            self.enrolled_classes.append(label)
-            self.display_names.setdefault(label, _default_display_name(label))
-            self.qa_status_map.setdefault(label, DEFAULT_QA_STATUS_MAP.get(label, "PASS"))
-            self.spoken_templates.setdefault(label, _default_spoken_template(label))
+    def update_exploration(
+        self,
+        episodes: Sequence[EpisodeTensors],
+        true_label: str,
+        *,
+        trust_tier: str = "GOLD",
+        was_correction: bool = False,
+        exploration_id: str = "",
+    ) -> int:
+        """Apply one atomic, undoable Tier-1 update across ALL touches in an exploration sequence."""
+        tier = str(trust_tier or "").strip().upper()
+        if not episodes or tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
+            return 0
 
-        self._samples.extend(new_samples)
-        n_added = len(new_samples)
-        self.online_updates += n_added
-        if tier == "GOLD":
-            self.gold_updates += n_added
-        else:
-            self.silver_updates += n_added
-        if was_correction:
-            self.corrections += n_added
+        label = _sanitize_slug(true_label)
+        weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
 
-        self._refit_online_head()
-        return n_added
+        with self._lock:
+            pre_entries: List[Dict[str, Any]] = []
+            new_samples: List[_OnlineSample] = []
+            for idx, ep in enumerate(episodes, start=1):
+                pre_pred = self.predict(ep)
+                frozen_pred = self.predict_frozen(ep)
+                pre_entries.append(
+                    {
+                        "episode_id": f"{exploration_id}_step{idx}" if exploration_id else f"step{idx}",
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                        "pre_update_class": pre_pred.predicted_class,
+                        "pre_update_confidence": round(float(pre_pred.confidence), 4),
+                        "pre_update_source": pre_pred.source,
+                        "frozen_class": frozen_pred.predicted_class,
+                        "frozen_confidence": round(float(frozen_pred.confidence), 4),
+                        "true_label": label,
+                        "trust_tier": tier,
+                        "was_correction": bool(was_correction),
+                    }
+                )
+                _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+                phi = self._joint_feature(z, ep.x_phys)
+                new_samples.append(
+                    _OnlineSample(
+                        phi=phi,
+                        z=z.copy(),
+                        label=label,
+                        weight=weight,
+                        trust_tier=tier,
+                        was_correction=bool(was_correction),
+                    )
+                )
+
+            self._push_undo_snapshot()
+            self.pre_update_predictions.extend(pre_entries)
+
+            if label not in self.base_classes and label not in self.enrolled_classes:
+                self.enrolled_classes.append(label)
+                self.display_names.setdefault(label, _default_display_name(label))
+                self.qa_status_map.setdefault(label, DEFAULT_QA_STATUS_MAP.get(label, "PASS"))
+                self.spoken_templates.setdefault(label, _default_spoken_template(label))
+
+            self._samples.extend(new_samples)
+            n_added = len(new_samples)
+            self.online_updates += n_added
+            if tier == "GOLD":
+                self.gold_updates += n_added
+            else:
+                self.silver_updates += n_added
+            if was_correction:
+                self.corrections += n_added
+
+            self._refit_online_head()
+            return n_added
 
     def enroll_new_class(
         self,
@@ -2097,114 +2213,162 @@ class OnlineRecursiveAdapter:
         tmpl = str(spoken_template).strip() if spoken_template else _default_spoken_template(slug)
         qa = str(qa_status or "PASS").strip().upper()
 
-        # Precompute embeddings before mutating state
-        new_samples: List[_OnlineSample] = []
-        for ep in episodes:
-            _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
-            phi = self._joint_feature(z, ep.x_phys)
-            new_samples.append(
-                _OnlineSample(
-                    phi=phi,
-                    z=z.copy(),
-                    label=slug,
-                    weight=1.0,
-                    trust_tier="GOLD",
-                    was_correction=False,
+        with self._lock:
+            # Precompute embeddings before mutating state
+            new_samples: List[_OnlineSample] = []
+            for ep in episodes:
+                _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+                phi = self._joint_feature(z, ep.x_phys)
+                new_samples.append(
+                    _OnlineSample(
+                        phi=phi,
+                        z=z.copy(),
+                        label=slug,
+                        weight=1.0,
+                        trust_tier="GOLD",
+                        was_correction=False,
+                    )
                 )
-            )
 
-        self._push_undo_snapshot()
+            self._push_undo_snapshot()
 
-        if slug not in self.base_classes and slug not in self.enrolled_classes:
-            self.enrolled_classes.append(slug)
-        self.display_names[slug] = disp
-        self.qa_status_map[slug] = qa
-        self.spoken_templates[slug] = tmpl
+            if slug not in self.base_classes and slug not in self.enrolled_classes:
+                self.enrolled_classes.append(slug)
+            self.display_names[slug] = disp
+            self.qa_status_map[slug] = qa
+            self.spoken_templates[slug] = tmpl
 
-        self._samples.extend(new_samples)
-        self.online_updates += len(new_samples)
-        self.gold_updates += len(new_samples)
-        self._refit_online_head()
+            self._samples.extend(new_samples)
+            self.online_updates += len(new_samples)
+            self.gold_updates += len(new_samples)
+            self._refit_online_head()
 
-        return {
-            "label": slug,
-            "display_name": disp,
-            "qa_status": qa,
-            "n_episodes": len(new_samples),
-            "enrolled_classes": list(self.enrolled_classes),
-        }
+            return {
+                "label": slug,
+                "display_name": disp,
+                "qa_status": qa,
+                "n_episodes": len(new_samples),
+                "enrolled_classes": list(self.enrolled_classes),
+            }
 
     def undo(self) -> bool:
         """Revert the most recent online update or class enrollment."""
-        if not self._undo_stack:
-            return False
-        snap = self._undo_stack.pop()
-        self._samples = snap.samples
-        self.enrolled_classes = snap.enrolled_classes
-        self.display_names = snap.display_names
-        self.qa_status_map = snap.qa_status_map
-        self.spoken_templates = snap.spoken_templates
-        self.online_updates = snap.online_updates
-        self.gold_updates = snap.gold_updates
-        self.silver_updates = snap.silver_updates
-        self.corrections = snap.corrections
-        self._refit_online_head()
-        return True
+        with self._lock:
+            if not self._undo_stack:
+                return False
+            snap = self._undo_stack.pop()
+            self._samples = snap.samples
+            self.enrolled_classes = snap.enrolled_classes
+            self.display_names = snap.display_names
+            self.qa_status_map = snap.qa_status_map
+            self.spoken_templates = snap.spoken_templates
+            self.online_updates = snap.online_updates
+            self.gold_updates = snap.gold_updates
+            self.silver_updates = snap.silver_updates
+            self.corrections = snap.corrections
+            self.pre_update_predictions = snap.pre_update_predictions
+            self._refit_online_head()
+            return True
 
     def reset_online(self) -> None:
         """Clear all Tier-1 online updates and enrolled classes."""
-        self._samples.clear()
-        self._undo_stack.clear()
-        self.enrolled_classes = []
-        self.display_names = dict(self.backbone.display_names)
-        self.qa_status_map = dict(self.backbone.qa_status_map)
-        self.spoken_templates = dict(self.backbone.spoken_templates)
-        self.online_updates = 0
-        self.gold_updates = 0
-        self.silver_updates = 0
-        self.corrections = 0
-        self._refit_online_head()
+        with self._lock:
+            self._samples.clear()
+            self._undo_stack.clear()
+            self.pre_update_predictions.clear()
+            self.enrolled_classes = []
+            self.display_names = dict(self.backbone.display_names)
+            self.qa_status_map = dict(self.backbone.qa_status_map)
+            self.spoken_templates = dict(self.backbone.spoken_templates)
+            self.online_updates = 0
+            self.gold_updates = 0
+            self.silver_updates = 0
+            self.corrections = 0
+            self._refit_online_head()
+
+    def check_state_compatibility(self, path: Path | str) -> Dict[str, Any]:
+        """Verify whether a persisted Tier-1 state `.npz` is compatible with the active backbone."""
+        p = Path(path)
+        if not p.exists():
+            return {"compatible": False, "reason": f"State file not found: {p}"}
+        try:
+            with np.load(p, allow_pickle=False) as data:
+                meta = json.loads(str(data["state_json"].item()))
+        except Exception as exc:
+            return {"compatible": False, "reason": f"Corrupted/unreadable online state: {exc}"}
+
+        saved_fp = str(meta.get("backbone_fingerprint") or "")
+        cur_fp = self.backbone.backbone_fingerprint()
+        saved_base = list(meta.get("base_classes", []))
+        if saved_base and saved_base != list(self.base_classes):
+            return {
+                "compatible": False,
+                "reason": f"Base class list changed ({saved_base} != {self.base_classes})",
+            }
+        if saved_fp and saved_fp != cur_fp:
+            return {
+                "compatible": False,
+                "reason": f"Backbone weights fingerprint changed ({saved_fp[:12]} != {cur_fp[:12]})",
+            }
+        return {"compatible": True, "reason": "compatible"}
 
     def save_state(self, path: Path | str) -> Path:
-        """Persist Tier-1 online memory and enrolled classes to `.npz`."""
+        """Atomically persist Tier-1 online memory, enrolled classes & pre-update log to `.npz`."""
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         d_phi = EMBED_DIM + PHYS_FEATURE_DIM
-        if self._samples:
-            phis = np.stack([s.phi for s in self._samples], axis=0).astype(np.float32)
-            zs = np.stack([s.z for s in self._samples], axis=0).astype(np.float32)
-        else:
-            phis = np.zeros((0, d_phi), dtype=np.float32)
-            zs = np.zeros((0, EMBED_DIM), dtype=np.float32)
+        with self._lock:
+            if self._samples:
+                phis = np.stack([s.phi for s in self._samples], axis=0).astype(np.float32)
+                zs = np.stack([s.z for s in self._samples], axis=0).astype(np.float32)
+            else:
+                phis = np.zeros((0, d_phi), dtype=np.float32)
+                zs = np.zeros((0, EMBED_DIM), dtype=np.float32)
 
-        meta_payload = {
-            "schema": ONLINE_STATE_SCHEMA,
-            "saved_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "base_classes": list(self.base_classes),
-            "enrolled_classes": list(self.enrolled_classes),
-            "display_names": dict(self.display_names),
-            "qa_status_map": dict(self.qa_status_map),
-            "spoken_templates": dict(self.spoken_templates),
-            "online_updates": self.online_updates,
-            "gold_updates": self.gold_updates,
-            "silver_updates": self.silver_updates,
-            "corrections": self.corrections,
-            "sample_meta": [
-                {
-                    "label": s.label,
-                    "weight": s.weight,
-                    "trust_tier": s.trust_tier,
-                    "was_correction": s.was_correction,
-                }
-                for s in self._samples
-            ],
-        }
-        np.savez_compressed(
-            out,
-            sample_phis=phis,
-            sample_zs=zs,
-            state_json=np.array(json.dumps(meta_payload), dtype=np.str_),
-        )
+            meta_payload = {
+                "schema": ONLINE_STATE_SCHEMA,
+                "saved_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "backbone_generation": int(self.backbone.model_generation),
+                "backbone_fingerprint": self.backbone.backbone_fingerprint(),
+                "base_classes": list(self.base_classes),
+                "enrolled_classes": list(self.enrolled_classes),
+                "display_names": dict(self.display_names),
+                "qa_status_map": dict(self.qa_status_map),
+                "spoken_templates": dict(self.spoken_templates),
+                "online_updates": self.online_updates,
+                "gold_updates": self.gold_updates,
+                "silver_updates": self.silver_updates,
+                "corrections": self.corrections,
+                "pre_update_predictions": list(self.pre_update_predictions[-512:]),
+                "sample_meta": [
+                    {
+                        "label": s.label,
+                        "weight": s.weight,
+                        "trust_tier": s.trust_tier,
+                        "was_correction": s.was_correction,
+                    }
+                    for s in self._samples
+                ],
+            }
+
+        tmp = out.with_name(f".{out.stem}.tmp.{os.getpid()}.npz")
+        try:
+            with tmp.open("wb") as fh:
+                np.savez_compressed(
+                    fh,
+                    sample_phis=phis,
+                    sample_zs=zs,
+                    state_json=np.array(json.dumps(meta_payload), dtype=np.str_),
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, out)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
         return out
 
     def load_state(self, path: Path | str) -> bool:
@@ -2217,39 +2381,41 @@ class OnlineRecursiveAdapter:
             zs = np.array(data["sample_zs"], dtype=np.float32)
             meta = json.loads(str(data["state_json"].item()))
 
-        self._undo_stack.clear()
-        self.enrolled_classes = [
-            str(c) for c in meta.get("enrolled_classes", []) if str(c) not in self.base_classes
-        ]
-        self.display_names = dict(self.backbone.display_names)
-        self.display_names.update({str(k): str(v) for k, v in meta.get("display_names", {}).items()})
-        self.qa_status_map = dict(self.backbone.qa_status_map)
-        self.qa_status_map.update({str(k): str(v) for k, v in meta.get("qa_status_map", {}).items()})
-        self.spoken_templates = dict(self.backbone.spoken_templates)
-        self.spoken_templates.update({str(k): str(v) for k, v in meta.get("spoken_templates", {}).items()})
+        with self._lock:
+            self._undo_stack.clear()
+            self.enrolled_classes = [
+                str(c) for c in meta.get("enrolled_classes", []) if str(c) not in self.base_classes
+            ]
+            self.display_names = dict(self.backbone.display_names)
+            self.display_names.update({str(k): str(v) for k, v in meta.get("display_names", {}).items()})
+            self.qa_status_map = dict(self.backbone.qa_status_map)
+            self.qa_status_map.update({str(k): str(v) for k, v in meta.get("qa_status_map", {}).items()})
+            self.spoken_templates = dict(self.backbone.spoken_templates)
+            self.spoken_templates.update({str(k): str(v) for k, v in meta.get("spoken_templates", {}).items()})
 
-        self.online_updates = int(meta.get("online_updates", 0))
-        self.gold_updates = int(meta.get("gold_updates", 0))
-        self.silver_updates = int(meta.get("silver_updates", 0))
-        self.corrections = int(meta.get("corrections", 0))
+            self.online_updates = int(meta.get("online_updates", 0))
+            self.gold_updates = int(meta.get("gold_updates", 0))
+            self.silver_updates = int(meta.get("silver_updates", 0))
+            self.corrections = int(meta.get("corrections", 0))
+            self.pre_update_predictions = list(meta.get("pre_update_predictions", []))
 
-        sample_meta = list(meta.get("sample_meta", []))
-        self._samples = []
-        n = min(len(sample_meta), phis.shape[0], zs.shape[0])
-        for i in range(n):
-            sm = sample_meta[i]
-            self._samples.append(
-                _OnlineSample(
-                    phi=phis[i].copy(),
-                    z=zs[i].copy(),
-                    label=str(sm["label"]),
-                    weight=float(sm["weight"]),
-                    trust_tier=str(sm.get("trust_tier", "GOLD")),
-                    was_correction=bool(sm.get("was_correction", False)),
+            sample_meta = list(meta.get("sample_meta", []))
+            self._samples = []
+            n = min(len(sample_meta), phis.shape[0], zs.shape[0])
+            for i in range(n):
+                sm = sample_meta[i]
+                self._samples.append(
+                    _OnlineSample(
+                        phi=phis[i].copy(),
+                        z=zs[i].copy(),
+                        label=str(sm["label"]),
+                        weight=float(sm["weight"]),
+                        trust_tier=str(sm.get("trust_tier", "GOLD")),
+                        was_correction=bool(sm.get("was_correction", False)),
+                    )
                 )
-            )
-        self._refit_online_head()
-        return True
+            self._refit_online_head()
+            return True
 
     def telemetry(self) -> Dict[str, object]:
         """Return structured live recursive-learning telemetry for Rerun UI & logs."""
@@ -2263,7 +2429,173 @@ class OnlineRecursiveAdapter:
             "enrolled_classes": list(self.enrolled_classes),
             "accuracy_history": copy.deepcopy(self.backbone.accuracy_history),
             "total_learned_episodes": int(self.backbone.total_episodes + self.online_updates),
+            "shadow_mode": bool(self.shadow_mode),
+            "pre_update_log_count": len(self.pre_update_predictions),
+            "backbone_fingerprint": self.backbone.backbone_fingerprint(),
         }
+
+
+class AsyncOnlineLearningWorker:
+    """Non-blocking background worker for Tier-1 online updates & atomic state persistence.
+
+    Keeps the 91 Hz tactile acquisition loop completely free of refit / disk-sync stalls:
+      - Captures pre-update prediction BEFORE queueing the mutation
+      - Executes prototype + Ridge refit and atomic `save_state()` on a daemon thread
+      - Supports undo, exploration updates, live enrollment, clean flush, and error tracking.
+    """
+
+    def __init__(
+        self,
+        adapter: OnlineRecursiveAdapter,
+        state_path: Optional[Path | str] = None,
+        *,
+        max_queue_size: int = 256,
+    ):
+        self.adapter = adapter
+        self.state_path = Path(state_path) if state_path is not None else None
+        self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=max_queue_size)
+        self._errors: List[str] = []
+        self._completed = 0
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="paxini-tier1-online-worker",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def pending_count(self) -> int:
+        return int(self._queue.qsize())
+
+    @property
+    def completed_count(self) -> int:
+        return int(self._completed)
+
+    @property
+    def errors(self) -> List[str]:
+        return list(self._errors)
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                job = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if job is None:
+                self._queue.task_done()
+                break
+            try:
+                kind = job["kind"]
+                changed = False
+                if kind == "update":
+                    changed = self.adapter.update(
+                        job["ep"],
+                        job["true_label"],
+                        trust_tier=job["trust_tier"],
+                        was_correction=job["was_correction"],
+                        episode_id=job.get("episode_id", ""),
+                        pre_update_prediction=job.get("pre_update_prediction"),
+                    )
+                elif kind == "update_exploration":
+                    changed = (
+                        self.adapter.update_exploration(
+                            job["episodes"],
+                            job["true_label"],
+                            trust_tier=job["trust_tier"],
+                            was_correction=job["was_correction"],
+                            exploration_id=job.get("exploration_id", ""),
+                        )
+                        > 0
+                    )
+                elif kind == "enroll":
+                    self.adapter.enroll_new_class(
+                        job["label"],
+                        job["episodes"],
+                        display_name=job.get("display_name"),
+                        spoken_template=job.get("spoken_template"),
+                        qa_status=job.get("qa_status", "PASS"),
+                    )
+                    changed = True
+                elif kind == "undo":
+                    changed = self.adapter.undo()
+
+                if changed and self.state_path is not None:
+                    self.adapter.save_state(self.state_path)
+                self._completed += 1
+            except Exception as exc:
+                self._errors.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                self._queue.task_done()
+
+    def submit_update(
+        self,
+        ep: EpisodeTensors,
+        true_label: str,
+        *,
+        trust_tier: str = "GOLD",
+        was_correction: bool = False,
+        episode_id: str = "",
+        pre_update_prediction: Optional[BlindPrediction] = None,
+    ) -> BlindPrediction:
+        """Record pre-update prediction immediately and enqueue Tier-1 update non-blockingly."""
+        pre_pred = pre_update_prediction if pre_update_prediction is not None else self.adapter.predict(ep)
+        self._queue.put_nowait(
+            {
+                "kind": "update",
+                "ep": ep,
+                "true_label": true_label,
+                "trust_tier": trust_tier,
+                "was_correction": bool(was_correction),
+                "episode_id": str(episode_id),
+                "pre_update_prediction": pre_pred,
+            }
+        )
+        return pre_pred
+
+    def submit_update_exploration(
+        self,
+        episodes: Sequence[EpisodeTensors],
+        true_label: str,
+        *,
+        trust_tier: str = "GOLD",
+        was_correction: bool = False,
+        exploration_id: str = "",
+    ) -> None:
+        self._queue.put_nowait(
+            {
+                "kind": "update_exploration",
+                "episodes": list(episodes),
+                "true_label": true_label,
+                "trust_tier": trust_tier,
+                "was_correction": bool(was_correction),
+                "exploration_id": str(exploration_id),
+            }
+        )
+
+    def submit_undo(self) -> None:
+        self._queue.put_nowait({"kind": "undo"})
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until all queued online updates and atomic saves have completed."""
+        done = threading.Event()
+
+        def _waiter() -> None:
+            self._queue.join()
+            done.set()
+
+        t = threading.Thread(target=_waiter, daemon=True)
+        t.start()
+        return done.wait(timeout=timeout)
+
+    def close(self, timeout: float = 5.0) -> None:
+        self.flush(timeout=timeout)
+        self._stop_event.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -2684,6 +3016,16 @@ def merge_and_export_colab_bundle(
     candidates: List[Dict[str, Any]] = []
     for d in existing_dirs:
         for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
+            qc_obj = meta.get("data_quality_status")
+            if isinstance(qc_obj, dict):
+                qc_st = str(qc_obj.get("status", "")).strip().upper()
+                if qc_st in ("REJECTED", "REVIEW", "UNLABELLED"):
+                    skipped_unverified += 1
+                    continue
+            gt_src = str(meta.get("ground_truth_source", "")).strip().lower()
+            if gt_src in ("model_prediction", "predicted", "self_label", "pseudo_label", "unlabelled"):
+                skipped_unverified += 1
+                continue
             trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
             if trust_tier == "UNVERIFIED" or trust_tier not in ("GOLD", "SILVER"):
                 skipped_unverified += 1
@@ -2841,6 +3183,11 @@ def merge_and_export_colab_bundle(
                     "region": str(merged_meta.get("region") or ""),
                     "action_type": str(merged_meta.get("action_type") or "squeeze"),
                     "operator_id": str(merged_meta.get("operator_id") or ""),
+                    "batch_id": str(merged_meta.get("batch_id") or ""),
+                    "device_id": str(merged_meta.get("device_id") or ""),
+                    "site_id": str(merged_meta.get("site_id") or ""),
+                    "timestamp": str(merged_meta.get("timestamp") or merged_meta.get("recorded_at_utc") or ""),
+                    "physical_specimen_id": str(merged_meta.get("physical_specimen_id") or item["sample_id"]),
                 }
             )
 

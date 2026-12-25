@@ -21,26 +21,34 @@ End-to-end setup for deploying **4-tip PaXini GEN4 gloves + MacBook + Webcam** t
 
 ---
 
-## Step 1 — Create a Scoped Private Hugging Face Token (2 Minutes)
+## Step 1 — Create Least-Privilege Role-Scoped Private Hugging Face Tokens (2 Minutes)
 
-1. Go to **https://huggingface.co/settings/tokens** → **Create new token** → choose **Fine-grained** (NOT Classic).
-2. Name it `paxini-factory-sync`, set expiration (e.g. Jan 31), and enable **only**:
-   - **Repositories → Write access to contents/settings of repos in your personal namespace** *(or restrict specifically to the 2 private repos once created)*.
-3. Copy the `hf_...` token into your local gitignored `.env` file (NEVER commit `.env`!):
-   ```env
-   HF_TOKEN=hf_your_new_fine_grained_token
-   PAXINI_HF_MODEL_REPO=YiChuLau/paxini-factory-model
-   PAXINI_HF_DATASET_REPO=YiChuLau/paxini-factory-shifts
-   GEMINI_API_KEY=your_gemini_key
-   ```
-4. Create both **private** repos and seed them with your current baseline model + 391-ep dataset in one command:
-   ```bash
-   .venv/bin/pip install -e ".[game,vision,factory]"
-   .venv/bin/paxini-grip factory-setup \
-     --model-repo YiChuLau/paxini-factory-model \
-     --dataset-repo YiChuLau/paxini-factory-shifts
-   ```
-   Verify on Hugging Face that both repos show the **Private** lock icon.
+Never share a single admin/master token between worker laptops and the central training server. Create **Fine-grained** tokens at **https://huggingface.co/settings/tokens** per role:
+
+- **`admin` (`PAXINI_HF_ADMIN_TOKEN`)** — one-time repo bootstrap ONLY (strictly rejected in worker contexts).
+- **`worker_upload` (`PAXINI_HF_WORKER_UPLOAD_TOKEN`)** — Write access ONLY to `YiChuLau/paxini-factory-shifts` (cannot overwrite central models).
+- **`worker_model_download` (`PAXINI_HF_WORKER_DOWNLOAD_TOKEN`)** — Read-only access to `YiChuLau/paxini-factory-model`.
+- **`central_training` (`PAXINI_HF_CENTRAL_TRAINING_TOKEN`)** — Read access to shifts & models on the AWS trainer.
+- **`model_publication` (`PAXINI_HF_MODEL_PUBLISH_TOKEN`)** — Write access ONLY to `YiChuLau/paxini-factory-model` for gated Gen-N promotions.
+
+Before every factory upload, `paxini_grip/hf_sync.py` verifies `private == True` (fail-closed) and uses an atomic on-disk pending queue (`IncrementalSyncManager`) with SHA-256 verification, exponential backoff, duplicate suppression, and crash recovery.
+
+```env
+PAXINI_HF_MODEL_REPO=YiChuLau/paxini-factory-model
+PAXINI_HF_DATASET_REPO=YiChuLau/paxini-factory-shifts
+# Put ONLY worker tokens on worker laptops:
+PAXINI_HF_WORKER_UPLOAD_TOKEN=your_worker_upload_token
+PAXINI_HF_WORKER_DOWNLOAD_TOKEN=your_worker_download_token
+```
+
+Create both **private** repos and seed them with your current baseline model + 391-ep dataset (using `PAXINI_HF_ADMIN_TOKEN`):
+```bash
+.venv/bin/pip install -e ".[game,vision,factory]"
+.venv/bin/paxini-grip factory-setup \
+  --model-repo YiChuLau/paxini-factory-model \
+  --dataset-repo YiChuLau/paxini-factory-shifts
+```
+Verify on Hugging Face that both repos show the **Private** lock icon.
 
 ---
 
