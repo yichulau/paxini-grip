@@ -1065,3 +1065,306 @@ def test_live_runner_calls_hud_listen_before_set_fingers_and_wires_metrics_fn(tm
     assert call_order[:2] == ["listen", "set_fingers"]
     assert controls_at_set_fingers == [False]
     assert captured_controllers and captured_controllers[0].metrics_fn is not wm._default_metrics
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for repair cycle 2: restart + undo manifest preservation,
+# mismatched cache defense, missing/corrupt manifest refusal, undo-after-sync
+# ---------------------------------------------------------------------------
+
+
+def _make_4finger_pinch(fingers, *, t0=0.0, n_frames=10, taxel_z=12):
+    p = CapturedPinch(finger_names=tuple(fingers), calibration_id="cal_4f")
+    for i in range(n_frames):
+        p.timestamps_s.append(t0 + i * DT)
+        p.raw_forces.append({n: (0.1, -0.1, 2.0) for n in fingers})
+        p.cal_forces.append({n: (0.1, -0.1, 2.0) for n in fingers})
+        p.raw_taxels.append({n: tuple((0, 0, taxel_z + idx) for _ in range(85)) for idx, n in enumerate(fingers)})
+        p.metrics.append({n: (55.0, 120.0, 0.14) for n in fingers})
+    p.contact_fingers.update(fingers)
+    p.last_contact_s = p.timestamps_s[-1]
+    return p
+
+
+def test_four_finger_restart_undo_then_record_preserves_manifest_and_shapes(tmp_path: Path):
+    four_fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip")
+    shift_dir = tmp_path / "shifts" / "20261225_glove_01"
+    batch_dir = tmp_path / "state" / "batch_collection"
+
+    # Session 1: record 1st 4-finger episode.
+    sink1 = WorkerDatasetSink(shift_dir)
+    sess1 = BatchCollectionSession(batch_dir, worker_id="glove_01")
+    ctrl1 = WorkerModeController(sess1, audio=AudioFeedback(enabled=False), episode_sink=sink1, on_undo=sink1.mark_undone)
+    ctrl1.on_glove_connected(four_fingers, ports=["/dev/cu.usbmodem1", "/dev/cu.usbmodem2"], now=0.0)
+    t = 0.0
+    for _ in range(int(2.5 / DT)):
+        t += DT
+        ctrl1.process_frame(_frame(t, fingers=four_fingers), t)
+    ctrl1.handle_scan(CODE.format(target=5), now=t)
+    for _ in range(int(2.0 / DT)):
+        t += DT
+        ctrl1.process_frame(_frame(t, fingers=four_fingers), t)
+    for _ in range(int(0.5 / DT)):
+        t += DT
+        ctrl1.process_frame(_frame(t, {n: 2.0 for n in four_fingers}, z=10, fingers=four_fingers), t)
+    for _ in range(int(0.5 / DT)):
+        t += DT
+        ctrl1.process_frame(_frame(t, fingers=four_fingers), t)
+
+    ep1 = sess1.episodes()[0]
+    assert ep1.accepted and ep1.data_ref
+    ds_root = Path(ep1.data_ref).parent.parent
+    m1 = json.loads((ds_root / "manifest.json").read_text(encoding="utf-8"))
+    assert m1["task"] == "worker_batch_ground_truth"
+    assert m1["finger_names"] == list(four_fingers)
+    assert m1["n_taxels_per_finger"] == 85
+
+    # Simulate process restart: brand-new sink (empty _recorders) + reloaded session -> Undo BEFORE any new record.
+    sink2 = WorkerDatasetSink(shift_dir)
+    sess2 = BatchCollectionSession(batch_dir, worker_id="glove_01")
+    ctrl2 = WorkerModeController(sess2, audio=AudioFeedback(enabled=False), episode_sink=sink2, on_undo=sink2.mark_undone)
+    ctrl2.on_glove_connected(four_fingers, ports=["/dev/cu.usbmodem1", "/dev/cu.usbmodem2"], now=0.0)
+    t2 = 0.0
+    for _ in range(int(2.5 / DT)):
+        t2 += DT
+        ctrl2.process_frame(_frame(t2, fingers=four_fingers), t2)
+
+    undone = ctrl2.undo(now=t2)
+    assert undone is not None and undone.episode_id == ep1.episode_id
+    # Undo recorder must NOT be cached in sink2._recorders.
+    assert sink2._recorders == {}
+
+    m_after_undo = json.loads((ds_root / "manifest.json").read_text(encoding="utf-8"))
+    assert m_after_undo["task"] == "worker_batch_ground_truth"
+    assert m_after_undo["finger_names"] == list(four_fingers)
+    assert m_after_undo["n_taxels_per_finger"] == 85
+    assert m_after_undo["episodes"][0]["ground_truth_status"] == "undone"
+    assert m_after_undo["episodes"][0]["excluded_from_training"] is True
+    assert m_after_undo["episodes"][0]["trust_tier"] == "UNVERIFIED"
+
+    # Now record the next 4-finger episode on the restarted sink2.
+    for _ in range(int(2.0 / DT)):
+        t2 += DT
+        ctrl2.process_frame(_frame(t2, fingers=four_fingers), t2)
+    for _ in range(int(0.5 / DT)):
+        t2 += DT
+        ctrl2.process_frame(_frame(t2, {n: 2.2 for n in four_fingers}, z=14, fingers=four_fingers), t2)
+    for _ in range(int(0.5 / DT)):
+        t2 += DT
+        ctrl2.process_frame(_frame(t2, fingers=four_fingers), t2)
+
+    ep2 = sess2.episodes()[-1]
+    assert ep2.accepted and ep2.data_ref and Path(ep2.data_ref).name == "ep_0002.npz"
+    with np.load(ep2.data_ref) as z:
+        assert z["tactile_taxels"].shape[1] == 4
+        assert z["resultant_wrench"].shape[1] == 4
+        assert z["contact_metrics"].shape[1] == 4
+        assert z["tactile_taxels"].shape[2:] == (85, 3)
+        # Fingers 3 and 4 taxels must NOT be dropped/zeroed.
+        assert int(z["tactile_taxels"][:, 2, :, 2].max()) == 14
+        assert int(z["tactile_taxels"][:, 3, :, 2].max()) == 14
+
+    ep2_meta = json.loads(Path(ep2.data_ref).with_name("ep_0002_meta.json").read_text(encoding="utf-8"))
+    assert ep2_meta["finger_names"] == list(four_fingers)
+    assert ep2_meta["task"] == "worker_batch_ground_truth"
+    assert ep2_meta["n_taxels_per_finger"] == 85
+
+    m_final = json.loads((ds_root / "manifest.json").read_text(encoding="utf-8"))
+    assert m_final["task"] == "worker_batch_ground_truth"
+    assert m_final["finger_names"] == list(four_fingers)
+    assert m_final["episode_count"] == 2
+    assert m_final["episodes"][0]["ground_truth_status"] == "undone"
+    assert "ground_truth_status" not in m_final["episodes"][1]
+
+
+def test_sink_mismatched_cached_recorder_is_rebuilt_and_never_truncates(tmp_path: Path):
+    from paxini_grip.dataset_recorder import VisuoTactileDatasetRecorder
+
+    four_fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip")
+    shift_dir = tmp_path / "shift"
+    sink = WorkerDatasetSink(shift_dir)
+    meta = {"product_identity": "baguette", "specimen_id": "B1-S0001", "worker_id": "g1"}
+    ref1 = sink(_make_4finger_pinch(four_fingers, taxel_z=10), meta)
+    ds_root = Path(ref1).parent.parent
+
+    # Poison the cache with a mismatched 2-finger default recorder.
+    sink._recorders[ds_root] = VisuoTactileDatasetRecorder(
+        root_dir=ds_root,
+        task="wearable_bread_qa",
+        finger_names=("Ring-Tip", "Little-Tip"),
+        n_taxels=85,
+    )
+    # Next 4-finger save must detect the mismatch, evict the stale recorder, and rebuild cleanly.
+    ref2 = sink(_make_4finger_pinch(four_fingers, t0=1.0, taxel_z=15), {**meta, "specimen_id": "B1-S0002"})
+    with np.load(ref2) as z:
+        assert z["tactile_taxels"].shape == (10, 4, 85, 3)
+        assert z["resultant_wrench"].shape == (10, 4, 3)
+        assert z["contact_metrics"].shape == (10, 4, 3)
+        assert int(z["tactile_taxels"][0, 3, 0, 2]) == 18  # 15 + idx=3
+    ep2_meta = json.loads(Path(ref2).with_name("ep_0002_meta.json").read_text(encoding="utf-8"))
+    assert ep2_meta["finger_names"] == list(four_fingers)
+    assert ep2_meta["task"] == "worker_batch_ground_truth"
+
+    # Also verify VisuoTactileDatasetRecorder(ds_root) with no kwargs restores existing manifest metadata.
+    reopened = VisuoTactileDatasetRecorder(root_dir=ds_root)
+    assert reopened.task == "worker_batch_ground_truth"
+    assert reopened.finger_names == list(four_fingers)
+    assert reopened.n_taxels == 85
+
+
+def test_undo_refuses_safely_when_manifest_missing_or_unreadable(tmp_path: Path):
+    from paxini_grip.i18n import t as tr
+
+    four_fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip")
+    shift_dir = tmp_path / "shift"
+    batch_dir = tmp_path / "batch"
+    sink1 = WorkerDatasetSink(shift_dir)
+    sess = BatchCollectionSession(batch_dir, worker_id="glove_01")
+    audio = AudioFeedback(enabled=True, player=lambda cue, path: None)
+    ctrl = WorkerModeController(sess, audio=audio, episode_sink=sink1, on_undo=sink1.mark_undone)
+    ctrl.on_glove_connected(four_fingers, now=0.0)
+    t = 0.0
+    for _ in range(int(2.5 / DT)):
+        t += DT
+        ctrl.process_frame(_frame(t, fingers=four_fingers), t)
+    ctrl.handle_scan(CODE.format(target=3), now=t)
+    for _ in range(int(2.0 / DT)):
+        t += DT
+        ctrl.process_frame(_frame(t, fingers=four_fingers), t)
+    for _ in range(int(0.5 / DT)):
+        t += DT
+        ctrl.process_frame(_frame(t, {n: 2.0 for n in four_fingers}, z=10, fingers=four_fingers), t)
+    for _ in range(int(0.5 / DT)):
+        t += DT
+        ctrl.process_frame(_frame(t, fingers=four_fingers), t)
+
+    ep1 = sess.episodes()[0]
+    ds_root = Path(ep1.data_ref).parent.parent
+    manifest_path = ds_root / "manifest.json"
+    manifest_path.unlink()
+
+    # Restarted sink must raise and NOT create a bogus default 2-finger manifest.
+    sink2 = WorkerDatasetSink(shift_dir)
+    with pytest.raises(RuntimeError, match="manifest missing or unreadable"):
+        sink2.mark_undone(ep1)
+    assert not manifest_path.exists()
+    assert sink2._recorders == {}
+
+    # Through WorkerModeController: undo is refused cleanly without mutating session counters.
+    ctrl2 = WorkerModeController(
+        BatchCollectionSession(batch_dir, worker_id="glove_01"),
+        audio=audio,
+        episode_sink=sink2,
+        on_undo=sink2.mark_undone,
+    )
+    assert ctrl2.undo(now=1.0) is None
+    assert ctrl2.feedback_key == "undo_failed"
+    assert ctrl2.session.progress().accepted == 1
+    assert not manifest_path.exists()
+    assert any("undo refused" in ev for ev in ctrl2.events)
+    for lang in ("en", "zh", "ms"):
+        assert tr("undo_failed", lang).strip()
+
+    # Corrupt (non-JSON) manifest must also be refused without overwriting the file.
+    manifest_path.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="manifest missing or unreadable"):
+        sink2.mark_undone(ep1)
+    assert manifest_path.read_text(encoding="utf-8") == "{corrupt json"
+
+
+def test_undo_after_shift_synced_requeues_shift_so_undo_flags_propagate(tmp_path: Path):
+    from paxini_grip.worker_mode import (
+        PendingSyncQueue,
+        _flush_pending_sync_queue,
+        _handle_shift_undo,
+    )
+
+    shift_id = "20261225_glove_01"
+    shift_dir = tmp_path / "shifts" / shift_id
+    queue_path = tmp_path / "state" / "sync_queue.json"
+    sync_queue = PendingSyncQueue(queue_path)
+    sync = SyncStatusTracker(enabled=True)
+    sink = WorkerDatasetSink(shift_dir)
+
+    def queued_sink(pinch, meta):
+        ref = sink(pinch, meta)
+        sync_queue.add(shift_id, shift_dir, 1)
+        return ref
+
+    rig = Rig(
+        tmp_path / "session",
+        target=5,
+        sync=sync,
+        episode_sink=queued_sink,
+        validate_undo=sink.validate_undo,
+    )
+    rig.c.on_undo = lambda ep: _handle_shift_undo(ep, sink=sink, sync_queue=sync_queue, sync=sync)
+
+    # Record 2 specimens and sync them to HF (sync_queue becomes empty).
+    rig.pinch()
+    rig.pinch()
+    assert sync_queue.total() == 2
+    assert (sync.status, sync.pending) == ("queued_offline", 2)
+
+    pushed: list[dict] = []
+
+    def fake_push(q_dir, *, dataset_repo, worker_id, shift_id, mode, extra_files, token):
+        man_path = next(Path(q_dir).rglob("manifest.json"))
+        pushed.append({
+            "shift_id": shift_id,
+            "manifest": json.loads(man_path.read_text(encoding="utf-8")),
+        })
+
+    assert _flush_pending_sync_queue(
+        sync_queue=sync_queue,
+        sync=sync,
+        dataset_repo="org/private-ds",
+        worker_id="glove_01",
+        extra_files=[rig.session.journal_path],
+        token="tok",
+        push_fn=fake_push,
+    )
+    assert len(pushed) == 1
+    assert sync_queue.total() == 0
+    assert (sync.status, sync.pending) == ("synced", 0)
+    assert "ground_truth_status" not in pushed[0]["manifest"]["episodes"][1]
+
+    # Undo the last specimen WITHOUT recording another specimen.
+    undone = rig.c.undo(now=rig.t)
+    assert undone is not None and undone.specimen_id == "B20261225-01-S0002"
+
+    # Shift must be re-enqueued (dirty) and persisted across restart.
+    assert sync_queue.total() == 1
+    assert (sync.status, sync.pending) == ("queued_offline", 1)
+    reloaded_queue = PendingSyncQueue(queue_path)
+    assert reloaded_queue.items() == [(shift_id, shift_dir, 1)]
+
+    # Next sync uploads the shift again with the undo flags set in manifest.json.
+    assert _flush_pending_sync_queue(
+        sync_queue=reloaded_queue,
+        sync=sync,
+        dataset_repo="org/private-ds",
+        worker_id="glove_01",
+        extra_files=[rig.session.journal_path],
+        token="tok",
+        push_fn=fake_push,
+    )
+    assert len(pushed) == 2
+    assert pushed[1]["shift_id"] == shift_id
+    assert pushed[1]["manifest"]["episodes"][1]["ground_truth_status"] == "undone"
+    assert pushed[1]["manifest"]["episodes"][1]["excluded_from_training"] is True
+    assert pushed[1]["manifest"]["episodes"][1]["trust_tier"] == "UNVERIFIED"
+    assert reloaded_queue.total() == 0
+    assert (sync.status, sync.pending) == ("synced", 0)
+
+    # Multi-shift accounting check: unsynced shift A (2 pending) + undo on already-synced shift B -> total 3.
+    other_dir = tmp_path / "shifts" / "20261224_glove_01"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    sync_queue2 = PendingSyncQueue(tmp_path / "state" / "sync_queue2.json")
+    sync_queue2.add("20261224_glove_01", other_dir, 2)
+    sync2 = SyncStatusTracker(enabled=True)
+    sync2.mark_new_data(2)
+    ep1 = rig.session.episodes()[0]
+    _handle_shift_undo(ep1, sink=sink, sync_queue=sync_queue2, sync=sync2)
+    assert sync_queue2.total() == 3
+    assert (sync2.status, sync2.pending) == ("queued_offline", 3)

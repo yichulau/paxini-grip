@@ -39,16 +39,19 @@ class VisuoTactileDatasetRecorder:
         self,
         root_dir: Path = DEFAULT_DATASET_DIR,
         *,
-        task: str = "wearable_bread_qa",
-        finger_names: Sequence[str] = ("Ring-Tip", "Little-Tip"),
-        n_taxels: int = 85,
+        task: Optional[str] = None,
+        finger_names: Optional[Sequence[str]] = None,
+        n_taxels: Optional[int] = None,
     ):
         self.root_dir = Path(root_dir)
         self.episodes_dir = self.root_dir / "episodes"
         self.manifest_path = self.root_dir / "manifest.json"
-        self.task = task
-        self.finger_names = list(finger_names)
-        self.n_taxels = int(n_taxels)
+        self._explicit_task = task is not None
+        self._explicit_finger_names = finger_names is not None
+        self._explicit_n_taxels = n_taxels is not None
+        self.task = "wearable_bread_qa" if task is None else task
+        self.finger_names = list(("Ring-Tip", "Little-Tip") if finger_names is None else finger_names)
+        self.n_taxels = 85 if n_taxels is None else int(n_taxels)
         self.episode_count = 0
         self.total_frames = 0
         self._episodes_index: List[Dict[str, object]] = []
@@ -59,6 +62,24 @@ class VisuoTactileDatasetRecorder:
             return
         try:
             raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            if not self._explicit_task:
+                m_task = raw.get("task")
+                if isinstance(m_task, str) and m_task.strip():
+                    self.task = m_task
+            if not self._explicit_finger_names:
+                m_fingers = raw.get("finger_names")
+                if (
+                    isinstance(m_fingers, list)
+                    and m_fingers
+                    and all(isinstance(f, str) and f.strip() for f in m_fingers)
+                ):
+                    self.finger_names = list(m_fingers)
+            if not self._explicit_n_taxels:
+                m_taxels = raw.get("n_taxels_per_finger")
+                if isinstance(m_taxels, int) and not isinstance(m_taxels, bool) and m_taxels > 0:
+                    self.n_taxels = int(m_taxels)
             eps = raw.get("episodes", [])
             if isinstance(eps, list):
                 self._episodes_index = list(eps)

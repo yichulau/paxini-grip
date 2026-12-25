@@ -249,6 +249,13 @@ class SyncStatusTracker:
             if self.enabled and self.pending == 0 and self.status == "queued_offline":
                 self.status = "synced"
 
+    def set_pending(self, count: int) -> None:
+        """Reconcile pending count with the authoritative persisted sync queue."""
+        with self._lock:
+            self.pending = max(0, int(count))
+            if self.enabled and self.status != "syncing":
+                self.status = "queued_offline" if self.pending > 0 else "synced"
+
     def begin(self) -> bool:
         with self._lock:
             if not self.enabled or self.status == "syncing":
@@ -314,14 +321,45 @@ class PendingSyncQueue:
                 self._shifts[shift_id]["pending"] = max(0, int(self._shifts[shift_id]["pending"]) - int(n))
                 self._save()
 
-    def clear(self, shift_id: str, uploaded: int) -> None:
+    def mark_dirty(self, shift_id: str, shift_dir: Path) -> int:
+        """Re-enqueue ``shift_id`` (e.g. after an undo) so manifest/meta changes propagate on next sync.
+
+        Returns the net increase in ``pending`` (1 if newly queued / bumped from 0, 0 if already queued).
+        """
+        with self._lock:
+            entry = self._shifts.get(shift_id)
+            if entry is None:
+                self._shifts[shift_id] = {"dir": str(shift_dir), "pending": 1, "dirty_rev": 1}
+                self._save()
+                return 1
+            entry["dir"] = str(shift_dir)
+            entry["dirty_rev"] = int(entry.get("dirty_rev", 0)) + 1
+            delta = 0
+            if int(entry["pending"]) <= 0:
+                entry["pending"] = 1
+                delta = 1
+            self._save()
+            return delta
+
+    def dirty_rev(self, shift_id: str) -> int:
+        with self._lock:
+            entry = self._shifts.get(shift_id)
+            return int(entry.get("dirty_rev", 0)) if entry is not None else 0
+
+    def clear(self, shift_id: str, uploaded: int, *, expected_dirty_rev: Optional[int] = None) -> None:
         with self._lock:
             if shift_id in self._shifts:
-                left = max(0, int(self._shifts[shift_id]["pending"]) - int(uploaded))
-                if left == 0:
+                entry = self._shifts[shift_id]
+                left = max(0, int(entry["pending"]) - int(uploaded))
+                if (
+                    expected_dirty_rev is not None
+                    and int(entry.get("dirty_rev", 0)) != int(expected_dirty_rev)
+                ):
+                    entry["pending"] = max(left, 1)
+                elif left == 0:
                     del self._shifts[shift_id]
                 else:
-                    self._shifts[shift_id]["pending"] = left
+                    entry["pending"] = left
                 self._save()
 
     def total(self) -> int:
@@ -495,6 +533,7 @@ class WorkerModeController:
         on_calibrated: Optional[Callable[[CalibrationMetadata], None]] = None,
         on_batch_complete: Optional[Callable[[str], None]] = None,
         on_undo: Optional[Callable[[EpisodeRecord], None]] = None,
+        validate_undo: Optional[Callable[[EpisodeRecord], None]] = None,
         admin_diagnostics: bool = False,
     ) -> None:
         self.session = session
@@ -511,6 +550,7 @@ class WorkerModeController:
         self.on_calibrated = on_calibrated
         self.on_batch_complete = on_batch_complete
         self.on_undo = on_undo
+        self.validate_undo = validate_undo
         self.admin_diagnostics = bool(admin_diagnostics)
 
         self.phase = WorkerPhase.DISCONNECTED
@@ -934,16 +974,40 @@ class WorkerModeController:
 
     def undo(self, now: Optional[float] = None) -> Optional[EpisodeRecord]:
         t_now = self._last_t if now is None else float(now)
+        validator = (
+            self.validate_undo
+            or getattr(self.episode_sink, "validate_undo", None)
+            or getattr(getattr(self.on_undo, "__self__", None), "validate_undo", None)
+        )
+        if validator is not None:
+            target = next((e for e in reversed(self.session.episodes()) if e.status != "undone"), None)
+            if target is None:
+                self.audio.play("undo")
+                self._show_feedback("info", "undo_nothing", t_now)
+                return None
+            try:
+                validator(target)
+            except Exception as exc:
+                self.audio.play("error")
+                self._show_feedback("error", "undo_failed", t_now)
+                self._event(f"undo refused for {target.episode_id}: {exc}")
+                return None
         res = self.session.undo_last(reason="worker_undo")
-        self.audio.play("undo")
         if res.undone is None:
+            self.audio.play("undo")
             self._show_feedback("info", "undo_nothing", t_now)
             return None
+        if res.hook_errors:
+            self.audio.play("error")
+            self._show_feedback("error", "undo_failed", t_now)
+            self._event(f"undo {res.undone.episode_id} errors={list(res.hook_errors)}")
+            return res.undone
+        self.audio.play("undo")
         if res.undone.specimen_id:
             self._show_feedback("warning", "undo_done", t_now, specimen_id=res.undone.specimen_id)
         else:
             self._show_feedback("warning", "undo_rejected_done", t_now)
-        self._event(f"undo {res.undone.episode_id} errors={list(res.hook_errors)}")
+        self._event(f"undo {res.undone.episode_id} errors=[]")
         return res.undone
 
     def _undo_hook(self, ep: EpisodeRecord) -> None:
@@ -1110,15 +1174,95 @@ class WorkerDatasetSink:
         self.shift_dir = Path(shift_dir)
         self._recorders: Dict[Path, Any] = {}
 
-    def _recorder(self, fingers: Sequence[str], n_taxels: int):
-        from .dataset_recorder import VisuoTactileDatasetRecorder
+    @staticmethod
+    def _load_valid_manifest(root: Path, episode_id: str) -> Tuple[str, List[str], int]:
+        from .dataset_recorder import load_dataset_manifest
 
-        tag = "_".join(f.lower().replace("-", "") for f in fingers) or "glove"
+        mpath = root / "manifest.json"
+        try:
+            manifest = load_dataset_manifest(root)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"Cannot undo {episode_id}: dataset manifest missing or unreadable ({mpath}): {exc}"
+            ) from exc
+        if not isinstance(manifest, dict):
+            raise RuntimeError(
+                f"Cannot undo {episode_id}: dataset manifest is not a JSON object ({mpath})"
+            )
+        task = manifest.get("task")
+        finger_names = manifest.get("finger_names")
+        n_taxels = manifest.get("n_taxels_per_finger")
+        episodes = manifest.get("episodes")
+        if (
+            not isinstance(task, str)
+            or not task.strip()
+            or not isinstance(finger_names, list)
+            or not finger_names
+            or not all(isinstance(f, str) and f.strip() for f in finger_names)
+            or isinstance(n_taxels, bool)
+            or not isinstance(n_taxels, int)
+            or n_taxels <= 0
+            or not isinstance(episodes, list)
+        ):
+            raise RuntimeError(
+                f"Cannot undo {episode_id}: dataset manifest metadata is incomplete or invalid ({mpath})"
+            )
+        if not any(isinstance(e, dict) and e.get("episode_id") == episode_id for e in episodes):
+            raise RuntimeError(
+                f"Cannot undo {episode_id}: episode not found in dataset manifest ({mpath})"
+            )
+        return task, list(finger_names), int(n_taxels)
+
+    def _recorder(self, fingers: Sequence[str], n_taxels: int):
+        from .dataset_recorder import VisuoTactileDatasetRecorder, load_dataset_manifest
+
+        want_fingers = list(fingers)
+        want_n_taxels = int(n_taxels)
+        tag = "_".join(f.lower().replace("-", "") for f in want_fingers) or "glove"
         root = self.shift_dir / tag
         rec = self._recorders.get(root)
+        if rec is not None and (
+            list(rec.finger_names) != want_fingers
+            or int(rec.n_taxels) != want_n_taxels
+        ):
+            self._recorders.pop(root, None)
+            rec = None
         if rec is None:
+            task = "worker_batch_ground_truth"
+            mpath = root / "manifest.json"
+            if mpath.exists():
+                try:
+                    manifest = load_dataset_manifest(root)
+                except (OSError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"Existing dataset manifest is unreadable ({mpath}): {exc}"
+                    ) from exc
+                if not isinstance(manifest, dict):
+                    raise RuntimeError(f"Existing dataset manifest is invalid ({mpath})")
+                m_task = manifest.get("task")
+                if isinstance(m_task, str) and m_task.strip():
+                    task = m_task
+                m_fingers = manifest.get("finger_names")
+                m_taxels = manifest.get("n_taxels_per_finger")
+                if (
+                    isinstance(m_fingers, list)
+                    and m_fingers
+                    and list(m_fingers) != want_fingers
+                ) or (
+                    isinstance(m_taxels, int)
+                    and not isinstance(m_taxels, bool)
+                    and m_taxels > 0
+                    and m_taxels != want_n_taxels
+                ):
+                    raise RuntimeError(
+                        f"Existing dataset manifest at {mpath} expects fingers={m_fingers} "
+                        f"n_taxels={m_taxels}, got fingers={want_fingers} n_taxels={want_n_taxels}"
+                    )
             rec = VisuoTactileDatasetRecorder(
-                root_dir=root, task="worker_batch_ground_truth", finger_names=list(fingers), n_taxels=n_taxels
+                root_dir=root,
+                task=task,
+                finger_names=want_fingers,
+                n_taxels=want_n_taxels,
             )
             self._recorders[root] = rec
         return rec
@@ -1143,23 +1287,115 @@ class WorkerDatasetSink:
         )
         return str(rec.root_dir / str(saved["npz_file"]))
 
+    def validate_undo(self, ep: EpisodeRecord) -> None:
+        """Verify that ``ep``'s on-disk manifest is readable and complete before committing an undo."""
+        if not ep.data_ref:
+            return
+        path = Path(ep.data_ref)
+        self._load_valid_manifest(path.parent.parent, path.stem)
+
     def mark_undone(self, ep: EpisodeRecord) -> None:
         if not ep.data_ref:
             return
         path = Path(ep.data_ref)
         root = path.parent.parent
-        rec = self._recorders.get(root)
-        if rec is None:
-            from .dataset_recorder import VisuoTactileDatasetRecorder
+        task, finger_names, n_taxels = self._load_valid_manifest(root, path.stem)
+        cached = self._recorders.get(root)
+        if cached is not None:
+            if (
+                cached.task == task
+                and list(cached.finger_names) == finger_names
+                and int(cached.n_taxels) == n_taxels
+            ):
+                cached.mark_episode(
+                    path.stem,
+                    ground_truth_status="undone",
+                    excluded_from_training=True,
+                    trust_tier="UNVERIFIED",
+                )
+                return
+            self._recorders.pop(root, None)
+        from .dataset_recorder import VisuoTactileDatasetRecorder
 
-            rec = VisuoTactileDatasetRecorder(root_dir=root)
-            self._recorders[root] = rec
+        # Never cache an undo-constructed recorder in self._recorders so it cannot be
+        # reused for recording with different fingers/taxels after a restart.
+        rec = VisuoTactileDatasetRecorder(
+            root_dir=root,
+            task=task,
+            finger_names=finger_names,
+            n_taxels=n_taxels,
+        )
         rec.mark_episode(
             path.stem,
             ground_truth_status="undone",
             excluded_from_training=True,
             trust_tier="UNVERIFIED",
         )
+
+
+def _handle_shift_undo(
+    ep: EpisodeRecord,
+    *,
+    sink: WorkerDatasetSink,
+    sync_queue: PendingSyncQueue,
+    sync: SyncStatusTracker,
+) -> None:
+    """Mark an undone episode on disk and re-enqueue its shift so remote sync propagates the undo."""
+    sink.mark_undone(ep)
+    if ep.data_ref and ep.specimen_id:
+        q_dir = Path(ep.data_ref).parents[2]
+        q_shift = q_dir.name
+        sync_queue.remove(q_shift, 1)
+        sync_queue.mark_dirty(q_shift, q_dir)
+        sync.set_pending(sync_queue.total())
+
+
+def _flush_pending_sync_queue(
+    *,
+    sync_queue: PendingSyncQueue,
+    sync: SyncStatusTracker,
+    dataset_repo: str,
+    worker_id: str,
+    extra_files: Sequence[Path],
+    token: Optional[str],
+    push_fn: Optional[Callable[..., Any]] = None,
+) -> bool:
+    """Upload all queued or undo-dirty shifts; returns True when every queued shift synced."""
+    if sync_queue.total() <= 0:
+        return True
+    if not sync.begin():
+        return False
+    if push_fn is None:
+        from .hf_sync import push_shift_dataset
+
+        push_fn = push_shift_dataset
+    failed = False
+    for q_shift, q_dir, q_pending in sync_queue.items():
+        if not q_dir.exists() or q_pending <= 0:
+            sync_queue.clear(q_shift, q_pending)
+            sync.mark_removed(q_pending)
+            continue
+        rev = sync_queue.dirty_rev(q_shift)
+        try:
+            push_fn(
+                q_dir,
+                dataset_repo=dataset_repo,
+                worker_id=worker_id,
+                shift_id=q_shift,
+                mode="worker_batch",
+                extra_files=extra_files,
+                token=token,
+            )
+            sync_queue.clear(q_shift, q_pending, expected_dirty_rev=rev)
+            sync.record_upload(q_pending, note=f"shift {q_shift}")
+        except Exception as exc:
+            sync.fail(exc)
+            failed = True
+            break
+    if not failed:
+        sync.set_pending(sync_queue.total())
+        sync.succeed(0)
+    return not failed
 
 
 # ---------------------------------------------------------------------------
@@ -1284,9 +1520,7 @@ def run_worker_mode(
         return ref
 
     def _on_undo(ep: EpisodeRecord) -> None:
-        sink.mark_undone(ep)
-        if ep.data_ref and ep.specimen_id:
-            sync_queue.remove(Path(ep.data_ref).parents[2].name, 1)
+        _handle_shift_undo(ep, sink=sink, sync_queue=sync_queue, sync=sync)
 
     def _persist_calibration(_meta: CalibrationMetadata) -> None:
         supervisor.save_active_state()
@@ -1307,6 +1541,7 @@ def run_worker_mode(
         on_calibrated=_persist_calibration,
         on_batch_complete=lambda _bid: sync_request.set(),
         on_undo=_on_undo,
+        validate_undo=sink.validate_undo,
         admin_diagnostics=admin_diagnostics,
     )
     controller.diagnostics.update(
@@ -1328,8 +1563,6 @@ def run_worker_mode(
         controller.handle_scan(str(task_id), now=0.0)
 
     def _sync_loop() -> None:
-        from .hf_sync import push_shift_dataset
-
         last = time.monotonic()
         while True:
             fired = sync_request.wait(timeout=5.0)
@@ -1340,29 +1573,14 @@ def run_worker_mode(
                 return
             if not (fired or due) or sync_queue.total() <= 0:
                 continue
-            if not sync.begin():
-                continue
-            failed = False
-            for q_shift, q_dir, q_pending in sync_queue.items():
-                if not q_dir.exists() or q_pending <= 0:
-                    # Nothing left to upload for this shift (e.g. every episode undone).
-                    sync_queue.clear(q_shift, q_pending)
-                    sync.mark_removed(q_pending)
-                    continue
-                try:
-                    push_shift_dataset(
-                        q_dir, dataset_repo=dataset_repo, worker_id=worker_id, shift_id=q_shift,
-                        mode="worker_batch", extra_files=[session.journal_path], token=token,
-                    )
-                    # Uploaded, or HF reported nothing new to upload: either way this shift is in sync.
-                    sync_queue.clear(q_shift, q_pending)
-                    sync.record_upload(q_pending, note=f"shift {q_shift}")
-                except Exception as exc:
-                    sync.fail(exc)
-                    failed = True
-                    break
-            if not failed:
-                sync.succeed(0)
+            _flush_pending_sync_queue(
+                sync_queue=sync_queue,
+                sync=sync,
+                dataset_repo=dataset_repo,
+                worker_id=worker_id,
+                extra_files=[session.journal_path],
+                token=token,
+            )
             last = time.monotonic()
 
     if sync.enabled:
