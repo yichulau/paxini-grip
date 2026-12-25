@@ -167,7 +167,7 @@ def train_task_tacnet_numpy(
 ) -> TaskScopedClassifier:
     """Train a CPU-only pure-NumPy/SciPy ``TacNet91Hz`` strictly scoped to ONE task's vocabulary."""
     tdef = registry.get(task_name)
-    validated_classes = list(tdef.validate_vocabulary(class_names))
+    validated_classes = list(registry.validate_vocabulary(tdef.name, class_names))
     n_classes = len(validated_classes)
     cls_to_idx = {c: i for i, c in enumerate(validated_classes)}
 
@@ -496,17 +496,13 @@ def train_and_evaluate_task(
             allowed_classes=overlap if overlap else train_classes,
             seed=seed,
         )
-        latest_prod_entry = store.model_registry.latest_promoted()
-        if latest_prod_entry is not None:
-            parent_model_id = str(latest_prod_entry.get("model_id") or "")
-            prod_specimens_total = int(latest_prod_entry.get("unique_physical_specimen_count", 0))
+        active_prod_entry = store.active_registry_entry()
+        if active_prod_entry is not None:
+            parent_model_id = str(active_prod_entry.get("model_id") or "")
+            prod_specimens_total = int(active_prod_entry.get("unique_physical_specimen_count", 0))
 
-    # 6. Independent per-task fail-closed promotion gate
-    gate_cfg = promotion_gate_config or NoRegressionGateConfig(
-        min_eval_episodes=max(2, min(8, len(bench_items))),
-        min_eval_specimens=max(2, min(4, len({it["physical_specimen_id"] for it in bench_items}))),
-        production_mode=True,
-    )
+    # 6. Independent per-task fail-closed promotion gate (preserves full Section 17 defaults)
+    gate_cfg = promotion_gate_config or NoRegressionGateConfig(production_mode=True)
     decision = evaluate_promotion_gate(
         cand_metrics,
         prod_metrics,

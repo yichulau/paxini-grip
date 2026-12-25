@@ -213,14 +213,14 @@ class TaskScopedClassifier:
         self.task_def = registry.get(task_name)
         self.task_name = self.task_def.name
         # Strictly reject any cross-task vocabulary or merged product+condition softmax
-        self.class_names = self.task_def.validate_vocabulary(model.class_names)
+        self.class_names = self.registry.validate_vocabulary(self.task_name, model.class_names)
         self.model = model
         self.source_tag = str(source_tag)
 
     def predict(self, ep: EpisodeTensors) -> TaskPrediction:
         pred = self.model.predict(ep)
         # Double-check emitted probability keys stay strictly inside this task's vocabulary
-        self.task_def.validate_label(pred.predicted_class, allow_none=False)
+        self.registry.validate_label(self.task_name, pred.predicted_class, allow_none=False)
         return TaskPrediction(
             task_name=self.task_name,
             predicted_class=str(pred.predicted_class),
@@ -239,7 +239,7 @@ class TaskScopedClassifier:
         mep = Path(meta_path) if meta_path is not None else mp.with_name(f"{mp.stem}_meta.json")
         _assert_not_legacy_gen3_path(mep)
 
-        self.task_def.validate_vocabulary(self.model.class_names)
+        self.registry.validate_vocabulary(self.task_name, self.model.class_names)
         mp.parent.mkdir(parents=True, exist_ok=True)
         mep.parent.mkdir(parents=True, exist_ok=True)
 
@@ -346,7 +346,7 @@ class TaskScopedOnlineAdapter:
 
     def predict(self, ep: EpisodeTensors) -> TaskPrediction:
         pred = self.adapter.predict(ep)
-        self.task_def.validate_label(pred.predicted_class, allow_none=False)
+        self.registry.validate_label(self.task_name, pred.predicted_class, allow_none=False)
         return TaskPrediction(
             task_name=self.task_name,
             predicted_class=str(pred.predicted_class),
@@ -374,7 +374,7 @@ class TaskScopedOnlineAdapter:
     ) -> bool:
         """Apply a single isolated online update after strict vocabulary, source & provenance checks."""
         # 1. Strict task vocabulary & missing-label check
-        canon_label = self.task_def.validate_label(true_label, allow_none=False)
+        canon_label = self.registry.validate_label(self.task_name, true_label, allow_none=False)
         assert canon_label is not None
 
         # 2. Strict anti-inference guard on label_source
@@ -415,13 +415,34 @@ class TaskScopedOnlineAdapter:
         episodes: Sequence[EpisodeTensors],
         *,
         label_source: str = "human_worker_verified",
+        source_provenance: Union[str, SourceProvenance] = SourceProvenance.ORIGINAL_PHYSICAL,
+        original_source_provenance: Optional[Union[str, SourceProvenance]] = None,
+        allow_non_physical: bool = False,
         display_name: Optional[str] = None,
         persist: bool = True,
     ) -> Dict[str, Any]:
-        """Enroll a new class ONLY if permitted by this task's vocabulary rules."""
-        canon_label = self.task_def.validate_label(label, allow_none=False)
+        """Enroll a new class ONLY if permitted by this task's vocabulary, label_source & provenance rules."""
+        canon_label = self.registry.validate_label(self.task_name, label, allow_none=False)
         assert canon_label is not None
         validate_label_source(label_source, allow_unlabelled=False)
+
+        resolved_src, resolved_orig, _ = resolve_provenance_fields(
+            source_provenance=source_provenance,
+            original_source_provenance=original_source_provenance,
+        )
+        prov_ok, prov_reason = is_production_eligible_provenance(
+            {
+                "source_provenance": resolved_src,
+                "original_source_provenance": resolved_orig,
+            },
+            trust_legacy_missing=False,
+            allow_non_physical=allow_non_physical,
+        )
+        if not prov_ok:
+            raise GroundTruthViolationError(
+                f"Task {self.task_name!r} online enrollment blocked by provenance guard: {prov_reason}."
+            )
+
         res = self.adapter.enroll_new_class(
             canon_label,
             episodes,
@@ -456,6 +477,14 @@ class TaskScopedOnlineAdapter:
         compat = self.adapter.check_state_compatibility(target)
         if not compat["compatible"]:
             return False
+        # Eagerly validate persisted enrolled_classes and sample labels against this task's vocabulary
+        with np.load(target, allow_pickle=False) as data:
+            meta = json.loads(str(data["state_json"].item()))
+        for cls_lbl in meta.get("enrolled_classes", []):
+            self.registry.validate_label(self.task_name, cls_lbl, allow_none=False)
+        for sm in meta.get("sample_meta", []):
+            if isinstance(sm, Mapping) and "label" in sm:
+                self.registry.validate_label(self.task_name, sm["label"], allow_none=False)
         return self.adapter.load_state(target)
 
     def telemetry(self) -> Dict[str, Any]:
@@ -502,6 +531,41 @@ class TaskModelStore:
         reg = self.model_registry.load()
         gens = [int(g.get("generation", 0)) for g in reg.get("generations", [])]
         return (max(gens) + 1) if gens else 1
+
+    def active_registry_entry(self) -> Optional[Dict[str, Any]]:
+        """Return the registry entry for the CURRENTLY ACTIVE generation (rollback-aware).
+
+        Unlike ``model_registry.latest_promoted()``, this reflects the actual active model
+        after an operator rollback so subsequent training uses the active model's lineage
+        and specimen baseline rather than a rolled-back generation.
+        """
+        reg = self.model_registry.load()
+        gens = list(reg.get("generations", []))
+        if not gens:
+            return None
+
+        rb_state = self.load_rollback_state()
+        rb_active = rb_state.get("active") if isinstance(rb_state.get("active"), Mapping) else None
+        active_model_id = (
+            str(rb_active.get("model_id") or "")
+            if rb_active is not None
+            else str(reg.get("active_model_id") or "")
+        )
+        active_gen = (
+            rb_active.get("generation")
+            if rb_active is not None and rb_active.get("generation") is not None
+            else reg.get("active_generation")
+        )
+
+        if active_model_id:
+            for g in reversed(gens):
+                if str(g.get("model_id") or "") == active_model_id:
+                    return dict(g)
+        if active_gen is not None:
+            for g in reversed(gens):
+                if int(g.get("generation", -1)) == int(active_gen):
+                    return dict(g)
+        return self.model_registry.latest_promoted()
 
     def load_active_classifier(
         self,
@@ -559,6 +623,17 @@ class TaskModelStore:
         cfg_with_task["task_name"] = self.task_name
         cfg_with_task["task_vocabulary"] = list(classifier.class_names)
 
+        active_entry = self.active_registry_entry()
+        rb_ref = (
+            {
+                "model_id": active_entry["model_id"],
+                "generation": active_entry["generation"],
+                "artifact_checksum": active_entry["artifact_checksum"],
+            }
+            if active_entry is not None
+            else {"model_id": None, "generation": None, "artifact_checksum": None}
+        )
+
         entry = self.model_registry.register_generation(
             generation=generation,
             model_path=cand_npz,
@@ -572,6 +647,7 @@ class TaskModelStore:
             class_distribution=class_distribution,
             evaluation_metrics=evaluation_metrics,
             promotion_decision=promotion_decision,
+            rollback_reference=rb_ref,
         )
 
         # Stamp task_name on the registry root for unambiguous auditing
@@ -662,7 +738,11 @@ class TaskModelStore:
         return rb_state
 
     def rollback(self, *, reason: str = "operator_rollback") -> Dict[str, Any]:
-        """Atomically roll back THIS task to its previous known-good model without affecting other tasks."""
+        """Atomically roll back THIS task to its previous known-good model without affecting other tasks.
+
+        Atomically swaps active <-> backup artifacts on disk so a subsequent rollback cleanly
+        toggles back with exact matching generation, model_id, and SHA-256 checksum.
+        """
         rb_state = self.load_rollback_state()
         if not self.layout.backup_model_path.exists() or rb_state.get("previous") is None:
             return {
@@ -680,17 +760,54 @@ class TaskModelStore:
         )
         run_candidate_self_test(self.layout.backup_model_path, meta_path=self.layout.backup_meta_path)
 
-        old_active = rb_state.get("active")
+        old_active = dict(rb_state["active"]) if isinstance(rb_state.get("active"), Mapping) else None
         prev_pointer = dict(rb_state["previous"])
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-        _atomic_copy_file(self.layout.backup_model_path, self.layout.active_model_path)
-        if self.layout.backup_meta_path.exists():
-            _atomic_copy_file(self.layout.backup_meta_path, self.layout.active_meta_path)
+        # Preserve the outgoing active model into temp files before overwriting active,
+        # then swap outgoing active -> backup_model_path so backup stays in sync with `previous`.
+        outgoing_tmp_npz = self.layout.backups_dir / f".swap_active_{os.getpid()}.npz"
+        outgoing_tmp_meta = self.layout.backups_dir / f".swap_active_{os.getpid()}_meta.json"
+        had_outgoing_active = self.layout.active_model_path.exists()
+        had_outgoing_meta = self.layout.active_meta_path.exists()
+        try:
+            if had_outgoing_active:
+                _atomic_copy_file(self.layout.active_model_path, outgoing_tmp_npz)
+            if had_outgoing_meta:
+                _atomic_copy_file(self.layout.active_meta_path, outgoing_tmp_meta)
+
+            _atomic_copy_file(self.layout.backup_model_path, self.layout.active_model_path)
+            if self.layout.backup_meta_path.exists():
+                _atomic_copy_file(self.layout.backup_meta_path, self.layout.active_meta_path)
+
+            if had_outgoing_active:
+                _atomic_copy_file(outgoing_tmp_npz, self.layout.backup_model_path)
+                if had_outgoing_meta:
+                    _atomic_copy_file(outgoing_tmp_meta, self.layout.backup_meta_path)
+        finally:
+            for tmp_p in (outgoing_tmp_npz, outgoing_tmp_meta):
+                if tmp_p.exists():
+                    try:
+                        tmp_p.unlink()
+                    except OSError:
+                        pass
 
         restored_sha = _sha256_file(self.layout.active_model_path)
         restored_model = TacNet91Hz.load(self.layout.active_model_path, meta_path=self.layout.active_meta_path)
         restored_gen = int(restored_model.model_generation)
+
+        expected_prev_gen = prev_pointer.get("generation")
+        expected_prev_sha = prev_pointer.get("artifact_checksum")
+        if expected_prev_gen is not None and int(expected_prev_gen) != restored_gen:
+            raise RuntimeError(
+                f"Rollback integrity mismatch for task {self.task_name!r}: "
+                f"restored generation {restored_gen} != expected {expected_prev_gen}."
+            )
+        if expected_prev_sha and str(expected_prev_sha) != restored_sha:
+            raise RuntimeError(
+                f"Rollback checksum mismatch for task {self.task_name!r}: "
+                f"restored {restored_sha} != expected {expected_prev_sha}."
+            )
 
         new_active = {
             "model_id": str(prev_pointer.get("model_id") or f"{self.task_name}_gen_{restored_gen:03d}"),
@@ -700,6 +817,10 @@ class TaskModelStore:
             "meta_path": str(self.layout.active_meta_path),
             "activated_at_utc": now_iso,
         }
+        if old_active is not None and self.layout.backup_model_path.exists():
+            old_active["backup_model_path"] = str(self.layout.backup_model_path)
+            if self.layout.backup_meta_path.exists():
+                old_active["backup_meta_path"] = str(self.layout.backup_meta_path)
 
         rb_state["active"] = new_active
         rb_state["previous"] = old_active

@@ -487,25 +487,29 @@ def test_task_scoped_training_evaluation_promotion_and_independent_rollback(tmp_
 
 def test_online_adaptation_strict_per_task_isolation_and_independent_inference(tmp_path: Path):
     models_root = tmp_path / "models"
-    # Build freshness active model first
+    # Build freshness active model first (12 unique specimens x 2 pinches = 24 episodes -> >=8 benchmark episodes)
     samples: List[TaskLabeledSample] = []
+    seed = 200
     for i in range(6):
-        samples.append(
-            _make_sample(
-                200 + i,
-                specimen_id=f"FS_{i}",
-                profile="soft_fresh",
-                freshness="verified_fresh",
+        for _p in range(2):
+            seed += 1
+            samples.append(
+                _make_sample(
+                    seed,
+                    specimen_id=f"FS_{i}",
+                    profile="soft_fresh",
+                    freshness="verified_fresh",
+                )
             )
-        )
-        samples.append(
-            _make_sample(
-                300 + i,
-                specimen_id=f"ST_{i}",
-                profile="hard_stale",
-                freshness="verified_stale",
+            seed += 1
+            samples.append(
+                _make_sample(
+                    seed,
+                    specimen_id=f"ST_{i}",
+                    profile="hard_stale",
+                    freshness="verified_stale",
+                )
             )
-        )
     res = train_and_evaluate_task(TaskName.FRESHNESS, samples, models_root=models_root, seed=3)
     assert res.promoted is True
 
@@ -626,17 +630,18 @@ def test_gated_tasks_return_insufficient_data_below_threshold_and_unlock_when_me
     assert not layout.active_model_path.exists()
     assert not layout.registry_path.exists()
 
-    # 2. Meet default threshold: 20 unique physical specimens (10 per class across 2 classes)
+    # 2. Meet default threshold: 20 unique physical specimens (10 per class across 2 classes, 2 pinches each -> >=8 bench eps)
     full_samples: List[TaskLabeledSample] = []
     for i in range(10):
-        seed += 1
-        full_samples.append(
-            _make_sample(seed, specimen_id=f"U_{cls_a}_{i:02d}", profile=prof_a, **{field_name: cls_a})
-        )
-        seed += 1
-        full_samples.append(
-            _make_sample(seed, specimen_id=f"U_{cls_b}_{i:02d}", profile=prof_b, **{field_name: cls_b})
-        )
+        for _rep in range(2):
+            seed += 1
+            full_samples.append(
+                _make_sample(seed, specimen_id=f"U_{cls_a}_{i:02d}", profile=prof_a, **{field_name: cls_a})
+            )
+            seed += 1
+            full_samples.append(
+                _make_sample(seed, specimen_id=f"U_{cls_b}_{i:02d}", profile=prof_b, **{field_name: cls_b})
+            )
 
     res_unlocked = train_and_evaluate_task(task_name, full_samples, models_root=models_root, seed=13)
     assert res_unlocked.data_gate["passed"] is True
@@ -933,28 +938,32 @@ def test_legacy_gen3_production_model_preserved_and_write_protected():
 def test_independent_promotion_gate_holds_unchanged_candidate_and_deduplicates_raw_hashes(tmp_path: Path):
     models_root = tmp_path / "models"
     samples: List[TaskLabeledSample] = []
+    seed = 800
     for i in range(6):
-        samples.append(
-            _make_sample(
-                800 + i,
-                specimen_id=f"H_FR_{i}",
-                profile="soft_fresh",
-                product_identity="flaky_croissant",
-                freshness="verified_fresh",
+        for _rep in range(2):
+            seed += 1
+            samples.append(
+                _make_sample(
+                    seed,
+                    specimen_id=f"H_FR_{i}",
+                    profile="soft_fresh",
+                    product_identity="flaky_croissant",
+                    freshness="verified_fresh",
+                )
             )
-        )
-        samples.append(
-            _make_sample(
-                900 + i,
-                specimen_id=f"H_ST_{i}",
-                profile="hard_stale",
-                product_identity="stale_baguette",
-                freshness="verified_stale",
+            seed += 1
+            samples.append(
+                _make_sample(
+                    seed,
+                    specimen_id=f"H_ST_{i}",
+                    profile="hard_stale",
+                    product_identity="stale_baguette",
+                    freshness="verified_stale",
+                )
             )
-        )
 
     # Duplicate raw tactile arrays under brand-new specimen IDs MUST be deduplicated (zero inflation)
-    dup_ep, dup_raw_sha, dup_active_sha = _make_tactile_episode(800, profile="soft_fresh")
+    dup_ep, dup_raw_sha, dup_active_sha = _make_tactile_episode(801, profile="soft_fresh")
     dup_rec = build_worker_collection_record(
         physical_specimen_id="FORGED_NEW_SPECIMEN_ID",
         original_recording_id="rec_dup_001",
@@ -974,18 +983,454 @@ def test_independent_promotion_gate_holds_unchanged_candidate_and_deduplicates_r
     )
     samples_with_dup = list(samples) + [TaskLabeledSample(record=dup_rec, tensors=dup_ep)]
 
-    res1 = train_and_evaluate_task(TaskName.FRESHNESS, samples_with_dup, models_root=models_root, seed=42)
+    res1 = train_and_evaluate_task(
+        TaskName.FRESHNESS, samples_with_dup, models_root=models_root, val_fraction=0.0, seed=42
+    )
     assert res1.promoted is True
     assert res1.generation == 1
     assert res1.eligibility_summary["dedup_skipped"] == 1
     assert res1.data_gate["unique_specimens_total"] == 12
 
     # Re-running with exact same data & zero improvement is HELD fail-closed (Gen 1 stays active)
-    res2 = train_and_evaluate_task(TaskName.FRESHNESS, samples_with_dup, models_root=models_root, seed=42)
+    res2 = train_and_evaluate_task(
+        TaskName.FRESHNESS, samples_with_dup, models_root=models_root, val_fraction=0.0, seed=42
+    )
     assert res2.promoted is False
     assert res2.status == "HELD_NO_IMPROVEMENT"
     assert res2.generation == 2
     assert TaskModelStore(models_root, TaskName.FRESHNESS).load_active_classifier().model.model_generation == 1
     # product_identity was never even touched
     assert TaskModelStore(models_root, TaskName.PRODUCT_IDENTITY).load_active_classifier() is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Repair Cycle 1 Adversarial Regression Tests (All 6 Blocking Findings + Nits)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_finding1_worker_sink_on_disk_sync_and_mixed_corrections(tmp_path: Path):
+    """Finding 1: raw _meta.json on disk stays 100% consistent after correct_episode_label() and mark_undone(),
+    mixed product_identity corrections record the true prior product value (never stale freshness),
+    and prior apply_label_correction entries never mask new correction_history entries.
+    """
+    rig = Rig(tmp_path, episode_sink=None, target=2)
+    sink = WorkerDatasetSink(tmp_path / "shift", device_id="glove_station_01")
+    rig.c.episode_sink = sink
+    rig.c.on_undo = sink.mark_undone
+
+    rig.pinch()
+    ep = rig.session.episodes()[0]
+    npz = Path(ep.data_ref)
+    meta_path = npz.with_name(f"{npz.stem}_meta.json")
+
+    # 1. Freshness correction updates RAW _meta.json on disk immediately (top-level + embedded)
+    sink.correct_episode_label(npz, "verified_stale", supervisor_id="sup_01", reason="Moisture test failed")
+    raw_disk = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert raw_disk["freshness"] == "verified_stale"
+    assert raw_disk["worker_collection_record"]["freshness"] == "verified_stale"
+    assert len(raw_disk["label_corrections"]) == 1
+    assert raw_disk["label_corrections"][0]["field"] == "freshness"
+    assert raw_disk["label_corrections"][0]["old_value"] == "verified_fresh"
+    assert raw_disk["label_corrections"][0]["new_value"] == "verified_stale"
+    assert validate_worker_collection_record(raw_disk["worker_collection_record"]) == []
+
+    # 2. Mixed product_identity correction records true prior product ('white_sandwich_bread'), NOT 'verified_stale'
+    sink.correct_episode_label(npz, "brioche_bun", supervisor_id="sup_02", reason="Wrong SKU scanned")
+    raw_disk2 = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert raw_disk2["product_identity"] == "brioche_bun"
+    assert raw_disk2["freshness"] == "verified_stale"
+    assert raw_disk2["worker_collection_record"]["product_identity"] == "brioche_bun"
+    assert raw_disk2["worker_collection_record"]["freshness"] == "verified_stale"
+    assert len(raw_disk2["label_corrections"]) == 2
+    assert raw_disk2["label_corrections"][1]["field"] == "product_identity"
+    assert raw_disk2["label_corrections"][1]["old_value"] == "white_sandwich_bread"
+    assert raw_disk2["label_corrections"][1]["new_value"] == "brioche_bun"
+    assert validate_worker_collection_record(raw_disk2["worker_collection_record"]) == []
+
+    # 3. Prior apply_label_correction entries must NEVER suppress syncing a newer correction_history entry
+    wcr_with_extra = apply_label_correction(
+        raw_disk2["worker_collection_record"],
+        field="texture_firmness",
+        new_value="verified_firm",
+        reason="Manual durometer audit",
+        actor_pseudonym="op_0123456789abcdef",
+        label_source="lab_reference_test",
+    )
+    raw_disk2["worker_collection_record"] = wcr_with_extra
+    raw_disk2["correction_history"].append(
+        {
+            "action": "correct_label",
+            "old_label": "brioche_bun",
+            "new_label": "pretzel",
+            "supervisor_id": "sup_03",
+            "reason": "Re-verified pretzel",
+            "timestamp_utc": "2026-12-25T15:00:00.000+00:00",
+        }
+    )
+    synced = upgrade_legacy_record(raw_disk2)
+    assert synced["product_identity"] == "pretzel"
+    assert synced["texture_firmness"] == "verified_firm"
+    assert len(synced["label_corrections"]) == 4
+    assert synced["label_corrections"][-1]["field"] == "product_identity"
+    assert synced["label_corrections"][-1]["old_value"] == "brioche_bun"
+    assert synced["label_corrections"][-1]["new_value"] == "pretzel"
+
+    # 4. mark_undone() updates RAW _meta.json on disk immediately so eligibility is False on disk
+    rig.c.undo(now=rig.t)
+    raw_undone = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert raw_undone["excluded_from_training"] is True
+    for task in ("product_identity", "freshness", "proofing_condition", "texture_firmness"):
+        assert raw_undone["training_eligibility_by_task"][task]["eligible"] is False
+        assert raw_undone["worker_collection_record"]["training_eligibility_by_task"][task]["eligible"] is False
+    assert validate_worker_collection_record(raw_undone["worker_collection_record"]) == []
+
+
+def test_regression_finding2_no_bread_fabrication_no_source_laundering_and_strict_orthogonal_upgrade(tmp_path: Path):
+    """Finding 2 (+ Nit 3): WorkerDatasetSink never fabricates product_identity='bread',
+    never launders ground_truth_source='model_prediction', respects calibration_valid,
+    and upgrade_legacy_record rejects cross-task values in explicit orthogonal fields.
+    """
+    from paxini_grip.worker_mode import CapturedPinch
+
+    sink = WorkerDatasetSink(tmp_path / "shift", device_id="glove_station_02")
+    pinch = CapturedPinch(finger_names=("Ring-Tip", "Little-Tip"), calibration_id="cal_01")
+    for i in range(25):
+        t = i / 91.0
+        fz = 2.2 if 4 <= i <= 20 else 0.0
+        pts = [(0, 0, 12)] * 15 + [(0, 0, 0)] * 70 if fz > 0 else [(0, 0, 0)] * 85
+        pinch.timestamps_s.append(t)
+        pinch.raw_forces.append({"Ring-Tip": (0.2, 0.0, fz), "Little-Tip": (0.2, 0.0, fz)})
+        pinch.cal_forces.append({"Ring-Tip": (0.2, 0.0, fz), "Little-Tip": (0.2, 0.0, fz)})
+        pinch.raw_taxels.append({"Ring-Tip": pts, "Little-Tip": pts})
+        pinch.metrics.append({"Ring-Tip": (50.0, 100.0, 0.2), "Little-Tip": (50.0, 100.0, 0.2)})
+
+    # (a) Freshness-only meta (product_identity omitted) MUST keep product_identity=None (NEVER 'bread'!)
+    sink(
+        pinch,
+        {
+            "specimen_id": "SPEC_FRESH_ONLY_01",
+            "batch_id": "B_FRESH_ONLY",
+            "ground_truth_label": "verified_fresh",
+            "label_provenance": "independent_batch_verification",
+            "worker_id": "worker_01",
+        },
+    )
+    assert sink.last_canonical_record is not None
+    assert sink.last_canonical_record["product_identity"] is None
+    assert sink.last_canonical_record["freshness"] == "verified_fresh"
+    assert sink.last_canonical_record["training_eligibility_by_task"]["product_identity"]["eligible"] is False
+    assert sink.last_canonical_record["training_eligibility_by_task"]["freshness"]["eligible"] is True
+
+    # (b) Explicit ground_truth_source='model_prediction' MUST raise GroundTruthViolationError (never laundered!)
+    with pytest.raises(GroundTruthViolationError):
+        sink(
+            pinch,
+            {
+                "specimen_id": "SPEC_BAD_SRC_01",
+                "batch_id": "B_BAD",
+                "ground_truth_label": "verified_fresh",
+                "ground_truth_source": "model_prediction",
+                "worker_id": "worker_01",
+            },
+        )
+
+    # (c) Nit 3: calibration_valid=False in meta is respected (not hardcoded True)
+    sink(
+        pinch,
+        {
+            "specimen_id": "SPEC_BAD_CAL_01",
+            "batch_id": "B_CAL",
+            "ground_truth_label": "verified_fresh",
+            "label_provenance": "independent_batch_verification",
+            "calibration_valid": False,
+            "worker_id": "worker_01",
+        },
+    )
+    assert sink.last_canonical_record["calibration_and_sensor_health"]["calibration_valid"] is False
+    assert sink.last_canonical_record["training_eligibility_by_task"]["freshness"]["eligible"] is False
+
+    # (d) upgrade_legacy_record MUST reject cross-task labels in explicit orthogonal fields
+    with pytest.raises(TaskVocabularyError):
+        upgrade_legacy_record(
+            {
+                "episode_id": "ep_cross_01",
+                "freshness": "flaky_croissant",
+                "product_identity": None,
+                "ground_truth_source": "human_worker_verified",
+                "source_provenance": "original_physical",
+                "raw_tactile_sha256": "c" * 64,
+            }
+        )
+    with pytest.raises(TaskVocabularyError):
+        upgrade_legacy_record(
+            {
+                "episode_id": "ep_cross_02",
+                "product_identity": "verified_fresh",
+                "ground_truth_source": "human_worker_verified",
+                "source_provenance": "original_physical",
+                "raw_tactile_sha256": "d" * 64,
+            }
+        )
+
+
+def test_regression_finding3_double_rollback_symmetry_and_post_rollback_training_lineage(tmp_path: Path):
+    """Finding 3: second rollback cleanly restores Gen 2 with exact matching model_id/generation/SHA-256,
+    and retraining after rolling back Gen 2 -> Gen 1 uses active Gen 1 as parent & specimen baseline.
+    """
+    models_root = tmp_path / "models"
+    samples: List[TaskLabeledSample] = []
+    seed = 1200
+
+    def _add_specimen_pair(tag: str, count: int) -> None:
+        nonlocal seed
+        for i in range(count):
+            for _rep in range(2):
+                seed += 1
+                samples.append(
+                    _make_sample(seed, specimen_id=f"{tag}_FR_{i:02d}", profile="soft_fresh", freshness="verified_fresh")
+                )
+                seed += 1
+                samples.append(
+                    _make_sample(seed, specimen_id=f"{tag}_ST_{i:02d}", profile="hard_stale", freshness="verified_stale")
+                )
+
+    # Gen 1: 12 unique specimens (24 episodes)
+    _add_specimen_pair("G1", 6)
+    res1 = train_and_evaluate_task(TaskName.FRESHNESS, samples, models_root=models_root, seed=17)
+    assert res1.promoted is True and res1.generation == 1
+
+    store = TaskModelStore(models_root, TaskName.FRESHNESS)
+    gen1_sha = store.load_rollback_state()["active"]["artifact_checksum"]
+
+    # Gen 2: 16 unique specimens (32 episodes)
+    _add_specimen_pair("G2", 2)
+    res2 = train_and_evaluate_task(TaskName.FRESHNESS, samples, models_root=models_root, seed=19)
+    assert res2.promoted is True and res2.generation == 2
+    gen2_sha = store.load_rollback_state()["active"]["artifact_checksum"]
+    assert gen1_sha != gen2_sha
+
+    # 1st rollback: Gen 2 -> Gen 1
+    rb1 = store.rollback(reason="first rollback")
+    assert rb1["rolled_back"] is True
+    assert rb1["restored_generation"] == 1
+    assert rb1["restored_model_id"] == "tacnet91_gen_001"
+    assert rb1["restored_checksum"] == gen1_sha
+
+    # 2nd rollback: Gen 1 -> Gen 2 (symmetric swap must preserve Gen 2 weights, generation, model_id, SHA-256!)
+    rb2 = store.rollback(reason="second rollback back to gen 2")
+    assert rb2["rolled_back"] is True
+    assert rb2["restored_generation"] == 2
+    assert rb2["restored_model_id"] == "tacnet91_gen_002"
+    assert rb2["restored_checksum"] == gen2_sha
+    reg_after_rb2 = store.model_registry.load()
+    assert reg_after_rb2["active_generation"] == 2
+    assert reg_after_rb2["active_model_id"] == "tacnet91_gen_002"
+    assert store.load_active_classifier().model.model_generation == 2
+
+    # 3rd rollback: back to Gen 1 (12 specimens)
+    rb3 = store.rollback(reason="stay on gen 1")
+    assert rb3["restored_generation"] == 1
+    assert store.active_registry_entry()["generation"] == 1
+    assert store.active_registry_entry()["unique_physical_specimen_count"] == 12
+
+    # Retrain Gen 3 on 14 unique specimens (> active Gen 1's 12, < rolled-back Gen 2's 16)
+    samples_14 = list(samples[:24])  # original 12 specimens
+    for _rep in range(2):
+        seed += 1
+        samples_14.append(_make_sample(seed, specimen_id="G3_FR_00", profile="soft_fresh", freshness="verified_fresh"))
+        seed += 1
+        samples_14.append(_make_sample(seed, specimen_id="G3_ST_00", profile="hard_stale", freshness="verified_stale"))
+
+    res3 = train_and_evaluate_task(TaskName.FRESHNESS, samples_14, models_root=models_root, seed=23)
+    assert res3.promoted is True
+    assert res3.generation == 3
+    assert res3.registry_entry is not None
+    assert res3.registry_entry["parent_model"] == "tacnet91_gen_001"
+    assert res3.registry_entry["rollback_reference"]["generation"] == 1
+
+
+def test_regression_finding4_fail_closed_provenance_mismatch_qc_and_validator():
+    """Finding 4: evaluate_training_eligibility_by_task blocks top/nested provenance mismatch and
+    UNLABELLED / training_eligible=False QC; validate_worker_collection_record catches laundered
+    provenance and contradictory eligibility.
+    """
+    sample = _make_sample(1401, specimen_id="SPEC_F4", profile="soft_fresh", freshness="verified_fresh")
+    rec = dict(sample.record)
+
+    # (a) Top-level recorded_replay vs stale nested original_physical MUST fail closed
+    mismatched = json.loads(json.dumps(rec))
+    mismatched["source_provenance"] = SourceProvenance.RECORDED_REPLAY.value
+    elig_mis = evaluate_training_eligibility_by_task(mismatched)
+    assert elig_mis["freshness"]["eligible"] is False
+    assert any("provenance_mismatch" in r or "ineligible_provenance" in r for r in elig_mis["freshness"]["reasons"])
+    assert validate_worker_collection_record(mismatched) != []
+
+    # (b) data_quality_status UNLABELLED or training_eligible=False MUST fail closed
+    for bad_qc in (
+        {"status": "UNLABELLED", "training_eligible": False},
+        {"status": "GOLD", "training_eligible": False},
+        {"status": "UNLABELLED"},
+    ):
+        rec_qc = json.loads(json.dumps(rec))
+        rec_qc["data_quality_status"] = bad_qc
+        elig_qc = evaluate_training_eligibility_by_task(rec_qc)
+        assert elig_qc["freshness"]["eligible"] is False
+
+    # (c) Laundered provenance MUST fail validate_worker_collection_record
+    laundered = json.loads(json.dumps(rec))
+    laundered["provenance"]["source_provenance"] = SourceProvenance.ORIGINAL_PHYSICAL.value
+    laundered["provenance"]["original_source_provenance"] = SourceProvenance.RECORDED_REPLAY.value
+    laundered["source_provenance"] = SourceProvenance.ORIGINAL_PHYSICAL.value
+    laundered["original_source_provenance"] = SourceProvenance.RECORDED_REPLAY.value
+    errs_launder = validate_worker_collection_record(laundered)
+    assert any("Laundered provenance" in e for e in errs_launder)
+
+    # (d) Tampered recorded_replay record claiming eligible=True MUST fail validate_worker_collection_record
+    replay_rec = json.loads(
+        json.dumps(
+            _make_sample(
+                1402,
+                specimen_id="SPEC_F4_REPLAY",
+                profile="soft_fresh",
+                freshness="verified_fresh",
+                source_provenance=SourceProvenance.RECORDED_REPLAY,
+            ).record
+        )
+    )
+    assert validate_worker_collection_record(replay_rec) == []
+    replay_rec["training_eligibility_by_task"]["freshness"]["eligible"] = True
+    errs_tamper = validate_worker_collection_record(replay_rec)
+    assert any("contradicts computed eligibility" in e for e in errs_tamper)
+
+
+def test_regression_finding5_online_enroll_provenance_and_eager_load_state_validation(tmp_path: Path):
+    """Finding 5 (+ Nit 5): enroll_new_class enforces physical-original provenance guard, and
+    load_state eagerly rejects tampered cross-task enrolled_classes.
+    """
+    clf = TaskScopedClassifier.load_legacy_gen3_product_identity(REAL_GEN3_MODEL, meta_path=REAL_GEN3_META)
+    state_path = tmp_path / "tasks" / "product_identity" / "online_state.npz"
+    adapter = TaskScopedOnlineAdapter(TaskName.PRODUCT_IDENTITY, clf, state_path=state_path)
+    ep, _, _ = _make_tactile_episode(1501, profile="flaky_crisp")
+
+    # Replays / synthetic fixtures MUST be blocked on enroll_new_class
+    for bad_prov in (
+        SourceProvenance.RECORDED_REPLAY,
+        SourceProvenance.SYNTHETIC_FIXTURE,
+        SourceProvenance.AUGMENTED,
+        SourceProvenance.DERIVED,
+    ):
+        with pytest.raises(GroundTruthViolationError):
+            adapter.enroll_new_class("sourdough_loaf", [ep], source_provenance=bad_prov)
+    assert adapter.online_updates == 0
+    assert not state_path.exists()
+
+    # Physical-original enrollment succeeds and persists
+    adapter.enroll_new_class("sourdough_loaf", [ep], source_provenance=SourceProvenance.ORIGINAL_PHYSICAL)
+    assert state_path.exists()
+
+    # Nit 5: tampering online_state.npz with a cross-task class ('verified_fresh') fails eagerly on load_state()
+    with np.load(state_path, allow_pickle=False) as d:
+        phis = d["sample_phis"].copy()
+        zs = d["sample_zs"].copy()
+        meta = json.loads(str(d["state_json"].item()))
+    meta["enrolled_classes"].append("verified_fresh")
+    np.savez_compressed(state_path, sample_phis=phis, sample_zs=zs, state_json=np.array(json.dumps(meta), dtype=np.str_))
+
+    fresh_adapter = TaskScopedOnlineAdapter(TaskName.PRODUCT_IDENTITY, clf, state_path=state_path)
+    with pytest.raises(TaskVocabularyError):
+        fresh_adapter.load_state()
+
+
+def test_regression_finding6_custom_task_only_correction_and_hardened_nits(tmp_path: Path):
+    """Finding 6 (+ Nits 1, 2, 4): apply_label_correction works on custom-task-only records,
+    evaluate_task_data_gate fails closed on raw replay/model_prediction dicts, custom closed
+    vocabularies without verified_ prefix are blocked in product_identity, and default
+    NoRegressionGateConfig keeps min_eval_episodes=8.
+    """
+    reg = build_default_task_registry()
+    reg.register(
+        TaskDefinition(
+            name="crumb_density",
+            field_name="crumb_density",
+            phase_enabled=False,
+            gated=True,
+            closed_vocabulary=("dense_crumb", "open_crumb"),  # intentionally no `verified_` prefix (Nit 4)
+            data_gate=TaskDataGateConfig(min_unique_specimens_total=4, min_unique_specimens_per_class=2),
+        )
+    )
+
+    # Nit 4: custom closed vocabulary without `verified_` prefix is rejected in product_identity
+    with pytest.raises(TaskVocabularyError):
+        reg.validate_label(TaskName.PRODUCT_IDENTITY, "dense_crumb")
+
+    # Finding 6: custom-task-only record (all 4 built-in fields None) corrected cleanly without crash
+    _, raw_sha, active_sha = _make_tactile_episode(1601, profile="soft_fresh")
+    custom_rec = build_worker_collection_record(
+        physical_specimen_id="SPEC_CUSTOM_01",
+        original_recording_id="rec_custom_01",
+        batch_id="B_CUSTOM",
+        operator_pseudonym="op_0123456789abcdef",
+        device_pseudonym="dev_0123456789abcdef",
+        raw_tactile_measurements={"npz_file": "episodes/rec_custom_01.npz", "raw_tactile_sha256": raw_sha},
+        extra_task_labels={"crumb_density": "dense_crumb"},
+        label_source="qa_supervisor",
+        raw_tactile_sha256=raw_sha,
+        active_contact_tactile_sha256=active_sha,
+        registry=reg,
+    )
+    assert validate_worker_collection_record(custom_rec, registry=reg) == []
+    assert custom_rec["training_eligibility_by_task"]["crumb_density"]["eligible"] is True
+
+    corrected = apply_label_correction(
+        custom_rec,
+        field="crumb_density",
+        new_value="open_crumb",
+        reason="Cross-section inspection showed open crumb",
+        actor_pseudonym="op_0123456789abcdef",
+        label_source="qa_supervisor",
+        registry=reg,
+    )
+    assert validate_worker_collection_record(corrected, registry=reg) == []
+    assert corrected["extra_task_labels"]["crumb_density"] == "open_crumb"
+    assert corrected["label_source"] == "qa_supervisor"
+    assert corrected["label_corrections"][0]["field"] == "crumb_density"
+    assert corrected["label_corrections"][0]["old_value"] == "dense_crumb"
+    assert corrected["label_corrections"][0]["new_value"] == "open_crumb"
+    assert corrected["training_eligibility_by_task"]["crumb_density"]["eligible"] is True
+
+    # Nit 1: direct evaluate_task_data_gate on raw dicts fails closed on recorded_replay / model_prediction
+    raw_bad_dicts = [
+        {
+            "physical_specimen_id": f"BAD_R_{i}",
+            "freshness": "verified_fresh" if i % 2 == 0 else "verified_stale",
+            "source_provenance": "recorded_replay",
+            "label_source": "human_worker_verified",
+        }
+        for i in range(12)
+    ] + [
+        {
+            "physical_specimen_id": f"BAD_M_{i}",
+            "freshness": "verified_fresh" if i % 2 == 0 else "verified_stale",
+            "source_provenance": "original_physical",
+            "label_source": "model_prediction",
+        }
+        for i in range(12)
+    ]
+    gate_bad = evaluate_task_data_gate(TaskName.FRESHNESS, raw_bad_dicts)
+    assert gate_bad.status == "INSUFFICIENT_DATA"
+    assert gate_bad.passed is False
+    assert gate_bad.unique_specimens_total == 0
+
+    # Nit 2: default NoRegressionGateConfig enforces min_eval_episodes=8 (holds when benchmark n=4 < 8)
+    small_samples = [
+        _make_sample(1700 + i, specimen_id=f"SM_FR_{i}", profile="soft_fresh", freshness="verified_fresh")
+        for i in range(6)
+    ] + [
+        _make_sample(1800 + i, specimen_id=f"SM_ST_{i}", profile="hard_stale", freshness="verified_stale")
+        for i in range(6)
+    ]
+    res_small = train_and_evaluate_task(TaskName.FRESHNESS, small_samples, models_root=tmp_path / "models_nit2", seed=3)
+    assert res_small.promoted is False
+    assert res_small.status == "HELD_INSUFFICIENT_DATA"
+
 

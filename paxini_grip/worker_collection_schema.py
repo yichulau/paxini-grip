@@ -39,9 +39,13 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from uuid import uuid4
 
 from .episode_qc import (
+    QC_STATUS_GOLD,
     QC_STATUS_REJECTED,
     QC_STATUS_REVIEW,
+    QC_STATUS_SILVER,
+    QC_STATUS_UNLABELLED,
     SourceProvenance,
+    VALID_SOURCE_PROVENANCES,
     is_production_eligible_provenance,
     normalize_source_provenance,
     pseudonymize_identifier,
@@ -258,23 +262,55 @@ def evaluate_training_eligibility_by_task(
     """
     common_blockers: List[str] = []
 
-    # 1. Provenance check (integrated with PR #11's fail-closed guard)
+    # 1. Provenance check (integrated with PR #11's fail-closed guard).
+    # Verify BOTH nested `provenance` and top-level fields fail-closed and reject mismatches.
     prov_block = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else {}
-    prov_probe = {
-        "source_provenance": prov_block.get("source_provenance", record.get("source_provenance")),
-        "original_source_provenance": prov_block.get(
-            "original_source_provenance", record.get("original_source_provenance")
-        ),
-    }
-    prov_ok, prov_reason = is_production_eligible_provenance(
-        prov_probe,
-        trust_legacy_missing=trust_legacy_missing,
-        allow_non_physical=allow_non_physical,
-    )
-    if not prov_ok:
-        common_blockers.append(f"ineligible_provenance:{prov_reason}")
+    has_nested_src = "source_provenance" in prov_block
+    has_top_src = "source_provenance" in record
+    has_nested_orig = "original_source_provenance" in prov_block
+    has_top_orig = "original_source_provenance" in record
 
-    # 2. Exclusion / undo / invalidation / QC checks
+    nested_src = normalize_source_provenance(prov_block.get("source_provenance")) if has_nested_src else None
+    top_src = normalize_source_provenance(record.get("source_provenance")) if has_top_src else None
+    nested_orig = normalize_source_provenance(prov_block.get("original_source_provenance")) if has_nested_orig else None
+    top_orig = normalize_source_provenance(record.get("original_source_provenance")) if has_top_orig else None
+
+    if has_nested_src and has_top_src and nested_src != top_src:
+        common_blockers.append(
+            f"provenance_mismatch:source_provenance(nested={nested_src},top={top_src})"
+        )
+    if has_nested_orig and has_top_orig and nested_orig != top_orig:
+        common_blockers.append(
+            f"provenance_mismatch:original_source_provenance(nested={nested_orig},top={top_orig})"
+        )
+
+    probes: List[Dict[str, Any]] = []
+    if has_nested_src or has_nested_orig:
+        probes.append(
+            {
+                "source_provenance": nested_src if has_nested_src else top_src,
+                "original_source_provenance": nested_orig if has_nested_orig else top_orig,
+            }
+        )
+    if has_top_src or has_top_orig or not probes:
+        probes.append(
+            {
+                "source_provenance": top_src if has_top_src else nested_src,
+                "original_source_provenance": top_orig if has_top_orig else nested_orig,
+            }
+        )
+    for probe in probes:
+        prov_ok, prov_reason = is_production_eligible_provenance(
+            probe,
+            trust_legacy_missing=trust_legacy_missing,
+            allow_non_physical=allow_non_physical,
+        )
+        if not prov_ok:
+            blocker = f"ineligible_provenance:{prov_reason}"
+            if blocker not in common_blockers:
+                common_blockers.append(blocker)
+
+    # 2. Exclusion / undo / invalidation / QC checks (fail-closed)
     if bool(record.get("excluded_from_training", False)):
         common_blockers.append("excluded_from_training")
     gt_status = str(record.get("ground_truth_status") or "").strip().lower()
@@ -282,12 +318,13 @@ def evaluate_training_eligibility_by_task(
         common_blockers.append(f"ground_truth_status:{gt_status}")
 
     qc = record.get("data_quality_status")
-    qc_status = (
-        str(qc.get("status") or "").strip().upper()
-        if isinstance(qc, Mapping)
-        else str(qc or "").strip().upper()
-    )
-    if qc_status in (QC_STATUS_REJECTED, QC_STATUS_REVIEW):
+    if isinstance(qc, Mapping):
+        qc_status = str(qc.get("status") or "").strip().upper()
+        if qc.get("training_eligible") is False:
+            common_blockers.append("qc_training_eligible_false")
+    else:
+        qc_status = str(qc or "").strip().upper()
+    if qc_status and qc_status not in (QC_STATUS_GOLD, QC_STATUS_SILVER):
         common_blockers.append(f"qc_status:{qc_status}")
 
     # 3. Calibration validity check
@@ -337,7 +374,7 @@ def evaluate_training_eligibility_by_task(
             reasons.append(f"missing_label:{tdef.field_name}")
         else:
             try:
-                tdef.validate_label(raw_lbl, allow_none=False)
+                registry.validate_label(task_name, raw_lbl, allow_none=False)
             except TaskVocabularyError:
                 reasons.append(f"invalid_label_for_task:{task_name}:{raw_lbl}")
 
@@ -628,10 +665,15 @@ def apply_label_correction(
     updated["label_corrections"] = corrections
 
     # Update label_source if previously unlabelled or keep latest verified source
-    has_any_label = any(
-        updated.get(k) is not None
-        for k in ("product_identity", "freshness", "proofing_condition", "texture_firmness")
-    ) or bool(updated.get("physical_properties"))
+    extra_vals = dict(updated.get("extra_task_labels") or {}).values()
+    has_any_label = (
+        any(
+            updated.get(k) is not None
+            for k in ("product_identity", "freshness", "proofing_condition", "texture_firmness")
+        )
+        or any(v is not None for v in extra_vals)
+        or bool(updated.get("physical_properties"))
+    )
     updated["label_source"] = validated_source if has_any_label else "unlabelled"
 
     # Recompute missing_label_indicators & training_eligibility_by_task
@@ -656,6 +698,7 @@ def validate_worker_collection_record(
     record: Mapping[str, Any],
     *,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    allow_non_physical: bool = False,
 ) -> List[str]:
     """Validate a canonical v2.0.0 worker collection record; return list of errors (empty == valid)."""
     errors: List[str] = []
@@ -698,6 +741,13 @@ def validate_worker_collection_record(
             label_source=str(record.get("label_source") or "unlabelled"),
             extra_task_labels=record.get("extra_task_labels") or {},
         )
+        # Also validate product_identity & extra_task_labels against custom tasks in `registry`
+        if gt.product_identity is not None:
+            registry.validate_label(TaskName.PRODUCT_IDENTITY, gt.product_identity, allow_none=False)
+        for ek, ev in gt.extra_task_labels.items():
+            if ev is not None and registry.has(ek):
+                registry.validate_label(ek, ev, allow_none=False)
+
         expected_missing = gt.missing_label_indicators()
         actual_missing = record.get("missing_label_indicators")
         if not isinstance(actual_missing, Mapping):
@@ -712,7 +762,7 @@ def validate_worker_collection_record(
     except (GroundTruthViolationError, TaskVocabularyError, ValueError) as exc:
         errors.append(str(exc))
 
-    # Provenance block
+    # Provenance block: validate legality, prevent laundering, and verify top-level agreement
     prov = record.get("provenance")
     if not isinstance(prov, Mapping):
         errors.append("provenance must be a mapping.")
@@ -720,6 +770,38 @@ def validate_worker_collection_record(
         for pk in ("source_provenance", "original_source_provenance", "raw_tactile_sha256"):
             if pk not in prov:
                 errors.append(f"provenance missing required key: {pk}")
+
+        p_src = normalize_source_provenance(prov.get("source_provenance"))
+        p_orig = normalize_source_provenance(prov.get("original_source_provenance"))
+        if p_src is not None and p_src not in VALID_SOURCE_PROVENANCES:
+            errors.append(f"Invalid provenance.source_provenance={p_src!r}.")
+        if p_orig is not None and p_orig not in VALID_SOURCE_PROVENANCES:
+            errors.append(f"Invalid provenance.original_source_provenance={p_orig!r}.")
+        if p_src == SourceProvenance.ORIGINAL_PHYSICAL.value and p_orig not in (
+            None,
+            SourceProvenance.ORIGINAL_PHYSICAL.value,
+        ):
+            errors.append(
+                f"Laundered provenance: source_provenance='original_physical' cannot have "
+                f"original_source_provenance={p_orig!r}."
+            )
+        if p_orig == SourceProvenance.CORRECTED_LABEL.value:
+            errors.append("provenance.original_source_provenance cannot be 'corrected_label'.")
+
+        if "source_provenance" in record:
+            top_src = normalize_source_provenance(record.get("source_provenance"))
+            if top_src != p_src:
+                errors.append(
+                    f"Top-level source_provenance={top_src!r} disagrees with "
+                    f"provenance.source_provenance={p_src!r}."
+                )
+        if "original_source_provenance" in record:
+            top_orig = normalize_source_provenance(record.get("original_source_provenance"))
+            if top_orig != p_orig:
+                errors.append(
+                    f"Top-level original_source_provenance={top_orig!r} disagrees with "
+                    f"provenance.original_source_provenance={p_orig!r}."
+                )
 
     # Raw tactile measurements
     if not isinstance(record.get("raw_tactile_measurements"), Mapping):
@@ -757,16 +839,29 @@ def validate_worker_collection_record(
                 except PseudonymValidationError as exc:
                     errors.append(str(exc))
 
-    # Training eligibility by task
+    # Training eligibility by task (presence + strict fail-closed consistency check)
     elig = record.get("training_eligibility_by_task")
     if not isinstance(elig, Mapping):
         errors.append("training_eligibility_by_task must be a mapping.")
     else:
+        expected_elig = evaluate_training_eligibility_by_task(
+            record,
+            registry=registry,
+            allow_non_physical=allow_non_physical,
+        )
         for tname in registry.list_tasks():
             if tname not in elig or not isinstance(elig[tname], Mapping):
                 errors.append(f"training_eligibility_by_task missing task entry: {tname}")
             elif "eligible" not in elig[tname] or "reasons" not in elig[tname]:
                 errors.append(f"training_eligibility_by_task[{tname!r}] must contain 'eligible' and 'reasons'.")
+            else:
+                exp_ok = bool(expected_elig[tname]["eligible"])
+                got_ok = bool(elig[tname]["eligible"])
+                if got_ok != exp_ok:
+                    errors.append(
+                        f"training_eligibility_by_task[{tname!r}].eligible={got_ok!r} contradicts "
+                        f"computed eligibility={exp_ok!r} (reasons={expected_elig[tname]['reasons']})."
+                    )
 
     return errors
 
@@ -835,30 +930,50 @@ def upgrade_legacy_record(
             out["original_source_provenance"] = outer_orig
             out.setdefault("provenance", {})["original_source_provenance"] = outer_orig
         # Sync any outer supervisor corrections appended via VisuoTactileDatasetRecorder.correct_episode_label
+        # Match by (timestamp_utc, field, new_value) so prior apply_label_correction entries never hide new ones,
+        # and always record the true prior value of THAT orthogonal field (never a different field's label).
         outer_hist = list(m.get("correction_history") or ())
         existing_corrs = list(out.get("label_corrections") or ())
-        if len(outer_hist) > len(existing_corrs):
-            for idx, ch in enumerate(outer_hist[len(existing_corrs) :], start=len(existing_corrs)):
-                if not isinstance(ch, Mapping):
-                    continue
-                new_l = ch.get("new_label")
-                routed_new = registry.infer_task_for_legacy_label(new_l)
-                corr_field = routed_new[0] if routed_new is not None else "product_identity"
-                actor_raw = ch.get("actor_pseudonym") or ch.get("supervisor_id") or ch.get("actor") or "supervisor"
-                existing_corrs.append(
-                    LabelCorrectionEntry(
-                        correction_id=str(ch.get("correction_id") or f"corr_sync_{idx + 1}"),
-                        timestamp_utc=str(ch.get("timestamp_utc") or out.get("recorded_at_utc") or ""),
-                        field=corr_field,
-                        old_value=ch.get("old_label"),
-                        new_value=routed_new[1] if routed_new is not None else new_l,
-                        reason=str(ch.get("reason") or "supervisor_correction"),
-                        actor_pseudonym=_coerce_legacy_pseudonym(actor_raw, namespace="op", default="op_supervisor"),
-                        label_source="human_corrected",
-                    ).to_dict()
-                )
-                if routed_new is not None:
-                    out[routed_new[0]] = routed_new[1]
+        synced_sigs = {
+            (
+                str(c.get("timestamp_utc") or ""),
+                str(c.get("field") or ""),
+                str(c.get("new_value") or ""),
+            )
+            for c in existing_corrs
+            if isinstance(c, Mapping)
+        }
+        added_any = False
+        for idx, ch in enumerate(outer_hist):
+            if not isinstance(ch, Mapping):
+                continue
+            new_l = ch.get("new_label")
+            routed_new = registry.infer_task_for_legacy_label(new_l)
+            corr_field = routed_new[0] if routed_new is not None else "product_identity"
+            canon_new = routed_new[1] if routed_new is not None else new_l
+            ch_ts = str(ch.get("timestamp_utc") or out.get("recorded_at_utc") or "")
+            sig = (ch_ts, corr_field, str(canon_new or ""))
+            if sig in synced_sigs:
+                continue
+            synced_sigs.add(sig)
+            true_old_val = out.get(corr_field)
+            actor_raw = ch.get("actor_pseudonym") or ch.get("supervisor_id") or ch.get("actor") or "supervisor"
+            existing_corrs.append(
+                LabelCorrectionEntry(
+                    correction_id=str(ch.get("correction_id") or f"corr_sync_{idx + 1}"),
+                    timestamp_utc=ch_ts,
+                    field=corr_field,
+                    old_value=true_old_val,
+                    new_value=canon_new,
+                    reason=str(ch.get("reason") or "supervisor_correction"),
+                    actor_pseudonym=_coerce_legacy_pseudonym(actor_raw, namespace="op", default="op_supervisor"),
+                    label_source="human_corrected",
+                ).to_dict()
+            )
+            if routed_new is not None:
+                out[routed_new[0]] = routed_new[1]
+            added_any = True
+        if added_any:
             out["label_corrections"] = existing_corrs
             out["label_source"] = "human_corrected"
             gt_sync = SpecimenGroundTruth(
@@ -909,7 +1024,7 @@ def upgrade_legacy_record(
     else:
         label_source = "unlabelled" if is_unverified else "legacy_import"
 
-    # 3-4. Deterministic orthogonal ground-truth routing (NEVER guess missing fields!)
+    # 3-4. Strict validation of explicit orthogonal fields + deterministic routing of flat legacy fields
     product_identity: Optional[str] = None
     freshness: Optional[str] = None
     proofing_condition: Optional[str] = None
@@ -917,19 +1032,34 @@ def upgrade_legacy_record(
     physical_properties = validate_physical_properties(m.get("physical_properties"))
 
     if not is_unverified and label_source != "unlabelled":
-        # Candidate label fields in priority order (never reading `prediction`!)
-        candidate_fields: List[Tuple[str, Any]] = [
-            ("product_identity", m.get("product_identity")),
-            ("freshness", m.get("freshness")),
-            ("proofing_condition", m.get("proofing_condition")),
-            ("texture_firmness", m.get("texture_firmness")),
+        # (a) Explicit orthogonal fields MUST validate strictly against their own task vocabulary
+        #     (NEVER silently copy a cross-task label into another field!).
+        if not is_missing_label(m.get("product_identity")):
+            product_identity = registry.validate_label(
+                TaskName.PRODUCT_IDENTITY, m.get("product_identity"), allow_none=False
+            )
+        if not is_missing_label(m.get("freshness")):
+            freshness = registry.validate_label(
+                TaskName.FRESHNESS, m.get("freshness"), allow_none=False
+            )
+        if not is_missing_label(m.get("proofing_condition")):
+            proofing_condition = registry.validate_label(
+                TaskName.PROOFING_CONDITION, m.get("proofing_condition"), allow_none=False
+            )
+        if not is_missing_label(m.get("texture_firmness")):
+            texture_firmness = registry.validate_label(
+                TaskName.TEXTURE_FIRMNESS, m.get("texture_firmness"), allow_none=False
+            )
+
+        # (b) Flat legacy fields (never reading `prediction`!) routed deterministically ONLY to empty slots
+        legacy_flat_fields: List[Tuple[str, Any]] = [
             ("verified_condition", m.get("verified_condition")),
             ("ground_truth_label", m.get("ground_truth_label")),
             ("object_label", m.get("object_label")),
             ("product_id", m.get("product_id")),
         ]
 
-        for fname, raw_val in candidate_fields:
+        for fname, raw_val in legacy_flat_fields:
             if is_missing_label(raw_val):
                 continue
             routed = registry.infer_task_for_legacy_label(raw_val)
@@ -937,8 +1067,6 @@ def upgrade_legacy_record(
                 continue
             tname, canon_lbl = routed
             if tname == TaskName.PRODUCT_IDENTITY.value and product_identity is None:
-                # Don't let fallback placeholder 'bread' overwrite if a real SKU wasn't set?
-                # Keep real product_id / product_identity / object_label deterministically.
                 if fname == "product_id" and canon_lbl == "unspecified":
                     continue
                 product_identity = canon_lbl

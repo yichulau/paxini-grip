@@ -399,7 +399,13 @@ class TaskDefinition:
                 raise ValueError(f"Task {norm!r} closed_vocabulary must contain at least 2 distinct labels")
             object.__setattr__(self, "closed_vocabulary", vocab)
 
-    def validate_label(self, label: Any, *, allow_none: bool = False) -> Optional[str]:
+    def validate_label(
+        self,
+        label: Any,
+        *,
+        allow_none: bool = False,
+        forbidden_labels: Optional[Iterable[str]] = None,
+    ) -> Optional[str]:
         """Validate a single label against this task's isolated vocabulary."""
         norm = normalize_optional_label(label)
         if norm is None:
@@ -418,10 +424,11 @@ class TaskDefinition:
             return norm
 
         # Open/extensible SKU vocabulary (e.g. product_identity):
-        # Strictly forbid ANY condition label or `verified_*` token from leaking in.
-        if norm in ALL_CONDITION_LABELS or norm.startswith("verified_"):
+        # Strictly forbid ANY condition label, `verified_*` token, or other closed task vocabulary.
+        extra_forbidden = set(forbidden_labels or ())
+        if norm in ALL_CONDITION_LABELS or norm in extra_forbidden or norm.startswith("verified_"):
             raise TaskVocabularyError(
-                f"Condition label {label!r} is strictly forbidden in task {self.name!r}; "
+                f"Condition/cross-task label {label!r} is strictly forbidden in task {self.name!r}; "
                 "product identity and condition tasks must remain strictly isolated."
             )
         if not _SLUG_RE.match(norm):
@@ -430,7 +437,12 @@ class TaskDefinition:
             )
         return norm
 
-    def validate_vocabulary(self, class_names: Sequence[str]) -> Tuple[str, ...]:
+    def validate_vocabulary(
+        self,
+        class_names: Sequence[str],
+        *,
+        forbidden_labels: Optional[Iterable[str]] = None,
+    ) -> Tuple[str, ...]:
         """Validate an entire classifier class list against this task's vocabulary."""
         if not class_names or len(class_names) < 2:
             raise TaskVocabularyError(
@@ -439,7 +451,7 @@ class TaskDefinition:
         validated: List[str] = []
         seen: Set[str] = set()
         for raw in class_names:
-            lbl = self.validate_label(raw, allow_none=False)
+            lbl = self.validate_label(raw, allow_none=False, forbidden_labels=forbidden_labels)
             assert lbl is not None
             if lbl in seen:
                 raise TaskVocabularyError(
@@ -521,6 +533,13 @@ class TaskRegistry:
     def gated_tasks(self) -> Tuple[str, ...]:
         return tuple(name for name, td in self._tasks.items() if td.gated and not td.phase_enabled)
 
+    def _other_closed_labels(self, exclude_task: str) -> Set[str]:
+        out: Set[str] = set()
+        for name, td in self._tasks.items():
+            if name != exclude_task and td.closed_vocabulary is not None:
+                out.update(td.closed_vocabulary)
+        return out
+
     def validate_label(
         self,
         task_name: Union[str, TaskName],
@@ -528,14 +547,23 @@ class TaskRegistry:
         *,
         allow_none: bool = False,
     ) -> Optional[str]:
-        return self.get(task_name).validate_label(label, allow_none=allow_none)
+        td = self.get(task_name)
+        return td.validate_label(
+            label,
+            allow_none=allow_none,
+            forbidden_labels=self._other_closed_labels(td.name),
+        )
 
     def validate_vocabulary(
         self,
         task_name: Union[str, TaskName],
         class_names: Sequence[str],
     ) -> Tuple[str, ...]:
-        return self.get(task_name).validate_vocabulary(class_names)
+        td = self.get(task_name)
+        return td.validate_vocabulary(
+            class_names,
+            forbidden_labels=self._other_closed_labels(td.name),
+        )
 
     def infer_task_for_legacy_label(self, raw_label: Any) -> Optional[Tuple[str, str]]:
         """Deterministically route a single flat legacy label to its exact orthogonal task.
@@ -770,6 +798,46 @@ def evaluate_task_data_gate(
             entry = elig_map[task_def.name]
             if isinstance(entry, Mapping) and not bool(entry.get("eligible", False)):
                 continue
+        else:
+            # Defensive fail-closed checks for direct callers passing raw dicts without precomputed eligibility
+            if bool(rec.get("excluded_from_training", False)):
+                continue
+            gt_st = str(rec.get("ground_truth_status") or "").strip().lower()
+            if gt_st in ("undone", "invalidated"):
+                continue
+            if "label_source" in rec:
+                try:
+                    lsrc = validate_label_source(
+                        str(rec.get("label_source")) if rec.get("label_source") is not None else None,
+                        allow_unlabelled=True,
+                    )
+                    if lsrc == "unlabelled":
+                        continue
+                except GroundTruthViolationError:
+                    continue
+            prov_block = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else None
+            if (
+                prov_block is not None
+                or "source_provenance" in rec
+                or "original_source_provenance" in rec
+            ):
+                from .episode_qc import is_production_eligible_provenance
+
+                probe = {
+                    "source_provenance": (
+                        prov_block.get("source_provenance")
+                        if prov_block is not None and "source_provenance" in prov_block
+                        else rec.get("source_provenance")
+                    ),
+                    "original_source_provenance": (
+                        prov_block.get("original_source_provenance")
+                        if prov_block is not None and "original_source_provenance" in prov_block
+                        else rec.get("original_source_provenance")
+                    ),
+                }
+                prov_ok, _ = is_production_eligible_provenance(probe, trust_legacy_missing=False)
+                if not prov_ok:
+                    continue
 
         raw_lbl = rec.get(task_def.field_name)
         if raw_lbl is None and isinstance(rec.get("extra_task_labels"), Mapping):
@@ -777,7 +845,7 @@ def evaluate_task_data_gate(
         if is_missing_label(raw_lbl):
             continue
         try:
-            lbl = task_def.validate_label(raw_lbl, allow_none=False)
+            lbl = registry.validate_label(task_def.name, raw_lbl, allow_none=False)
         except TaskVocabularyError:
             continue
         assert lbl is not None
