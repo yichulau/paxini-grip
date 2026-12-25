@@ -474,17 +474,22 @@ class TaskScopedOnlineAdapter:
         target = Path(path) if path is not None else self.state_path
         if target is None or not target.exists():
             return False
+        # Eagerly validate persisted enrolled_classes and sample labels against this task's vocabulary
+        # BEFORE adapter.check_state_compatibility() so cross-task tampering raises TaskVocabularyError
+        # instead of being masked as a silent False compatibility return.
+        try:
+            with np.load(target, allow_pickle=False) as data:
+                meta = json.loads(str(data["state_json"].item()))
+        except Exception:
+            return False
+        for cls_lbl in meta.get("enrolled_classes") or []:
+            self.registry.validate_label(self.task_name, cls_lbl, allow_none=False)
+        for sm in meta.get("sample_meta") or []:
+            if isinstance(sm, Mapping) and "label" in sm:
+                self.registry.validate_label(self.task_name, sm["label"], allow_none=False)
         compat = self.adapter.check_state_compatibility(target)
         if not compat["compatible"]:
             return False
-        # Eagerly validate persisted enrolled_classes and sample labels against this task's vocabulary
-        with np.load(target, allow_pickle=False) as data:
-            meta = json.loads(str(data["state_json"].item()))
-        for cls_lbl in meta.get("enrolled_classes", []):
-            self.registry.validate_label(self.task_name, cls_lbl, allow_none=False)
-        for sm in meta.get("sample_meta", []):
-            if isinstance(sm, Mapping) and "label" in sm:
-                self.registry.validate_label(self.task_name, sm["label"], allow_none=False)
         return self.adapter.load_state(target)
 
     def telemetry(self) -> Dict[str, Any]:
