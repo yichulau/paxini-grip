@@ -39,3 +39,5 @@ include = ["paxini_grip*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "resources/scripts"]
+# Repo root on sys.path so `scripts.*` imports work under both `pytest` and `python -m pytest`.
+pythonpath = ["."]

@@ -22,6 +22,7 @@ the stroke is auto-scored into the Factory Batch QA Verdict & Batch Yield Log.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field as _dc_field
 import math
 import os
 from pathlib import Path
@@ -1283,6 +1284,626 @@ class CollectionGuide:
                 recording.flush(timeout_sec=3)
             except RuntimeError as exc:
                 print(f"Could not refresh the final viewer frame: {exc}")
+
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Worker Mode (Section 10): simplified hands-free primary screen.
+# Technical telemetry lives ONLY in the Administrator / Diagnostic view.
+# ---------------------------------------------------------------------------
+
+
+WORKER_GLOVE_BADGES = {"connected": "🟢", "reconnecting": "🟡", "disconnected": "🔴"}
+WORKER_CAL_BADGES = {"ready": "🟢", "calibrating": "🔵", "drift_warning": "🟡", "required": "🔴"}
+WORKER_SYNC_BADGES = {"synced": "🟢", "syncing": "🔵", "queued_offline": "🟡", "error": "🔴", "disabled": "⚪"}
+WORKER_FEEDBACK_BADGES = {"success": "✅", "error": "❌", "warning": "⚠️", "info": "ℹ️", "": ""}
+WORKER_INSTRUCTION_BADGES = {"success": "🟢", "error": "🔴", "warning": "🟡", "action": "🔵", "info": "⚪"}
+WORKER_CONTROL_KEYS = ("next_task", "undo", "recalibrate", "pause", "language", "confirm")
+
+_WORKER_BANNER_COLORS = {
+    "success": (32, 158, 104),
+    "error": (176, 52, 58),
+    "warning": (196, 132, 24),
+    "action": (28, 96, 150),
+    "info": (40, 64, 72),
+}
+
+
+@dataclass(frozen=True)
+class WorkerHudSnapshot:
+    """Render-ready Worker Mode view-model (pure data; no hardware or Rerun handles)."""
+
+    lang: str = "en"
+    instruction_key: str = "connect_glove"
+    instruction_kwargs: Dict[str, object] = _dc_field(default_factory=dict)
+    instruction_kind: str = "action"
+    guidance_key: Optional[str] = None
+    guidance_kwargs: Dict[str, object] = _dc_field(default_factory=dict)
+    feedback_kind: str = ""
+    feedback_key: Optional[str] = None
+    feedback_kwargs: Dict[str, object] = _dc_field(default_factory=dict)
+    glove_status: str = "disconnected"
+    calibration_status: str = "required"
+    product_name: str = ""
+    batch_id: Optional[str] = None
+    verified_condition: str = ""
+    task_id: str = ""
+    task_done: int = 0
+    task_target: int = 0
+    next_specimen_id: Optional[str] = None
+    accepted: int = 0
+    rejected: int = 0
+    today_accepted: int = 0
+    today_rejected: int = 0
+    sync_status: str = "disabled"
+    sync_pending: int = 0
+    paused: bool = False
+    batch_complete: bool = False
+    alerts: Tuple[str, ...] = ()
+    diagnostics: Dict[str, object] = _dc_field(default_factory=dict)
+    # Section 6 Collection-First Pilot Mode (safe defaults: experimental feedback only)
+    pilot_collection: bool = True
+    autonomous_decision_allowed: bool = False
+    decision_mode: str = "experimental_feedback_only"
+    model_feedback: Optional[Dict[str, object]] = None
+
+
+def format_worker_pilot_banner_markdown(s: WorkerHudSnapshot) -> str:
+    """Localised Collection-First Pilot banner / experimental-feedback disclaimer (blockquote).
+
+    Shown whenever pilot collection mode is on OR autonomous decisions are not allowed.
+    Returns ``""`` only for an explicitly production-certified, non-pilot session.
+    """
+    from .i18n import t
+
+    if not s.pilot_collection and s.autonomous_decision_allowed:
+        return ""
+    lines = []
+    if s.pilot_collection:
+        lines += [f"> ### {t('pilot_banner_title', s.lang)}", ">",
+                  f"> 🎯 {t('pilot_banner_objective', s.lang)}", ">"]
+    lines.append(f"> ⚠️ **{t('pilot_banner_disclaimer', s.lang)}**")
+    return "\n".join(lines)
+
+
+def format_worker_model_feedback(s: WorkerHudSnapshot) -> Optional[str]:
+    """Last model prediction framed as experimental feedback (never a PASS / FAIL gate verdict)."""
+    from .i18n import has_key, t
+
+    fb = s.model_feedback
+    if not isinstance(fb, dict):
+        return None
+    label = str(fb.get("predicted_class") or fb.get("label") or t("value_none", s.lang))
+    if has_key("condition_" + label):
+        label = t("condition_" + label, s.lang)
+    conf = fb.get("confidence")
+    try:
+        conf_pct = f"{float(conf) * 100:.0f}" if conf is not None else "?"
+    except (TypeError, ValueError):
+        conf_pct = "?"
+    experimental = (
+        not s.autonomous_decision_allowed
+        or not bool(fb.get("autonomous_decision_allowed", False))
+        or fb.get("decision_mode") != "production_certified"
+    )
+    if experimental:
+        return t("model_feedback_value", s.lang, label=label, confidence=conf_pct)
+    return f"{label} · {conf_pct}%"
+
+
+def worker_progress_bar(done: int, target: int, width: int = 20) -> str:
+    if target <= 0:
+        return "░" * width
+    frac = max(0.0, min(1.0, float(done) / float(target)))
+    filled = int(round(frac * width))
+    return "█" * filled + "░" * (width - filled) + f"  {frac * 100:.0f}%"
+
+
+def format_worker_instruction_markdown(s: WorkerHudSnapshot) -> str:
+    """Large, colour-coded instruction panel in the worker's language."""
+    from .i18n import t
+
+    badge = WORKER_INSTRUCTION_BADGES.get(s.instruction_kind, "🔵")
+    lines = [f"# {badge} {t(s.instruction_key, s.lang, **s.instruction_kwargs)}"]
+    if s.feedback_key:
+        fb = WORKER_FEEDBACK_BADGES.get(s.feedback_kind, "")
+        lines.append(f"## {fb} {t(s.feedback_key, s.lang, **s.feedback_kwargs)}".rstrip())
+    if s.guidance_key:
+        lines.append(f"### ⚠️ {t(s.guidance_key, s.lang, **s.guidance_kwargs)}")
+    for key in s.alerts:
+        lines.append(f"### 🟡 {t(key, s.lang)}")
+    return "\n\n".join(lines)
+
+
+def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
+    """Primary worker status card: glove, calibration, product, batch, task, counts, sync.
+
+    Deliberately contains NO serial ports, taxel variances, drift vectors, Hz telemetry,
+    model hashes or sync logs (those live in :func:`format_worker_admin_markdown`).
+    """
+    from .i18n import t
+
+    lang = s.lang
+    none = t("value_none", lang)
+    glove = f"{WORKER_GLOVE_BADGES.get(s.glove_status, '⚪')} {t('status_glove_' + s.glove_status, lang)}"
+    cal = f"{WORKER_CAL_BADGES.get(s.calibration_status, '⚪')} {t('status_cal_' + s.calibration_status, lang)}"
+    sync_txt = t("status_sync_" + s.sync_status, lang, count=s.sync_pending)
+    sync = f"{WORKER_SYNC_BADGES.get(s.sync_status, '⚪')} {sync_txt}"
+    cond = t("condition_" + s.verified_condition, lang) if s.verified_condition else none
+    if s.batch_id:
+        task = t("task_progress", lang, done=s.task_done, target=s.task_target)
+        if s.batch_complete:
+            task = f"✅ {task} · {t('status_batch_complete', lang)}"
+    else:
+        task = none
+    rows = [
+        ("🧤", t("hud_glove_status", lang), glove),
+        ("🎯", t("hud_calibration_status", lang), cal),
+        ("🍞", t("hud_product", lang), s.product_name or none),
+        ("📦", t("hud_batch", lang), f"`{s.batch_id}`" if s.batch_id else f"🔴 {t('batch_none_selected', lang)}"),
+        ("🔬", t("hud_condition", lang), cond),
+        ("📋", t("hud_task", lang), task),
+        ("🔢", t("hud_specimen", lang), f"`{s.next_specimen_id}`" if s.next_specimen_id else none),
+        ("✅", t("hud_accepted", lang), f"**{s.accepted}**"),
+        ("❌", t("hud_rejected", lang), f"**{s.rejected}**"),
+        ("📅", t("hud_today", lang), t("today_progress", lang, accepted=s.today_accepted, rejected=s.today_rejected)),
+        ("☁️", t("hud_sync", lang), sync),
+    ]
+    feedback = format_worker_model_feedback(s)
+    if feedback is not None:
+        rows.append(("🧪", t("hud_model_feedback", lang), feedback))
+    out = [f"## {t('app_title', lang)}"]
+    banner = format_worker_pilot_banner_markdown(s)
+    if banner:
+        out += ["", banner, ""]
+    if s.paused:
+        out.append(f"### ⏸️ {t('status_paused', lang)}")
+    out += ["", "| | | |", "| :---: | :--- | :--- |"]
+    out += [f"| {icon} | **{label}** | {value} |" for icon, label, value in rows]
+    if s.batch_id and s.task_target:
+        out += ["", f"`{worker_progress_bar(s.task_done, s.task_target)}`"]
+    out += ["", f"*{t('hud_shortcuts', lang)}: {t('shortcuts_help', lang)}*",
+            f"*{t('hud_language', lang)}: {t('language_name', lang)}*"]
+    return "\n".join(out)
+
+
+def format_worker_admin_markdown(s: WorkerHudSnapshot) -> str:
+    """Administrator / Diagnostic view: raw ports, Hz, drift, taxel variance, model SHA, sync log."""
+    from .i18n import t
+
+    d = dict(s.diagnostics or {})
+    lines = [f"## 🛠️ {t('admin_title', s.lang)}", "", "| Key | Value |", "| :--- | :--- |"]
+    simple_keys = (
+        "worker_home", "device_id", "site_id", "ports", "firmware", "fingers", "glove_config_id",
+        "frame_rate_hz", "calibration_id", "calibration_phase", "model_version", "model_sha256",
+        "model_source", "app_version", "batch_journal", "recovered_events", "dataset_dir",
+        "sync_last_error", "sync_last_ok_utc", "startup_issues",
+        "pilot_collection_mode", "decision_mode", "autonomous_decision_allowed", "model_production_certified",
+    )
+    for key in simple_keys:
+        if key in d and d[key] not in (None, "", [], ()):
+            val = d[key]
+            if isinstance(val, (list, tuple)):
+                val = ", ".join(str(v) for v in val)
+            lines.append(f"| `{key}` | `{val}` |")
+    per_finger = d.get("per_finger") or {}
+    if per_finger:
+        lines += ["", "| Finger | Raw Fz (N) | Baseline Fz (N) | Drift max (N) | Drift | Taxel z var |",
+                  "| :--- | ---: | ---: | ---: | :---: | ---: |"]
+        for name, row in per_finger.items():
+            lines.append(
+                f"| {name} | {float(row.get('raw_fz_n', 0.0)):.3f} | {float(row.get('baseline_fz_n', 0.0)):.3f} | "
+                f"{float(row.get('drift_max_n', 0.0)):.3f} | {'⚠️' if row.get('drift') else '—'} | "
+                f"{float(row.get('taxel_var', 0.0)):.2f} |"
+            )
+    sync_log = list(d.get("sync_log") or [])
+    if sync_log:
+        lines += ["", "**Sync log**", ""] + [f"- `{entry}`" for entry in sync_log[-8:]]
+    events = list(d.get("recent_events") or [])
+    if events:
+        lines += ["", "**Recent events**", ""] + [f"- `{entry}`" for entry in events[-10:]]
+    return "\n".join(lines)
+
+
+def worker_mode_layout_spec(
+    finger_specs: Sequence[Tuple[str, str]],
+    *,
+    admin_diagnostics: bool = False,
+    banner: bool = True,
+    control_keys: Sequence[str] = (),
+) -> Dict[str, object]:
+    """Plain-data description of the Worker Mode Rerun layout (used by the blueprint & tests)."""
+    primary = {
+        "instruction": "worker/banner" if banner else "worker/instruction",
+        "status": "worker/status",
+        "domes": [f"sensor/{slug}/surface" for _, slug in finger_specs],
+        "force_trace": "signals/fz",
+        "controls": [f"worker/controls/{k}" for k in control_keys],
+    }
+    spec: Dict[str, object] = {"primary": primary, "diagnostics": None}
+    if admin_diagnostics:
+        spec["diagnostics"] = {
+            "text": "admin/diagnostics",
+            "series": ["signals/fz", "signals/shear", "signals/area"],
+        }
+    return spec
+
+
+def build_worker_mode_blueprint(
+    finger_specs: Sequence[Tuple[str, str]],
+    *,
+    lang: str = "en",
+    admin_diagnostics: bool = False,
+    show_diagnostics: bool = False,
+    banner: bool = True,
+    control_keys: Sequence[str] = (),
+):
+    """Simplified Worker Mode blueprint; diagnostics tab ONLY with ``--admin-diagnostics``."""
+    from .i18n import t
+
+    _, rrb = _import_rerun()
+    spec = worker_mode_layout_spec(
+        finger_specs, admin_diagnostics=admin_diagnostics, banner=banner, control_keys=control_keys
+    )
+    prim = spec["primary"]  # type: ignore[index]
+
+    def tile(origin: str):
+        return rrb.Spatial2DView(origin=origin, name=origin.split("/")[-1], background=(16, 38, 44))
+
+    if banner:
+        instruction_view = rrb.Spatial2DView(
+            origin=prim["instruction"], name=t("hud_instruction", lang), background=(16, 38, 44)
+        )
+    else:
+        instruction_view = rrb.TextDocumentView(origin=prim["instruction"], name=t("hud_instruction", lang))
+    status_view = rrb.TextDocumentView(origin=prim["status"], name=t("app_title", lang))
+    if prim["domes"]:
+        domes = rrb.Horizontal(
+            *[
+                rrb.Spatial3DView(
+                    origin=origin,
+                    name=name.split("-")[0],
+                    background=(16, 38, 44),
+                    line_grid=rrb.LineGrid3D(visible=False),
+                )
+                for (name, _), origin in zip(finger_specs, prim["domes"])
+            ]
+        )
+        tactile = rrb.Vertical(
+            domes,
+            rrb.TimeSeriesView(origin=prim["force_trace"], name="Fz (N)"),
+            row_shares=[0.74, 0.26],
+            name=t("view_tactile", lang),
+        )
+    else:
+        tactile = rrb.TextDocumentView(origin="worker/instruction", name=t("view_tactile", lang))
+    body = rrb.Horizontal(status_view, tactile, column_shares=[0.38, 0.62])
+    rows = [instruction_view, body]
+    shares = [0.22, 0.78]
+    if prim["controls"]:
+        rows.append(rrb.Horizontal(*[tile(o) for o in prim["controls"]]))
+        shares = [0.20, 0.68, 0.12]
+    primary = rrb.Vertical(*rows, row_shares=shares, name=t("view_worker", lang))
+
+    root = primary
+    diag = spec["diagnostics"]
+    if diag:
+        diagnostics = rrb.Horizontal(
+            rrb.TextDocumentView(origin=diag["text"], name=t("admin_title", lang)),  # type: ignore[index]
+            rrb.Vertical(
+                *[rrb.TimeSeriesView(origin=o, name=o.split("/")[-1]) for o in diag["series"]]  # type: ignore[index]
+            ),
+            column_shares=[0.5, 0.5],
+            name=t("view_diagnostics", lang),
+        )
+        root = rrb.Tabs(primary, diagnostics, active_tab=1 if show_diagnostics else 0)
+    return rrb.Blueprint(
+        root,
+        rrb.TimePanel(state="collapsed"),
+        rrb.BlueprintPanel(state="collapsed"),
+        rrb.SelectionPanel(state="collapsed"),
+        auto_layout=False,
+        auto_views=False,
+    )
+
+
+_WORKER_FONT_CANDIDATES_BOLD = (
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "DejaVuSans-Bold.ttf",
+)
+_WORKER_FONT_CANDIDATES = (
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "DejaVuSans.ttf",
+)
+
+
+@lru_cache(maxsize=32)
+def _worker_font(size: int, bold: bool = False):
+    """CJK-capable font (Hiragino / STHeiti / Arial Unicode / Noto CJK) so zh prompts never render as tofu."""
+    from PIL import ImageFont
+
+    for path in (_WORKER_FONT_CANDIDATES_BOLD if bold else _WORKER_FONT_CANDIDATES):
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+
+def _wrap_text(draw, text: str, font, max_width: int) -> List[str]:
+    """Word wrap for Latin scripts, per-character wrap for CJK (no spaces)."""
+    words = text.split(" ")
+    if len(words) == 1:
+        units, joiner = list(text), ""
+    else:
+        units, joiner = words, " "
+    lines: List[str] = []
+    cur = ""
+    for u in units:
+        cand = (cur + joiner + u) if cur else u
+        if draw.textlength(cand, font=font) <= max_width or not cur:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = u
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def render_worker_banner(s: WorkerHudSnapshot, width: int = 1600, height: int = 230) -> np.ndarray:
+    """Large high-contrast instruction banner (RGB uint8) readable from arm's length with gloves on."""
+    from PIL import Image, ImageDraw
+
+    from .i18n import t
+
+    kind = s.feedback_kind if s.feedback_kind in ("success", "error", "warning") else s.instruction_kind
+    bg = _WORKER_BANNER_COLORS.get(kind, _WORKER_BANNER_COLORS["action"])
+    img = Image.new("RGB", (width, height), (16, 38, 44))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((8, 8, width - 8, height - 8), radius=26, fill=bg)
+    headline = t(s.instruction_key, s.lang, **s.instruction_kwargs)
+    sub_parts = []
+    if s.feedback_key:
+        sub_parts.append(t(s.feedback_key, s.lang, **s.feedback_kwargs))
+    if s.guidance_key:
+        sub_parts.append(t(s.guidance_key, s.lang, **s.guidance_kwargs))
+    sub_parts += [t(k, s.lang) for k in s.alerts]
+    sub = "  ·  ".join(p for p in sub_parts if p and p != headline)
+    big = _worker_font(68, True)
+    lines = _wrap_text(draw, headline, big, width - 80)[:2]
+    y = 30 if sub else (height - 82 * len(lines)) // 2
+    for line in lines:
+        draw.text((40, y), line, font=big, fill=(255, 255, 255))
+        y += 82
+    if sub:
+        small = _worker_font(32, False)
+        for line in _wrap_text(draw, sub, small, width - 80)[: max(1, 3 - len(lines))]:
+            draw.text((40, y + 4), line, font=small, fill=(240, 246, 244))
+            y += 40
+    return np.asarray(img, dtype=np.uint8)
+
+
+def render_worker_control_tile(label: str, *, primary: bool = False, enabled: bool = True,
+                               width: int = 300, height: int = 96) -> np.ndarray:
+    from PIL import Image, ImageDraw
+
+    color = (112, 232, 190) if primary else ((49, 82, 99) if enabled else (35, 63, 67))
+    ink = (16, 38, 44) if primary else (255, 255, 255)
+    img = Image.new("RGB", (width, height), (16, 38, 44))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((5, 5, width - 6, height - 6), radius=18, fill=color)
+    size = 34
+    font = _worker_font(size, True)
+    while size > 16 and draw.textlength(label, font=font) > width - 32:
+        size -= 2
+        font = _worker_font(size, True)
+    tw = draw.textlength(label, font=font)
+    draw.text(((width - tw) / 2, height / 2 - size * 0.6), label, font=font, fill=ink)
+    return np.asarray(img, dtype=np.uint8)
+
+
+def _pil_available() -> bool:
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def log_worker_hud(rr, s: WorkerHudSnapshot, *, banner: bool = True, admin_diagnostics: bool = False) -> None:
+    """Log the Worker Mode HUD (Markdown panels + optional banner image + admin-only diagnostics)."""
+    rr.log("worker/instruction", rr.TextDocument(format_worker_instruction_markdown(s), media_type="text/markdown"))
+    rr.log("worker/status", rr.TextDocument(format_worker_status_markdown(s), media_type="text/markdown"))
+    if banner:
+        rr.log("worker/banner", rr.Image(render_worker_banner(s)))
+    if admin_diagnostics:
+        rr.log("admin/diagnostics", rr.TextDocument(format_worker_admin_markdown(s), media_type="text/markdown"))
+
+
+class WorkerRerunHud:
+    """Owns the Worker Mode blueprint, HUD logging, and optional clickable Rerun control tiles."""
+
+    def __init__(self, rr, *, lang: str = "en", admin_diagnostics: bool = False,
+                 controls: bool = True, banner: bool = True) -> None:
+        import threading
+        from queue import SimpleQueue
+
+        self.rr = rr
+        self.lang = lang
+        self.admin = bool(admin_diagnostics)
+        self.show_diagnostics = False
+        self.banner = bool(banner) and _pil_available()
+        self.controls_enabled = bool(controls) and self.banner and hasattr(rr, "Viewer")
+        self.specs: List[Tuple[str, str]] = []
+        self._last_text: Optional[Tuple[str, str, str]] = None
+        self._last_banner_key: Optional[Tuple[object, ...]] = None
+        self._last_controls_key: Optional[Tuple[object, ...]] = None
+        self._buttons: Dict[str, str] = {}
+        self._token = 0
+        self._events: "SimpleQueue[str]" = SimpleQueue()
+        self._closing = threading.Event()
+        self._viewer = None
+
+    # ---- layout -----------------------------------------------------------
+    def control_keys(self) -> Tuple[str, ...]:
+        return WORKER_CONTROL_KEYS if self.controls_enabled else ()
+
+    def send_blueprint(self) -> None:
+        self.rr.send_blueprint(
+            build_worker_mode_blueprint(
+                self.specs,
+                lang=self.lang,
+                admin_diagnostics=self.admin,
+                show_diagnostics=self.show_diagnostics,
+                banner=self.banner,
+                control_keys=self.control_keys(),
+            ),
+            make_active=True,
+            make_default=True,
+        )
+
+    def set_fingers(self, specs: Sequence[Tuple[str, str]], coords_by_name: Optional[Dict[str, np.ndarray]] = None) -> None:
+        rr = self.rr
+        self.specs = list(specs)
+        palette = [(68, 206, 188), (245, 180, 72), (120, 175, 255), (242, 102, 102)]
+        for idx, (name, slug) in enumerate(self.specs):
+            col = palette[idx % len(palette)]
+            label = f"S{idx + 1} · {name}"
+            rr.log(f"signals/fz/{slug}", rr.SeriesLines(colors=col, names=label, widths=2.0), static=True)
+            if self.admin:
+                rr.log(f"signals/shear/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.6), static=True)
+                rr.log(f"signals/area/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.6), static=True)
+            if coords_by_name and name in coords_by_name:
+                coords = coords_by_name[name]
+                rr.log(
+                    f"sensor/{slug}/surface/shell",
+                    rr.Points3D(positions=coords, colors=[(34, 72, 78)] * len(coords), radii=0.22),
+                    static=True,
+                )
+        self.send_blueprint()
+
+    def set_language(self, lang: str) -> None:
+        if lang != self.lang:
+            self.lang = lang
+            self._last_controls_key = None
+            self.send_blueprint()
+
+    def toggle_diagnostics(self) -> bool:
+        if not self.admin:
+            return False
+        self.show_diagnostics = not self.show_diagnostics
+        self.send_blueprint()
+        return self.show_diagnostics
+
+    # ---- rendering ----------------------------------------------------------
+    def render(self, s: WorkerHudSnapshot) -> None:
+        rr = self.rr
+        self.set_language(s.lang)
+        instr = format_worker_instruction_markdown(s)
+        status = format_worker_status_markdown(s)
+        admin = format_worker_admin_markdown(s) if self.admin else ""
+        if self._last_text != (instr, status, admin):
+            rr.log("worker/instruction", rr.TextDocument(instr, media_type="text/markdown"))
+            rr.log("worker/status", rr.TextDocument(status, media_type="text/markdown"))
+            if self.admin:
+                rr.log("admin/diagnostics", rr.TextDocument(admin, media_type="text/markdown"))
+            self._last_text = (instr, status, admin)
+        if self.banner:
+            key = (s.lang, s.instruction_key, tuple(sorted(s.instruction_kwargs.items())), s.instruction_kind,
+                   s.feedback_kind, s.feedback_key, tuple(sorted(s.feedback_kwargs.items())), s.guidance_key,
+                   tuple(sorted(s.guidance_kwargs.items())), s.alerts)
+            if key != self._last_banner_key:
+                rr.log("worker/banner", rr.Image(render_worker_banner(s)))
+                self._last_banner_key = key
+        if self.controls_enabled:
+            ckey = (s.lang, s.paused)
+            if ckey != self._last_controls_key:
+                self._paint_controls(s)
+                self._last_controls_key = ckey
+
+    def _paint_controls(self, s: WorkerHudSnapshot) -> None:
+        from .i18n import t
+
+        labels = {
+            "next_task": t("button_next_task", s.lang),
+            "undo": t("button_undo", s.lang),
+            "recalibrate": t("button_recalibrate", s.lang),
+            "pause": t("button_resume" if s.paused else "button_pause", s.lang),
+            "language": t("language_name", s.lang),
+            "confirm": t("button_confirm", s.lang),
+        }
+        for key in WORKER_CONTROL_KEYS:
+            self._button(key, labels[key], primary=(key == "confirm"))
+
+    def _button(self, key: str, label: str, *, primary: bool = False) -> None:
+        # Swap the entity path after each paint so the same tile can be re-selected (clicked) again.
+        rr = self.rr
+        prev = self._buttons.get(key)
+        if prev:
+            rr.log(prev, rr.Clear.flat(), static=True)
+        self._token += 1
+        path = f"worker/controls/{key}/{self._token}"
+        rr.log(path, rr.Image(render_worker_control_tile(label, primary=primary)), static=True)
+        self._buttons[key] = path
+
+    # ---- control input (viewer selection; never blocks the 91 Hz sensor loop) ---
+    def listen(self, url: str = "rerun+http://127.0.0.1:9876/proxy") -> bool:
+        import threading
+
+        if not self.controls_enabled:
+            return False
+        try:
+            self._viewer = self.rr.Viewer.connect(url)
+        except Exception:
+            self.controls_enabled = False
+            return False
+        threading.Thread(target=self._listen, daemon=True).start()
+        return True
+
+    def _listen(self) -> None:
+        previous = ""
+        misses = 0
+        while not self._closing.wait(0.1):
+            try:
+                items = self._viewer.get_selection().items
+                misses = 0
+            except Exception:
+                misses += 1
+                if misses >= 4:
+                    if not self._closing.is_set():
+                        self._events.put("quit")
+                    return
+                if self._closing.wait(1.0):
+                    return
+                continue
+            path = getattr(items[0], "entity_path", "").strip("/") if len(items) == 1 else ""
+            if path != previous and path in self._buttons.values():
+                self._events.put(path.split("/")[2])
+            previous = path
+
+    def poll_action(self) -> Optional[str]:
+        if self._events.empty():
+            return None
+        return self._events.get()
+
+    def repaint_after_click(self, action: str) -> None:
+        """Re-issue a tile under a fresh entity path so repeated clicks register."""
+        if self.controls_enabled:
+            self._last_controls_key = None
+
+    def close(self) -> None:
+        self._closing.set()
 
 
 if __name__ == "__main__":

@@ -29,8 +29,11 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import queue
 import random
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import zipfile
 
@@ -1287,14 +1290,42 @@ class TacNet91Hz:
             "ablation": dict(self.ablation),
         }
 
+    def backbone_fingerprint(self) -> str:
+        """Deterministic SHA-256 fingerprint of backbone weights, schema, and class list."""
+        h = hashlib.sha256()
+        h.update(self.schema.encode("utf-8"))
+        for k in REQUIRED_WEIGHT_KEYS:
+            h.update(k.encode("utf-8"))
+            h.update(np.ascontiguousarray(getattr(self, k)).tobytes())
+        h.update(json.dumps(list(self.class_names)).encode("utf-8"))
+        return h.hexdigest()
+
     def save(self, npz_path: Path | str, meta_path: Optional[Path | str] = None) -> Tuple[Path, Path]:
-        """Persist weights to `.npz` and metadata to sibling `_meta.json`."""
+        """Atomically persist weights to `.npz` and metadata to sibling `_meta.json`."""
         w_path = Path(npz_path)
         m_path = _resolve_meta_path(w_path, meta_path)
         w_path.parent.mkdir(parents=True, exist_ok=True)
         m_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(w_path, **self.weight_dict())
-        m_path.write_text(json.dumps(self.metadata_dict(), indent=2), encoding="utf-8")
+        tmp_w = w_path.with_name(f".{w_path.stem}.tmp.{os.getpid()}.npz")
+        tmp_m = m_path.with_name(f".{m_path.name}.tmp.{os.getpid()}")
+        try:
+            with tmp_w.open("wb") as fh:
+                np.savez_compressed(fh, **self.weight_dict())
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_w, w_path)
+            with tmp_m.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(self.metadata_dict(), indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_m, m_path)
+        finally:
+            for p_tmp in (tmp_w, tmp_m):
+                if p_tmp.exists():
+                    try:
+                        p_tmp.unlink()
+                    except OSError:
+                        pass
         return w_path, m_path
 
     @classmethod
@@ -1550,6 +1581,7 @@ class _AdapterSnapshot:
     gold_updates: int
     silver_updates: int
     corrections: int
+    pre_update_predictions: List[Dict[str, Any]] = field(default_factory=list)
 
 
 _NON_BREAD_CLASS_SLUGS = frozenset({"non_bread", "fake_foam", "water_bottle", "human_hand"})
@@ -1735,8 +1767,10 @@ class OnlineRecursiveAdapter:
     RIDGE_LAMBDA = 1.0
     MAX_UNDO_STACK = 64
 
-    def __init__(self, backbone: TacNet91Hz):
+    def __init__(self, backbone: TacNet91Hz, *, shadow_mode: bool = False):
         self.backbone = backbone
+        self.shadow_mode = bool(shadow_mode)
+        self._lock = threading.RLock()
         self.base_classes: List[str] = list(backbone.class_names)
         self.enrolled_classes: List[str] = []
         self.display_names: Dict[str, str] = dict(backbone.display_names)
@@ -1745,6 +1779,10 @@ class OnlineRecursiveAdapter:
 
         self._samples: List[_OnlineSample] = []
         self._undo_stack: List[_AdapterSnapshot] = []
+        self.pre_update_predictions: List[Dict[str, Any]] = []
+        self.shadow_eval_log: List[Dict[str, Any]] = []
+        self.rejected_updates: List[Dict[str, Any]] = []
+        self.last_rejection_reason: Optional[str] = None
 
         self.online_updates = 0
         self.gold_updates = 0
@@ -1788,6 +1826,7 @@ class OnlineRecursiveAdapter:
             gold_updates=self.gold_updates,
             silver_updates=self.silver_updates,
             corrections=self.corrections,
+            pre_update_predictions=copy.deepcopy(self.pre_update_predictions),
         )
         self._undo_stack.append(snap)
         if len(self._undo_stack) > self.MAX_UNDO_STACK:
@@ -1911,70 +1950,161 @@ class OnlineRecursiveAdapter:
 
         return _softmax(combined_logits)
 
+    def predict_frozen(self, ep: EpisodeTensors) -> BlindPrediction:
+        """Strictly frozen operational QA prediction (zero Tier-1 online contamination)."""
+        return self.backbone.predict(ep)
+
+    def predict_with_shadow(
+        self,
+        ep: EpisodeTensors,
+        *,
+        episode_id: str = "",
+    ) -> Tuple[BlindPrediction, BlindPrediction]:
+        """Run isolated frozen operational QA alongside shadow Tier-1 online prediction.
+
+        Returns ``(operational_pred, online_shadow_pred)``. When ``shadow_mode=True``,
+        ``operational_pred`` is ALWAYS the strictly frozen backbone prediction so Tier-1
+        adaptation never invalidates independent reported QA evaluation metrics.
+        """
+        frozen_pred = self.predict_frozen(ep)
+        online_pred = self.predict(ep)
+        op_pred = frozen_pred if self.shadow_mode else online_pred
+        with self._lock:
+            self.shadow_eval_log.append(
+                {
+                    "episode_id": str(episode_id),
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    "shadow_mode": bool(self.shadow_mode),
+                    "frozen_class": frozen_pred.predicted_class,
+                    "frozen_confidence": round(float(frozen_pred.confidence), 4),
+                    "online_class": online_pred.predicted_class,
+                    "online_confidence": round(float(online_pred.confidence), 4),
+                    "operational_class": op_pred.predicted_class,
+                    "operational_source": op_pred.source,
+                    "online_updates_at_eval": int(self.online_updates),
+                }
+            )
+        return op_pred, online_pred
+
     def predict(self, ep: EpisodeTensors) -> BlindPrediction:
         """Predict class using frozen `TacNet91Hz` blended with Tier-1 online head."""
-        _, p_base, z, ood_dist_base, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+        with self._lock:
+            _, p_base, z, ood_dist_base, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
 
-        # No online updates yet -> pure backbone output
-        if not self._samples:
-            return self.backbone.predict(ep)
+            # No online updates yet -> pure backbone output
+            if not self._samples:
+                return self.backbone.predict(ep)
 
-        all_cls = self.class_names
-        n_base = len(self.base_classes)
-        phi = self._joint_feature(z, ep.x_phys)
-        p_online = self._online_probabilities(phi, z)
+            all_cls = self.class_names
+            n_base = len(self.base_classes)
+            phi = self._joint_feature(z, ep.x_phys)
+            p_online = self._online_probabilities(phi, z)
 
-        p_base_ext = np.zeros((len(all_cls),), dtype=np.float64)
-        p_base_ext[:n_base] = p_base.astype(np.float64)
+            p_base_ext = np.zeros((len(all_cls),), dtype=np.float64)
+            p_base_ext[:n_base] = p_base.astype(np.float64)
 
-        # Standard 0.6 backbone + 0.4 online blend for base classes; smoothly yield
-        # backbone share when an enrolled (post-training) class matches strongly.
-        enrolled_mass = float(np.sum(p_online[n_base:])) if len(all_cls) > n_base else 0.0
-        w_base = self.BACKBONE_BLEND_WEIGHT * max(0.0, 1.0 - enrolled_mass)
-        w_online = 1.0 - w_base
-        probs = w_base * p_base_ext + w_online * p_online
-        p_sum = float(np.sum(probs))
-        if p_sum > 0.0:
-            probs = probs / p_sum
+            # Standard 0.6 backbone + 0.4 online blend for base classes; smoothly yield
+            # backbone share when an enrolled (post-training) class matches strongly.
+            enrolled_mass = float(np.sum(p_online[n_base:])) if len(all_cls) > n_base else 0.0
+            w_base = self.BACKBONE_BLEND_WEIGHT * max(0.0, 1.0 - enrolled_mass)
+            w_online = 1.0 - w_base
+            probs = w_base * p_base_ext + w_online * p_online
+            p_sum = float(np.sum(probs))
+            if p_sum > 0.0:
+                probs = probs / p_sum
 
-        # Check OOD against BOTH base centroids and enrolled prototypes
-        ood_dist = ood_dist_base
-        if self.enrolled_classes:
-            enr_zs = [self._prototypes_z[c] for c in self.enrolled_classes if c in self._prototypes_z]
-            if enr_zs:
-                d_enr = self.backbone.mahalanobis_distance(z, centroids=np.stack(enr_zs, axis=0))
-                ood_dist = min(ood_dist, d_enr)
-        ood_thr = float(self.backbone.ood_threshold[0])
-        is_ood = ood_dist > ood_thr
+            # Check OOD against BOTH base centroids and enrolled prototypes
+            ood_dist = ood_dist_base
+            if self.enrolled_classes:
+                enr_zs = [self._prototypes_z[c] for c in self.enrolled_classes if c in self._prototypes_z]
+                if enr_zs:
+                    d_enr = self.backbone.mahalanobis_distance(z, centroids=np.stack(enr_zs, axis=0))
+                    ood_dist = min(ood_dist, d_enr)
+            ood_thr = float(self.backbone.ood_threshold[0])
+            is_ood = ood_dist > ood_thr
 
-        best_idx = int(np.argmax(probs))
-        best_cls = all_cls[best_idx]
-        conf = float(probs[best_idx])
-        display = self.display_names.get(best_cls, _default_display_name(best_cls))
-        qa = "UNKNOWN" if is_ood else self.qa_status_map.get(best_cls, "PASS")
-        tmpl = self.spoken_templates.get(best_cls, _default_spoken_template(best_cls))
-        spoken = format_spoken_reveal(
-            tmpl,
-            display_name=display,
-            confidence=conf,
-            summary=ep.summary,
-            is_ood=is_ood,
+            best_idx = int(np.argmax(probs))
+            best_cls = all_cls[best_idx]
+            conf = float(probs[best_idx])
+            display = self.display_names.get(best_cls, _default_display_name(best_cls))
+            qa = "UNKNOWN" if is_ood else self.qa_status_map.get(best_cls, "PASS")
+            tmpl = self.spoken_templates.get(best_cls, _default_spoken_template(best_cls))
+            spoken = format_spoken_reveal(
+                tmpl,
+                display_name=display,
+                confidence=conf,
+                summary=ep.summary,
+                is_ood=is_ood,
+            )
+            source = "online_enrolled" if best_cls in self.enrolled_classes else "tacnet91+online"
+            return BlindPrediction(
+                predicted_class=best_cls,
+                display_name=display,
+                confidence=conf,
+                probabilities={c: float(probs[i]) for i, c in enumerate(all_cls)},
+                is_ood=is_ood,
+                ood_distance=ood_dist,
+                ood_threshold=ood_thr,
+                qa_status=qa,
+                spoken_text=spoken,
+                embedding=z,
+                summary=dict(ep.summary),
+                source=source,
+            )
+
+    def _validate_update_vocabulary(self, label: str, *, episode_id: str = "") -> Tuple[bool, str]:
+        """Fail-closed vocabulary guard against mutating weights with incompatible labels."""
+        from .batch_collection import check_label_vocabulary_compatibility
+
+        ok, reason = check_label_vocabulary_compatibility(
+            label,
+            self.class_names,
+            allow_new_non_condition_classes=False,
         )
-        source = "online_enrolled" if best_cls in self.enrolled_classes else "tacnet91+online"
-        return BlindPrediction(
-            predicted_class=best_cls,
-            display_name=display,
-            confidence=conf,
-            probabilities={c: float(probs[i]) for i, c in enumerate(all_cls)},
-            is_ood=is_ood,
-            ood_distance=ood_dist,
-            ood_threshold=ood_thr,
-            qa_status=qa,
-            spoken_text=spoken,
-            embedding=z,
-            summary=dict(ep.summary),
-            source=source,
-        )
+        if not ok:
+            self.last_rejection_reason = reason
+            self.rejected_updates.append(
+                {
+                    "episode_id": str(episode_id),
+                    "label": str(label),
+                    "reason": reason,
+                    "active_model_classes": list(self.class_names),
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                }
+            )
+        return ok, reason
+
+    def state_sha256(self) -> str:
+        """Deterministic SHA-256 over the adapter's learned state and parameters (zero-mutation proof)."""
+        with self._lock:
+            h = hashlib.sha256()
+            h.update(self.backbone.backbone_fingerprint().encode("utf-8"))
+            h.update(
+                json.dumps(
+                    {
+                        "base_classes": list(self.base_classes),
+                        "enrolled_classes": list(self.enrolled_classes),
+                        "online_updates": int(self.online_updates),
+                        "gold_updates": int(self.gold_updates),
+                        "silver_updates": int(self.silver_updates),
+                        "corrections": int(self.corrections),
+                        "sample_meta": [
+                            (s.label, round(float(s.weight), 6), s.trust_tier, bool(s.was_correction))
+                            for s in self._samples
+                        ],
+                        "ridge_classes": list(self._ridge_classes),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            )
+            for s in self._samples:
+                h.update(np.ascontiguousarray(s.phi, dtype=np.float32).tobytes())
+                h.update(np.ascontiguousarray(s.z, dtype=np.float32).tobytes())
+            if self._ridge_w is not None:
+                h.update(np.ascontiguousarray(self._ridge_w, dtype=np.float64).tobytes())
+            if self._ridge_b is not None:
+                h.update(np.ascontiguousarray(self._ridge_b, dtype=np.float64).tobytes())
+            return h.hexdigest()
 
     def update(
         self,
@@ -1982,13 +2112,21 @@ class OnlineRecursiveAdapter:
         true_label: str,
         trust_tier: str = "GOLD",
         was_correction: bool = False,
+        *,
+        episode_id: str = "",
+        pre_update_prediction: Optional[BlindPrediction] = None,
     ) -> bool:
-        """Apply a single Tier-1 online update (< 5 ms).
+        """Apply a single Tier-1 online update (< 5 ms), logging pre-update prediction first.
 
         Trust tiers:
           - ``GOLD``: ``weight=2.0`` if ``was_correction=True`` else ``1.0``
           - ``SILVER``: ``weight=0.7`` (cross-modal vision-teacher agreement)
           - ``UNVERIFIED``: strictly ignored (never mutates weights or telemetry).
+
+        Vocabulary safety (fail-closed):
+          - Any label outside the active model's class vocabulary (including bread condition
+            labels such as ``verified_fresh`` / ``verified_stale`` against a product classifier)
+            is strictly blocked with an explicit recorded rejection reason and 0 state mutation.
         """
         tier = str(trust_tier or "").strip().upper()
         if tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
@@ -1997,59 +2135,35 @@ class OnlineRecursiveAdapter:
         label = _sanitize_slug(true_label)
         weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
 
-        _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
-        phi = self._joint_feature(z, ep.x_phys)
+        with self._lock:
+            vocab_ok, _vocab_reason = self._validate_update_vocabulary(label, episode_id=episode_id)
+            if not vocab_ok:
+                return False
 
-        self._push_undo_snapshot()
-
-        if label not in self.base_classes and label not in self.enrolled_classes:
-            self.enrolled_classes.append(label)
-            self.display_names.setdefault(label, _default_display_name(label))
-            self.qa_status_map.setdefault(label, "PASS")
-            self.spoken_templates.setdefault(label, _default_spoken_template(label))
-
-        self._samples.append(
-            _OnlineSample(
-                phi=phi,
-                z=z.copy(),
-                label=label,
-                weight=weight,
-                trust_tier=tier,
-                was_correction=bool(was_correction),
-            )
-        )
-        self.online_updates += 1
-        if tier == "GOLD":
-            self.gold_updates += 1
-        else:
-            self.silver_updates += 1
-        if was_correction:
-            self.corrections += 1
-
-        self._refit_online_head()
-        return True
-
-    def update_exploration(
-        self,
-        episodes: Sequence[EpisodeTensors],
-        true_label: str,
-        *,
-        trust_tier: str = "GOLD",
-        was_correction: bool = False,
-    ) -> int:
-        """Apply one atomic, undoable Tier-1 update across ALL touches in an exploration sequence."""
-        tier = str(trust_tier or "").strip().upper()
-        if not episodes or tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
-            return 0
-
-        label = _sanitize_slug(true_label)
-        weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
-
-        new_samples: List[_OnlineSample] = []
-        for ep in episodes:
+            # Always record pre-update prediction BEFORE mutating online state
+            pre_pred = pre_update_prediction if pre_update_prediction is not None else self.predict(ep)
+            frozen_pred = self.predict_frozen(ep)
             _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
             phi = self._joint_feature(z, ep.x_phys)
-            new_samples.append(
+
+            self._push_undo_snapshot()
+
+            self.pre_update_predictions.append(
+                {
+                    "episode_id": str(episode_id),
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    "pre_update_class": pre_pred.predicted_class,
+                    "pre_update_confidence": round(float(pre_pred.confidence), 4),
+                    "pre_update_source": pre_pred.source,
+                    "frozen_class": frozen_pred.predicted_class,
+                    "frozen_confidence": round(float(frozen_pred.confidence), 4),
+                    "true_label": label,
+                    "trust_tier": tier,
+                    "was_correction": bool(was_correction),
+                }
+            )
+
+            self._samples.append(
                 _OnlineSample(
                     phi=phi,
                     z=z.copy(),
@@ -2059,27 +2173,86 @@ class OnlineRecursiveAdapter:
                     was_correction=bool(was_correction),
                 )
             )
+            self.online_updates += 1
+            if tier == "GOLD":
+                self.gold_updates += 1
+            else:
+                self.silver_updates += 1
+            if was_correction:
+                self.corrections += 1
 
-        self._push_undo_snapshot()
+            self._refit_online_head()
+            return True
 
-        if label not in self.base_classes and label not in self.enrolled_classes:
-            self.enrolled_classes.append(label)
-            self.display_names.setdefault(label, _default_display_name(label))
-            self.qa_status_map.setdefault(label, DEFAULT_QA_STATUS_MAP.get(label, "PASS"))
-            self.spoken_templates.setdefault(label, _default_spoken_template(label))
+    def update_exploration(
+        self,
+        episodes: Sequence[EpisodeTensors],
+        true_label: str,
+        *,
+        trust_tier: str = "GOLD",
+        was_correction: bool = False,
+        exploration_id: str = "",
+    ) -> int:
+        """Apply one atomic, undoable Tier-1 update across ALL touches in an exploration sequence."""
+        tier = str(trust_tier or "").strip().upper()
+        if not episodes or tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
+            return 0
 
-        self._samples.extend(new_samples)
-        n_added = len(new_samples)
-        self.online_updates += n_added
-        if tier == "GOLD":
-            self.gold_updates += n_added
-        else:
-            self.silver_updates += n_added
-        if was_correction:
-            self.corrections += n_added
+        label = _sanitize_slug(true_label)
+        weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
 
-        self._refit_online_head()
-        return n_added
+        with self._lock:
+            vocab_ok, _vocab_reason = self._validate_update_vocabulary(label, episode_id=exploration_id)
+            if not vocab_ok:
+                return 0
+
+            pre_entries: List[Dict[str, Any]] = []
+            new_samples: List[_OnlineSample] = []
+            for idx, ep in enumerate(episodes, start=1):
+                pre_pred = self.predict(ep)
+                frozen_pred = self.predict_frozen(ep)
+                pre_entries.append(
+                    {
+                        "episode_id": f"{exploration_id}_step{idx}" if exploration_id else f"step{idx}",
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                        "pre_update_class": pre_pred.predicted_class,
+                        "pre_update_confidence": round(float(pre_pred.confidence), 4),
+                        "pre_update_source": pre_pred.source,
+                        "frozen_class": frozen_pred.predicted_class,
+                        "frozen_confidence": round(float(frozen_pred.confidence), 4),
+                        "true_label": label,
+                        "trust_tier": tier,
+                        "was_correction": bool(was_correction),
+                    }
+                )
+                _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+                phi = self._joint_feature(z, ep.x_phys)
+                new_samples.append(
+                    _OnlineSample(
+                        phi=phi,
+                        z=z.copy(),
+                        label=label,
+                        weight=weight,
+                        trust_tier=tier,
+                        was_correction=bool(was_correction),
+                    )
+                )
+
+            self._push_undo_snapshot()
+            self.pre_update_predictions.extend(pre_entries)
+
+            self._samples.extend(new_samples)
+            n_added = len(new_samples)
+            self.online_updates += n_added
+            if tier == "GOLD":
+                self.gold_updates += n_added
+            else:
+                self.silver_updates += n_added
+            if was_correction:
+                self.corrections += n_added
+
+            self._refit_online_head()
+            return n_added
 
     def enroll_new_class(
         self,
@@ -2090,166 +2263,284 @@ class OnlineRecursiveAdapter:
         qa_status: str = "PASS",
     ) -> Dict[str, object]:
         """Live 3-touch (or N-touch) enrollment of a brand-new mystery material on stage."""
+        from .batch_collection import is_verified_condition_label
+
         if not episodes:
             raise ValueError("enroll_new_class requires at least one tactile episode")
         slug = _sanitize_slug(label)
+        if is_verified_condition_label(slug) and slug not in self.base_classes:
+            reason = f"condition_label_incompatible_with_model_vocabulary:{slug}"
+            with self._lock:
+                self.last_rejection_reason = reason
+                self.rejected_updates.append(
+                    {
+                        "episode_id": "enroll_new_class",
+                        "label": slug,
+                        "reason": reason,
+                        "active_model_classes": list(self.class_names),
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    }
+                )
+            raise ValueError(
+                f"Refusing to enroll condition label {slug!r} into model with vocabulary {list(self.base_classes)}"
+            )
         disp = str(display_name).strip() if display_name else _default_display_name(slug)
         tmpl = str(spoken_template).strip() if spoken_template else _default_spoken_template(slug)
         qa = str(qa_status or "PASS").strip().upper()
 
-        # Precompute embeddings before mutating state
-        new_samples: List[_OnlineSample] = []
-        for ep in episodes:
-            _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
-            phi = self._joint_feature(z, ep.x_phys)
-            new_samples.append(
-                _OnlineSample(
-                    phi=phi,
-                    z=z.copy(),
-                    label=slug,
-                    weight=1.0,
-                    trust_tier="GOLD",
-                    was_correction=False,
+        with self._lock:
+            # Precompute embeddings before mutating state
+            new_samples: List[_OnlineSample] = []
+            for ep in episodes:
+                _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+                phi = self._joint_feature(z, ep.x_phys)
+                new_samples.append(
+                    _OnlineSample(
+                        phi=phi,
+                        z=z.copy(),
+                        label=slug,
+                        weight=1.0,
+                        trust_tier="GOLD",
+                        was_correction=False,
+                    )
                 )
-            )
 
-        self._push_undo_snapshot()
+            self._push_undo_snapshot()
 
-        if slug not in self.base_classes and slug not in self.enrolled_classes:
-            self.enrolled_classes.append(slug)
-        self.display_names[slug] = disp
-        self.qa_status_map[slug] = qa
-        self.spoken_templates[slug] = tmpl
+            if slug not in self.base_classes and slug not in self.enrolled_classes:
+                self.enrolled_classes.append(slug)
+            self.display_names[slug] = disp
+            self.qa_status_map[slug] = qa
+            self.spoken_templates[slug] = tmpl
 
-        self._samples.extend(new_samples)
-        self.online_updates += len(new_samples)
-        self.gold_updates += len(new_samples)
-        self._refit_online_head()
+            self._samples.extend(new_samples)
+            self.online_updates += len(new_samples)
+            self.gold_updates += len(new_samples)
+            self._refit_online_head()
 
-        return {
-            "label": slug,
-            "display_name": disp,
-            "qa_status": qa,
-            "n_episodes": len(new_samples),
-            "enrolled_classes": list(self.enrolled_classes),
-        }
+            return {
+                "label": slug,
+                "display_name": disp,
+                "qa_status": qa,
+                "n_episodes": len(new_samples),
+                "enrolled_classes": list(self.enrolled_classes),
+            }
 
     def undo(self) -> bool:
         """Revert the most recent online update or class enrollment."""
-        if not self._undo_stack:
-            return False
-        snap = self._undo_stack.pop()
-        self._samples = snap.samples
-        self.enrolled_classes = snap.enrolled_classes
-        self.display_names = snap.display_names
-        self.qa_status_map = snap.qa_status_map
-        self.spoken_templates = snap.spoken_templates
-        self.online_updates = snap.online_updates
-        self.gold_updates = snap.gold_updates
-        self.silver_updates = snap.silver_updates
-        self.corrections = snap.corrections
-        self._refit_online_head()
-        return True
+        with self._lock:
+            if not self._undo_stack:
+                return False
+            snap = self._undo_stack.pop()
+            self._samples = snap.samples
+            self.enrolled_classes = snap.enrolled_classes
+            self.display_names = snap.display_names
+            self.qa_status_map = snap.qa_status_map
+            self.spoken_templates = snap.spoken_templates
+            self.online_updates = snap.online_updates
+            self.gold_updates = snap.gold_updates
+            self.silver_updates = snap.silver_updates
+            self.corrections = snap.corrections
+            self.pre_update_predictions = snap.pre_update_predictions
+            self._refit_online_head()
+            return True
 
     def reset_online(self) -> None:
         """Clear all Tier-1 online updates and enrolled classes."""
-        self._samples.clear()
-        self._undo_stack.clear()
-        self.enrolled_classes = []
-        self.display_names = dict(self.backbone.display_names)
-        self.qa_status_map = dict(self.backbone.qa_status_map)
-        self.spoken_templates = dict(self.backbone.spoken_templates)
-        self.online_updates = 0
-        self.gold_updates = 0
-        self.silver_updates = 0
-        self.corrections = 0
-        self._refit_online_head()
+        with self._lock:
+            self._samples.clear()
+            self._undo_stack.clear()
+            self.pre_update_predictions.clear()
+            self.enrolled_classes = []
+            self.display_names = dict(self.backbone.display_names)
+            self.qa_status_map = dict(self.backbone.qa_status_map)
+            self.spoken_templates = dict(self.backbone.spoken_templates)
+            self.online_updates = 0
+            self.gold_updates = 0
+            self.silver_updates = 0
+            self.corrections = 0
+            self._refit_online_head()
+
+    def check_state_compatibility(self, path: Path | str) -> Dict[str, Any]:
+        """Verify whether a persisted Tier-1 state `.npz` is compatible with the active backbone."""
+        p = Path(path)
+        if not p.exists():
+            return {"compatible": False, "reason": f"State file not found: {p}"}
+        try:
+            with np.load(p, allow_pickle=False) as data:
+                meta = json.loads(str(data["state_json"].item()))
+        except Exception as exc:
+            return {"compatible": False, "reason": f"Corrupted/unreadable online state: {exc}"}
+
+        saved_fp = str(meta.get("backbone_fingerprint") or "").strip()
+        cur_fp = self.backbone.backbone_fingerprint()
+        saved_base = list(meta.get("base_classes") or [])
+        if not saved_fp:
+            return {
+                "compatible": False,
+                "reason": "Missing backbone_fingerprint in legacy online state (fail-closed rebuild required)",
+            }
+        if not saved_base or saved_base != list(self.base_classes):
+            return {
+                "compatible": False,
+                "reason": f"Base class list mismatch ({saved_base} != {self.base_classes})",
+            }
+        if saved_fp != cur_fp:
+            return {
+                "compatible": False,
+                "reason": f"Backbone weights fingerprint changed ({saved_fp[:12]} != {cur_fp[:12]})",
+            }
+        from .batch_collection import is_verified_condition_label
+
+        saved_enrolled = [str(c) for c in (meta.get("enrolled_classes") or [])]
+        bad_cond = [c for c in saved_enrolled if is_verified_condition_label(c) and c not in self.base_classes]
+        if bad_cond:
+            return {
+                "compatible": False,
+                "reason": f"Incompatible enrolled condition labels in persisted state: {bad_cond}",
+            }
+
+        allowed_vocab = set(self.base_classes) | set(saved_enrolled)
+        sample_meta = list(meta.get("sample_meta") or [])
+        bad_sample_cond: List[str] = []
+        bad_sample_oob: List[str] = []
+        for sm in sample_meta:
+            lbl = _sanitize_slug(str((sm or {}).get("label") or "")) if isinstance(sm, dict) else ""
+            if is_verified_condition_label(lbl) and lbl not in self.base_classes:
+                bad_sample_cond.append(lbl)
+            elif not lbl or lbl not in allowed_vocab:
+                bad_sample_oob.append(lbl or "<empty>")
+        if bad_sample_cond:
+            return {
+                "compatible": False,
+                "reason": f"Incompatible condition labels in persisted sample_meta: {sorted(set(bad_sample_cond))}",
+            }
+        if bad_sample_oob:
+            return {
+                "compatible": False,
+                "reason": f"Out-of-vocabulary labels in persisted sample_meta: {sorted(set(bad_sample_oob))}",
+            }
+        return {"compatible": True, "reason": "compatible"}
 
     def save_state(self, path: Path | str) -> Path:
-        """Persist Tier-1 online memory and enrolled classes to `.npz`."""
+        """Atomically persist Tier-1 online memory, enrolled classes & pre-update log to `.npz`."""
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         d_phi = EMBED_DIM + PHYS_FEATURE_DIM
-        if self._samples:
-            phis = np.stack([s.phi for s in self._samples], axis=0).astype(np.float32)
-            zs = np.stack([s.z for s in self._samples], axis=0).astype(np.float32)
-        else:
-            phis = np.zeros((0, d_phi), dtype=np.float32)
-            zs = np.zeros((0, EMBED_DIM), dtype=np.float32)
+        with self._lock:
+            if self._samples:
+                phis = np.stack([s.phi for s in self._samples], axis=0).astype(np.float32)
+                zs = np.stack([s.z for s in self._samples], axis=0).astype(np.float32)
+            else:
+                phis = np.zeros((0, d_phi), dtype=np.float32)
+                zs = np.zeros((0, EMBED_DIM), dtype=np.float32)
 
-        meta_payload = {
-            "schema": ONLINE_STATE_SCHEMA,
-            "saved_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "base_classes": list(self.base_classes),
-            "enrolled_classes": list(self.enrolled_classes),
-            "display_names": dict(self.display_names),
-            "qa_status_map": dict(self.qa_status_map),
-            "spoken_templates": dict(self.spoken_templates),
-            "online_updates": self.online_updates,
-            "gold_updates": self.gold_updates,
-            "silver_updates": self.silver_updates,
-            "corrections": self.corrections,
-            "sample_meta": [
-                {
-                    "label": s.label,
-                    "weight": s.weight,
-                    "trust_tier": s.trust_tier,
-                    "was_correction": s.was_correction,
-                }
-                for s in self._samples
-            ],
-        }
-        np.savez_compressed(
-            out,
-            sample_phis=phis,
-            sample_zs=zs,
-            state_json=np.array(json.dumps(meta_payload), dtype=np.str_),
-        )
+            meta_payload = {
+                "schema": ONLINE_STATE_SCHEMA,
+                "saved_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "backbone_generation": int(self.backbone.model_generation),
+                "backbone_fingerprint": self.backbone.backbone_fingerprint(),
+                "base_classes": list(self.base_classes),
+                "enrolled_classes": list(self.enrolled_classes),
+                "display_names": dict(self.display_names),
+                "qa_status_map": dict(self.qa_status_map),
+                "spoken_templates": dict(self.spoken_templates),
+                "online_updates": self.online_updates,
+                "gold_updates": self.gold_updates,
+                "silver_updates": self.silver_updates,
+                "corrections": self.corrections,
+                "pre_update_predictions": list(self.pre_update_predictions[-512:]),
+                "sample_meta": [
+                    {
+                        "label": s.label,
+                        "weight": s.weight,
+                        "trust_tier": s.trust_tier,
+                        "was_correction": s.was_correction,
+                    }
+                    for s in self._samples
+                ],
+            }
+
+        tmp = out.with_name(f".{out.stem}.tmp.{os.getpid()}.npz")
+        try:
+            with tmp.open("wb") as fh:
+                np.savez_compressed(
+                    fh,
+                    sample_phis=phis,
+                    sample_zs=zs,
+                    state_json=np.array(json.dumps(meta_payload), dtype=np.str_),
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, out)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
         return out
 
     def load_state(self, path: Path | str) -> bool:
-        """Restore Tier-1 online memory and enrolled classes from `.npz`."""
+        """Restore Tier-1 online memory and enrolled classes from `.npz` (fail-closed)."""
         p = Path(path)
         if not p.exists():
+            return False
+        compat = self.check_state_compatibility(p)
+        if not compat.get("compatible", False):
+            reason = str(compat.get("reason") or "incompatible_persisted_state")
+            with self._lock:
+                self.last_rejection_reason = reason
+                self.rejected_updates.append(
+                    {
+                        "episode_id": "load_state",
+                        "label": "",
+                        "reason": reason,
+                        "active_model_classes": list(self.class_names),
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    }
+                )
             return False
         with np.load(p, allow_pickle=False) as data:
             phis = np.array(data["sample_phis"], dtype=np.float32)
             zs = np.array(data["sample_zs"], dtype=np.float32)
             meta = json.loads(str(data["state_json"].item()))
 
-        self._undo_stack.clear()
-        self.enrolled_classes = [
-            str(c) for c in meta.get("enrolled_classes", []) if str(c) not in self.base_classes
-        ]
-        self.display_names = dict(self.backbone.display_names)
-        self.display_names.update({str(k): str(v) for k, v in meta.get("display_names", {}).items()})
-        self.qa_status_map = dict(self.backbone.qa_status_map)
-        self.qa_status_map.update({str(k): str(v) for k, v in meta.get("qa_status_map", {}).items()})
-        self.spoken_templates = dict(self.backbone.spoken_templates)
-        self.spoken_templates.update({str(k): str(v) for k, v in meta.get("spoken_templates", {}).items()})
+        with self._lock:
+            self._undo_stack.clear()
+            self.enrolled_classes = [
+                str(c) for c in meta.get("enrolled_classes", []) if str(c) not in self.base_classes
+            ]
+            self.display_names = dict(self.backbone.display_names)
+            self.display_names.update({str(k): str(v) for k, v in meta.get("display_names", {}).items()})
+            self.qa_status_map = dict(self.backbone.qa_status_map)
+            self.qa_status_map.update({str(k): str(v) for k, v in meta.get("qa_status_map", {}).items()})
+            self.spoken_templates = dict(self.backbone.spoken_templates)
+            self.spoken_templates.update({str(k): str(v) for k, v in meta.get("spoken_templates", {}).items()})
 
-        self.online_updates = int(meta.get("online_updates", 0))
-        self.gold_updates = int(meta.get("gold_updates", 0))
-        self.silver_updates = int(meta.get("silver_updates", 0))
-        self.corrections = int(meta.get("corrections", 0))
+            self.online_updates = int(meta.get("online_updates", 0))
+            self.gold_updates = int(meta.get("gold_updates", 0))
+            self.silver_updates = int(meta.get("silver_updates", 0))
+            self.corrections = int(meta.get("corrections", 0))
+            self.pre_update_predictions = list(meta.get("pre_update_predictions", []))
 
-        sample_meta = list(meta.get("sample_meta", []))
-        self._samples = []
-        n = min(len(sample_meta), phis.shape[0], zs.shape[0])
-        for i in range(n):
-            sm = sample_meta[i]
-            self._samples.append(
-                _OnlineSample(
-                    phi=phis[i].copy(),
-                    z=zs[i].copy(),
-                    label=str(sm["label"]),
-                    weight=float(sm["weight"]),
-                    trust_tier=str(sm.get("trust_tier", "GOLD")),
-                    was_correction=bool(sm.get("was_correction", False)),
+            sample_meta = list(meta.get("sample_meta", []))
+            self._samples = []
+            n = min(len(sample_meta), phis.shape[0], zs.shape[0])
+            for i in range(n):
+                sm = sample_meta[i]
+                self._samples.append(
+                    _OnlineSample(
+                        phi=phis[i].copy(),
+                        z=zs[i].copy(),
+                        label=str(sm["label"]),
+                        weight=float(sm["weight"]),
+                        trust_tier=str(sm.get("trust_tier", "GOLD")),
+                        was_correction=bool(sm.get("was_correction", False)),
+                    )
                 )
-            )
-        self._refit_online_head()
-        return True
+            self._refit_online_head()
+            return True
 
     def telemetry(self) -> Dict[str, object]:
         """Return structured live recursive-learning telemetry for Rerun UI & logs."""
@@ -2263,7 +2554,175 @@ class OnlineRecursiveAdapter:
             "enrolled_classes": list(self.enrolled_classes),
             "accuracy_history": copy.deepcopy(self.backbone.accuracy_history),
             "total_learned_episodes": int(self.backbone.total_episodes + self.online_updates),
+            "shadow_mode": bool(self.shadow_mode),
+            "pre_update_log_count": len(self.pre_update_predictions),
+            "rejected_update_count": len(self.rejected_updates),
+            "last_rejection_reason": self.last_rejection_reason,
+            "backbone_fingerprint": self.backbone.backbone_fingerprint(),
         }
+
+
+class AsyncOnlineLearningWorker:
+    """Non-blocking background worker for Tier-1 online updates & atomic state persistence.
+
+    Keeps the 91 Hz tactile acquisition loop completely free of refit / disk-sync stalls:
+      - Captures pre-update prediction BEFORE queueing the mutation
+      - Executes prototype + Ridge refit and atomic `save_state()` on a daemon thread
+      - Supports undo, exploration updates, live enrollment, clean flush, and error tracking.
+    """
+
+    def __init__(
+        self,
+        adapter: OnlineRecursiveAdapter,
+        state_path: Optional[Path | str] = None,
+        *,
+        max_queue_size: int = 256,
+    ):
+        self.adapter = adapter
+        self.state_path = Path(state_path) if state_path is not None else None
+        self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=max_queue_size)
+        self._errors: List[str] = []
+        self._completed = 0
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="paxini-tier1-online-worker",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def pending_count(self) -> int:
+        return int(self._queue.qsize())
+
+    @property
+    def completed_count(self) -> int:
+        return int(self._completed)
+
+    @property
+    def errors(self) -> List[str]:
+        return list(self._errors)
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                job = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if job is None:
+                self._queue.task_done()
+                break
+            try:
+                kind = job["kind"]
+                changed = False
+                if kind == "update":
+                    changed = self.adapter.update(
+                        job["ep"],
+                        job["true_label"],
+                        trust_tier=job["trust_tier"],
+                        was_correction=job["was_correction"],
+                        episode_id=job.get("episode_id", ""),
+                        pre_update_prediction=job.get("pre_update_prediction"),
+                    )
+                elif kind == "update_exploration":
+                    changed = (
+                        self.adapter.update_exploration(
+                            job["episodes"],
+                            job["true_label"],
+                            trust_tier=job["trust_tier"],
+                            was_correction=job["was_correction"],
+                            exploration_id=job.get("exploration_id", ""),
+                        )
+                        > 0
+                    )
+                elif kind == "enroll":
+                    self.adapter.enroll_new_class(
+                        job["label"],
+                        job["episodes"],
+                        display_name=job.get("display_name"),
+                        spoken_template=job.get("spoken_template"),
+                        qa_status=job.get("qa_status", "PASS"),
+                    )
+                    changed = True
+                elif kind == "undo":
+                    changed = self.adapter.undo()
+
+                if changed and self.state_path is not None:
+                    self.adapter.save_state(self.state_path)
+                self._completed += 1
+            except Exception as exc:
+                self._errors.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                self._queue.task_done()
+
+    def submit_update(
+        self,
+        ep: EpisodeTensors,
+        true_label: str,
+        *,
+        trust_tier: str = "GOLD",
+        was_correction: bool = False,
+        episode_id: str = "",
+        pre_update_prediction: Optional[BlindPrediction] = None,
+    ) -> BlindPrediction:
+        """Record pre-update prediction immediately and enqueue Tier-1 update non-blockingly."""
+        pre_pred = pre_update_prediction if pre_update_prediction is not None else self.adapter.predict(ep)
+        self._queue.put_nowait(
+            {
+                "kind": "update",
+                "ep": ep,
+                "true_label": true_label,
+                "trust_tier": trust_tier,
+                "was_correction": bool(was_correction),
+                "episode_id": str(episode_id),
+                "pre_update_prediction": pre_pred,
+            }
+        )
+        return pre_pred
+
+    def submit_update_exploration(
+        self,
+        episodes: Sequence[EpisodeTensors],
+        true_label: str,
+        *,
+        trust_tier: str = "GOLD",
+        was_correction: bool = False,
+        exploration_id: str = "",
+    ) -> None:
+        self._queue.put_nowait(
+            {
+                "kind": "update_exploration",
+                "episodes": list(episodes),
+                "true_label": true_label,
+                "trust_tier": trust_tier,
+                "was_correction": bool(was_correction),
+                "exploration_id": str(exploration_id),
+            }
+        )
+
+    def submit_undo(self) -> None:
+        self._queue.put_nowait({"kind": "undo"})
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until all queued online updates and atomic saves have completed."""
+        done = threading.Event()
+
+        def _waiter() -> None:
+            self._queue.join()
+            done.set()
+
+        t = threading.Thread(target=_waiter, daemon=True)
+        t.start()
+        return done.wait(timeout=timeout)
+
+    def close(self, timeout: float = 5.0) -> None:
+        self.flush(timeout=timeout)
+        self._stop_event.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -2589,18 +3048,20 @@ class EvaluationSessionTracker:
 
 
 def _episode_content_sha256(npz_path: Path) -> str:
-    """Deterministic content digest of raw tactile taxels + resultant wrench."""
-    h = hashlib.sha256()
-    with np.load(npz_path) as data:
-        if "tactile_taxels" in data.files:
-            h.update(np.ascontiguousarray(data["tactile_taxels"]).tobytes())
-        if "resultant_wrench" in data.files:
-            h.update(np.ascontiguousarray(data["resultant_wrench"]).tobytes())
-    return h.hexdigest()
+    """Deterministic canonical content digest of raw tactile taxels + resultant wrench."""
+    from .episode_qc import compute_raw_tactile_sha256_from_npz
+
+    return compute_raw_tactile_sha256_from_npz(npz_path)
 
 
 def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path], Dict[str, Any]]]:
-    """Read episode records from `manifest.json` (with fallback scan of `episodes/*.npz`)."""
+    """Read episode records from `manifest.json` (with fallback scan of `episodes/*.npz`).
+
+    Fail-closed on corrupt/unreadable or missing declared `_meta.json`: marks the episode
+    ineligible (`excluded_from_training=True`, `trust_tier="UNVERIFIED"`,
+    `data_quality_status="REJECTED"`) so a damaged metadata file can never allow an undone
+    or unverified episode to silently enter training as `GOLD`.
+    """
     out: List[Tuple[Path, Optional[Path], Dict[str, Any]]] = []
     manifest_path = root_dir / "manifest.json"
     if manifest_path.exists():
@@ -2620,8 +3081,22 @@ def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path
                     loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     if isinstance(loaded_meta, dict):
                         meta.update(loaded_meta)
-                except Exception:
-                    pass
+                    else:
+                        meta["excluded_from_training"] = True
+                        meta["trust_tier"] = "UNVERIFIED"
+                        meta["data_quality_status"] = "REJECTED"
+                        meta["meta_corrupt"] = True
+                except (OSError, json.JSONDecodeError, ValueError):
+                    meta["excluded_from_training"] = True
+                    meta["trust_tier"] = "UNVERIFIED"
+                    meta["data_quality_status"] = "REJECTED"
+                    meta["meta_corrupt"] = True
+            elif meta_rel:
+                # Declared meta_file in manifest is missing on disk -> fail closed!
+                meta["excluded_from_training"] = True
+                meta["trust_tier"] = "UNVERIFIED"
+                meta["data_quality_status"] = "REJECTED"
+                meta["meta_missing"] = True
             out.append((npz_path, meta_path if meta_path.exists() else None, meta))
         return out
 
@@ -2632,11 +3107,180 @@ def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path
             meta = {}
             if meta_path.exists():
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except Exception:
-                    meta = {}
+                    loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_meta, dict):
+                        meta = loaded_meta
+                    else:
+                        meta = {
+                            "excluded_from_training": True,
+                            "trust_tier": "UNVERIFIED",
+                            "data_quality_status": "REJECTED",
+                            "meta_corrupt": True,
+                        }
+                except (OSError, json.JSONDecodeError, ValueError):
+                    meta = {
+                        "excluded_from_training": True,
+                        "trust_tier": "UNVERIFIED",
+                        "data_quality_status": "REJECTED",
+                        "meta_corrupt": True,
+                    }
+            else:
+                meta = {
+                    "excluded_from_training": True,
+                    "trust_tier": "UNVERIFIED",
+                    "data_quality_status": "REJECTED",
+                    "meta_missing": True,
+                }
             out.append((npz_path, meta_path if meta_path.exists() else None, meta))
     return out
+
+
+def _collect_correction_audit_records(existing_dirs: Sequence[Path]) -> List[Dict[str, Any]]:
+    """Collect and chronologically order all append-only `corrections.jsonl` audit records across `existing_dirs`."""
+    from .dataset_recorder import CORRECTIONS_FILENAME
+
+    seen_paths: set[Path] = set()
+    seen_ids: set[str] = set()
+    collected: List[Tuple[str, int, Dict[str, Any]]] = []
+    seq = 0
+    for d in existing_dirs:
+        for cand in (d / CORRECTIONS_FILENAME, d.parent / CORRECTIONS_FILENAME):
+            if not cand.exists() or not cand.is_file():
+                continue
+            rp = cand.resolve()
+            if rp in seen_paths:
+                continue
+            seen_paths.add(rp)
+            try:
+                with cand.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        rec = json.loads(s)
+                        if not isinstance(rec, dict):
+                            continue
+                        cid = str(rec.get("correction_id") or "")
+                        dedup_key = cid or json.dumps(rec, sort_keys=True, default=str)
+                        if dedup_key in seen_ids:
+                            continue
+                        seen_ids.add(dedup_key)
+                        rec_copy = dict(rec)
+                        rec_copy.setdefault("_source_dir", str(d))
+                        ts = str(rec.get("timestamp_utc") or "")
+                        collected.append((ts, seq, rec_copy))
+                        seq += 1
+            except Exception:
+                continue
+    collected.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in collected]
+
+
+def _read_dir_timestamps(d: Path) -> Tuple[str, str]:
+    """Return ``(manifest_updated_at_utc, archive_packed_at_utc)`` for precedence reconciliation."""
+    man_ts = ""
+    pack_ts = ""
+    mp = d / "manifest.json"
+    if mp.exists():
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                man_ts = str(raw.get("updated_at_utc") or "")
+        except Exception:
+            pass
+    for sm in (d / "shift_meta.json", d.parent / "shift_meta.json"):
+        if sm.exists():
+            try:
+                raw = json.loads(sm.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    pack_ts = str(raw.get("packed_at_utc") or "")
+                    break
+            except Exception:
+                pass
+    return man_ts, pack_ts
+
+
+def _apply_authoritative_correction(meta: Dict[str, Any], corr: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply the latest authoritative `corrections.jsonl` event to an episode's metadata copy."""
+    action = str(corr.get("action") or "").strip().lower()
+    out = dict(meta)
+    corr_ts = str(corr.get("timestamp_utc") or "")
+    if action == "undo":
+        out["ground_truth_status"] = "undone"
+        out["excluded_from_training"] = True
+        out["trust_tier"] = "UNVERIFIED"
+        if corr_ts:
+            out["undone_at_utc"] = corr_ts
+        out["undo_reason"] = str(corr.get("reason") or out.get("undo_reason") or "worker_undo")
+    elif action == "invalidate":
+        out["ground_truth_status"] = "invalidated"
+        out["excluded_from_training"] = True
+        out["trust_tier"] = "UNVERIFIED"
+        if corr_ts:
+            out["invalidated_at_utc"] = corr_ts
+        out["invalidation_reason"] = str(corr.get("reason") or out.get("invalidation_reason") or "invalidated")
+    elif action == "correct_label":
+        from .episode_qc import SourceProvenance, resolve_origin_for_label_correction
+
+        new_lbl = str(corr.get("new_label") or "").strip()
+        if new_lbl:
+            # Monotonic fail-closed invariant: NEVER launder non-physical, unknown, or missing
+            # source_provenance into original_physical even if original_source_provenance=="original_physical".
+            orig_prov: Optional[str] = resolve_origin_for_label_correction(
+                out.get("source_provenance"),
+                out.get("original_source_provenance"),
+            )
+            out["ground_truth_label"] = new_lbl
+            out["object_label"] = new_lbl
+            if "verified_condition" in out:
+                out["verified_condition"] = new_lbl
+            out["ground_truth_status"] = "corrected"
+            out["source_provenance"] = SourceProvenance.CORRECTED_LABEL.value
+            out["original_source_provenance"] = orig_prov
+            orig_spec = str(out.get("physical_specimen_id") or out.get("sample_id") or "").strip()
+            if orig_spec and not out.get("source_specimen_id"):
+                out["source_specimen_id"] = orig_spec
+            out["was_correction"] = True
+            out["excluded_from_training"] = False
+            out["trust_tier"] = "GOLD"
+            if str(out.get("ground_truth_source") or "").strip().lower() in ("", "unlabelled"):
+                out["ground_truth_source"] = "human_corrected"
+            if corr_ts:
+                out["corrected_at_utc"] = corr_ts
+            out["corrected_by"] = str(corr.get("supervisor_id") or corr.get("actor") or "")
+            out["correction_reason"] = str(corr.get("reason") or "")
+            qc_obj = out.get("data_quality_status")
+            if isinstance(qc_obj, dict) and str(qc_obj.get("status", "")).upper() in ("UNLABELLED", "SILVER"):
+                qc_copy = dict(qc_obj)
+                qc_copy["status"] = "GOLD"
+                qc_copy["training_eligible"] = True
+                out["data_quality_status"] = qc_copy
+    return out
+
+
+_LEGACY_V1_ARCHIVE_SCHEMAS: frozenset[str] = frozenset({
+    "paxini_visuo_tactile_v1",
+    "paxini_paper_bag_bundle_v1",
+})
+
+
+def _read_dir_manifest_schema(d: Path) -> str:
+    for fname in ("manifest.json", "merged_manifest.json"):
+        mp = d / fname
+        if mp.exists():
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return str(raw.get("schema") or "").strip()
+            except Exception:
+                return ""
+    return ""
+
+
+def _is_shift_dataset_dir(d: Path) -> bool:
+    if (d / "shift_meta.json").exists() or (d.parent / "shift_meta.json").exists():
+        return True
+    return "shifts" in d.parts
 
 
 def merge_and_export_colab_bundle(
@@ -2645,19 +3289,71 @@ def merge_and_export_colab_bundle(
     benchmark_split_path: Optional[Path | str] = None,
     test_fraction: float = 0.2,
     seed: int = 42,
+    *,
+    allow_non_physical_provenance: bool = False,
+    trusted_legacy_base_dirs: Optional[Sequence[Path | str]] = None,
+    allowed_labels: Optional[Sequence[str]] = None,
+    reject_mixed_condition_labels: bool = True,
+    reject_condition_labels: bool = False,
 ) -> Dict[str, object]:
-    """Merge datasets, deduplicate, apply trust weights, lock `sample_id` benchmark split, and zip for Colab.
+    """Merge datasets, enforce source provenance & raw tactile deduplication, lock split, and zip.
 
-    - Skips any episode with ``trust_tier == "UNVERIFIED"`` (or unrecognized tier).
-    - Deduplicates episodes by sha256 of ``tactile_taxels`` + ``resultant_wrench``.
+    - Fail-closed provenance enforcement (production default ``allow_non_physical_provenance=False``):
+      ONLY ``original_physical`` and ``corrected_label`` (with ``original_source_provenance ==
+      "original_physical"``) are eligible. Replays (``recorded_replay``), ``synthetic_fixture``,
+      ``derived``, ``augmented``, unknown values, and missing provenance on shift/uploaded datasets
+      are hard-blocked unless ``allow_non_physical_provenance=True`` (staging/test opt-in only).
+      Historical legacy base archives (e.g. ``paper_bag_joint_391.zip``) passed via
+      ``trusted_legacy_base_dirs`` have missing provenance tagged explicitly as ``original_physical``.
+    - Deduplicates episodes across ALL sources by canonical ``raw_tactile_sha256``,
+      ``active_contact_tactile_sha256`` (catches re-segmented replays), and globally-unique
+      ``episode_id`` — preventing episode inflation, unique physical specimen inflation, and
+      train/val/test split leakage.
+    - Reconciles multiple incremental archives of the same shift by canonical raw tactile hash and
+      authoritative ``corrections.jsonl`` audit logs so the latest ground-truth correction or
+      undo ALWAYS wins and stale pre-correction or undone copies can NEVER enter training.
+    - Preserves full append-only ``corrections.jsonl`` audit history inside the exported bundle.
+    - Skips any episode with ``excluded_from_training``, ``undone``/``invalidated``, bad QC,
+      forbidden GT source, or ``trust_tier == "UNVERIFIED"``.
     - Assigns ``sample_weight``: ``2.0`` if ``was_correction``, ``1.0`` for ``GOLD``, ``0.7`` for ``SILVER``.
     - Preserves existing ``sample_id -> train|test`` assignments from ``benchmark_split_path`` so
       Gen 1 -> Gen 2 -> Gen 3 holdout comparisons are strictly apples-to-apples.
     """
+    from .batch_collection import check_label_vocabulary_compatibility, is_verified_condition_label
+    from .episode_qc import (
+        FORBIDDEN_GT_SOURCES,
+        SourceProvenance,
+        compute_active_contact_tactile_sha256_from_npz,
+        compute_raw_tactile_sha256_from_npz,
+        is_production_eligible_provenance,
+        normalize_source_provenance,
+    )
+
+    allowed_label_set: Optional[Tuple[str, ...]] = (
+        tuple(dict.fromkeys(_sanitize_slug(str(c)) for c in allowed_labels if str(c).strip()))
+        if allowed_labels is not None
+        else None
+    )
+
     dirs = [Path(d) for d in dataset_dirs]
     existing_dirs = [d for d in dirs if d.exists()]
     if not existing_dirs:
         raise FileNotFoundError(f"None of the dataset directories exist: {[str(d) for d in dirs]}")
+
+    trusted_resolved: Optional[set[Path]] = (
+        {Path(p).resolve() for p in trusted_legacy_base_dirs}
+        if trusted_legacy_base_dirs is not None
+        else None
+    )
+
+    def _dir_trusts_legacy_missing(d: Path) -> bool:
+        if trusted_resolved is not None:
+            return d.resolve() in trusted_resolved
+        # Direct backwards-compatible caller: only allow missing provenance on explicit
+        # historical v1 archives that are NOT worker shift uploads.
+        if _is_shift_dataset_dir(d):
+            return False
+        return _read_dir_manifest_schema(d) in _LEGACY_V1_ARCHIVE_SCHEMAS
 
     # Load existing locked benchmark split if present
     split_path = Path(benchmark_split_path) if benchmark_split_path is not None else None
@@ -2677,59 +3373,377 @@ def merge_and_export_colab_bundle(
         except Exception:
             locked_assignments = {}
 
-    seen_hashes: set[str] = set()
+    # Pass 1: Discover all occurrences across all dirs and deduplicate by canonical raw_tactile_sha256
+    # AND active_contact_tactile_sha256 (catches re-segmented replays) BEFORE applying eligibility filters
+    # so a newer undo/correction supersedes an older archive copy AND physical captures always outrank replays.
+    by_digest: Dict[str, List[Dict[str, Any]]] = {}
+    active_to_primary: Dict[str, str] = {}
+    digest_order: List[str] = []
+    duplicate_reasons: Dict[str, int] = {}
+    occ_by_dir_ep: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    dir_trust_legacy_map: Dict[str, bool] = {}
+    order_idx = 0
+    for d in existing_dirs:
+        man_ts, pack_ts = _read_dir_timestamps(d)
+        trust_legacy = _dir_trusts_legacy_missing(d)
+        dir_trust_legacy_map[str(d)] = trust_legacy
+        for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
+            raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
+            active_sha = compute_active_contact_tactile_sha256_from_npz(npz_path)
+            dup_reason: Optional[str] = None
+            if raw_sha in by_digest:
+                group_key = raw_sha
+                dup_reason = "raw_tactile_sha256"
+            elif active_sha and active_sha in active_to_primary:
+                group_key = active_to_primary[active_sha]
+                dup_reason = "active_contact_tactile_sha256"
+            else:
+                group_key = raw_sha
+                by_digest[group_key] = []
+                digest_order.append(group_key)
+                if active_sha:
+                    active_to_primary[active_sha] = group_key
+
+            occ_obj = {
+                "npz_path": npz_path,
+                "source_dir": d,
+                "meta": dict(meta),
+                "digest": raw_sha,
+                "active_contact_sha": active_sha,
+                "dup_reason": dup_reason,
+                "trust_legacy_missing": trust_legacy,
+                "manifest_updated_at": man_ts,
+                "archive_packed_at": pack_ts,
+                "order_idx": order_idx,
+            }
+            by_digest[group_key].append(occ_obj)
+            ep_key_id = str(meta.get("episode_id") or npz_path.stem).strip()
+            if ep_key_id:
+                occ_by_dir_ep[(str(d), ep_key_id)] = occ_obj
+            order_idx += 1
+
+    # Pass 2: Collect authoritative chronological correction/undo/invalidation audit records
+    # STRICTLY partitioned by provenance so a replay/synthetic shift can NEVER undo or alter
+    # an original_physical episode during merge!
+    all_corrections = _collect_correction_audit_records(existing_dirs)
+    latest_physical_corr_by_sha: Dict[str, Dict[str, Any]] = {}
+    latest_physical_corr_by_dir_ep: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    latest_non_physical_corr_by_dir_ep: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def _correction_is_physical(corr_rec: Dict[str, Any]) -> bool:
+        c_dir = str(corr_rec.get("_source_dir") or "")
+        c_eid = str(corr_rec.get("episode_id") or "").strip()
+        src_occ = occ_by_dir_ep.get((c_dir, c_eid))
+        trust_leg = dir_trust_legacy_map.get(c_dir, False)
+
+        # If the source episode in the same dir is known, verify it is production-eligible physical
+        if src_occ is not None:
+            src_ok, _ = is_production_eligible_provenance(
+                src_occ["meta"],
+                trust_legacy_missing=bool(src_occ["trust_legacy_missing"]),
+                allow_non_physical=False,
+            )
+            if not src_ok:
+                return False
+
+        # Also check provenance explicitly recorded on the correction audit record itself
+        c_src = normalize_source_provenance(corr_rec.get("source_provenance"))
+        c_orig = normalize_source_provenance(corr_rec.get("original_source_provenance"))
+        if c_src is not None or c_orig is not None:
+            corr_ok, _ = is_production_eligible_provenance(
+                corr_rec,
+                trust_legacy_missing=trust_leg,
+                allow_non_physical=False,
+            )
+            return corr_ok
+
+        # Legacy correction record without provenance fields: allow only if its source episode
+        # was verified physical or its directory is a trusted legacy base.
+        return src_occ is not None or trust_leg
+
+    for corr in all_corrections:
+        c_eid = str(corr.get("episode_id") or "").strip()
+        c_dir = str(corr.get("_source_dir") or "")
+        if _correction_is_physical(corr):
+            for sha_key in ("raw_tactile_sha256", "content_sha256"):
+                c_sha = str(corr.get(sha_key) or "").strip().lower()
+                if c_sha:
+                    latest_physical_corr_by_sha[c_sha] = corr
+            if c_dir and c_eid:
+                latest_physical_corr_by_dir_ep[(c_dir, c_eid)] = corr
+        else:
+            if c_dir and c_eid:
+                latest_non_physical_corr_by_dir_ep[(c_dir, c_eid)] = corr
+
+    def _occurrence_rank(occ: Dict[str, Any]) -> Tuple[int, int, str, int, int, int, int]:
+        m = occ["meta"]
+        prod_prov_ok, _ = is_production_eligible_provenance(
+            m,
+            trust_legacy_missing=bool(occ["trust_legacy_missing"]),
+            allow_non_physical=False,
+        )
+        mut_ts = max(
+            str(m.get("corrected_at_utc") or ""),
+            str(m.get("undone_at_utc") or ""),
+            str(m.get("invalidated_at_utc") or ""),
+        )
+        gt_st = str(m.get("ground_truth_status", "")).strip().lower()
+        is_explicit_excl = bool(m.get("excluded_from_training", False)) or gt_st in ("undone", "invalidated")
+        is_corrected = bool(m.get("was_correction", False)) or gt_st == "corrected"
+        is_mutated = bool(mut_ts or is_explicit_excl or is_corrected)
+        is_gold_silver = str(m.get("trust_tier", "GOLD")).strip().upper() in ("GOLD", "SILVER")
+        # For mutated copies (undo/correction/invalidation), newer order/timestamp wins;
+        # for unmutated identical raw tactile duplicates, the earliest original recording wins
+        # so a later clone with a newly minted physical_specimen_id never hijacks the original.
+        tie_order = int(occ["order_idx"]) if is_mutated else -int(occ["order_idx"])
+        return (
+            1 if prod_prov_ok else 0,
+            1 if is_mutated else 0,
+            mut_ts,
+            1 if is_explicit_excl else 0,
+            1 if is_corrected else 0,
+            1 if is_gold_silver else 0,
+            tie_order,
+        )
+
     skipped_unverified = 0
+    skipped_non_physical = 0
+    skipped_provenance_reasons: Dict[str, int] = {}
+    skipped_incompatible_labels = 0
+    skipped_label_reasons: Dict[str, int] = {}
     skipped_duplicates = 0
+    seen_global_ep_ids: set[str] = set()
+    seen_raw_tactile_hashes: set[str] = set()
+
+    forbidden_sources = set(FORBIDDEN_GT_SOURCES) | {"unlabelled"}
+
+    def _is_legacy_local_ep_id(eid: str) -> bool:
+        return eid.startswith("ep_") and len(eid) <= 8 and eid[3:].isdigit()
+
+    def _is_ineligible_meta(m: Dict[str, Any]) -> bool:
+        if bool(m.get("excluded_from_training", False)):
+            return True
+        gt_st = str(m.get("ground_truth_status", "")).strip().lower()
+        if gt_st in ("undone", "invalidated"):
+            return True
+        qc_o = m.get("data_quality_status")
+        if isinstance(qc_o, dict):
+            if str(qc_o.get("status", "")).strip().upper() in ("REJECTED", "REVIEW", "UNLABELLED"):
+                return True
+        elif isinstance(qc_o, str) and qc_o.strip().upper() in ("REJECTED", "REVIEW", "UNLABELLED"):
+            return True
+        if str(m.get("ground_truth_source", "")).strip().lower() in forbidden_sources:
+            return True
+        tt = str(m.get("trust_tier", "GOLD")).strip().upper()
+        if tt == "UNVERIFIED" or tt not in ("GOLD", "SILVER"):
+            return True
+        return False
+
+    def _record_dup_reasons(occs_list: Sequence[Dict[str, Any]], winner_occ: Dict[str, Any]) -> None:
+        win_digest = str(winner_occ.get("digest") or "")
+        for o in occs_list:
+            if o is winner_occ:
+                continue
+            r = "raw_tactile_sha256" if str(o.get("digest") or "") == win_digest else "active_contact_tactile_sha256"
+            duplicate_reasons[r] = duplicate_reasons.get(r, 0) + 1
 
     candidates: List[Dict[str, Any]] = []
-    for d in existing_dirs:
-        for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
-            trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
-            if trust_tier == "UNVERIFIED" or trust_tier not in ("GOLD", "SILVER"):
+    for group_key in digest_order:
+        occs = by_digest[group_key]
+        winner = max(occs, key=_occurrence_rank)
+        npz_path = winner["npz_path"]
+        d = winner["source_dir"]
+        meta = dict(winner["meta"])
+        digest = str(winner["digest"])
+        active_sha = str(winner.get("active_contact_sha") or "")
+        src_ep_id = str(meta.get("episode_id") or npz_path.stem)
+
+        # Apply latest authoritative correction record from corrections.jsonl if present.
+        # Physical episodes ONLY accept physical-provenance corrections/undos (a recorded_replay
+        # or synthetic shift can NEVER undo or hijack an original_physical recording!).
+        winner_is_physical, _ = is_production_eligible_provenance(
+            meta,
+            trust_legacy_missing=bool(winner["trust_legacy_missing"]),
+            allow_non_physical=False,
+        )
+        if winner_is_physical:
+            auth_corr = (
+                latest_physical_corr_by_sha.get(digest.lower())
+                or latest_physical_corr_by_sha.get(str(meta.get("content_sha256") or "").strip().lower())
+                or latest_physical_corr_by_dir_ep.get((str(d), src_ep_id))
+            )
+        else:
+            auth_corr = latest_non_physical_corr_by_dir_ep.get((str(d), src_ep_id))
+        if auth_corr is not None:
+            corr_ts = str(auth_corr.get("timestamp_utc") or "")
+            meta_mut_ts = max(
+                str(meta.get("corrected_at_utc") or ""),
+                str(meta.get("undone_at_utc") or ""),
+                str(meta.get("invalidated_at_utc") or ""),
+            )
+            if not meta_mut_ts or not corr_ts or corr_ts >= meta_mut_ts:
+                meta = _apply_authoritative_correction(meta, auth_corr)
+
+        # Fail-closed provenance check BEFORE admission
+        prov_ok, prov_reason = is_production_eligible_provenance(
+            meta,
+            trust_legacy_missing=bool(winner["trust_legacy_missing"]),
+            allow_non_physical=bool(allow_non_physical_provenance),
+        )
+        if not prov_ok:
+            skipped_non_physical += 1
+            skipped_provenance_reasons[prov_reason] = skipped_provenance_reasons.get(prov_reason, 0) + 1
+            if len(occs) > 1:
+                skipped_duplicates += len(occs) - 1
+                _record_dup_reasons(occs, winner)
+            skipped_unverified += 1
+            continue
+
+        if _is_ineligible_meta(meta):
+            distinct_dirs = {str(o["source_dir"]) for o in occs}
+            if len(occs) > 1 and len(distinct_dirs) == 1 and all(_is_ineligible_meta(o["meta"]) for o in occs):
+                skipped_unverified += len(occs)
+            else:
+                if len(occs) > 1:
+                    skipped_duplicates += len(occs) - 1
+                    _record_dup_reasons(occs, winner)
+                skipped_unverified += 1
+            continue
+
+        if len(occs) > 1:
+            skipped_duplicates += len(occs) - 1
+            _record_dup_reasons(occs, winner)
+
+        if digest in seen_raw_tactile_hashes:
+            skipped_duplicates += 1
+            duplicate_reasons["raw_tactile_sha256"] = duplicate_reasons.get("raw_tactile_sha256", 0) + 1
+            continue
+
+        gt_status = str(meta.get("ground_truth_status", "")).strip().lower()
+        trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
+
+        # Also prevent duplicates by globally unique non-legacy episode_id
+        if src_ep_id and not _is_legacy_local_ep_id(src_ep_id):
+            if src_ep_id in seen_global_ep_ids:
+                skipped_duplicates += 1
+                duplicate_reasons["episode_id"] = duplicate_reasons.get("episode_id", 0) + 1
+                continue
+            seen_global_ep_ids.add(src_ep_id)
+
+        seen_raw_tactile_hashes.add(digest)
+
+        # Normalize final provenance fields on admitted episode
+        eff_src_prov = normalize_source_provenance(meta.get("source_provenance"))
+        eff_orig_prov = normalize_source_provenance(meta.get("original_source_provenance"))
+        inferred_legacy = False
+        if prov_reason == "legacy_base_original_physical":
+            eff_src_prov = SourceProvenance.ORIGINAL_PHYSICAL.value
+            eff_orig_prov = SourceProvenance.ORIGINAL_PHYSICAL.value
+            inferred_legacy = True
+        else:
+            if not eff_src_prov:
+                eff_src_prov = eff_orig_prov or "missing"
+            if not eff_orig_prov:
+                if eff_src_prov == SourceProvenance.CORRECTED_LABEL.value and bool(winner["trust_legacy_missing"]):
+                    eff_orig_prov = SourceProvenance.ORIGINAL_PHYSICAL.value
+                elif eff_src_prov == SourceProvenance.CORRECTED_LABEL.value:
+                    eff_orig_prov = "missing"
+                else:
+                    eff_orig_prov = eff_src_prov
+
+        was_correction = bool(meta.get("was_correction", False))
+        if was_correction:
+            sample_weight = 2.0
+        elif trust_tier == "GOLD":
+            sample_weight = 1.0
+        else:
+            sample_weight = 0.7
+
+        if was_correction or gt_status == "corrected":
+            raw_label = str(
+                meta.get("ground_truth_label") or meta.get("object_label") or meta.get("label") or "unknown"
+            ).strip()
+        else:
+            raw_label = str(
+                meta.get("object_label") or meta.get("ground_truth_label") or meta.get("label") or "unknown"
+            ).strip()
+        label = _sanitize_slug(raw_label)
+
+        # Fail-closed vocabulary compatibility check when a target vocabulary is enforced
+        if reject_condition_labels and is_verified_condition_label(label):
+            vocab_reason = f"condition_label_incompatible_with_product_classifier:{label}"
+            skipped_incompatible_labels += 1
+            skipped_label_reasons[vocab_reason] = skipped_label_reasons.get(vocab_reason, 0) + 1
+            skipped_unverified += 1
+            continue
+        if allowed_label_set is not None:
+            vocab_ok, vocab_reason = check_label_vocabulary_compatibility(
+                label,
+                allowed_label_set,
+                allow_new_non_condition_classes=False,
+            )
+            if not vocab_ok:
+                skipped_incompatible_labels += 1
+                skipped_label_reasons[vocab_reason] = skipped_label_reasons.get(vocab_reason, 0) + 1
                 skipped_unverified += 1
                 continue
 
-            digest = _episode_content_sha256(npz_path)
-            if digest in seen_hashes:
-                skipped_duplicates += 1
-                continue
-            seen_hashes.add(digest)
+        sample_id = str(meta.get("sample_id") or meta.get("physical_specimen_id") or f"{label}_{src_ep_id}").strip()
+        phys_spec_id = str(meta.get("physical_specimen_id") or sample_id).strip()
+        src_spec_id = (
+            str(meta.get("source_specimen_id")).strip()
+            if meta.get("source_specimen_id") not in (None, "")
+            else None
+        )
 
-            was_correction = bool(meta.get("was_correction", False))
-            if was_correction:
-                sample_weight = 2.0
-            elif trust_tier == "GOLD":
-                sample_weight = 1.0
-            else:
-                sample_weight = 0.7
+        candidates.append(
+            {
+                "npz_path": npz_path,
+                "source_dir": d,
+                "source_dataset": d.name,
+                "source_episode_id": src_ep_id,
+                "meta": meta,
+                "label": label,
+                "sample_id": sample_id,
+                "physical_specimen_id": phys_spec_id,
+                "source_specimen_id": src_spec_id,
+                "source_provenance": eff_src_prov,
+                "original_source_provenance": eff_orig_prov,
+                "provenance_inferred_legacy_base": inferred_legacy,
+                "trust_tier": trust_tier,
+                "was_correction": was_correction,
+                "sample_weight": sample_weight,
+                "content_sha256": digest,
+                "raw_tactile_sha256": digest,
+                "active_contact_tactile_sha256": active_sha,
+            }
+        )
 
-            raw_label = str(meta.get("object_label") or meta.get("label") or "unknown").strip()
-            label = _sanitize_slug(raw_label)
-            src_ep_id = str(meta.get("episode_id") or npz_path.stem)
-            sample_id = str(meta.get("sample_id") or f"{label}_{src_ep_id}").strip()
+    # Prevent silently mixing product-classifier labels with condition labels (e.g. expanding
+    # 7 Gen-3 product classes into 12 mixed product+condition classes) when no explicit allowlist was given.
+    if allowed_label_set is None and reject_mixed_condition_labels and candidates:
+        has_product_labels = any(not is_verified_condition_label(c["label"]) for c in candidates)
+        has_condition_labels = any(is_verified_condition_label(c["label"]) for c in candidates)
+        if has_product_labels and has_condition_labels:
+            filtered_candidates: List[Dict[str, Any]] = []
+            for c in candidates:
+                if is_verified_condition_label(c["label"]):
+                    reason = f"mixed_condition_label_rejected_in_product_dataset:{c['label']}"
+                    skipped_incompatible_labels += 1
+                    skipped_label_reasons[reason] = skipped_label_reasons.get(reason, 0) + 1
+                    skipped_unverified += 1
+                else:
+                    filtered_candidates.append(c)
+            candidates = filtered_candidates
 
-            candidates.append(
-                {
-                    "npz_path": npz_path,
-                    "source_dir": d,
-                    "source_dataset": d.name,
-                    "source_episode_id": src_ep_id,
-                    "meta": meta,
-                    "label": label,
-                    "sample_id": sample_id,
-                    "trust_tier": trust_tier,
-                    "was_correction": was_correction,
-                    "sample_weight": sample_weight,
-                    "content_sha256": digest,
-                }
-            )
-
-    # Group sample_ids by label and assign any new sample_ids deterministically
+    # Group by physical_specimen_id (falling back to sample_id) so split assignment matches
+    # the post-split disjointness assertion on physical_specimen_id.
     label_to_sids: Dict[str, List[str]] = {}
     for c in candidates:
+        spec_key = c["physical_specimen_id"] or c["sample_id"]
         sids = label_to_sids.setdefault(c["label"], [])
-        if c["sample_id"] not in sids:
-            sids.append(c["sample_id"])
+        if spec_key not in sids:
+            sids.append(spec_key)
 
     rng = random.Random(int(seed))
     tf = float(np.clip(test_fraction, 0.0, 0.5))
@@ -2764,12 +3778,14 @@ def merge_and_export_colab_bundle(
     test_ep_ids: List[str] = []
     class_counts: Dict[str, int] = {}
     tier_counts: Dict[str, int] = {"GOLD": 0, "SILVER": 0}
+    provenance_counts: Dict[str, int] = {}
     correction_count = 0
 
     with zipfile.ZipFile(out_zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for i, item in enumerate(candidates, start=1):
             ep_id = f"ep_{i:04d}"
-            split_name = assignments.get(item["sample_id"], "train")
+            spec_key = item["physical_specimen_id"] or item["sample_id"]
+            split_name = assignments.get(spec_key, assignments.get(item["sample_id"], "train"))
             if split_name == "test":
                 test_ep_ids.append(ep_id)
             else:
@@ -2778,6 +3794,8 @@ def merge_and_export_colab_bundle(
             lbl = item["label"]
             class_counts[lbl] = class_counts.get(lbl, 0) + 1
             tier_counts[item["trust_tier"]] = tier_counts.get(item["trust_tier"], 0) + 1
+            prov_key = str(item["source_provenance"])
+            provenance_counts[prov_key] = provenance_counts.get(prov_key, 0) + 1
             if item["was_correction"]:
                 correction_count += 1
 
@@ -2803,11 +3821,18 @@ def merge_and_export_colab_bundle(
                     "source_episode_id": item["source_episode_id"],
                     "object_label": lbl,
                     "sample_id": item["sample_id"],
+                    "physical_specimen_id": item["physical_specimen_id"],
+                    "source_specimen_id": item["source_specimen_id"],
+                    "source_provenance": item["source_provenance"],
+                    "original_source_provenance": item["original_source_provenance"],
+                    "provenance_inferred_legacy_base": bool(item["provenance_inferred_legacy_base"]),
                     "trust_tier": item["trust_tier"],
                     "was_correction": item["was_correction"],
                     "sample_weight": item["sample_weight"],
                     "split": split_name,
                     "content_sha256": item["content_sha256"],
+                    "raw_tactile_sha256": item["raw_tactile_sha256"],
+                    "active_contact_tactile_sha256": item["active_contact_tactile_sha256"],
                     "npz_file": npz_arc,
                     "meta_file": meta_arc,
                     "peak_keyframe": peak_kf_arc,
@@ -2824,11 +3849,16 @@ def merge_and_export_colab_bundle(
                     "source_episode_id": item["source_episode_id"],
                     "object_label": lbl,
                     "sample_id": item["sample_id"],
+                    "source_provenance": item["source_provenance"],
+                    "original_source_provenance": item["original_source_provenance"],
+                    "source_specimen_id": item["source_specimen_id"],
                     "trust_tier": item["trust_tier"],
                     "was_correction": item["was_correction"],
                     "sample_weight": item["sample_weight"],
                     "split": split_name,
                     "content_sha256": item["content_sha256"],
+                    "raw_tactile_sha256": item["raw_tactile_sha256"],
+                    "active_contact_tactile_sha256": item["active_contact_tactile_sha256"],
                     "n_frames": int(merged_meta.get("n_frames", 0)),
                     "duration_s": float(merged_meta.get("duration_s", 0.0) or 0.0),
                     "finger_names": list(merged_meta.get("finger_names", [])),
@@ -2841,8 +3871,44 @@ def merge_and_export_colab_bundle(
                     "region": str(merged_meta.get("region") or ""),
                     "action_type": str(merged_meta.get("action_type") or "squeeze"),
                     "operator_id": str(merged_meta.get("operator_id") or ""),
+                    "batch_id": str(merged_meta.get("batch_id") or ""),
+                    "device_id": str(merged_meta.get("device_id") or ""),
+                    "site_id": str(merged_meta.get("site_id") or ""),
+                    "timestamp": str(merged_meta.get("timestamp") or merged_meta.get("recorded_at_utc") or ""),
+                    "physical_specimen_id": item["physical_specimen_id"],
                 }
             )
+
+        # Hard zero-leakage invariant across train/test on physical_specimen_id, raw_tactile_sha256,
+        # and active_contact_tactile_sha256.
+        train_hashes = {e["raw_tactile_sha256"] for e in merged_episodes if e["split"] != "test"}
+        test_hashes = {e["raw_tactile_sha256"] for e in merged_episodes if e["split"] == "test"}
+        if train_hashes & test_hashes:
+            raise AssertionError(
+                f"raw_tactile_sha256 leakage detected between train and test splits: {sorted(train_hashes & test_hashes)[:3]}"
+            )
+        train_active = {
+            e["active_contact_tactile_sha256"]
+            for e in merged_episodes
+            if e["split"] != "test" and e.get("active_contact_tactile_sha256")
+        }
+        test_active = {
+            e["active_contact_tactile_sha256"]
+            for e in merged_episodes
+            if e["split"] == "test" and e.get("active_contact_tactile_sha256")
+        }
+        if train_active & test_active:
+            raise AssertionError(
+                f"active_contact_tactile_sha256 leakage detected between train and test splits: {sorted(train_active & test_active)[:3]}"
+            )
+        train_specs = {e["physical_specimen_id"] for e in merged_episodes if e["split"] != "test"}
+        test_specs = {e["physical_specimen_id"] for e in merged_episodes if e["split"] == "test"}
+        if train_specs & test_specs:
+            raise AssertionError(
+                f"physical_specimen_id leakage detected between train and test splits: {sorted(train_specs & test_specs)[:3]}"
+            )
+
+        unique_physical_specimens = len({e["physical_specimen_id"] for e in merged_episodes})
 
         benchmark_split_obj = {
             "schema": BENCHMARK_SPLIT_SCHEMA,
@@ -2858,21 +3924,38 @@ def merge_and_export_colab_bundle(
 
         merged_manifest_obj = {
             "schema": "paxini_paper_bag_bundle_v1",
+            "provenance_enforced": True,
             "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "source_dirs": [str(d) for d in existing_dirs],
             "episode_count": len(merged_episodes),
+            "unique_physical_specimens": unique_physical_specimens,
             "train_episodes": len(train_ep_ids),
             "test_episodes": len(test_ep_ids),
             "skipped_unverified": skipped_unverified,
+            "skipped_non_physical": skipped_non_physical,
+            "skipped_provenance_reasons": dict(sorted(skipped_provenance_reasons.items())),
+            "skipped_incompatible_labels": skipped_incompatible_labels,
+            "skipped_label_reasons": dict(sorted(skipped_label_reasons.items())),
+            "allowed_labels": list(allowed_label_set) if allowed_label_set is not None else None,
             "skipped_duplicates": skipped_duplicates,
+            "duplicate_reasons": dict(sorted(duplicate_reasons.items())),
+            "allow_non_physical_provenance": bool(allow_non_physical_provenance),
             "class_counts": dict(sorted(class_counts.items())),
             "trust_tier_counts": tier_counts,
+            "provenance_counts": dict(sorted(provenance_counts.items())),
             "correction_count": correction_count,
+            "correction_audit_count": len(all_corrections),
             "episodes": merged_episodes,
         }
 
         zf.writestr("merged_manifest.json", json.dumps(merged_manifest_obj, indent=2, default=str))
         zf.writestr("benchmark_split.json", json.dumps(benchmark_split_obj, indent=2, default=str))
+        if all_corrections:
+            clean_audit_lines = []
+            for rec in all_corrections:
+                clean_rec = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+                clean_audit_lines.append(json.dumps(clean_rec, sort_keys=True, default=str))
+            zf.writestr("corrections.jsonl", "\n".join(clean_audit_lines) + "\n")
 
     if split_path is not None:
         split_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2882,12 +3965,22 @@ def merge_and_export_colab_bundle(
         "out_zip": str(out_zip_path),
         "benchmark_split_path": str(split_path) if split_path is not None else None,
         "total_episodes": len(merged_episodes),
+        "unique_physical_specimens": unique_physical_specimens,
         "train_episodes": len(train_ep_ids),
         "test_episodes": len(test_ep_ids),
         "skipped_unverified": skipped_unverified,
+        "skipped_non_physical": skipped_non_physical,
+        "skipped_provenance_reasons": dict(sorted(skipped_provenance_reasons.items())),
+        "skipped_incompatible_labels": skipped_incompatible_labels,
+        "skipped_label_reasons": dict(sorted(skipped_label_reasons.items())),
+        "allowed_labels": list(allowed_label_set) if allowed_label_set is not None else None,
         "skipped_duplicates": skipped_duplicates,
+        "duplicate_reasons": dict(sorted(duplicate_reasons.items())),
+        "allow_non_physical_provenance": bool(allow_non_physical_provenance),
         "class_counts": dict(sorted(class_counts.items())),
         "trust_tier_counts": tier_counts,
+        "provenance_counts": dict(sorted(provenance_counts.items())),
         "correction_count": correction_count,
+        "correction_audit_count": len(all_corrections),
         "source_dirs": [str(d) for d in existing_dirs],
     }

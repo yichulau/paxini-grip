@@ -425,6 +425,8 @@ def cmd_export_colab(a):
         benchmark_split_path=a.benchmark_split,
         test_fraction=a.test_fraction,
         seed=a.seed,
+        allow_non_physical_provenance=bool(getattr(a, "allow_non_physical_provenance", False)),
+        trusted_legacy_base_dirs=(list(a.trusted_legacy_base) if getattr(a, "trusted_legacy_base", None) else None),
     )
     print(f"Exported Colab bundle -> {summary['out_zip']}")
     if summary.get("benchmark_split_path"):
@@ -501,29 +503,118 @@ def cmd_factory_setup(a):
     print(f"Private HF Model Repo  : https://huggingface.co/{res['model_repo']} (private=True)")
     print(f"Private HF Dataset Repo: https://huggingface.co/datasets/{res['dataset_repo']} (private=True)")
     print(f"Seeded files           : {res['uploaded']}")
-    print("\nAdd these lines to `.env` on BOTH the worker MacBook and AWS server:")
+    print("\nConfigure least-privilege role-scoped tokens in `.env`:")
     print(f"  PAXINI_HF_MODEL_REPO={res['model_repo']}")
     print(f"  PAXINI_HF_DATASET_REPO={res['dataset_repo']}")
-    print("  HF_TOKEN=<your_fine_grained_hf_token>")
+    print("  # Worker laptop (NEVER place admin or model_publication tokens on workers):")
+    print("  PAXINI_HF_WORKER_UPLOAD_TOKEN=<dataset-write-only-token>")
+    print("  PAXINI_HF_WORKER_DOWNLOAD_TOKEN=<model-read-only-token>")
+    print("  # Central training / publication server:")
+    print("  PAXINI_HF_CENTRAL_TRAINING_TOKEN=<dataset-and-model-read-token>")
+    print("  PAXINI_HF_MODEL_PUBLISH_TOKEN=<model-write-only-token>")
+
+
+def _sync_worker_model_at_startup(
+    *,
+    model_repo: str,
+    local_model_path: Path,
+    online_state_path: Optional[Path] = None,
+    api_client=None,
+    token: Optional[str] = None,
+) -> dict:
+    """Safely check & apply a verified central model at worker startup (fail-closed).
+
+    NEVER falls back to unverified `pull_latest_model` on integrity, provenance,
+    compatibility, self-test, privacy, or credential failures: retains the known-good
+    local model and logs the rejection clearly.
+    """
+    from .hf_sync import (
+        CredentialPermissionError,
+        CredentialRole,
+        IntegrityCheckError,
+        RepoPrivacyError,
+    )
+    from .model_registry import (
+        ModelCompatibilityError,
+        ModelSelfTestError,
+        ProvenanceValidationError,
+        WorkerModelUpdater,
+    )
+
+    try:
+        updater = WorkerModelUpdater(
+            model_repo=model_repo,
+            active_model_path=local_model_path,
+            backup_dir=Path(local_model_path).parent / "backup",
+            online_state_path=online_state_path,
+            role=CredentialRole.WORKER_MODEL_DOWNLOAD,
+            token=token,
+            api_client=api_client,
+        )
+        upd = updater.check_and_apply_update(is_pinch_active=False)
+        if upd.get("updated"):
+            print(
+                f"[FACTORY SYNC] Verified & activated Gen {upd.get('generation')} "
+                f"(sha256={str(upd.get('sha256', ''))[:12]}) from {model_repo}"
+            )
+            adap = upd.get("adaptive_state") or {}
+            if adap.get("rebuilt"):
+                print(
+                    f"[FACTORY SYNC] Rebuilt Tier-1 adaptive state from authorised history "
+                    f"(replayed={adap.get('replayed_count', 0)}, reason={adap.get('incompatibility_reason')})"
+                )
+        else:
+            print(f"[FACTORY SYNC] {upd.get('reason')}")
+        return upd
+    except (
+        IntegrityCheckError,
+        ProvenanceValidationError,
+        ModelCompatibilityError,
+        ModelSelfTestError,
+        RepoPrivacyError,
+        CredentialPermissionError,
+    ) as exc:
+        msg = f"REJECTED candidate model update ({type(exc).__name__}): {exc} — retaining known-good local model {local_model_path}"
+        print(f"[FACTORY SYNC SECURITY] {msg}")
+        return {
+            "updated": False,
+            "rejected": True,
+            "error_type": type(exc).__name__,
+            "reason": msg,
+        }
+    except Exception as exc:
+        msg = f"Offline/sync unavailable ({type(exc).__name__}: {exc}) — retaining known-good local model {local_model_path}"
+        print(f"[FACTORY SYNC] {msg}")
+        return {
+            "updated": False,
+            "rejected": False,
+            "error_type": type(exc).__name__,
+            "reason": msg,
+        }
 
 
 def cmd_factory_shift(a):
     from datetime import datetime
     from . import challenge_runner
-    from .hf_sync import load_hf_repo_config, pull_latest_model, push_shift_dataset
+    from .hf_sync import (
+        CredentialRole,
+        IncrementalSyncManager,
+        load_hf_repo_config,
+    )
 
     worker = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(a.worker).strip()) or "worker"
     shift_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{worker}_{a.mode}"
     shift_dir = Path(a.shift_root) / shift_id
     shift_dir.mkdir(parents=True, exist_ok=True)
+    sync_queue_dir = Path(a.shift_root).parent / "factory_sync_queue"
 
     cfg = load_hf_repo_config(model_repo=a.model_repo, dataset_repo=a.dataset_repo)
     if not a.no_sync and cfg["model_repo"]:
-        pull_res = pull_latest_model(model_repo=cfg["model_repo"], local_model_path=a.model)
-        if pull_res.get("updated"):
-            print(f"[FACTORY SYNC] Pulled latest model Gen {pull_res.get('model_generation')} from {cfg['model_repo']}")
-        else:
-            print(f"[FACTORY SYNC] {pull_res.get('reason')}")
+        _sync_worker_model_at_startup(
+            model_repo=cfg["model_repo"],
+            local_model_path=a.model,
+            online_state_path=a.online_state,
+        )
 
     ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
     print(f"\n=== PaXini Factory Shift ({a.mode.upper()}) | worker={worker} | shift={shift_id} ===")
@@ -559,26 +650,165 @@ def cmd_factory_shift(a):
 
     if not a.no_sync and cfg["dataset_repo"]:
         try:
-            push_res = push_shift_dataset(
-                shift_dir,
+            sync_mgr = IncrementalSyncManager(
+                sync_queue_dir,
                 dataset_repo=cfg["dataset_repo"],
                 worker_id=worker,
-                shift_id=shift_id,
-                mode=a.mode,
+                role=CredentialRole.WORKER_UPLOAD,
             )
-            if push_res.get("uploaded"):
+            enq = sync_mgr.enqueue_shift_batch(shift_dir, shift_id=shift_id, mode=a.mode)
+            flush_res = sync_mgr.flush()
+            if flush_res.get("synced"):
                 print(
-                    f"[FACTORY SYNC] Uploaded {push_res['episode_count']} episodes -> "
-                    f"{cfg['dataset_repo']}/{push_res['remote_path']}"
+                    f"[FACTORY SYNC] Durably queued & synced {enq.get('episode_count', 0)} episodes -> "
+                    f"{cfg['dataset_repo']}/{enq.get('remote_path')}"
                 )
+            elif flush_res.get("deduplicated_remote"):
+                print(f"[FACTORY SYNC] Shift already synced remotely (idempotent dedup).")
             else:
-                print(f"[FACTORY SYNC] Skipped upload: {push_res.get('reason')}")
+                print(
+                    f"[FACTORY SYNC] Queued locally in {sync_queue_dir} "
+                    f"(pending={flush_res.get('pending_count', 0)}); will retry automatically."
+                )
         except Exception as exc:
-            print(f"[FACTORY SYNC WARN] Upload failed ({exc}) — data safely preserved locally at {shift_dir}")
+            print(f"[FACTORY SYNC WARN] Sync deferred ({exc}) — data safely preserved locally at {shift_dir}")
     else:
         print(f"[FACTORY SHIFT] Saved locally -> {shift_dir}")
     if rc:
         sys.exit(rc)
+
+
+def cmd_provision_worker(a):
+    from .worker_lifecycle import DEFAULT_PRODUCT_CATALOG, WorkerPaths, provision_worker
+
+    token = a.hf_token
+    if not token and a.hf_token_env:
+        token = os.environ.get(a.hf_token_env, "").strip() or None
+    products = (
+        [p.strip() for p in a.products.split(",") if p.strip()]
+        if a.products
+        else list(DEFAULT_PRODUCT_CATALOG)
+    )
+    paths = WorkerPaths.resolve(a.worker_home)
+    res = provision_worker(
+        paths,
+        device_id=a.device_id,
+        site_id=a.site_id,
+        default_language=a.language,
+        product_catalog=products,
+        hf_model_repo=a.model_repo,
+        hf_dataset_repo=a.dataset_repo,
+        hf_token=token,
+        use_macos_keychain=a.macos_keychain,
+        update_manifest_url=a.update_manifest_url,
+        worker_mode=a.worker_mode,
+        seed_model_path=a.seed_model if a.seed_model and a.seed_model.exists() else None,
+    )
+    _print(res)
+
+
+def cmd_worker_status(a):
+    from .worker_lifecycle import run_worker_startup
+
+    report = run_worker_startup(
+        root_dir=a.worker_home,
+        fallback_model_path=a.fallback_model,
+        pull_from_hf=not a.no_sync,
+    )
+    _print(report.to_summary_dict())
+    if not report.ok:
+        sys.exit(1)
+
+
+def cmd_worker(a):
+    from .i18n import validate_language
+    from .worker_mode import run_worker_mode
+
+    lang = validate_language(a.lang) if a.lang else None
+    rc = run_worker_mode(
+        lang=lang,
+        batch_qr=a.batch_qr,
+        task_id=a.task_id,
+        task_schedule=a.task_schedule,
+        admin_diagnostics=a.admin_diagnostics,
+        worker_home=a.worker_home,
+        fallback_model=a.fallback_model,
+        no_sync=a.no_sync,
+        ports=a.port or None,
+        baud=a.baud,
+        audio=not a.no_audio,
+        spawn=not a.connect,
+        controls=not a.no_controls,
+        duration=a.duration,
+        sensor_part=a.sensor_part,
+        pilot_collection=a.pilot_collection,
+        disable_online_learning=a.disable_online_learning,
+    )
+    if rc:
+        sys.exit(rc)
+
+
+def cmd_worker_rollback(a):
+    from .worker_lifecycle import ModelReleaseManager, WorkerPaths
+
+    paths = WorkerPaths.resolve(a.worker_home)
+    res = ModelReleaseManager(paths).rollback(target_version=a.target_version)
+    _print(
+        {
+            "ok": res.ok,
+            "active_version": res.active_version,
+            "previous_version": res.previous_version,
+            "rolled_back": res.rolled_back,
+            "reason": res.reason,
+        }
+    )
+    if not res.ok:
+        sys.exit(1)
+
+
+def cmd_correct_label(a):
+    from .dataset_recorder import (
+        correct_episode_label,
+        invalidate_recorded_episode,
+        undo_recorded_episode,
+    )
+
+    if a.action == "correct_label":
+        if not a.new_label:
+            raise SystemExit("--new-label is required when --action=correct_label")
+        res = correct_episode_label(
+            a.dataset_dir,
+            a.episode_id,
+            a.new_label,
+            supervisor_id=a.supervisor_id,
+            reason=a.reason,
+            actor=a.actor,
+            sync_queue_path=a.sync_queue,
+            shift_id=a.shift_id,
+            shift_dir=a.shift_dir,
+        )
+    elif a.action == "undo":
+        res = undo_recorded_episode(
+            a.dataset_dir,
+            a.episode_id,
+            actor=a.actor or a.supervisor_id or "worker",
+            reason=a.reason or "cli_undo",
+            sync_queue_path=a.sync_queue,
+            shift_id=a.shift_id,
+            shift_dir=a.shift_dir,
+        )
+    else:
+        res = invalidate_recorded_episode(
+            a.dataset_dir,
+            a.episode_id,
+            supervisor_id=a.supervisor_id,
+            reason=a.reason or "supervisor_invalidated",
+            actor=a.actor,
+            sync_queue_path=a.sync_queue,
+            shift_id=a.shift_id,
+            shift_dir=a.shift_dir,
+        )
+    _print(res)
 
 
 def cmd_sniff(a):
@@ -1018,6 +1248,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="holdout fraction of specimen sample_ids per class (default: 0.2 = 20%%)",
     )
     p.add_argument("--seed", type=int, default=42, help="deterministic split RNG seed (default: 42)")
+    p.add_argument(
+        "--trusted-legacy-base",
+        type=Path,
+        action="append",
+        default=None,
+        help="explicit legacy base physical dataset dir(s) whose pre-provenance records may be tagged as original_physical",
+    )
+    p.add_argument(
+        "--allow-non-physical-staging-ONLY",
+        dest="allow_non_physical_provenance",
+        action="store_true",
+        default=False,
+        help="STAGING ONLY: allow non-physical provenance (recorded_replay/synthetic_fixture/derived/augmented); default False",
+    )
     p.set_defaults(func=cmd_export_colab)
 
     p = sub.add_parser(
@@ -1086,12 +1330,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sample-id", default=None, help="optional starting sample ID for --mode collect")
     p.add_argument("--explorations", type=int, default=5, help="rounds per sample in --mode collect (default: 5)")
     p.add_argument("--model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="local model path refreshed from private HF at shift start")
+    p.add_argument("--online-state", type=Path, default=Path("models/paper_bag_online_state.npz"), help="Tier-1 online adaptive state path checked/reconciled on model upgrades")
     p.add_argument("--shift-root", type=Path, default=Path("data/datasets/factory_shifts"), help="local root folder for per-shift recordings")
     p.add_argument("--model-repo", default=None, help="private HF model repo ID (defaults to PAXINI_HF_MODEL_REPO)")
     p.add_argument("--dataset-repo", default=None, help="private HF dataset repo ID (defaults to PAXINI_HF_DATASET_REPO)")
     p.add_argument("--ports", default=None, help="comma-separated Paxini serial ports (auto-detects 4-tip boards if omitted)")
     p.add_argument("--baud", type=int, default=921600)
-    p.add_argument("--camera", type=int, default=0, help="webcam index for --mode collect (default: 0)")
+    p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="optional webcam index for --mode collect (disabled by default)")
     p.add_argument("--calibrate", action="store_true", default=True, help="zero sensors on launch (default: True)")
     p.add_argument("--audio", action="store_true", help="enable macOS voice prompts and chimes")
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
@@ -1164,6 +1409,96 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n", type=int, default=150)
     p.add_argument("--out", default="data/demo")
     p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser(
+        "provision-worker",
+        help="admin-only setup: configure workstation device/site ID, language, catalog, and optional private HF credentials",
+    )
+    p.add_argument("--device-id", required=True, help="unique glove/workstation ID (e.g. glove_01)")
+    p.add_argument("--site-id", required=True, help="factory/site ID (e.g. bakery_line_a)")
+    p.add_argument("--language", choices=["en", "zh", "ms", "vi", "es", "fr"], default="en", help="default UI language (Worker Mode: en, zh, ms)")
+    p.add_argument("--products", default=None, help="comma-separated bread/product catalog labels")
+    p.add_argument("--model-repo", default="", help="optional private HF model repo ID")
+    p.add_argument("--dataset-repo", default="", help="optional private HF shift dataset repo ID")
+    p.add_argument("--hf-token", default=None, help="optional private HF token (prefer --hf-token-env)")
+    p.add_argument("--hf-token-env", default=None, help="read private HF token from this environment variable")
+    p.add_argument("--macos-keychain", action="store_true", help="store optional HF token in macOS Keychain")
+    p.add_argument("--update-manifest-url", default="", help="optional versioned update manifest URL or path")
+    p.add_argument("--worker-mode", choices=["worker", "collect", "game"], default="worker")
+    p.add_argument("--seed-model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="initial TacNet91Hz .npz to seed")
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.set_defaults(func=cmd_provision_worker)
+
+    p = sub.add_parser(
+        "worker-status",
+        help="run worker startup environment check, model integrity check, update check, and hardware auto-discovery",
+    )
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--fallback-model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
+    p.add_argument("--no-sync", action="store_true", help="skip remote HF sync (offline status check)")
+    p.set_defaults(func=cmd_worker_status)
+
+    p = sub.add_parser(
+        "worker",
+        help="dedicated hands-free Rerun Worker Mode (real GEN4 glove): calibrate, scan batch once, pinch & release",
+    )
+    p.add_argument("--lang", choices=["en", "zh", "ms"], default=None, help="worker language (default: provisioned language)")
+    p.add_argument("--batch-qr", default=None, help="pre-select a batch from a QR/barcode payload, e.g. 'PROD=white_sandwich_bread|BATCH=B20261225-01|COND=verified_fresh|TARGET=50'")
+    p.add_argument("--task-id", default=None, help="pre-select a preassigned task ID from the task schedule")
+    p.add_argument("--task-schedule", type=Path, default=None, help="preassigned batch task JSON (default: <worker-home>/config/batch_tasks.json)")
+    p.add_argument("--admin-diagnostics", action="store_true", help="add the Administrator / Diagnostic Rerun tab (ports, Hz, drift, model SHA, sync log)")
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--fallback-model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
+    p.add_argument("--no-sync", action="store_true", help="offline: skip HF model pull and cloud dataset upload")
+    p.add_argument("--port", action="append", default=None, help="explicit Paxini serial port (repeat for 2 boards; auto-detected if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--no-audio", action="store_true", help="disable audio cues")
+    p.add_argument("--no-controls", action="store_true", help="hide the clickable Rerun control tiles")
+    p.add_argument("--connect", action="store_true", help="connect to an already-open Rerun viewer instead of spawning one")
+    p.add_argument("--duration", type=float, default=None, help="stop after N seconds (default: until quit)")
+    p.add_argument("--sensor-part", default=None, help="override 3D fingertip layout")
+    p.add_argument(
+        "--pilot-collection",
+        dest="pilot_collection",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Collection-First Pilot Mode (default: on). Collect clean, independently labelled "
+            "recordings; live model predictions are EXPERIMENTAL FEEDBACK ONLY and never "
+            "autonomous production pass/fail decisions"
+        ),
+    )
+    p.add_argument(
+        "--disable-online-learning",
+        action="store_true",
+        default=False,
+        help="disable Tier-1 local adaptive learning while keeping recording, QC, labelling, undo, corrections, and export fully functional",
+    )
+    p.set_defaults(func=cmd_worker)
+
+    p = sub.add_parser(
+        "worker-rollback",
+        help="atomically roll back the worker active model and config release to a previous known-good version",
+    )
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--target-version", default=None, help="specific release version ID (defaults to previous known-good)")
+    p.set_defaults(func=cmd_worker_rollback)
+
+    p = sub.add_parser(
+        "correct-label",
+        help="auditable supervisor label correction, undo, or invalidation (atomic manifest + meta + corrections.jsonl)",
+    )
+    p.add_argument("--dataset-dir", type=Path, required=True, help="dataset directory containing manifest.json")
+    p.add_argument("--episode-id", required=True, help="episode ID to correct, undo, or invalidate (e.g. ep_0003)")
+    p.add_argument("--action", choices=["correct_label", "undo", "invalidate"], default="correct_label")
+    p.add_argument("--new-label", default=None, help="replacement verified ground-truth label (required for correct_label)")
+    p.add_argument("--supervisor-id", required=True, help="supervisor or operator ID recorded in corrections.jsonl")
+    p.add_argument("--actor", default=None, help="optional actor ID (defaults to --supervisor-id)")
+    p.add_argument("--reason", default="", help="audit reason for the correction or invalidation")
+    p.add_argument("--sync-queue", type=Path, default=None, help="optional worker sync_queue.json to mark dirty for re-sync")
+    p.add_argument("--shift-id", default=None, help="optional shift ID when marking --sync-queue dirty")
+    p.add_argument("--shift-dir", type=Path, default=None, help="optional shift root directory when marking --sync-queue dirty")
+    p.set_defaults(func=cmd_correct_label)
 
 
     for name in _GEN_COMMANDS:
