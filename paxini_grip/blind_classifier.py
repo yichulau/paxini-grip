@@ -2299,7 +2299,7 @@ class OnlineRecursiveAdapter:
 
         saved_fp = str(meta.get("backbone_fingerprint") or "").strip()
         cur_fp = self.backbone.backbone_fingerprint()
-        saved_base = list(meta.get("base_classes", []))
+        saved_base = list(meta.get("base_classes") or [])
         if not saved_fp:
             return {
                 "compatible": False,

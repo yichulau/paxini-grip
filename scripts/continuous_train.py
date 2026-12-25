@@ -920,11 +920,10 @@ def run_continuous_training(
             bench_ep_ids=bench_ep_ids,
         )
 
-        # Lock protected final benchmark split; ONLY allow appending when genuinely new classes exist
-        all_dataset_classes = {str(it["label"]) for it in items}
-        has_new_classes = bool(existing_bench is not None and (all_dataset_classes - existing_bench_classes))
+        # Lock protected final benchmark split; ONLY allow appending when genuinely new benchmark classes exist
         bench_sids = {it["physical_specimen_id"] for it in bench_items if it.get("physical_specimen_id")}
-        bench_classes = {str(it["label"]) for it in bench_items}
+        bench_classes = {str(it.get("label", "")) for it in bench_items if it.get("label")}
+        has_new_classes = bool(existing_bench is not None and (bench_classes - existing_bench_classes))
         bench_meta = prot_bench.save_or_verify(
             benchmark_specimen_ids=bench_sids,
             benchmark_classes=bench_classes,
@@ -1245,11 +1244,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"\n=== Continuous Training Skipped (Duplicate Dataset) ===")
         print(res["gate_reason"])
         return 0
+    if res.get("decision_code") == "HELD_INSUFFICIENT_DATA" and "backend" not in res:
+        print(f"\n=== Continuous Training Held (Insufficient Benchmark Evidence) ===")
+        print(
+            f"Train / Val / Bench : {res.get('train_episodes', 0)} / "
+            f"{res.get('val_episodes', 0)} / {res.get('test_episodes', 0)} eps"
+        )
+        print(f"Gate Verdict : HELD ({res['decision_code']}) — {res.get('gate_reason', '')}")
+        return 0
     print(f"\n=== Continuous Training Summary (Gen {res['candidate_generation']} · {res['backend']}) ===")
     print(f"Train / Val / Bench : {res['train_episodes']} / {res['val_episodes']} / {res['test_episodes']} eps | Classes: {res['classes']}")
     print(f"Holdout Acc  : {res['candidate_accuracy']*100:.1f}% | Macro-F1: {res['candidate_macro_f1']*100:.1f}%")
     print(f"Gate Verdict : {'PROMOTED' if res['promoted'] else 'HELD'} ({res['decision_code']}) — {res['gate_reason']}")
-    print(f"Report saved : {res['report_md']}")
+    if res.get("report_md"):
+        print(f"Report saved : {res['report_md']}")
     if res.get("publish_info"):
         print(f"Published HF : {res['publish_info'].get('commit_url') or res['publish_info'].get('repo_id')}")
     return 0

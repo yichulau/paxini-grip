@@ -1447,3 +1447,55 @@ class TestReviewFindingsRegressions:
         summary = merge_and_export_colab_bundle([ds_dir], tmp_path / "out.zip")
         assert summary["total_episodes"] == 0
         assert summary["skipped_unverified"] == 1
+
+    def test_rereview_cli_empty_benchmark_main_and_null_base_classes_hardening(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        from scripts.continuous_train import main as ct_main
+
+        # 1. CLI main() handles empty-benchmark HELD_INSUFFICIENT_DATA cleanly without KeyError
+        single_site_ds = _write_verified_shift(
+            tmp_path / "cli_single_site",
+            [
+                ("fresh_soft_bun", "cs_bun_1", False, "b1", "op1", "dev1", "only_site"),
+                ("fresh_soft_bun", "cs_bun_2", False, "b2", "op2", "dev2", "only_site"),
+                ("stale_baguette", "cs_bag_1", True, "b3", "op3", "dev3", "only_site"),
+                ("stale_baguette", "cs_bag_2", True, "b4", "op4", "dev4", "only_site"),
+            ],
+            seed_base=77,
+        )
+        rc = ct_main([
+            "--prod-model", str(tmp_path / "m_cli" / "paper_bag_tacnet.npz"),
+            "--state-dir", str(tmp_path / "st_cli"),
+            "--inbox-dir", str(tmp_path / "in_cli"),
+            "--extra-datasets", str(single_site_ds),
+            "--archive-dir", str(tmp_path / "m_cli" / "archive"),
+            "--evolution-log", str(tmp_path / "m_cli" / "evo.json"),
+            "--report-md", str(tmp_path / "m_cli" / "REPORT.md"),
+            "--enforce-group-dimensions", "physical_specimen_id,site_id",
+        ])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "HELD_INSUFFICIENT_DATA" in out
+        assert not (tmp_path / "m_cli" / "paper_bag_tacnet.npz").exists()
+
+        # 2. Legacy/corrupt online state with `"base_classes": null` returns compatible=False cleanly (no TypeError)
+        backbone = TacNet91Hz.load(REPO_ROOT / "models" / "paper_bag_tacnet.npz")
+        null_p = tmp_path / "null_base_online_state.npz"
+        null_meta = {
+            "schema": "paxini_online_adapter_v1",
+            "backbone_fingerprint": backbone.backbone_fingerprint(),
+            "base_classes": None,
+            "enrolled_classes": [],
+            "online_updates": 1,
+            "sample_meta": [],
+        }
+        np.savez_compressed(
+            null_p,
+            sample_phis=np.zeros((0, 60), dtype=np.float32),
+            sample_zs=np.zeros((0, 32), dtype=np.float32),
+            state_json=np.array(json.dumps(null_meta), dtype=np.str_),
+        )
+        compat = OnlineRecursiveAdapter(backbone).check_state_compatibility(null_p)
+        assert compat["compatible"] is False
+        assert "Base class list mismatch" in compat["reason"]
