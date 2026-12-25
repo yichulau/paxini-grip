@@ -623,6 +623,32 @@ def cmd_worker_status(a):
         sys.exit(1)
 
 
+def cmd_worker(a):
+    from .i18n import validate_language
+    from .worker_mode import run_worker_mode
+
+    lang = validate_language(a.lang) if a.lang else None
+    rc = run_worker_mode(
+        lang=lang,
+        batch_qr=a.batch_qr,
+        task_id=a.task_id,
+        task_schedule=a.task_schedule,
+        admin_diagnostics=a.admin_diagnostics,
+        worker_home=a.worker_home,
+        fallback_model=a.fallback_model,
+        no_sync=a.no_sync,
+        ports=a.port or None,
+        baud=a.baud,
+        audio=not a.no_audio,
+        spawn=not a.connect,
+        controls=not a.no_controls,
+        duration=a.duration,
+        sensor_part=a.sensor_part,
+    )
+    if rc:
+        sys.exit(rc)
+
+
 def cmd_worker_rollback(a):
     from .worker_lifecycle import ModelReleaseManager, WorkerPaths
 
@@ -1231,7 +1257,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--device-id", required=True, help="unique glove/workstation ID (e.g. glove_01)")
     p.add_argument("--site-id", required=True, help="factory/site ID (e.g. bakery_line_a)")
-    p.add_argument("--language", choices=["en", "zh", "vi", "es", "fr"], default="en", help="default UI language")
+    p.add_argument("--language", choices=["en", "zh", "ms", "vi", "es", "fr"], default="en", help="default UI language (Worker Mode: en, zh, ms)")
     p.add_argument("--products", default=None, help="comma-separated bread/product catalog labels")
     p.add_argument("--model-repo", default="", help="optional private HF model repo ID")
     p.add_argument("--dataset-repo", default="", help="optional private HF shift dataset repo ID")
@@ -1252,6 +1278,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fallback-model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
     p.add_argument("--no-sync", action="store_true", help="skip remote HF sync (offline status check)")
     p.set_defaults(func=cmd_worker_status)
+
+    p = sub.add_parser(
+        "worker",
+        help="dedicated hands-free Rerun Worker Mode (real GEN4 glove): calibrate, scan batch once, pinch & release",
+    )
+    p.add_argument("--lang", choices=["en", "zh", "ms"], default=None, help="worker language (default: provisioned language)")
+    p.add_argument("--batch-qr", default=None, help="pre-select a batch from a QR/barcode payload, e.g. 'PROD=white_sandwich_bread|BATCH=B20261225-01|COND=verified_fresh|TARGET=50'")
+    p.add_argument("--task-id", default=None, help="pre-select a preassigned task ID from the task schedule")
+    p.add_argument("--task-schedule", type=Path, default=None, help="preassigned batch task JSON (default: <worker-home>/config/batch_tasks.json)")
+    p.add_argument("--admin-diagnostics", action="store_true", help="add the Administrator / Diagnostic Rerun tab (ports, Hz, drift, model SHA, sync log)")
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--fallback-model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
+    p.add_argument("--no-sync", action="store_true", help="offline: skip HF model pull and cloud dataset upload")
+    p.add_argument("--port", action="append", default=None, help="explicit Paxini serial port (repeat for 2 boards; auto-detected if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--no-audio", action="store_true", help="disable audio cues")
+    p.add_argument("--no-controls", action="store_true", help="hide the clickable Rerun control tiles")
+    p.add_argument("--connect", action="store_true", help="connect to an already-open Rerun viewer instead of spawning one")
+    p.add_argument("--duration", type=float, default=None, help="stop after N seconds (default: until quit)")
+    p.add_argument("--sensor-part", default=None, help="override 3D fingertip layout")
+    p.set_defaults(func=cmd_worker)
 
     p = sub.add_parser(
         "worker-rollback",

@@ -185,12 +185,36 @@ class VisuoTactileDatasetRecorder:
             "npz_file": clean_meta["npz_file"],
             "meta_file": f"episodes/{ep_id}_meta.json",
         }
-        for opt_key in ("sample_id", "exploration_id", "step_index", "region", "action_type", "operator_id"):
+        for opt_key in (
+            "sample_id", "exploration_id", "step_index", "region", "action_type", "operator_id",
+            "specimen_id", "batch_id", "product_identity", "verified_condition", "ground_truth_label",
+            "label_provenance",
+        ):
             if opt_key in clean_meta and clean_meta[opt_key] not in (None, ""):
                 index_entry[opt_key] = clean_meta[opt_key]
         self._episodes_index.append(index_entry)
         self._write_manifest()
         return clean_meta
+
+    def mark_episode(self, episode_id: str, **fields: object) -> Dict[str, object]:
+        """Annotate a saved episode (e.g. ``ground_truth_status="undone"``) in its meta file and the manifest.
+
+        Tensors are never deleted, so an undo stays reversible and auditable.
+        """
+        entry = next((e for e in self._episodes_index if e.get("episode_id") == episode_id), None)
+        if entry is None:
+            raise KeyError(f"Unknown episode {episode_id!r} in {self.manifest_path}")
+        entry.update(fields)
+        meta_path = self.root_dir / str(entry.get("meta_file", f"episodes/{episode_id}_meta.json"))
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta.update(fields)
+                meta_path.write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
+            except (OSError, json.JSONDecodeError):
+                pass
+        self._write_manifest()
+        return dict(entry)
 
     def _write_manifest(self) -> None:
         self.root_dir.mkdir(parents=True, exist_ok=True)

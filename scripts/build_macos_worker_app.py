@@ -259,10 +259,19 @@ for arg in "$@"; do
 done
 
 echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Starting Paxini Grip ($MODE) via $PYTHON_BIN" >> "$LOG_FILE"
+if [[ "$MODE" == "launch" ]]; then
+  # Everyday double-click: `paxini-grip worker` runs the worker_lifecycle startup check
+  # (environment, model integrity/rollback, update check, glove discovery) and then opens
+  # the hands-free Rerun Worker Mode directly. Output goes to the log (no terminal needed).
+  exec "$PYTHON_BIN" -m paxini_grip.cli worker \\
+    --worker-home "$WORKER_HOME" \\
+    --fallback-model "$FALLBACK_MODEL" \\
+    ${{EXTRA_ARGS[@]+"${{EXTRA_ARGS[@]}}"}} >> "$LOG_FILE" 2>&1
+fi
 exec "$PYTHON_BIN" -m paxini_grip.worker_lifecycle "$MODE" \\
   --worker-home "$WORKER_HOME" \\
   --fallback-model "$FALLBACK_MODEL" \\
-  "${{EXTRA_ARGS[@]}}"
+  ${{EXTRA_ARGS[@]+"${{EXTRA_ARGS[@]}}"}}
 """
 
 

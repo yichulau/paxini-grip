@@ -1,0 +1,1474 @@
+"""Dedicated hands-free Rerun Worker Mode (Section 10) for real PaXini GEN4 gloves.
+
+Everyday flow (gloved hands, almost no keyboard / mouse):
+
+    Plug in glove -> double-click ``Paxini Grip.app`` -> hold hand open (auto calibration)
+    -> scan / select batch once -> pinch & release bread, repeat.
+
+- 100% Rerun UI (``paxini_grip.rerun_ui.WorkerRerunHud``): large localised instructions
+  (``en`` / ``zh`` / ``ms``), colour-coded glove / calibration / sync badges, current
+  product / batch / task progress, accepted / rejected / today's counts and the live
+  3D tactile domes. Technical telemetry lives only in ``--admin-diagnostics``.
+- Hands-free progression: contact / release events from the canonical
+  :func:`paxini_grip.voxel_map.is_fingertip_contact` detector drive the
+  :class:`paxini_grip.worker_hardware.SafeCalibrationManager` prompts and the
+  :class:`paxini_grip.batch_collection.BatchCollectionSession` specimen counter.
+- Real hardware only: frames come exclusively from ``tactile_mapper._BoardWorker``
+  (single ``stream_auto_push_resilient`` gateway). Unit tests drive
+  :class:`WorkerModeController` with synthetic ``HardwareFrameSample`` objects; the live
+  runner has no synthetic / demo data path.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+from .batch_collection import (
+    BatchCodeError,
+    BatchCollectionSession,
+    BatchConflictError,
+    BatchNotReadyError,
+    BatchSelection,
+    EpisodeRecord,
+    TaskSchedule,
+    load_task_schedule,
+)
+from .features import count_drops
+from .i18n import DEFAULT_LANGUAGE, next_language, normalize_language, prompt_overrides_for, t
+from .rerun_ui import WorkerHudSnapshot
+from .voxel_map import is_fingertip_contact
+from .worker_hardware import (
+    CalibrationMetadata,
+    CalibrationState,
+    CalibratedReading,
+    HardwareFrameSample,
+    SafeCalibrationManager,
+)
+
+# ---------------------------------------------------------------------------
+# Audio feedback (macOS afplay system sounds; silent fallback elsewhere)
+# ---------------------------------------------------------------------------
+
+AUDIO_CUES: Dict[str, str] = {
+    "connected": "Glass",
+    "calibrated": "Hero",
+    "sample_accepted": "Pop",
+    "sample_rejected": "Basso",
+    "batch_complete": "Purr",
+    "error": "Sosumi",
+    "undo": "Tink",
+    "scan": "Morse",
+}
+MACOS_SYSTEM_SOUNDS_DIR = Path("/System/Library/Sounds")
+
+
+class AudioFeedback:
+    """Distinct non-blocking audio cues for gloved, eyes-on-bread operation.
+
+    Uses ``afplay`` + ``/System/Library/Sounds/*.aiff`` on macOS. On headless / CI /
+    non-macOS machines (or ``PAXINI_AUDIO=0``) it degrades to a silent no-op while still
+    recording ``history`` so behaviour stays testable. A custom ``player(cue, path)`` can
+    be injected for tests or alternative sound devices.
+    """
+
+    def __init__(
+        self,
+        enabled: bool = True,
+        *,
+        sounds_dir: Path = MACOS_SYSTEM_SOUNDS_DIR,
+        player: Optional[Callable[[str, Path], None]] = None,
+        platform: Optional[str] = None,
+        which: Callable[[str], Optional[str]] = shutil.which,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        environ = os.environ if env is None else env
+        muted = str(environ.get("PAXINI_AUDIO", "1")).strip().lower() in ("0", "false", "off", "no")
+        self.enabled = bool(enabled) and not muted
+        self.sounds_dir = Path(sounds_dir)
+        self._player = player
+        self._platform = platform or sys.platform
+        self._afplay = which("afplay") if (player is None and self._platform == "darwin") else None
+        self.history: List[str] = []
+        self.last_error = ""
+
+    @property
+    def backend(self) -> str:
+        if not self.enabled:
+            return "silent"
+        if self._player is not None:
+            return "custom"
+        if self._afplay:
+            return "afplay"
+        return "silent"
+
+    def sound_path(self, cue: str) -> Path:
+        if cue not in AUDIO_CUES:
+            raise ValueError(f"Unknown audio cue {cue!r}; expected one of {sorted(AUDIO_CUES)}")
+        return self.sounds_dir / f"{AUDIO_CUES[cue]}.aiff"
+
+    def play(self, cue: str) -> bool:
+        """Play ``cue``; returns True when a sound was actually dispatched."""
+        path = self.sound_path(cue)
+        self.history.append(cue)
+        backend = self.backend
+        if backend == "silent":
+            return False
+        try:
+            if backend == "custom":
+                assert self._player is not None
+                self._player(cue, path)
+                return True
+            if not path.exists():
+                return False
+            subprocess.Popen(
+                [str(self._afplay), str(path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+        except Exception as exc:  # audio must never break the sensor loop
+            self.last_error = str(exc)
+            return False
+
+
+# ---------------------------------------------------------------------------
+# Single-key shortcuts + USB HID barcode / QR scanner input
+# ---------------------------------------------------------------------------
+
+WORKER_KEY_ACTIONS: Dict[str, str] = {
+    "s": "scan_prompt",
+    "n": "next_task",
+    "u": "undo",
+    "r": "recalibrate",
+    "p": "pause",
+    "l": "language",
+    "c": "confirm",
+    "d": "diagnostics",
+    "q": "quit",
+}
+
+
+class ScannerKeyBuffer:
+    """Disambiguate single-key shortcuts from fast USB HID scanner bursts ending in Enter.
+
+    - A burst of >= ``min_scan_len`` characters terminated by Enter (or a pause) -> ``("scan", text)``.
+    - A lone mapped key followed by Enter or ``single_key_timeout_s`` of silence -> ``("key", action)``.
+    """
+
+    def __init__(self, *, single_key_timeout_s: float = 0.25, min_scan_len: int = 4) -> None:
+        self.single_key_timeout_s = float(single_key_timeout_s)
+        self.min_scan_len = int(min_scan_len)
+        self._buf: List[str] = []
+        self._last_t = 0.0
+
+    def _flush(self) -> List[Tuple[str, str]]:
+        text = "".join(self._buf).strip()
+        self._buf.clear()
+        if not text:
+            return []
+        if len(text) >= self.min_scan_len:
+            return [("scan", text)]
+        if len(text) == 1 and text.lower() in WORKER_KEY_ACTIONS:
+            return [("key", WORKER_KEY_ACTIONS[text.lower()])]
+        return []
+
+    def feed(self, ch: str, now: float) -> List[Tuple[str, str]]:
+        events: List[Tuple[str, str]] = []
+        if self._buf and now - self._last_t >= self.single_key_timeout_s:
+            events += self._flush()
+        if ch in ("\r", "\n"):
+            events += self._flush()
+            return events
+        if ch and ch.isprintable():
+            self._buf.append(ch)
+            self._last_t = now
+        return events
+
+    def poll(self, now: float) -> List[Tuple[str, str]]:
+        if self._buf and now - self._last_t >= self.single_key_timeout_s:
+            return self._flush()
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Cloud sync status (offline-first)
+# ---------------------------------------------------------------------------
+
+_NETWORK_ERROR_TYPES: Tuple[type, ...] = (ConnectionError, TimeoutError)
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    import urllib.error
+
+    if isinstance(exc, _NETWORK_ERROR_TYPES + (urllib.error.URLError,)):
+        return True
+    name = type(exc).__name__.lower()
+    return any(tok in name for tok in ("connection", "timeout", "offline", "network"))
+
+
+class SyncStatusTracker:
+    """Tracks cloud sync state for the HUD: synced / queued_offline / syncing / error / disabled."""
+
+    def __init__(self, *, enabled: bool, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
+        self.enabled = bool(enabled)
+        self.pending = 0
+        self.status = "synced" if self.enabled else "disabled"
+        self.last_error = ""
+        self.last_ok_utc = ""
+        self.log: Deque[str] = deque(maxlen=50)
+        self._clock = clock
+        self._lock = threading.Lock()
+
+    def _stamp(self) -> str:
+        return self._clock().isoformat(timespec="seconds")
+
+    def mark_new_data(self, n: int = 1) -> None:
+        with self._lock:
+            self.pending += int(n)
+            if self.enabled and self.status != "syncing":
+                self.status = "queued_offline"
+
+    def mark_removed(self, n: int = 1) -> None:
+        with self._lock:
+            self.pending = max(0, self.pending - int(n))
+            if self.enabled and self.pending == 0 and self.status == "queued_offline":
+                self.status = "synced"
+
+    def begin(self) -> bool:
+        with self._lock:
+            if not self.enabled or self.status == "syncing":
+                return False
+            self.status = "syncing"
+            self.log.append(f"{self._stamp()} sync started ({self.pending} pending)")
+            return True
+
+    def succeed(self, uploaded: int) -> None:
+        with self._lock:
+            self.pending = max(0, self.pending - int(uploaded))
+            self.status = "synced" if self.pending == 0 else "queued_offline"
+            self.last_ok_utc = self._stamp()
+            self.last_error = ""
+            self.log.append(f"{self.last_ok_utc} sync ok (uploaded {uploaded})")
+
+    def record_upload(self, n: int, *, note: str = "") -> None:
+        """One unit of a multi-shift sync finished; status is finalised by :meth:`succeed` / :meth:`fail`."""
+        with self._lock:
+            self.pending = max(0, self.pending - int(n))
+            self.log.append(f"{self._stamp()} uploaded {n} {note}".rstrip())
+
+    def fail(self, exc: BaseException) -> None:
+        with self._lock:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            self.status = "queued_offline" if _is_network_error(exc) else "error"
+            self.log.append(f"{self._stamp()} sync {self.status}: {self.last_error}")
+
+
+class PendingSyncQueue:
+    """Persisted per-shift upload queue so offline data from earlier launches / days is never forgotten."""
+
+    SCHEMA = "paxini_worker_sync_queue_v1"
+
+    def __init__(self, path: Path) -> None:
+        import json
+
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._shifts: Dict[str, Dict[str, Any]] = {}
+        if self.path.exists():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("schema") == self.SCHEMA:
+                    self._shifts = {str(k): dict(v) for k, v in dict(raw.get("shifts", {})).items()}
+            except (OSError, ValueError):
+                self._shifts = {}
+
+    def _save(self) -> None:
+        from .batch_collection import _atomic_write_json
+
+        _atomic_write_json(self.path, {"schema": self.SCHEMA, "shifts": self._shifts})
+
+    def add(self, shift_id: str, shift_dir: Path, n: int = 1) -> None:
+        with self._lock:
+            entry = self._shifts.setdefault(shift_id, {"dir": str(shift_dir), "pending": 0})
+            entry["pending"] = int(entry["pending"]) + int(n)
+            self._save()
+
+    def remove(self, shift_id: str, n: int = 1) -> None:
+        with self._lock:
+            if shift_id in self._shifts:
+                self._shifts[shift_id]["pending"] = max(0, int(self._shifts[shift_id]["pending"]) - int(n))
+                self._save()
+
+    def clear(self, shift_id: str, uploaded: int) -> None:
+        with self._lock:
+            if shift_id in self._shifts:
+                left = max(0, int(self._shifts[shift_id]["pending"]) - int(uploaded))
+                if left == 0:
+                    del self._shifts[shift_id]
+                else:
+                    self._shifts[shift_id]["pending"] = left
+                self._save()
+
+    def total(self) -> int:
+        with self._lock:
+            return sum(int(v["pending"]) for v in self._shifts.values())
+
+    def items(self) -> List[Tuple[str, Path, int]]:
+        with self._lock:
+            return [(k, Path(v["dir"]), int(v["pending"])) for k, v in self._shifts.items()]
+
+
+# ---------------------------------------------------------------------------
+# Hands-free Worker Mode controller (pure logic; no hardware, no Rerun)
+# ---------------------------------------------------------------------------
+
+
+class WorkerPhase(str, Enum):
+    DISCONNECTED = "disconnected"
+    CALIBRATING = "calibrating"
+    NEEDS_BATCH = "needs_batch"
+    READY = "ready"
+    PINCHING = "pinching"
+    FEEDBACK = "feedback"
+    PAUSED = "paused"
+    BATCH_COMPLETE = "batch_complete"
+
+
+@dataclass(frozen=True)
+class WorkerQualityConfig:
+    contact_threshold_n: float = 0.35
+    contact_threshold_lsb: int = 3
+    min_pinch_s: float = 0.25
+    max_pinch_s: float = 8.0
+    min_peak_n: float = 0.5
+    max_peak_n: float = 24.0
+    min_fingers_in_contact: int = 2
+    release_debounce_s: float = 0.15
+    feedback_hold_s: float = 1.6
+    calibration_retry_s: float = 1.0
+    crackle_drop_n: float = 0.2
+
+
+@dataclass
+class CapturedPinch:
+    """One raw + calibrated tactile pinch (raw readings are never overwritten)."""
+
+    finger_names: Tuple[str, ...]
+    calibration_id: Optional[str]
+    timestamps_s: List[float] = field(default_factory=list)
+    raw_forces: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
+    raw_taxels: List[Dict[str, Tuple[Tuple[int, int, int], ...]]] = field(default_factory=list)
+    cal_forces: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
+    metrics: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
+    contact_fingers: Set[str] = field(default_factory=set)
+    sensor_faults: Set[str] = field(default_factory=set)
+    last_contact_s: Optional[float] = None
+
+    @property
+    def duration_s(self) -> float:
+        """Contact duration (onset -> last in-contact frame); excludes the release-debounce tail."""
+        if not self.timestamps_s:
+            return 0.0
+        end = self.last_contact_s if self.last_contact_s is not None else self.timestamps_s[-1]
+        return float(end - self.timestamps_s[0])
+
+    def fz_matrix(self) -> np.ndarray:
+        """(T, F) calibrated normal force."""
+        return np.asarray(
+            [[float(fr.get(n, (0.0, 0.0, 0.0))[2]) for n in self.finger_names] for fr in self.cal_forces],
+            dtype=np.float64,
+        ).reshape(len(self.cal_forces), len(self.finger_names))
+
+
+def assess_pinch_quality(pinch: CapturedPinch, cfg: WorkerQualityConfig) -> Tuple[bool, str, Dict[str, Any]]:
+    """Return ``(accepted, reason_i18n_key, summary)`` for one pinch.
+
+    Crust crackle drops are counted strictly on the loading phase ``0..argmax(fz)``.
+    """
+    fz = pinch.fz_matrix()
+    n_frames = int(fz.shape[0])
+    total = fz.sum(axis=1) if n_frames else np.zeros(0)
+    peak_idx = int(np.argmax(total)) if n_frames else 0
+    loading = total[: peak_idx + 1] if n_frames else np.zeros(0)
+    per_peak = {n: float(fz[:, i].max()) if n_frames else 0.0 for i, n in enumerate(pinch.finger_names)}
+    peak_fz = max(per_peak.values(), default=0.0)
+    shear = 0.0
+    for fr in pinch.cal_forces:
+        for n in pinch.finger_names:
+            fx, fy, _ = fr.get(n, (0.0, 0.0, 0.0))
+            shear = max(shear, math.hypot(fx, fy))
+    imbalance = None
+    if len(pinch.finger_names) >= 2 and n_frames:
+        row = fz[peak_idx]
+        top = float(np.max(row))
+        if top >= 0.1:
+            imbalance = round(100.0 * float(np.max(row) - np.min(row)) / top, 1)
+    summary: Dict[str, Any] = {
+        "duration_s": round(pinch.duration_s, 3),
+        "n_frames": n_frames,
+        "peak_fz_n": round(peak_fz, 3),
+        "per_finger_peak_fz_n": {k: round(v, 3) for k, v in per_peak.items()},
+        "fingers_in_contact": sorted(pinch.contact_fingers),
+        "peak_shear_n": round(shear, 3),
+        "loading_phase_crackle_drops": int(len(count_drops(loading, cfg.crackle_drop_n))) if loading.size else 0,
+        "lr_imbalance_pct": imbalance,
+        "calibration_id": pinch.calibration_id,
+    }
+    need = min(max(1, int(cfg.min_fingers_in_contact)), max(1, len(pinch.finger_names)))
+    if pinch.sensor_faults:
+        return False, "quality_sensor_fault", summary
+    if len(pinch.contact_fingers) < need:
+        return False, "quality_one_finger", summary
+    if pinch.duration_s < cfg.min_pinch_s:
+        return False, "quality_too_short", summary
+    if pinch.duration_s > cfg.max_pinch_s:
+        return False, "quality_too_long", summary
+    if peak_fz < cfg.min_peak_n:
+        return False, "quality_too_light", summary
+    if peak_fz > cfg.max_peak_n:
+        return False, "quality_too_hard", summary
+    return True, "", summary
+
+
+EpisodeSink = Callable[[CapturedPinch, Dict[str, Any]], Optional[str]]
+Predictor = Callable[[CapturedPinch], Optional[Dict[str, Any]]]
+MetricsFn = Callable[[str, Tuple[float, float, float], Sequence[Tuple[int, int, int]]], Tuple[float, float, float]]
+
+
+def _default_metrics(name: str, force: Tuple[float, float, float], pts: Sequence[Tuple[int, int, int]]) -> Tuple[float, float, float]:
+    return (0.0, 0.0, float(math.hypot(force[0], force[1])))
+
+
+class WorkerModeController:
+    """Hands-free Worker Mode state machine driven by tactile contact & release events."""
+
+    def __init__(
+        self,
+        session: BatchCollectionSession,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
+        calibration: Optional[SafeCalibrationManager] = None,
+        audio: Optional[AudioFeedback] = None,
+        sync: Optional[SyncStatusTracker] = None,
+        schedule: Optional[TaskSchedule] = None,
+        quality: Optional[WorkerQualityConfig] = None,
+        episode_sink: Optional[EpisodeSink] = None,
+        predictor: Optional[Predictor] = None,
+        metrics_fn: Optional[MetricsFn] = None,
+        on_calibrated: Optional[Callable[[CalibrationMetadata], None]] = None,
+        on_batch_complete: Optional[Callable[[str], None]] = None,
+        on_undo: Optional[Callable[[EpisodeRecord], None]] = None,
+        admin_diagnostics: bool = False,
+    ) -> None:
+        self.session = session
+        self.lang = normalize_language(lang)
+        self.calibration = calibration or SafeCalibrationManager()
+        self.calibration.set_prompt_overrides(prompt_overrides_for(self.lang))
+        self.audio = audio or AudioFeedback(enabled=False)
+        self.sync = sync or SyncStatusTracker(enabled=False)
+        self.schedule = schedule
+        self.cfg = quality or WorkerQualityConfig()
+        self.episode_sink = episode_sink
+        self.predictor = predictor
+        self.metrics_fn = metrics_fn or _default_metrics
+        self.on_calibrated = on_calibrated
+        self.on_batch_complete = on_batch_complete
+        self.on_undo = on_undo
+        self.admin_diagnostics = bool(admin_diagnostics)
+
+        self.phase = WorkerPhase.DISCONNECTED
+        self.glove_status = "disconnected"
+        self.fingers: Tuple[str, ...] = ()
+        self.instruction_key = "connect_glove"
+        self.instruction_kwargs: Dict[str, Any] = {}
+        self.instruction_kind = "action"
+        self.guidance_key: Optional[str] = None
+        self.guidance_kwargs: Dict[str, Any] = {}
+        self.feedback_kind = ""
+        self.feedback_key: Optional[str] = None
+        self.feedback_kwargs: Dict[str, Any] = {}
+        self.alerts: Set[str] = set()
+        self.diagnostics: Dict[str, Any] = {}
+        self.events: Deque[str] = deque(maxlen=200)
+        self.quit_requested = False
+
+        self._contact: Dict[str, bool] = {}
+        self._pinch: Optional[CapturedPinch] = None
+        self._pinch_start_t = 0.0
+        self._release_t: Optional[float] = None
+        self._feedback_until = 0.0
+        self._cal_retry_after = 0.0
+        self._last_frame: Optional[HardwareFrameSample] = None
+        self._last_t = 0.0
+        self._resume_phase = WorkerPhase.READY
+        self._drift = False
+        self._z_hist: Dict[str, Deque[float]] = {}
+
+        self.session.register_undo_hook(self._undo_hook)
+
+    # ---- small helpers -------------------------------------------------------
+    def _event(self, text: str) -> None:
+        self.events.append(f"{self._last_t:8.2f}s {text}")
+
+    def _set_instruction(self, key: str, kind: str = "action", **kwargs: Any) -> None:
+        self.instruction_key, self.instruction_kind, self.instruction_kwargs = key, kind, dict(kwargs)
+
+    def _set_feedback(self, kind: str, key: Optional[str], **kwargs: Any) -> None:
+        self.feedback_kind, self.feedback_key, self.feedback_kwargs = kind, key, dict(kwargs)
+
+    def _set_guidance(self, key: Optional[str], **kwargs: Any) -> None:
+        self.guidance_key, self.guidance_kwargs = key, dict(kwargs)
+
+    def _calibrated(self) -> bool:
+        cal = self.calibration.active_calibration
+        return cal is not None and cal.is_valid
+
+    def _idle_phase(self) -> WorkerPhase:
+        if self.glove_status != "connected":
+            return WorkerPhase.DISCONNECTED
+        if not self._calibrated():
+            return WorkerPhase.CALIBRATING
+        if self.session.active_task is None:
+            return WorkerPhase.NEEDS_BATCH
+        if self.session.progress().complete:
+            return WorkerPhase.BATCH_COMPLETE
+        return WorkerPhase.READY
+
+    def _enter_idle(self) -> None:
+        phase = self._idle_phase()
+        self.phase = phase
+        if phase == WorkerPhase.READY:
+            self.calibration.prompt_pinch_bread()
+            prog = self.session.progress()
+            self._set_instruction("pinch_bread", "action")
+            self._set_feedback("info", "next_specimen", index=prog.next_specimen_index, target=prog.target)
+        elif phase == WorkerPhase.NEEDS_BATCH:
+            self._set_instruction("batch_select_prompt" if self.schedule else "batch_scan_prompt", "warning")
+        elif phase == WorkerPhase.BATCH_COMPLETE:
+            self._set_instruction("batch_complete", "success", target=self.session.progress().target)
+        elif phase == WorkerPhase.CALIBRATING:
+            self._set_instruction("hold_hand_open", "action")
+        elif phase == WorkerPhase.DISCONNECTED:
+            self._set_instruction("connect_glove", "error")
+
+    @property
+    def calibration_status(self) -> str:
+        if self.phase == WorkerPhase.CALIBRATING and self.calibration.state == CalibrationState.CALIBRATING:
+            return "calibrating"
+        if not self._calibrated():
+            return "required"
+        if self._drift:
+            return "drift_warning"
+        return "ready"
+
+    # ---- glove connection lifecycle -----------------------------------------
+    def on_glove_connected(
+        self,
+        fingers: Sequence[str],
+        *,
+        glove_config_id: str = "",
+        ports: Sequence[str] = (),
+        now: float = 0.0,
+    ) -> None:
+        """Glove (re)connected: always perform a fresh hands-free open-hand calibration."""
+        self._last_t = now
+        self.fingers = tuple(fingers)
+        self.calibration.on_connected(fingers=self.fingers, glove_config_id=glove_config_id, ports=ports)
+        self.glove_status = "connected"
+        self._contact = {n: False for n in self.fingers}
+        self._pinch = None
+        self._drift = False
+        self.alerts.discard("alert_baseline_drift")
+        self.alerts.discard("alert_missing_finger")
+        self.phase = WorkerPhase.CALIBRATING
+        self._cal_retry_after = now
+        self._set_feedback("success", "glove_connected")
+        self._set_guidance(None)
+        self._set_instruction("hold_hand_open", "action")
+        self.audio.play("connected")
+        self._event(f"glove connected fingers={list(self.fingers)} ports={list(ports)}")
+
+    def on_glove_disconnected(self, *, reconnecting: bool = True, now: float = 0.0) -> None:
+        self._last_t = now
+        was_connected = self.glove_status == "connected"
+        self.calibration.on_disconnected()
+        self._pinch = None
+        self.glove_status = "reconnecting" if reconnecting else "disconnected"
+        self.phase = WorkerPhase.DISCONNECTED
+        self._set_instruction("reconnecting_glove" if reconnecting else "connect_glove", "error")
+        self._set_feedback("", None)
+        self._set_guidance(None)
+        if was_connected:
+            self.audio.play("error")
+            self._event("glove disconnected")
+
+    # ---- frame processing ---------------------------------------------------
+    def process_frame(self, frame: HardwareFrameSample, now: Optional[float] = None) -> Optional[CalibratedReading]:
+        t_now = float(frame.timestamp_s if now is None else now)
+        self._last_t = t_now
+        if self.phase == WorkerPhase.DISCONNECTED:
+            return None
+        self._last_frame = frame
+
+        missing = [n for n in self.fingers if n not in frame.forces_n]
+        if missing:
+            self.alerts.add("alert_missing_finger")
+        else:
+            self.alerts.discard("alert_missing_finger")
+
+        if self.phase == WorkerPhase.CALIBRATING:
+            self._step_calibration(frame, t_now)
+            return self.calibration.apply(frame)
+
+        reading = self.calibration.apply(frame)
+        self._update_diagnostics(frame, reading)
+        if reading.drift_detected and not self._drift:
+            self._drift = True
+            self.alerts.add("alert_baseline_drift")
+            self._set_guidance("baseline_drift")
+            self._event(f"baseline drift on {list(reading.drift_fingers)}")
+
+        faults = {n for n, h in reading.sensor_health.items() if not h.ok}
+        any_contact = False
+        for name in self.fingers:
+            force = reading.calibrated_forces_n.get(name, (0.0, 0.0, 0.0))
+            pts = reading.calibrated_distributed_lsb.get(name, [])
+            touching = is_fingertip_contact(
+                float(force[2]),
+                pts,
+                threshold_n=self.cfg.contact_threshold_n,
+                threshold_lsb=self.cfg.contact_threshold_lsb,
+                holding=self._contact.get(name, False),
+                relaxed=False,
+            )
+            self._contact[name] = touching
+            any_contact = any_contact or touching
+
+        if self.phase == WorkerPhase.PAUSED:
+            return reading
+
+        if self.phase == WorkerPhase.FEEDBACK:
+            self.tick(t_now)
+            return reading
+
+        if self.phase in (WorkerPhase.READY, WorkerPhase.NEEDS_BATCH, WorkerPhase.BATCH_COMPLETE):
+            if any_contact:
+                self._pinch = CapturedPinch(
+                    finger_names=self.fingers, calibration_id=reading.calibration_id
+                )
+                self._pinch_start_t = t_now
+                self._release_t = None
+                self.phase = WorkerPhase.PINCHING
+                self._set_feedback("", None)
+                self._event("pinch started")
+
+        if self.phase == WorkerPhase.PINCHING and self._pinch is not None:
+            p = self._pinch
+            p.timestamps_s.append(t_now)
+            p.raw_forces.append(dict(reading.raw_forces_n))
+            p.raw_taxels.append(dict(reading.raw_distributed_lsb))
+            p.cal_forces.append(dict(reading.calibrated_forces_n))
+            p.metrics.append(
+                {
+                    n: self.metrics_fn(n, reading.raw_forces_n.get(n, (0.0, 0.0, 0.0)), reading.raw_distributed_lsb.get(n, ()))
+                    for n in self.fingers
+                }
+            )
+            p.contact_fingers.update(n for n, c in self._contact.items() if c)
+            p.sensor_faults.update(faults)
+            if any_contact:
+                p.last_contact_s = t_now
+                self._release_t = None
+                if t_now - self._pinch_start_t >= self.cfg.min_pinch_s and self.instruction_key != "release_bread":
+                    self.calibration.prompt_release_bread()
+                    self._set_instruction("release_bread", "action")
+            else:
+                if self._release_t is None:
+                    self._release_t = t_now
+                elif t_now - self._release_t >= self.cfg.release_debounce_s:
+                    self._finalize_pinch(t_now)
+        return reading
+
+    def _step_calibration(self, frame: HardwareFrameSample, t_now: float) -> None:
+        cal = self.calibration
+        if cal.state != CalibrationState.CALIBRATING:
+            if t_now < self._cal_retry_after:
+                return
+            out = cal.start_calibration(frame)
+            if not out.accepted:
+                self._cal_retry_after = t_now + 0.5
+                if out.refused_under_pressure:
+                    self._set_instruction("release_bread", "warning")
+                    self._set_guidance("pressure_detected_release")
+                else:
+                    self._set_instruction("try_again", "error")
+                    self._set_guidance(out.guidance_key)
+                return
+            self._set_instruction("hold_hand_open", "action")
+            return
+        out = cal.feed_calibration_sample(frame)
+        if out.completed:
+            self._drift = False
+            self.alerts.discard("alert_baseline_drift")
+            self.alerts.discard("alert_recalibration_refused_under_load")
+            self._set_guidance(None)
+            self.audio.play("calibrated")
+            self._event(f"calibration complete {out.calibration.calibration_id if out.calibration else ''}")
+            if self.on_calibrated is not None and out.calibration is not None:
+                try:
+                    self.on_calibrated(out.calibration)
+                except Exception as exc:
+                    self._event(f"calibration persist failed: {exc}")
+            self._show_feedback("success", "calibration_complete", t_now, takeover=True)
+        elif not out.accepted:
+            self._cal_retry_after = t_now + self.cfg.calibration_retry_s
+            if out.refused_under_pressure:
+                self._set_instruction("release_bread", "warning")
+                self._set_guidance("pressure_detected_release")
+            else:
+                self._set_instruction("try_again", "error")
+                self._set_guidance(out.guidance_key)
+            self._event(f"calibration retry: {out.reason}")
+
+    _FEEDBACK_PHASES = (
+        WorkerPhase.READY,
+        WorkerPhase.NEEDS_BATCH,
+        WorkerPhase.BATCH_COMPLETE,
+        WorkerPhase.FEEDBACK,
+        WorkerPhase.PINCHING,
+    )
+
+    def _show_feedback(self, kind: str, key: str, t_now: float, *, takeover: bool = False, **kwargs: Any) -> None:
+        """Show a result. Takes over the big instruction only from idle-like phases (or after calibration)."""
+        self._set_feedback(kind, key, **kwargs)
+        if takeover or self.phase in self._FEEDBACK_PHASES:
+            self.phase = WorkerPhase.FEEDBACK
+            self._feedback_until = t_now + self.cfg.feedback_hold_s
+            self._set_instruction(key, kind if kind in ("success", "error", "warning") else "info", **kwargs)
+
+    def tick(self, now: float) -> None:
+        """Advance timers without a new frame (feedback hold expiry)."""
+        self._last_t = float(now)
+        if (
+            self.phase == WorkerPhase.FEEDBACK
+            and now >= self._feedback_until
+            and not any(self._contact.values())
+        ):
+            self._enter_idle()
+
+    def _finalize_pinch(self, t_now: float) -> None:
+        pinch = self._pinch
+        self._pinch = None
+        self._release_t = None
+        assert pinch is not None
+        if not self.session.can_record:
+            key = "batch_complete" if self.session.active_task is not None else "batch_not_ready_no_record"
+            kwargs = {"target": self.session.progress().target} if key == "batch_complete" else {}
+            self.audio.play("error")
+            self._set_guidance(None)
+            self._show_feedback("warning", key, t_now, **kwargs)
+            self._event(f"pinch ignored ({key})")
+            return
+
+        accepted, reason, summary = assess_pinch_quality(pinch, self.cfg)
+        prediction: Optional[Dict[str, Any]] = None
+        if accepted and self.predictor is not None:
+            try:
+                prediction = self.predictor(pinch)
+            except Exception as exc:
+                self._event(f"predictor failed: {exc}")
+        data_ref: Optional[str] = None
+        progress = self.session.progress()
+        if accepted and self.episode_sink is not None:
+            task = self.session.active_task
+            assert task is not None
+            meta = {
+                **task.to_dict(),
+                "specimen_id": progress.next_specimen_id,
+                "specimen_index": progress.next_specimen_index,
+                "ground_truth_label": task.ground_truth_label,
+                "quality": summary,
+                "model_prediction_before_update": prediction,
+                "calibration_id": pinch.calibration_id,
+                "worker_id": self.session.worker_id,
+            }
+            try:
+                data_ref = self.episode_sink(pinch, meta)
+            except Exception as exc:
+                accepted, reason = False, "quality_sensor_fault"
+                summary["data_save_error"] = str(exc)
+                self._event(f"episode save failed: {exc}")
+        try:
+            rec = self.session.record_episode(
+                accepted=accepted,
+                reject_reason=reason,
+                quality=summary,
+                model_prediction=prediction,
+                data_ref=data_ref,
+            )
+        except BatchNotReadyError:
+            self._show_feedback("warning", "batch_not_ready_no_record", t_now)
+            return
+        if accepted:
+            self.calibration.mark_sample_recorded()
+            self.sync.mark_new_data(1)
+            self.audio.play("sample_accepted")
+            self._set_guidance(None)
+            self._event(f"accepted {rec.specimen_id} peak={summary['peak_fz_n']}N")
+            prog = self.session.progress()
+            if prog.complete:
+                self.audio.play("batch_complete")
+                self._show_feedback("success", "batch_complete", t_now, target=prog.target)
+                if self.on_batch_complete is not None:
+                    try:
+                        self.on_batch_complete(prog.batch_id or "")
+                    except Exception as exc:
+                        self._event(f"batch-complete hook failed: {exc}")
+            else:
+                self._show_feedback("success", "sample_recorded", t_now)
+        else:
+            self.calibration.mark_try_again(reason)
+            self.audio.play("sample_rejected")
+            self._set_guidance(reason or None)
+            self._show_feedback("error", "try_again", t_now)
+            self._event(f"rejected ({reason})")
+
+    # ---- worker actions -----------------------------------------------------
+    def handle_scan(self, code: str, now: Optional[float] = None) -> Optional[BatchSelection]:
+        t_now = self._last_t if now is None else float(now)
+        if self.phase == WorkerPhase.PINCHING:
+            self._pinch = None  # never mix two batches inside one episode
+            self.phase = self._idle_phase()
+        try:
+            sel = self.session.select_from_code(code, schedule=self.schedule)
+        except BatchConflictError as exc:
+            self.audio.play("error")
+            self._event(f"batch conflict: {exc}")
+            self._show_feedback("error", "batch_conflict", t_now)
+            return None
+        except (BatchCodeError, ValueError) as exc:
+            self.audio.play("error")
+            self._event(f"invalid batch code: {exc}")
+            self._show_feedback("error", "batch_invalid_code", t_now)
+            return None
+        return self._after_selection(sel, t_now)
+
+    def _after_selection(self, sel: BatchSelection, t_now: float) -> BatchSelection:
+        self.audio.play("scan")
+        self._event(f"batch {sel.task.batch_id} selected (resumed={sel.resumed})")
+        if sel.resumed:
+            self._show_feedback("success", "batch_resumed", t_now, batch_id=sel.task.batch_id, index=sel.next_specimen_index)
+        else:
+            self._show_feedback("success", "batch_selected", t_now, batch_id=sel.task.batch_id, product=sel.task.product.display_name)
+        return sel
+
+    def select_next_task(self, now: Optional[float] = None) -> Optional[BatchSelection]:
+        t_now = self._last_t if now is None else float(now)
+        if self.schedule is None:
+            self._show_feedback("warning", "batch_scan_prompt", t_now)
+            return None
+        done = {b for b in self._completed_batch_ids()}
+        current = self.session.active_task
+        task = self.schedule.next_after(current.task_id if current else None, skip=done)
+        if task is None:
+            self._show_feedback("warning", "no_assigned_tasks", t_now)
+            return None
+        try:
+            sel = self.session.select_batch(task)
+        except BatchConflictError:
+            self.audio.play("error")
+            self._show_feedback("error", "batch_conflict", t_now)
+            return None
+        return self._after_selection(sel, t_now)
+
+    def _completed_batch_ids(self) -> List[str]:
+        out = []
+        for task in (self.schedule.tasks if self.schedule else ()):
+            try:
+                if self.session.batch_summary(task.batch_id)["complete"]:
+                    out.append(task.batch_id)
+            except KeyError:
+                continue
+        return out
+
+    def undo(self, now: Optional[float] = None) -> Optional[EpisodeRecord]:
+        t_now = self._last_t if now is None else float(now)
+        res = self.session.undo_last(reason="worker_undo")
+        self.audio.play("undo")
+        if res.undone is None:
+            self._show_feedback("info", "undo_nothing", t_now)
+            return None
+        if res.undone.specimen_id:
+            self._show_feedback("warning", "undo_done", t_now, specimen_id=res.undone.specimen_id)
+        else:
+            self._show_feedback("warning", "undo_rejected_done", t_now)
+        self._event(f"undo {res.undone.episode_id} errors={list(res.hook_errors)}")
+        return res.undone
+
+    def _undo_hook(self, ep: EpisodeRecord) -> None:
+        if ep.status == "undone" and ep.specimen_id:
+            self.sync.mark_removed(1)
+        if self.on_undo is not None:
+            self.on_undo(ep)
+
+    def confirm(self, now: Optional[float] = None) -> None:
+        t_now = self._last_t if now is None else float(now)
+        spec = self.session.confirm_last(confirmed_by=self.session.worker_id or "worker")
+        if spec is None:
+            self._show_feedback("info", "undo_nothing", t_now)
+        else:
+            self._show_feedback("success", "confirm_saved", t_now)
+
+    def request_recalibration(self, now: Optional[float] = None) -> bool:
+        """Explicit recalibration (key R). Refused under load; the prior calibration is preserved."""
+        t_now = self._last_t if now is None else float(now)
+        if self.glove_status != "connected":
+            return False
+        frame = self._last_frame
+        if self.phase == WorkerPhase.PINCHING:
+            allowed = False
+        elif frame is not None:
+            allowed, _, _ = self.calibration.can_recalibrate(frame)
+        else:
+            allowed = True
+        if not allowed:
+            self.alerts.add("alert_recalibration_refused_under_load")
+            self._set_guidance("pressure_detected_release")
+            self.audio.play("error")
+            self._event("recalibration refused under load")
+            return False
+        self.alerts.discard("alert_recalibration_refused_under_load")
+        self._pinch = None
+        self.phase = WorkerPhase.CALIBRATING
+        self.calibration.state = CalibrationState.CONNECTED
+        self._cal_retry_after = t_now
+        self._set_feedback("", None)
+        self._set_instruction("hold_hand_open", "action")
+        if frame is not None:
+            self._step_calibration(frame, t_now)
+        self._event("recalibration started")
+        return True
+
+    def toggle_pause(self, now: Optional[float] = None) -> bool:
+        t_now = self._last_t if now is None else float(now)
+        if self.phase == WorkerPhase.PAUSED:
+            self.phase = self._resume_phase
+            self._set_feedback("info", "resumed")
+            self._enter_idle()
+            return False
+        self._resume_phase = self._idle_phase()
+        self._pinch = None
+        self.phase = WorkerPhase.PAUSED
+        self._set_instruction("paused", "info")
+        self._set_feedback("", None)
+        self._event(f"paused at {t_now:.2f}s")
+        return True
+
+    def switch_language(self, lang: Optional[str] = None) -> str:
+        self.lang = normalize_language(lang) if lang else next_language(self.lang)
+        self.calibration.set_prompt_overrides(prompt_overrides_for(self.lang))
+        self._set_feedback("info", "language_switched", language=t("language_name", self.lang))
+        return self.lang
+
+    def handle_action(self, action: str, now: Optional[float] = None) -> None:
+        if action == "undo":
+            self.undo(now)
+        elif action == "recalibrate":
+            self.request_recalibration(now)
+        elif action == "pause":
+            self.toggle_pause(now)
+        elif action == "language":
+            self.switch_language()
+        elif action == "confirm":
+            self.confirm(now)
+        elif action == "next_task":
+            self.select_next_task(now)
+        elif action == "quit":
+            self.quit_requested = True
+
+    # ---- HUD -----------------------------------------------------------------
+    def _update_diagnostics(self, frame: HardwareFrameSample, reading: CalibratedReading) -> None:
+        if not self.admin_diagnostics:
+            return
+        cal = self.calibration.active_calibration
+        per: Dict[str, Dict[str, Any]] = {}
+        for name in self.fingers:
+            raw = reading.raw_forces_n.get(name, (0.0, 0.0, 0.0))
+            zs = [float(p[2]) for p in reading.raw_distributed_lsb.get(name, ())]
+            hist = self._z_hist.setdefault(name, deque(maxlen=91))
+            hist.append(float(np.mean(zs)) if zs else 0.0)
+            per[name] = {
+                "raw_fz_n": raw[2],
+                "baseline_fz_n": cal.baseline_forces_n.get(name, (0.0, 0.0, 0.0))[2] if cal else 0.0,
+                "drift_max_n": cal.drift_max_n.get(name, 0.0) if cal else 0.0,
+                "drift": bool(cal.drift_flags.get(name, False)) if cal else False,
+                "taxel_var": float(np.var(np.asarray(hist))) if len(hist) > 1 else 0.0,
+            }
+        self.diagnostics["per_finger"] = per
+        self.diagnostics["calibration_id"] = cal.calibration_id if cal else None
+
+    def hud_snapshot(self) -> WorkerHudSnapshot:
+        prog = self.session.progress()
+        diag: Dict[str, Any] = {}
+        if self.admin_diagnostics:
+            diag = dict(self.diagnostics)
+            diag["calibration_phase"] = self.calibration.state.value
+            diag["sync_log"] = list(self.sync.log)
+            diag["sync_last_error"] = self.sync.last_error
+            diag["sync_last_ok_utc"] = self.sync.last_ok_utc
+            diag["recent_events"] = list(self.events)
+            diag["batch_journal"] = str(self.session.journal_path)
+            diag["recovered_events"] = self.session.recovered_events
+            diag["fingers"] = list(self.fingers)
+        return WorkerHudSnapshot(
+            lang=self.lang,
+            instruction_key=self.instruction_key,
+            instruction_kwargs=dict(self.instruction_kwargs),
+            instruction_kind=self.instruction_kind,
+            guidance_key=self.guidance_key,
+            guidance_kwargs=dict(self.guidance_kwargs),
+            feedback_kind=self.feedback_kind,
+            feedback_key=self.feedback_key if self.feedback_key != self.instruction_key else None,
+            feedback_kwargs=dict(self.feedback_kwargs),
+            glove_status=self.glove_status,
+            calibration_status=self.calibration_status,
+            product_name=prog.product_name,
+            batch_id=prog.batch_id,
+            verified_condition=prog.verified_condition,
+            task_id=prog.task_id,
+            task_done=prog.accepted,
+            task_target=prog.target,
+            next_specimen_id=prog.next_specimen_id,
+            accepted=prog.accepted,
+            rejected=prog.rejected,
+            today_accepted=prog.today_accepted,
+            today_rejected=prog.today_rejected,
+            sync_status=self.sync.status,
+            sync_pending=self.sync.pending,
+            paused=self.phase == WorkerPhase.PAUSED,
+            batch_complete=prog.complete,
+            alerts=tuple(sorted(self.alerts)),
+            diagnostics=diag,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Dataset sink (real tactile tensors + verified batch metadata)
+# ---------------------------------------------------------------------------
+
+
+class WorkerDatasetSink:
+    """Persists accepted pinches to ``VisuoTactileDatasetRecorder`` datasets (raw readings preserved)."""
+
+    def __init__(self, shift_dir: Path) -> None:
+        self.shift_dir = Path(shift_dir)
+        self._recorders: Dict[Path, Any] = {}
+
+    def _recorder(self, fingers: Sequence[str], n_taxels: int):
+        from .dataset_recorder import VisuoTactileDatasetRecorder
+
+        tag = "_".join(f.lower().replace("-", "") for f in fingers) or "glove"
+        root = self.shift_dir / tag
+        rec = self._recorders.get(root)
+        if rec is None:
+            rec = VisuoTactileDatasetRecorder(
+                root_dir=root, task="worker_batch_ground_truth", finger_names=list(fingers), n_taxels=n_taxels
+            )
+            self._recorders[root] = rec
+        return rec
+
+    def __call__(self, pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
+        names = list(pinch.finger_names)
+        n_tax = max((len(fr.get(n, ())) for fr in pinch.raw_taxels for n in names), default=85) or 85
+        rec = self._recorder(names, n_tax)
+        saved = rec.save_episode(
+            timestamps_s=pinch.timestamps_s,
+            taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
+            wrench_seq=[[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces],
+            metrics_seq=[[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics],
+            metadata={
+                **meta,
+                "object_label": meta.get("product_identity", "bread"),
+                "sample_id": meta.get("specimen_id"),
+                "operator_id": meta.get("worker_id", ""),
+                "trust_tier": "verified_batch",
+                "calibrated_wrench_n": [[list(fr.get(n, (0.0, 0.0, 0.0))) for n in names] for fr in pinch.cal_forces],
+            },
+        )
+        return str(rec.root_dir / str(saved["npz_file"]))
+
+    def mark_undone(self, ep: EpisodeRecord) -> None:
+        if not ep.data_ref:
+            return
+        path = Path(ep.data_ref)
+        root = path.parent.parent
+        rec = self._recorders.get(root)
+        if rec is None:
+            from .dataset_recorder import VisuoTactileDatasetRecorder
+
+            rec = VisuoTactileDatasetRecorder(root_dir=root)
+            self._recorders[root] = rec
+        rec.mark_episode(path.stem, ground_truth_status="undone", excluded_from_training=True)
+
+
+# ---------------------------------------------------------------------------
+# Live real-hardware Rerun runner
+# ---------------------------------------------------------------------------
+
+
+def _frame_from_workers(snaps, finger_binding, t_now: float) -> HardwareFrameSample:
+    forces: Dict[str, Tuple[float, float, float]] = {}
+    dist: Dict[str, List[Tuple[int, int, int]]] = {}
+    by_worker = {id(w): s for w, s in snaps}
+    for display, (w, module) in finger_binding.items():
+        _, f_map, d_map = by_worker[id(w)]
+        if module in f_map:
+            fx, fy, fz = f_map[module]
+            forces[display] = (float(fx), float(fy), float(fz))
+            dist[display] = [(int(p[0]), int(p[1]), int(p[2])) for p in d_map.get(module, [])]
+    return HardwareFrameSample(timestamp_s=t_now, forces_n=forces, distributed_lsb=dist)
+
+
+def run_worker_mode(
+    *,
+    lang: Optional[str] = None,
+    batch_qr: Optional[str] = None,
+    task_id: Optional[str] = None,
+    task_schedule: Optional[Path] = None,
+    admin_diagnostics: bool = False,
+    worker_home: Optional[Path] = None,
+    fallback_model: Optional[Path] = Path("models/paper_bag_tacnet.npz"),
+    no_sync: bool = False,
+    ports: Optional[List[str]] = None,
+    baud: int = 921600,
+    audio: bool = True,
+    spawn: bool = True,
+    controls: bool = True,
+    duration: Optional[float] = None,
+    sensor_part: Optional[str] = None,
+    sync_interval_s: float = 600.0,
+) -> int:
+    """Launch the dedicated real-hardware Worker Mode in Rerun (blocks until quit / Ctrl+C)."""
+    from .challenge_runner import _TerminalKeyReader
+    from .rerun_ui import (
+        WorkerRerunHud,
+        _connect_or_spawn_rerun,
+        _import_rerun,
+        compute_contact_metrics,
+        compute_dome_normals,
+        log_finger_frame,
+        resolve_surface_coords,
+    )
+    from .tactile_mapper import _open_boards, detect_paxini_ports
+    from .worker_hardware import GloveConnectionSupervisor, HardwareAutoDetector
+    from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token, run_worker_startup
+
+    paths = WorkerPaths.resolve(worker_home)
+    paths.ensure_dirs()
+    cfg = load_worker_config(paths)
+    lang_code = normalize_language(lang or (cfg.default_language if cfg else DEFAULT_LANGUAGE))
+    worker_id = (cfg.device_id if cfg and cfg.device_id else os.environ.get("USER", "worker")) or "worker"
+
+    calibration = SafeCalibrationManager(prompt_overrides=prompt_overrides_for(lang_code))
+    report = run_worker_startup(
+        root_dir=paths.root,
+        fallback_model_path=fallback_model,
+        pull_from_hf=not no_sync,
+        calibration_manager=calibration,
+    )
+    startup_issues = [f"{c.name}: {c.detail}" for c in report.environment.checks if not c.ok]
+    if not report.ok:
+        print(f"[worker] Startup checks reported issues (see admin diagnostics): {report.to_summary_dict().get('model')}")
+    supervisor = GloveConnectionSupervisor(HardwareAutoDetector(), calibration, state_path=paths.hardware_state_path)
+    supervisor.last_discovery = report.hardware.discovery  # never overwrite persisted discovery with None
+
+    schedule: Optional[TaskSchedule] = None
+    sched_path = Path(task_schedule) if task_schedule else (paths.config_dir / "batch_tasks.json")
+    if sched_path.exists():
+        try:
+            schedule = load_task_schedule(sched_path)
+        except Exception as exc:
+            print(f"[worker] Could not load task schedule {sched_path}: {exc}")
+
+    day = datetime.now().strftime("%Y%m%d")
+    shift_id = f"{day}_{worker_id}"
+    shift_dir = paths.shifts_dir / shift_id
+    sink = WorkerDatasetSink(shift_dir)
+    session = BatchCollectionSession(paths.state_dir / "batch_collection", worker_id=worker_id)
+
+    token = None
+    dataset_repo = cfg.hf_dataset_repo if cfg else ""
+    if dataset_repo and not no_sync:
+        try:
+            token = load_worker_secret_token(paths, config=cfg)
+        except Exception:
+            token = None
+    sync = SyncStatusTracker(enabled=bool(dataset_repo) and not no_sync)
+    sync_queue = PendingSyncQueue(paths.state_dir / "sync_queue.json")
+    if sync.enabled and sync_queue.total() > 0:
+        sync.mark_new_data(sync_queue.total())  # offline data from earlier launches / days
+    sync_request = threading.Event()
+
+    def _queued_sink(pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
+        ref = sink(pinch, meta)
+        sync_queue.add(shift_id, shift_dir, 1)
+        return ref
+
+    def _on_undo(ep: EpisodeRecord) -> None:
+        sink.mark_undone(ep)
+        if ep.data_ref and ep.specimen_id:
+            sync_queue.remove(Path(ep.data_ref).parents[2].name, 1)
+
+    def _persist_calibration(_meta: CalibrationMetadata) -> None:
+        supervisor.save_active_state()
+
+    controller = WorkerModeController(
+        session,
+        lang=lang_code,
+        calibration=calibration,
+        audio=AudioFeedback(enabled=audio),
+        sync=sync,
+        schedule=schedule,
+        episode_sink=_queued_sink,
+        on_calibrated=_persist_calibration,
+        on_batch_complete=lambda _bid: sync_request.set(),
+        on_undo=_on_undo,
+        admin_diagnostics=admin_diagnostics,
+    )
+    controller.diagnostics.update(
+        {
+            "worker_home": str(paths.root),
+            "device_id": cfg.device_id if cfg else "",
+            "site_id": cfg.site_id if cfg else "",
+            "model_version": report.model.version_id,
+            "model_sha256": report.model.sha256,
+            "model_source": report.model.source,
+            "app_version": report.update.current_app_version,
+            "dataset_dir": str(shift_dir),
+            "startup_issues": startup_issues,
+        }
+    )
+    if batch_qr:
+        controller.handle_scan(batch_qr, now=0.0)
+    elif task_id:
+        controller.handle_scan(str(task_id), now=0.0)
+
+    def _sync_loop() -> None:
+        from .hf_sync import push_shift_dataset
+
+        last = time.monotonic()
+        while True:
+            fired = sync_request.wait(timeout=5.0)
+            if fired:
+                sync_request.clear()
+            due = (time.monotonic() - last) >= sync_interval_s
+            if controller.quit_requested and not fired:
+                return
+            if not (fired or due) or sync_queue.total() <= 0:
+                continue
+            if not sync.begin():
+                continue
+            failed = False
+            for q_shift, q_dir, q_pending in sync_queue.items():
+                if not q_dir.exists() or q_pending <= 0:
+                    # Nothing left to upload for this shift (e.g. every episode undone).
+                    sync_queue.clear(q_shift, q_pending)
+                    sync.mark_removed(q_pending)
+                    continue
+                try:
+                    push_shift_dataset(
+                        q_dir, dataset_repo=dataset_repo, worker_id=worker_id, shift_id=q_shift,
+                        mode="worker_batch", extra_files=[session.journal_path], token=token,
+                    )
+                    # Uploaded, or HF reported nothing new to upload: either way this shift is in sync.
+                    sync_queue.clear(q_shift, q_pending)
+                    sync.record_upload(q_pending, note=f"shift {q_shift}")
+                except Exception as exc:
+                    sync.fail(exc)
+                    failed = True
+                    break
+            if not failed:
+                sync.succeed(0)
+            last = time.monotonic()
+
+    if sync.enabled:
+        threading.Thread(target=_sync_loop, daemon=True).start()
+
+    rr, _ = _import_rerun()
+    _connect_or_spawn_rerun(rr, "paxini_worker_mode", spawn=spawn, no_viewer=False)
+    hud = WorkerRerunHud(rr, lang=controller.lang, admin_diagnostics=admin_diagnostics, controls=controls)
+    hud.set_fingers([])
+    hud.listen()
+    keybuf = ScannerKeyBuffer()
+
+    workers: List[Any] = []
+    finger_specs: List[Tuple[str, str]] = []
+    finger_binding: Dict[str, Tuple[Any, str]] = {}
+    coords_by_name: Dict[str, np.ndarray] = {}
+    normals_by_name: Dict[str, np.ndarray] = {}
+    n_pts_by_name: Dict[str, int] = {}
+    last_seqs: List[int] = []
+    had_connection = False
+    next_connect_t = 0.0
+    last_hud_t = -1.0
+    last_viz_t = -1.0
+    frames_seen = 0
+    rate_t0 = 0.0
+
+    def _close_workers() -> None:
+        for w in workers:
+            try:
+                w.close()
+            except Exception:
+                pass
+        workers.clear()
+
+    t0 = time.monotonic()
+    print(f"[worker] Worker Mode ({controller.lang}) | home={paths.root} | Ctrl+C to quit", flush=True)
+    try:
+        with _TerminalKeyReader() as keys:
+            while not controller.quit_requested:
+                now = time.monotonic() - t0
+                if duration is not None and now >= duration:
+                    break
+                rr.set_time("session_s", duration=now)
+
+                # --- glove connect / auto-reconnect ----------------------------------
+                if not workers and now >= next_connect_t:
+                    next_connect_t = now + 1.0
+                    candidates = list(ports) if ports else detect_paxini_ports()
+                    if candidates:
+                        try:
+                            new_workers, finger_specs, finger_binding, n_pts_by_name = _open_boards(candidates, baud, False)
+                            workers.extend(new_workers)
+                        except (Exception, SystemExit) as exc:
+                            controller._event(f"open boards failed: {exc}")
+                            _close_workers()
+                    if workers:
+                        coords_by_name.clear()
+                        normals_by_name.clear()
+                        for name, _ in finger_specs:
+                            coords, _lbl = resolve_surface_coords(n_pts_by_name[name], sensor_part)
+                            coords_by_name[name] = coords
+                            normals_by_name[name] = compute_dome_normals(coords)
+                        hud.set_fingers(finger_specs, coords_by_name)
+                        last_seqs = [-1] * len(workers)
+                        controller.on_glove_connected(
+                            [n for n, _ in finger_specs], ports=[w.port for w in workers], now=now
+                        )
+                        controller.diagnostics["ports"] = [w.port for w in workers]
+                        controller.diagnostics["firmware"] = [w.firmware for w in workers]
+                        had_connection = True
+                        frames_seen, rate_t0 = 0, now
+                    elif controller.phase != WorkerPhase.DISCONNECTED:
+                        controller.on_glove_disconnected(reconnecting=had_connection, now=now)
+
+                new_data = False
+                if workers:
+                    failed = [w for w in workers if w.error is not None]
+                    if failed:
+                        controller._event(f"board stream error: {failed[0].error}")
+                        _close_workers()
+                        hud.set_fingers([])
+                        controller.on_glove_disconnected(reconnecting=True, now=now)
+                        next_connect_t = now + 1.0
+                    else:
+                        snaps = [(w, w.snapshot()) for w in workers]
+                        seqs = [s[0] for _, s in snaps]
+                        if seqs != last_seqs:
+                            last_seqs = seqs
+                            new_data = True
+                            frames_seen += 1
+                            frame = _frame_from_workers(snaps, finger_binding, now)
+                            reading = controller.process_frame(frame, now)
+                            if reading is not None and now - last_viz_t >= 1.0 / 45.0:
+                                last_viz_t = now
+                                for name, slug in finger_specs:
+                                    force = reading.calibrated_forces_n.get(name, (0.0, 0.0, 0.0))
+                                    pts = reading.calibrated_distributed_lsb.get(name, [])
+                                    m = compute_contact_metrics(coords_by_name[name], force[0], force[1], force[2], pts, n_pts_by_name[name])
+                                    log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, pts)
+                            if now - rate_t0 >= 2.0:
+                                controller.diagnostics["frame_rate_hz"] = round(frames_seen / (now - rate_t0), 1)
+                                frames_seen, rate_t0 = 0, now
+
+                # --- keyboard / scanner / Rerun control tiles ---------------------
+                events: List[Tuple[str, str]] = []
+                while True:
+                    ch = keys.poll_key()
+                    if ch is None:
+                        break
+                    events += keybuf.feed(ch, now)
+                events += keybuf.poll(now)
+                action = hud.poll_action()
+                if action:
+                    events.append(("key", action))
+                    hud.repaint_after_click(action)
+                for kind, value in events:
+                    if kind == "scan":
+                        controller.handle_scan(value, now)
+                    elif value == "scan_prompt":
+                        code = keys.read_line_blocking(t("scan_manual_prompt", controller.lang))
+                        if code:
+                            controller.handle_scan(code, now)
+                    elif value == "diagnostics":
+                        hud.toggle_diagnostics()
+                    else:
+                        controller.handle_action(value, now)
+
+                controller.tick(now)
+                if now - last_hud_t >= 0.1:
+                    last_hud_t = now
+                    hud.render(controller.hud_snapshot())
+                if not new_data:
+                    time.sleep(0.004)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        controller.quit_requested = True
+        _close_workers()
+        try:
+            supervisor.save_active_state()
+        except Exception:
+            pass
+        # Anything not yet uploaded stays in state/sync_queue.json and is retried next launch.
+        hud.close()
+    prog = session.progress()
+    print(
+        f"[worker] Stopped. Today: {prog.today_accepted} accepted / {prog.today_rejected} rejected | "
+        f"journal={session.journal_path}",
+        flush=True,
+    )
+    return 0
+
+
+__all__ = [
+    "AUDIO_CUES",
+    "AudioFeedback",
+    "CapturedPinch",
+    "PendingSyncQueue",
+    "ScannerKeyBuffer",
+    "SyncStatusTracker",
+    "WORKER_KEY_ACTIONS",
+    "WorkerDatasetSink",
+    "WorkerModeController",
+    "WorkerPhase",
+    "WorkerQualityConfig",
+    "assess_pinch_quality",
+    "run_worker_mode",
+]

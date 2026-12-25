@@ -1072,6 +1072,10 @@ class SafeCalibrationManager:
     def prompt(self, key: str) -> str:
         return get_prompt(key, overrides=self._prompt_overrides)
 
+    def set_prompt_overrides(self, overrides: Optional[Mapping[str, str]]) -> None:
+        """Swap localised prompt text at runtime (e.g. Worker Mode language switch en/zh/ms)."""
+        self._prompt_overrides = dict(overrides or {})
+
     @property
     def current_prompt_key(self) -> str:
         return STATE_DEFAULT_PROMPT_KEY[self.state]

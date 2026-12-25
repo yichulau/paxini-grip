@@ -57,7 +57,8 @@ DEFAULT_PRODUCT_CATALOG: Tuple[str, ...] = (
     "water_bottle",
 )
 
-SUPPORTED_LANGUAGES: Tuple[str, ...] = ("en", "zh", "vi", "es", "fr")
+# Worker Mode is fully localised for en / zh / ms (paxini_grip.i18n); legacy codes fall back to English.
+SUPPORTED_LANGUAGES: Tuple[str, ...] = ("en", "zh", "ms", "vi", "es", "fr")
 KEYCHAIN_SERVICE_NAME = "com.paxini.grip.worker.hf_token"
 ENV_WORKER_HOME = "PAXINI_WORKER_HOME"
 
@@ -1335,10 +1336,19 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0 if report.ok else 1
 
-    # Everyday worker launch: hand off to the 100% Rerun shift/challenge flow
+    # Everyday worker launch: hand off to the 100% Rerun Worker Mode (default) or legacy flows
     cfg = report.config
     worker_id = cfg.device_id if cfg and cfg.device_id else "worker_01"
-    mode = cfg.worker_mode if cfg and cfg.worker_mode in ("collect", "game") else "game"
+    mode = cfg.worker_mode if cfg and cfg.worker_mode in ("collect", "game") else "worker"
+
+    if mode == "worker":
+        from .worker_mode import run_worker_mode
+
+        return run_worker_mode(
+            worker_home=paths.root,
+            fallback_model=args.fallback_model,
+            no_sync=args.no_sync,
+        )
     model_path = report.model.model_path or args.fallback_model
 
     from . import challenge_runner

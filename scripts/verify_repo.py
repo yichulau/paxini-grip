@@ -149,6 +149,7 @@ def check_rerun_only_policy(root: Path = REPO_ROOT) -> List[str]:
         "paxini_grip/rerun_ui.py",
         "paxini_grip/tactile_mapper.py",
         "paxini_grip/challenge_runner.py",
+        "paxini_grip/worker_mode.py",
     )
     rerun_ui_path = root / "paxini_grip" / "rerun_ui.py"
     if not rerun_ui_path.exists():
