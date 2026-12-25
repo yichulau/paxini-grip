@@ -194,51 +194,101 @@ def _prepare_bundle_sources(
     return unique, unique_base
 
 
+def _is_valid_benchmark_split_dict(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    sa = raw.get("sample_assignments")
+    if isinstance(sa, dict) and bool(sa):
+        return True
+    return isinstance(raw.get("train_sample_ids"), list) or isinstance(raw.get("test_sample_ids"), list)
+
+
+def _discover_historical_benchmark_splits(
+    *,
+    split_path: Path,
+    trusted_legacy_base_dirs: Sequence[Path],
+    dataset_dirs: Sequence[Path],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str], List[Tuple[Dict[str, Any], str]]]:
+    """Locate immutable historical seed `benchmark_split.json` plus all candidate splits.
+
+    Priority order (immutable seed sources ALWAYS come BEFORE mutable `state_dir/benchmark_split.json`):
+      1. `trusted_legacy_base_dirs` (`<seed_dir>/benchmark_split.json`, e.g. unpacked `paper_bag_joint_391.zip`).
+      2. Immutable snapshot `state_dir/historical_seed_benchmark_split.json` (written once on first
+         seed discovery and NEVER overwritten by `merge_and_export_colab_bundle`).
+      3. Other `dataset_dirs` carrying a `benchmark_split.json`.
+      4. Fallback candidate: mutable `state_dir/benchmark_split.json` (used only for membership lookup
+         when no immutable seed split matched; NEVER used to classify newly collected prospective
+         worker specimens as historical).
+
+    Returns ``(primary_immutable_seed_split, primary_source, all_candidates)``.
+    """
+    immutable_snapshot_path = split_path.with_name("historical_seed_benchmark_split.json")
+    immutable_paths: List[Tuple[Path, str]] = []
+    seen_resolved: set[Path] = set()
+
+    def _add_candidate(target_list: List[Tuple[Path, str]], p: Path, tag: str) -> None:
+        if not p.exists():
+            return
+        rp = p.resolve()
+        if rp in seen_resolved:
+            return
+        seen_resolved.add(rp)
+        target_list.append((p, tag))
+
+    for d in trusted_legacy_base_dirs:
+        _add_candidate(immutable_paths, Path(d) / "benchmark_split.json", "bundled_benchmark_split.json")
+    _add_candidate(immutable_paths, immutable_snapshot_path, "historical_seed_benchmark_split.json")
+    for d in dataset_dirs:
+        _add_candidate(immutable_paths, Path(d) / "benchmark_split.json", "dataset_benchmark_split.json")
+
+    immutable_loaded: List[Tuple[Dict[str, Any], str]] = []
+    for cand_path, source_tag in immutable_paths:
+        try:
+            raw = json.loads(cand_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if _is_valid_benchmark_split_dict(raw):
+            immutable_loaded.append((raw, f"{source_tag}:{cand_path}"))
+
+    primary_seed_split: Optional[Dict[str, Any]] = None
+    primary_seed_source: Optional[str] = None
+    if immutable_loaded:
+        primary_seed_split, primary_seed_source = immutable_loaded[0]
+        if not immutable_snapshot_path.exists():
+            immutable_snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(immutable_snapshot_path, primary_seed_split)
+        if not split_path.exists():
+            split_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(split_path, primary_seed_split)
+
+    all_candidates: List[Tuple[Dict[str, Any], str]] = list(immutable_loaded)
+    if split_path.exists() and split_path.resolve() not in seen_resolved:
+        try:
+            raw_state = json.loads(split_path.read_text(encoding="utf-8"))
+            if _is_valid_benchmark_split_dict(raw_state):
+                all_candidates.append((raw_state, f"state_benchmark_split.json:{split_path}"))
+        except Exception:
+            pass
+
+    return primary_seed_split, primary_seed_source, all_candidates
+
+
 def _discover_historical_benchmark_split(
     *,
     split_path: Path,
     trusted_legacy_base_dirs: Sequence[Path],
     dataset_dirs: Sequence[Path],
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Locate canonical `benchmark_split.json` from state_dir or unpacked seed/base bundles.
-
-    If a bundled `benchmark_split.json` is discovered inside `trusted_legacy_base_dirs`
-    (e.g. unpacked `paper_bag_joint_391.zip`) and `split_path` does not yet exist on a fresh
-    deployment, seed `split_path` from it so `benchmark_split.json` and
-    `protected_benchmark_split.json` stay strictly reconciled.
-    """
-    candidates: List[Tuple[Path, str]] = []
-    if split_path.exists():
-        candidates.append((split_path, "state_benchmark_split.json"))
-    for d in trusted_legacy_base_dirs:
-        p = Path(d) / "benchmark_split.json"
-        if p.exists():
-            candidates.append((p, "bundled_benchmark_split.json"))
-    for d in dataset_dirs:
-        p = Path(d) / "benchmark_split.json"
-        if p.exists() and all(p.resolve() != c[0].resolve() for c in candidates):
-            candidates.append((p, "dataset_benchmark_split.json"))
-
-    for cand_path, source_tag in candidates:
-        try:
-            raw = json.loads(cand_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(raw, dict):
-            continue
-        sa = raw.get("sample_assignments")
-        train_sids = raw.get("train_sample_ids")
-        test_sids = raw.get("test_sample_ids")
-        if isinstance(sa, dict) and sa:
-            if not split_path.exists():
-                split_path.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write_json(split_path, raw)
-            return raw, f"{source_tag}:{cand_path}"
-        if isinstance(train_sids, list) or isinstance(test_sids, list):
-            if not split_path.exists():
-                split_path.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write_json(split_path, raw)
-            return raw, f"{source_tag}:{cand_path}"
+    """Return the highest-priority historical `benchmark_split.json` (immutable seed splits first)."""
+    primary_seed, primary_src, all_cands = _discover_historical_benchmark_splits(
+        split_path=split_path,
+        trusted_legacy_base_dirs=trusted_legacy_base_dirs,
+        dataset_dirs=dataset_dirs,
+    )
+    if primary_seed is not None:
+        return primary_seed, primary_src
+    if all_cands:
+        return all_cands[0]
     return None, None
 
 
@@ -266,8 +316,9 @@ def resolve_pretrained_training_membership(
     prod_model_path: Path,
     prod_model: Optional[TacNet91Hz],
     registry: CentralModelRegistry,
-    historical_split: Optional[Dict[str, Any]],
-    historical_split_source: Optional[str],
+    historical_split: Optional[Dict[str, Any]] = None,
+    historical_split_source: Optional[str] = None,
+    historical_split_candidates: Sequence[Tuple[Dict[str, Any], str]] = (),
     pretrained_training_manifest_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Resolve known training specimen membership for `prod_model` (fail-closed when unknown).
@@ -390,11 +441,21 @@ def resolve_pretrained_training_membership(
                     if parsed is not None:
                         return parsed
 
-    # 4. Bundled / historical `benchmark_split.json` matching `prod_model`
+    # 4. Bundled / historical `benchmark_split.json` candidates matching `prod_model`
+    #    Inspect ALL candidates (immutable seed splits first, then state fallback) rather than
+    #    stopping at the first non-matching file.
+    split_candidates: List[Tuple[Dict[str, Any], str]] = list(historical_split_candidates)
     if isinstance(historical_split, dict):
-        tr_sids, te_sids = _extract_split_specimen_sets(historical_split)
-        tr_eps = len(historical_split.get("train_episode_ids") or ())
-        te_eps = len(historical_split.get("test_episode_ids") or ())
+        primary_src = historical_split_source or "bundled_benchmark_split.json"
+        if not any(src == primary_src for _obj, src in split_candidates):
+            split_candidates.insert(0, (historical_split, primary_src))
+
+    for cand_split, cand_src in split_candidates:
+        if not isinstance(cand_split, dict):
+            continue
+        tr_sids, te_sids = _extract_split_specimen_sets(cand_split)
+        tr_eps = len(cand_split.get("train_episode_ids") or ())
+        te_eps = len(cand_split.get("test_episode_ids") or ())
         tot_eps = tr_eps + te_eps
         hist_match = False
         if tr_sids:
@@ -409,7 +470,7 @@ def resolve_pretrained_training_membership(
                 ):
                     hist_match = True
         if hist_match:
-            src = historical_split_source or "bundled_benchmark_split.json"
+            src = cand_src or "bundled_benchmark_split.json"
             return {
                 "membership_known": True,
                 "membership_source": src,
@@ -1189,20 +1250,26 @@ def run_continuous_training(
         registry = CentralModelRegistry(resolved_registry_path)
 
         # Reconcile any bundled/historical benchmark_split.json BEFORE merge overwrites/generates it.
-        historical_split, historical_split_source = _discover_historical_benchmark_split(
-            split_path=split_path,
-            trusted_legacy_base_dirs=trusted_legacy_base_dirs,
-            dataset_dirs=dataset_dirs,
+        # Immutable seed splits always take precedence over mutable state_dir/benchmark_split.json
+        # so Run 2+ preserves exact historical specimen sets in both historical_reference and
+        # prospective_physical modes.
+        historical_seed_split, historical_seed_source, historical_split_candidates = (
+            _discover_historical_benchmark_splits(
+                split_path=split_path,
+                trusted_legacy_base_dirs=trusted_legacy_base_dirs,
+                dataset_dirs=dataset_dirs,
+            )
         )
-        hist_train_sids, hist_test_sids = _extract_split_specimen_sets(historical_split)
+        hist_train_sids, hist_test_sids = _extract_split_specimen_sets(historical_seed_split)
         all_historical_sids = hist_train_sids | hist_test_sids
 
         membership = resolve_pretrained_training_membership(
             prod_model_path=Path(prod_model_path),
             prod_model=prod_model,
             registry=registry,
-            historical_split=historical_split,
-            historical_split_source=historical_split_source,
+            historical_split=historical_seed_split,
+            historical_split_source=historical_seed_source,
+            historical_split_candidates=historical_split_candidates,
             pretrained_training_manifest_path=pretrained_training_manifest,
         )
         known_pretrained_train_sids: set[str] = set(membership["train_specimen_ids"])

@@ -1148,3 +1148,374 @@ def test_section2_historical_reference_vs_prospective_physical_benchmark(tmp_pat
             benchmark_specimen_ids=prot_prosp["benchmark_specimen_ids"],
             benchmark_role=BENCHMARK_ROLE_HISTORICAL_REFERENCE,
         )
+
+
+# ===========================================================================
+# REPAIR CYCLE 1 — Independent Review Blocking Findings Regression Tests
+# ===========================================================================
+
+
+def test_rc1_finding1_persisted_online_state_validates_sample_meta_and_fails_closed_on_load_state(
+    tmp_path: Path,
+):
+    """RC1 Finding #1: check_state_compatibility() inspects sample_meta & load_state() fails closed."""
+    backbone = TacNet91Hz.load(REAL_GEN3_MODEL_NPZ)
+    adapter = OnlineRecursiveAdapter(backbone)
+    state_sha_before = adapter.state_sha256()
+
+    base_state = tmp_path / "base_state.npz"
+    adapter.save_state(base_state)
+    with np.load(base_state, allow_pickle=False) as d:
+        base_meta = json.loads(str(d["state_json"].item()))
+
+    # (a) Poisoned state: enrolled_classes=[] + sample_meta contains verified_fresh
+    poisoned_cond = tmp_path / "poisoned_sample_cond.npz"
+    meta_cond = {
+        **base_meta,
+        "enrolled_classes": [],
+        "online_updates": 1,
+        "gold_updates": 1,
+        "sample_meta": [
+            {"label": "verified_fresh", "weight": 1.0, "trust_tier": "GOLD", "was_correction": False}
+        ],
+    }
+    np.savez_compressed(
+        poisoned_cond,
+        sample_phis=np.ones((1, 60), dtype=np.float32),
+        sample_zs=np.ones((1, 32), dtype=np.float32),
+        state_json=np.array(json.dumps(meta_cond), dtype=np.str_),
+    )
+
+    compat_cond = adapter.check_state_compatibility(poisoned_cond)
+    assert compat_cond["compatible"] is False
+    assert "verified_fresh" in compat_cond["reason"]
+
+    # Direct load_state() MUST fail closed (returns False, 0 state mutation)
+    assert adapter.load_state(poisoned_cond) is False
+    assert adapter.online_updates == 0
+    assert adapter._samples == []
+    assert adapter.enrolled_classes == []
+    assert adapter.state_sha256() == state_sha_before
+    assert "verified_fresh" in (adapter.last_rejection_reason or "")
+
+    # (b) Poisoned state: enrolled_classes=[] + sample_meta contains out-of-vocabulary non-condition label
+    poisoned_oob = tmp_path / "poisoned_sample_oob.npz"
+    meta_oob = {
+        **base_meta,
+        "enrolled_classes": [],
+        "online_updates": 1,
+        "gold_updates": 1,
+        "sample_meta": [
+            {"label": "unregistered_sku_xyz", "weight": 1.0, "trust_tier": "GOLD", "was_correction": False}
+        ],
+    }
+    np.savez_compressed(
+        poisoned_oob,
+        sample_phis=np.ones((1, 60), dtype=np.float32),
+        sample_zs=np.ones((1, 32), dtype=np.float32),
+        state_json=np.array(json.dumps(meta_oob), dtype=np.str_),
+    )
+
+    compat_oob = adapter.check_state_compatibility(poisoned_oob)
+    assert compat_oob["compatible"] is False
+    assert "unregistered_sku_xyz" in compat_oob["reason"]
+    assert adapter.load_state(poisoned_oob) is False
+    assert adapter.state_sha256() == state_sha_before
+
+
+def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_physical(
+    tmp_path: Path,
+):
+    """RC1 Finding #2: Run 2+ preserves immutable historical seed split in BOTH historical_reference and prospective_physical."""
+    # --- Part A: historical_reference (held Run 1 + new shift Run 2) ---
+    seed_raw = _write_physical_shift(
+        tmp_path / "rc1_seed_raw",
+        [
+            ("fresh_soft_bun", "rc1_hb1", False),
+            ("fresh_soft_bun", "rc1_hb2", False),
+            ("fresh_soft_bun", "rc1_hb3", False),
+            ("fresh_soft_bun", "rc1_hb4", False),
+            ("stale_baguette", "rc1_hs1", True),
+            ("stale_baguette", "rc1_hs2", True),
+            ("stale_baguette", "rc1_hs3", True),
+            ("stale_baguette", "rc1_hs4", True),
+        ],
+        touches_per_specimen=3,
+        seed_base=1100,
+    )
+    seed_zip = tmp_path / "rc1_seed.zip"
+    seed_split_path = tmp_path / "rc1_seed_split.json"
+    merge_and_export_colab_bundle([seed_raw], seed_zip, benchmark_split_path=seed_split_path, test_fraction=0.25, seed=42)
+    seed_bs = json.loads(seed_split_path.read_text(encoding="utf-8"))
+    hist_train_sids = set(seed_bs["train_sample_ids"])
+    hist_test_sids = set(seed_bs["test_sample_ids"])
+    assert len(hist_train_sids) == 6 and len(hist_test_sids) == 2
+
+    base_m = TacNet91Hz.load(REAL_GEN3_MODEL_NPZ)
+    w = base_m.weight_dict()
+    w["head_w"] = w["head_w"][:2].copy()
+    w["head_b"] = w["head_b"][:2].copy()
+    w["class_centroids"] = w["class_centroids"][:2].copy()
+    pretrained = TacNet91Hz(
+        weights=w,
+        meta={
+            **base_m.metadata_dict(),
+            "model_generation": 3,
+            "class_names": ["fresh_soft_bun", "stale_baguette"],
+            "total_episodes": 24,
+            "accuracy_history": [{"generation": 3, "train_episodes": 18, "test_episodes": 6}],
+        },
+    )
+    prod_model_p = tmp_path / "hist_models" / "paper_bag_tacnet.npz"
+    pretrained.save(prod_model_p)
+    hist_state = tmp_path / "hist_state"
+    hist_inbox = tmp_path / "hist_inbox"
+
+    # Run 1 (held in collection-only mode; prod_model remains Gen-3 24-ep pretrained)
+    r1 = run_continuous_training(
+        prod_model_path=prod_model_p,
+        state_dir=hist_state,
+        inbox_dir=hist_inbox,
+        seed_bundles=[seed_zip],
+        archive_dir=tmp_path / "hist_models" / "archive",
+        evolution_log_path=tmp_path / "hist_models" / "evo.json",
+        report_md_path=tmp_path / "hist_models" / "REPORT.md",
+        min_eval_episodes=4,
+        min_eval_specimens=2,
+        prefer_torch=False,
+        pilot_collection_only=True,
+    )
+    assert r1["independent_evaluation"] is True
+    assert (hist_state / "historical_seed_benchmark_split.json").exists()
+
+    # Run 2: add new physical shift (mutating state_dir/benchmark_split.json to 30 eps)
+    shift_new = _write_physical_shift(
+        tmp_path / "rc1_shift_new",
+        [
+            ("fresh_soft_bun", "rc1_new_b1", False),
+            ("stale_baguette", "rc1_new_s1", True),
+        ],
+        touches_per_specimen=3,
+        seed_base=1400,
+    )
+    pack_shift_archive(shift_new, hist_inbox / "shifts" / "new_shift.zip", worker_id="w1", shift_id="new_shift")
+
+    r2 = run_continuous_training(
+        prod_model_path=prod_model_p,
+        state_dir=hist_state,
+        inbox_dir=hist_inbox,
+        seed_bundles=[seed_zip],
+        archive_dir=tmp_path / "hist_models" / "archive",
+        evolution_log_path=tmp_path / "hist_models" / "evo.json",
+        report_md_path=tmp_path / "hist_models" / "REPORT.md",
+        min_eval_episodes=4,
+        min_eval_specimens=2,
+        prefer_torch=False,
+        pilot_collection_only=True,
+    )
+    assert r2["independent_evaluation"] is True
+    assert r2["evaluation_independence_status"] == "verified_historical_reference_excluding_pretrained_train"
+    assert r2["leakage_audit"]["pretrained_contamination_check"]["known_train_specimens_checked"] == 6
+    assert r2["leakage_audit"]["pretrained_contamination_check"]["contaminated_episodes"] == 0
+    prot_r2 = json.loads((hist_state / "protected_benchmark_split.json").read_text(encoding="utf-8"))
+    assert set(prot_r2["benchmark_specimen_ids"]) == hist_test_sids
+
+    # --- Part B: prospective_physical (Run 1 + Run 2 without classifying Run 1 prospective specimens as historical) ---
+    prosp_state = tmp_path / "prosp_rc1_state"
+    worker_shift_1 = _write_physical_shift(
+        tmp_path / "prosp_w1",
+        [
+            ("fresh_soft_bun", "prosp_r1_b1", False),
+            ("fresh_soft_bun", "prosp_r1_b2", False),
+            ("stale_baguette", "prosp_r1_s1", True),
+            ("stale_baguette", "prosp_r1_s2", True),
+        ],
+        touches_per_specimen=3,
+        seed_base=1700,
+    )
+    rp1 = run_continuous_training(
+        prod_model_path=tmp_path / "prosp_models" / "paper_bag_tacnet.npz",
+        state_dir=prosp_state,
+        inbox_dir=tmp_path / "prosp_inbox",
+        seed_bundles=[seed_zip],
+        extra_datasets=[worker_shift_1],
+        archive_dir=tmp_path / "prosp_models" / "archive",
+        evolution_log_path=tmp_path / "prosp_models" / "evo.json",
+        report_md_path=tmp_path / "prosp_models" / "REPORT.md",
+        benchmark_role=BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
+        min_eval_episodes=4,
+        min_eval_specimens=2,
+        prefer_torch=False,
+        pilot_collection_only=True,
+    )
+    assert rp1["benchmark_role"] == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
+    prot_p1 = json.loads((prosp_state / "protected_benchmark_split.json").read_text(encoding="utf-8"))
+    locked_p1_sids = set(prot_p1["benchmark_specimen_ids"])
+    assert locked_p1_sids and all(s.startswith("prosp_r1_") for s in locked_p1_sids)
+
+    # Run 2: add worker_shift_2 -> state_dir/benchmark_split.json now contains prosp_r1_*,
+    # yet immutable historical_seed_benchmark_split.json ensures Run 2 succeeds with 0 contamination error!
+    worker_shift_2 = _write_physical_shift(
+        tmp_path / "prosp_w2",
+        [
+            ("fresh_soft_bun", "prosp_r2_b1", False),
+            ("stale_baguette", "prosp_r2_s1", True),
+        ],
+        touches_per_specimen=3,
+        seed_base=2000,
+    )
+    rp2 = run_continuous_training(
+        prod_model_path=tmp_path / "prosp_models" / "paper_bag_tacnet.npz",
+        state_dir=prosp_state,
+        inbox_dir=tmp_path / "prosp_inbox",
+        seed_bundles=[seed_zip],
+        extra_datasets=[worker_shift_1, worker_shift_2],
+        archive_dir=tmp_path / "prosp_models" / "archive",
+        evolution_log_path=tmp_path / "prosp_models" / "evo.json",
+        report_md_path=tmp_path / "prosp_models" / "REPORT.md",
+        benchmark_role=BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
+        min_eval_episodes=4,
+        min_eval_specimens=2,
+        prefer_torch=False,
+        pilot_collection_only=True,
+    )
+    assert rp2["benchmark_role"] == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
+    assert rp2["leakage_audit"]["pretrained_contamination_check"]["contaminated_episodes"] == 0
+    prot_p2 = json.loads((prosp_state / "protected_benchmark_split.json").read_text(encoding="utf-8"))
+    assert set(prot_p2["benchmark_specimen_ids"]) == locked_p1_sids
+    assert locked_p1_sids.isdisjoint(hist_train_sids | hist_test_sids)
+
+
+def test_rc1_finding3_evaluate_promotion_gate_blocks_unverified_evaluation_when_prod_metrics_is_none():
+    """RC1 Finding #3: independent_evaluation=False fails closed even when prod_metrics is None."""
+    perfect = {
+        "n": 20,
+        "unique_specimens": 6,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "false_acceptance_rate": 0.0,
+        "calibration": {"ece": 0.01},
+        "per_class": {
+            "fresh_soft_bun": {"recall": 1.0, "f1": 1.0, "support": 10},
+            "stale_baguette": {"recall": 1.0, "f1": 1.0, "support": 10},
+        },
+    }
+    dec = evaluate_promotion_gate(
+        perfect,
+        None,
+        independent_evaluation=False,
+        evaluation_independence_reason="unknown training membership",
+    )
+    assert dec.promoted is False
+    assert dec.decision_code == "HELD_UNVERIFIED_EVALUATION"
+    assert "unknown training membership" in "; ".join(dec.reasons)
+
+
+def test_rc1_finding4_registry_never_marks_experimental_or_forced_nonprod_as_active_or_latest(
+    tmp_path: Path,
+):
+    """RC1 Finding #4: Experimental / FORCED_NONPROD entries never become active or latest_promoted."""
+    model = TacNet91Hz.load(REAL_GEN3_MODEL_NPZ)
+    model_p = tmp_path / "gen_model.npz"
+    model.save(model_p)
+    metrics = {"n": 20, "accuracy": 0.95, "macro_f1": 0.94}
+
+    # 1. Empty registry: registering experimental / FORCED_NONPROD leaves active=None & latest_promoted=None
+    empty_reg = CentralModelRegistry(tmp_path / "empty_registry.json")
+    empty_reg.register_generation(
+        generation=1,
+        model_path=model_p,
+        model=model,
+        parent_model="none",
+        training_dataset_version="ds_exp",
+        training_code_commit="abc123",
+        training_configuration={"candidate_is_experimental": True},
+        unique_episode_count=20,
+        unique_physical_specimen_count=6,
+        class_distribution={"fresh_soft_bun": 10, "stale_baguette": 10},
+        evaluation_metrics=metrics,
+        promotion_decision={"promoted": True, "decision_code": "FORCED_NONPROD", "reasons": ["nonprod"]},
+        experimental=True,
+    )
+    loaded_empty = empty_reg.load()
+    assert loaded_empty["active_generation"] is None
+    assert loaded_empty["active_model_id"] is None
+    assert empty_reg.latest_promoted() is None
+
+    # 2. Registry with real production-promoted Gen-1: subsequent experimental & FORCED_NONPROD
+    #    registrations NEVER overwrite active_generation / active_model_id / latest_promoted()
+    reg = CentralModelRegistry(tmp_path / "prod_registry.json")
+    reg.register_generation(
+        generation=1,
+        model_path=model_p,
+        model=model,
+        parent_model="none",
+        training_dataset_version="ds_prod_1",
+        training_code_commit="abc123",
+        training_configuration={"candidate_is_experimental": False},
+        unique_episode_count=20,
+        unique_physical_specimen_count=6,
+        class_distribution={"fresh_soft_bun": 10, "stale_baguette": 10},
+        evaluation_metrics=metrics,
+        promotion_decision={"promoted": True, "decision_code": "PROMOTED", "reasons": ["ok"]},
+        experimental=False,
+    )
+    assert reg.load()["active_generation"] == 1
+    assert reg.load()["active_model_id"] == "tacnet91_gen_001"
+    assert reg.latest_promoted()["generation"] == 1
+
+    # Gen-2: experimental=True
+    reg.register_generation(
+        generation=2,
+        model_path=model_p,
+        model=model,
+        parent_model="tacnet91_gen_001",
+        training_dataset_version="ds_exp_2",
+        training_code_commit="abc124",
+        training_configuration={},
+        unique_episode_count=22,
+        unique_physical_specimen_count=7,
+        class_distribution={"fresh_soft_bun": 11, "stale_baguette": 11},
+        evaluation_metrics=metrics,
+        promotion_decision={"promoted": True, "decision_code": "PROMOTED", "reasons": ["exp"]},
+        experimental=True,
+    )
+    # Gen-3: training_configuration.candidate_is_experimental=True
+    reg.register_generation(
+        generation=3,
+        model_path=model_p,
+        model=model,
+        parent_model="tacnet91_gen_001",
+        training_dataset_version="ds_exp_3",
+        training_code_commit="abc125",
+        training_configuration={"candidate_is_experimental": True},
+        unique_episode_count=24,
+        unique_physical_specimen_count=8,
+        class_distribution={"fresh_soft_bun": 12, "stale_baguette": 12},
+        evaluation_metrics=metrics,
+        promotion_decision={"promoted": True, "decision_code": "PROMOTED", "reasons": ["exp_cfg"]},
+        experimental=False,
+    )
+    # Gen-4: FORCED_NONPROD
+    reg.register_generation(
+        generation=4,
+        model_path=model_p,
+        model=model,
+        parent_model="tacnet91_gen_001",
+        training_dataset_version="ds_forced_4",
+        training_code_commit="abc126",
+        training_configuration={},
+        unique_episode_count=26,
+        unique_physical_specimen_count=9,
+        class_distribution={"fresh_soft_bun": 13, "stale_baguette": 13},
+        evaluation_metrics=metrics,
+        promotion_decision={"promoted": True, "decision_code": "FORCED_NONPROD", "reasons": ["manual"]},
+        experimental=False,
+    )
+
+    loaded_after = reg.load()
+    assert len(loaded_after["generations"]) == 4
+    assert loaded_after["active_generation"] == 1
+    assert loaded_after["active_model_id"] == "tacnet91_gen_001"
+    assert reg.latest_promoted()["generation"] == 1
+    assert reg.latest_promoted()["model_id"] == "tacnet91_gen_001"

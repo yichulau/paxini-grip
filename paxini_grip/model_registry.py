@@ -71,6 +71,29 @@ from .hf_sync import (
 
 MODEL_REGISTRY_SCHEMA = "paxini_model_registry_v1"
 
+NON_PRODUCTION_DECISION_CODES: Tuple[str, ...] = (
+    "HELD_EXPERIMENTAL_CANDIDATE",
+    "HELD_COLLECTION_ONLY_MODE",
+    "HELD_UNVERIFIED_EVALUATION",
+    "FORCED_NONPROD",
+)
+
+
+def _is_production_promoted_entry(entry: Dict[str, Any]) -> bool:
+    """Return True ONLY for non-experimental, production-gate-promoted registry entries."""
+    if not isinstance(entry, dict):
+        return False
+    promo = entry.get("promotion_decision") or {}
+    if not bool(promo.get("promoted", False)):
+        return False
+    if bool(entry.get("experimental", False)):
+        return False
+    if bool((entry.get("training_configuration") or {}).get("candidate_is_experimental", False)):
+        return False
+    if str(promo.get("decision_code", "")).strip() in NON_PRODUCTION_DECISION_CODES:
+        return False
+    return True
+
 # All 13 required provenance fields (Section 18)
 REQUIRED_PROVENANCE_FIELDS: Tuple[str, ...] = (
     "parent_model",                   # 1
@@ -254,10 +277,7 @@ class CentralModelRegistry:
 
     def latest_promoted(self) -> Optional[Dict[str, Any]]:
         reg = self.load()
-        promoted = [
-            g for g in reg.get("generations", [])
-            if bool(g.get("promotion_decision", {}).get("promoted", False))
-        ]
+        promoted = [g for g in reg.get("generations", []) if _is_production_promoted_entry(g)]
         return promoted[-1] if promoted else None
 
     def register_generation(
@@ -330,7 +350,7 @@ class CentralModelRegistry:
         reg["schema"] = MODEL_REGISTRY_SCHEMA
         reg["updated_at_utc"] = entry["creation_timestamp"]
         reg.setdefault("generations", []).append(entry)
-        if bool(promotion_decision.get("promoted", False)):
+        if _is_production_promoted_entry(entry):
             reg["active_generation"] = int(generation)
             reg["active_model_id"] = model_id
         _atomic_write_json(self.registry_path, reg)
@@ -490,11 +510,7 @@ class WorkerModelUpdater:
             reg_obj = json.loads(reg_cached.read_text(encoding="utf-8"))
             promoted_gens = [
                 g for g in reg_obj.get("generations", [])
-                if bool(g.get("promotion_decision", {}).get("promoted", False))
-                and not bool(g.get("experimental", False))
-                and not bool(g.get("training_configuration", {}).get("candidate_is_experimental", False))
-                and str(g.get("promotion_decision", {}).get("decision_code", ""))
-                not in ("HELD_EXPERIMENTAL_CANDIDATE", "HELD_COLLECTION_ONLY_MODE", "FORCED_NONPROD")
+                if _is_production_promoted_entry(g)
             ]
             if not promoted_gens:
                 return {"updated": False, "deferred": False, "reason": "No production-promoted generation found in registry"}

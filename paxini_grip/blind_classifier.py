@@ -2399,6 +2399,27 @@ class OnlineRecursiveAdapter:
                 "compatible": False,
                 "reason": f"Incompatible enrolled condition labels in persisted state: {bad_cond}",
             }
+
+        allowed_vocab = set(self.base_classes) | set(saved_enrolled)
+        sample_meta = list(meta.get("sample_meta") or [])
+        bad_sample_cond: List[str] = []
+        bad_sample_oob: List[str] = []
+        for sm in sample_meta:
+            lbl = _sanitize_slug(str((sm or {}).get("label") or "")) if isinstance(sm, dict) else ""
+            if is_verified_condition_label(lbl) and lbl not in self.base_classes:
+                bad_sample_cond.append(lbl)
+            elif not lbl or lbl not in allowed_vocab:
+                bad_sample_oob.append(lbl or "<empty>")
+        if bad_sample_cond:
+            return {
+                "compatible": False,
+                "reason": f"Incompatible condition labels in persisted sample_meta: {sorted(set(bad_sample_cond))}",
+            }
+        if bad_sample_oob:
+            return {
+                "compatible": False,
+                "reason": f"Out-of-vocabulary labels in persisted sample_meta: {sorted(set(bad_sample_oob))}",
+            }
         return {"compatible": True, "reason": "compatible"}
 
     def save_state(self, path: Path | str) -> Path:
@@ -2461,9 +2482,24 @@ class OnlineRecursiveAdapter:
         return out
 
     def load_state(self, path: Path | str) -> bool:
-        """Restore Tier-1 online memory and enrolled classes from `.npz`."""
+        """Restore Tier-1 online memory and enrolled classes from `.npz` (fail-closed)."""
         p = Path(path)
         if not p.exists():
+            return False
+        compat = self.check_state_compatibility(p)
+        if not compat.get("compatible", False):
+            reason = str(compat.get("reason") or "incompatible_persisted_state")
+            with self._lock:
+                self.last_rejection_reason = reason
+                self.rejected_updates.append(
+                    {
+                        "episode_id": "load_state",
+                        "label": "",
+                        "reason": reason,
+                        "active_model_classes": list(self.class_names),
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    }
+                )
             return False
         with np.load(p, allow_pickle=False) as data:
             phis = np.array(data["sample_phis"], dtype=np.float32)

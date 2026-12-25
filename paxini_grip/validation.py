@@ -989,11 +989,11 @@ def evaluate_promotion_gate(
             reasons=[f"Non-production manual override applied: {override_reason}"],
         )
 
-    # Hard guard: refuse automatic promotion over an existing production model when evaluation independence is unverified
-    if independent_evaluation is False and prod_metrics is not None:
+    # Hard guard: refuse automatic promotion whenever evaluation independence is unverified
+    if independent_evaluation is False:
         detail = evaluation_independence_reason or (
-            "Pretrained production model training membership is unknown; refusing to claim "
-            "independent evaluation or auto-promote."
+            "Evaluation independence is unverified (e.g. unknown pretrained training membership); "
+            "refusing to claim independent evaluation or auto-promote."
         )
         return PromotionDecision(
             promoted=False,
