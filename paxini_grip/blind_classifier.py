@@ -1781,6 +1781,8 @@ class OnlineRecursiveAdapter:
         self._undo_stack: List[_AdapterSnapshot] = []
         self.pre_update_predictions: List[Dict[str, Any]] = []
         self.shadow_eval_log: List[Dict[str, Any]] = []
+        self.rejected_updates: List[Dict[str, Any]] = []
+        self.last_rejection_reason: Optional[str] = None
 
         self.online_updates = 0
         self.gold_updates = 0
@@ -2050,6 +2052,60 @@ class OnlineRecursiveAdapter:
                 source=source,
             )
 
+    def _validate_update_vocabulary(self, label: str, *, episode_id: str = "") -> Tuple[bool, str]:
+        """Fail-closed vocabulary guard against mutating weights with incompatible labels."""
+        from .batch_collection import check_label_vocabulary_compatibility
+
+        ok, reason = check_label_vocabulary_compatibility(
+            label,
+            self.class_names,
+            allow_new_non_condition_classes=False,
+        )
+        if not ok:
+            self.last_rejection_reason = reason
+            self.rejected_updates.append(
+                {
+                    "episode_id": str(episode_id),
+                    "label": str(label),
+                    "reason": reason,
+                    "active_model_classes": list(self.class_names),
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                }
+            )
+        return ok, reason
+
+    def state_sha256(self) -> str:
+        """Deterministic SHA-256 over the adapter's learned state and parameters (zero-mutation proof)."""
+        with self._lock:
+            h = hashlib.sha256()
+            h.update(self.backbone.backbone_fingerprint().encode("utf-8"))
+            h.update(
+                json.dumps(
+                    {
+                        "base_classes": list(self.base_classes),
+                        "enrolled_classes": list(self.enrolled_classes),
+                        "online_updates": int(self.online_updates),
+                        "gold_updates": int(self.gold_updates),
+                        "silver_updates": int(self.silver_updates),
+                        "corrections": int(self.corrections),
+                        "sample_meta": [
+                            (s.label, round(float(s.weight), 6), s.trust_tier, bool(s.was_correction))
+                            for s in self._samples
+                        ],
+                        "ridge_classes": list(self._ridge_classes),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            )
+            for s in self._samples:
+                h.update(np.ascontiguousarray(s.phi, dtype=np.float32).tobytes())
+                h.update(np.ascontiguousarray(s.z, dtype=np.float32).tobytes())
+            if self._ridge_w is not None:
+                h.update(np.ascontiguousarray(self._ridge_w, dtype=np.float64).tobytes())
+            if self._ridge_b is not None:
+                h.update(np.ascontiguousarray(self._ridge_b, dtype=np.float64).tobytes())
+            return h.hexdigest()
+
     def update(
         self,
         ep: EpisodeTensors,
@@ -2066,6 +2122,11 @@ class OnlineRecursiveAdapter:
           - ``GOLD``: ``weight=2.0`` if ``was_correction=True`` else ``1.0``
           - ``SILVER``: ``weight=0.7`` (cross-modal vision-teacher agreement)
           - ``UNVERIFIED``: strictly ignored (never mutates weights or telemetry).
+
+        Vocabulary safety (fail-closed):
+          - Any label outside the active model's class vocabulary (including bread condition
+            labels such as ``verified_fresh`` / ``verified_stale`` against a product classifier)
+            is strictly blocked with an explicit recorded rejection reason and 0 state mutation.
         """
         tier = str(trust_tier or "").strip().upper()
         if tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
@@ -2075,6 +2136,10 @@ class OnlineRecursiveAdapter:
         weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
 
         with self._lock:
+            vocab_ok, _vocab_reason = self._validate_update_vocabulary(label, episode_id=episode_id)
+            if not vocab_ok:
+                return False
+
             # Always record pre-update prediction BEFORE mutating online state
             pre_pred = pre_update_prediction if pre_update_prediction is not None else self.predict(ep)
             frozen_pred = self.predict_frozen(ep)
@@ -2097,12 +2162,6 @@ class OnlineRecursiveAdapter:
                     "was_correction": bool(was_correction),
                 }
             )
-
-            if label not in self.base_classes and label not in self.enrolled_classes:
-                self.enrolled_classes.append(label)
-                self.display_names.setdefault(label, _default_display_name(label))
-                self.qa_status_map.setdefault(label, "PASS")
-                self.spoken_templates.setdefault(label, _default_spoken_template(label))
 
             self._samples.append(
                 _OnlineSample(
@@ -2143,6 +2202,10 @@ class OnlineRecursiveAdapter:
         weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
 
         with self._lock:
+            vocab_ok, _vocab_reason = self._validate_update_vocabulary(label, episode_id=exploration_id)
+            if not vocab_ok:
+                return 0
+
             pre_entries: List[Dict[str, Any]] = []
             new_samples: List[_OnlineSample] = []
             for idx, ep in enumerate(episodes, start=1):
@@ -2178,12 +2241,6 @@ class OnlineRecursiveAdapter:
             self._push_undo_snapshot()
             self.pre_update_predictions.extend(pre_entries)
 
-            if label not in self.base_classes and label not in self.enrolled_classes:
-                self.enrolled_classes.append(label)
-                self.display_names.setdefault(label, _default_display_name(label))
-                self.qa_status_map.setdefault(label, DEFAULT_QA_STATUS_MAP.get(label, "PASS"))
-                self.spoken_templates.setdefault(label, _default_spoken_template(label))
-
             self._samples.extend(new_samples)
             n_added = len(new_samples)
             self.online_updates += n_added
@@ -2206,9 +2263,27 @@ class OnlineRecursiveAdapter:
         qa_status: str = "PASS",
     ) -> Dict[str, object]:
         """Live 3-touch (or N-touch) enrollment of a brand-new mystery material on stage."""
+        from .batch_collection import is_verified_condition_label
+
         if not episodes:
             raise ValueError("enroll_new_class requires at least one tactile episode")
         slug = _sanitize_slug(label)
+        if is_verified_condition_label(slug) and slug not in self.base_classes:
+            reason = f"condition_label_incompatible_with_model_vocabulary:{slug}"
+            with self._lock:
+                self.last_rejection_reason = reason
+                self.rejected_updates.append(
+                    {
+                        "episode_id": "enroll_new_class",
+                        "label": slug,
+                        "reason": reason,
+                        "active_model_classes": list(self.class_names),
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    }
+                )
+            raise ValueError(
+                f"Refusing to enroll condition label {slug!r} into model with vocabulary {list(self.base_classes)}"
+            )
         disp = str(display_name).strip() if display_name else _default_display_name(slug)
         tmpl = str(spoken_template).strip() if spoken_template else _default_spoken_template(slug)
         qa = str(qa_status or "PASS").strip().upper()
@@ -2314,6 +2389,15 @@ class OnlineRecursiveAdapter:
             return {
                 "compatible": False,
                 "reason": f"Backbone weights fingerprint changed ({saved_fp[:12]} != {cur_fp[:12]})",
+            }
+        from .batch_collection import is_verified_condition_label
+
+        saved_enrolled = [str(c) for c in (meta.get("enrolled_classes") or [])]
+        bad_cond = [c for c in saved_enrolled if is_verified_condition_label(c) and c not in self.base_classes]
+        if bad_cond:
+            return {
+                "compatible": False,
+                "reason": f"Incompatible enrolled condition labels in persisted state: {bad_cond}",
             }
         return {"compatible": True, "reason": "compatible"}
 
@@ -2436,6 +2520,8 @@ class OnlineRecursiveAdapter:
             "total_learned_episodes": int(self.backbone.total_episodes + self.online_updates),
             "shadow_mode": bool(self.shadow_mode),
             "pre_update_log_count": len(self.pre_update_predictions),
+            "rejected_update_count": len(self.rejected_updates),
+            "last_rejection_reason": self.last_rejection_reason,
             "backbone_fingerprint": self.backbone.backbone_fingerprint(),
         }
 
@@ -3170,6 +3256,9 @@ def merge_and_export_colab_bundle(
     *,
     allow_non_physical_provenance: bool = False,
     trusted_legacy_base_dirs: Optional[Sequence[Path | str]] = None,
+    allowed_labels: Optional[Sequence[str]] = None,
+    reject_mixed_condition_labels: bool = True,
+    reject_condition_labels: bool = False,
 ) -> Dict[str, object]:
     """Merge datasets, enforce source provenance & raw tactile deduplication, lock split, and zip.
 
@@ -3194,6 +3283,7 @@ def merge_and_export_colab_bundle(
     - Preserves existing ``sample_id -> train|test`` assignments from ``benchmark_split_path`` so
       Gen 1 -> Gen 2 -> Gen 3 holdout comparisons are strictly apples-to-apples.
     """
+    from .batch_collection import check_label_vocabulary_compatibility, is_verified_condition_label
     from .episode_qc import (
         FORBIDDEN_GT_SOURCES,
         SourceProvenance,
@@ -3201,6 +3291,12 @@ def merge_and_export_colab_bundle(
         compute_raw_tactile_sha256_from_npz,
         is_production_eligible_provenance,
         normalize_source_provenance,
+    )
+
+    allowed_label_set: Optional[Tuple[str, ...]] = (
+        tuple(dict.fromkeys(_sanitize_slug(str(c)) for c in allowed_labels if str(c).strip()))
+        if allowed_labels is not None
+        else None
     )
 
     dirs = [Path(d) for d in dataset_dirs]
@@ -3377,6 +3473,8 @@ def merge_and_export_colab_bundle(
     skipped_unverified = 0
     skipped_non_physical = 0
     skipped_provenance_reasons: Dict[str, int] = {}
+    skipped_incompatible_labels = 0
+    skipped_label_reasons: Dict[str, int] = {}
     skipped_duplicates = 0
     seen_global_ep_ids: set[str] = set()
     seen_raw_tactile_hashes: set[str] = set()
@@ -3534,6 +3632,26 @@ def merge_and_export_colab_bundle(
                 meta.get("object_label") or meta.get("ground_truth_label") or meta.get("label") or "unknown"
             ).strip()
         label = _sanitize_slug(raw_label)
+
+        # Fail-closed vocabulary compatibility check when a target vocabulary is enforced
+        if reject_condition_labels and is_verified_condition_label(label):
+            vocab_reason = f"condition_label_incompatible_with_product_classifier:{label}"
+            skipped_incompatible_labels += 1
+            skipped_label_reasons[vocab_reason] = skipped_label_reasons.get(vocab_reason, 0) + 1
+            skipped_unverified += 1
+            continue
+        if allowed_label_set is not None:
+            vocab_ok, vocab_reason = check_label_vocabulary_compatibility(
+                label,
+                allowed_label_set,
+                allow_new_non_condition_classes=False,
+            )
+            if not vocab_ok:
+                skipped_incompatible_labels += 1
+                skipped_label_reasons[vocab_reason] = skipped_label_reasons.get(vocab_reason, 0) + 1
+                skipped_unverified += 1
+                continue
+
         sample_id = str(meta.get("sample_id") or meta.get("physical_specimen_id") or f"{label}_{src_ep_id}").strip()
         phys_spec_id = str(meta.get("physical_specimen_id") or sample_id).strip()
         src_spec_id = (
@@ -3564,6 +3682,23 @@ def merge_and_export_colab_bundle(
                 "active_contact_tactile_sha256": active_sha,
             }
         )
+
+    # Prevent silently mixing product-classifier labels with condition labels (e.g. expanding
+    # 7 Gen-3 product classes into 12 mixed product+condition classes) when no explicit allowlist was given.
+    if allowed_label_set is None and reject_mixed_condition_labels and candidates:
+        has_product_labels = any(not is_verified_condition_label(c["label"]) for c in candidates)
+        has_condition_labels = any(is_verified_condition_label(c["label"]) for c in candidates)
+        if has_product_labels and has_condition_labels:
+            filtered_candidates: List[Dict[str, Any]] = []
+            for c in candidates:
+                if is_verified_condition_label(c["label"]):
+                    reason = f"mixed_condition_label_rejected_in_product_dataset:{c['label']}"
+                    skipped_incompatible_labels += 1
+                    skipped_label_reasons[reason] = skipped_label_reasons.get(reason, 0) + 1
+                    skipped_unverified += 1
+                else:
+                    filtered_candidates.append(c)
+            candidates = filtered_candidates
 
     # Group by physical_specimen_id (falling back to sample_id) so split assignment matches
     # the post-split disjointness assertion on physical_specimen_id.
@@ -3763,6 +3898,9 @@ def merge_and_export_colab_bundle(
             "skipped_unverified": skipped_unverified,
             "skipped_non_physical": skipped_non_physical,
             "skipped_provenance_reasons": dict(sorted(skipped_provenance_reasons.items())),
+            "skipped_incompatible_labels": skipped_incompatible_labels,
+            "skipped_label_reasons": dict(sorted(skipped_label_reasons.items())),
+            "allowed_labels": list(allowed_label_set) if allowed_label_set is not None else None,
             "skipped_duplicates": skipped_duplicates,
             "duplicate_reasons": dict(sorted(duplicate_reasons.items())),
             "allow_non_physical_provenance": bool(allow_non_physical_provenance),
@@ -3797,6 +3935,9 @@ def merge_and_export_colab_bundle(
         "skipped_unverified": skipped_unverified,
         "skipped_non_physical": skipped_non_physical,
         "skipped_provenance_reasons": dict(sorted(skipped_provenance_reasons.items())),
+        "skipped_incompatible_labels": skipped_incompatible_labels,
+        "skipped_label_reasons": dict(sorted(skipped_label_reasons.items())),
+        "allowed_labels": list(allowed_label_set) if allowed_label_set is not None else None,
         "skipped_duplicates": skipped_duplicates,
         "duplicate_reasons": dict(sorted(duplicate_reasons.items())),
         "allow_non_physical_provenance": bool(allow_non_physical_provenance),

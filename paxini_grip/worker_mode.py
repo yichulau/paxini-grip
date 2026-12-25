@@ -44,6 +44,7 @@ from .batch_collection import (
     BatchSelection,
     EpisodeRecord,
     TaskSchedule,
+    check_label_vocabulary_compatibility,
     load_task_schedule,
 )
 from .episode_qc import SourceProvenance, normalize_source_provenance
@@ -655,6 +656,7 @@ class WorkerModeController:
         on_undo: Optional[Callable[[EpisodeRecord], None]] = None,
         validate_undo: Optional[Callable[[EpisodeRecord], None]] = None,
         online_worker: Optional[Any] = None,
+        online_learning_enabled: bool = True,
         admin_diagnostics: bool = False,
         replay_mode: bool = False,
         allow_replay_online_learning: bool = False,
@@ -671,6 +673,7 @@ class WorkerModeController:
         self.cfg = quality or WorkerQualityConfig()
         self.episode_sink = episode_sink
         self.online_worker = online_worker
+        self.online_learning_enabled = bool(online_learning_enabled)
         self.predictor = predictor or (
             self._predict_with_online_worker if online_worker is not None else None
         )
@@ -683,6 +686,7 @@ class WorkerModeController:
         self.replay_mode = bool(replay_mode)
         self.allow_replay_online_learning = bool(allow_replay_online_learning)
         self._tier1_skipped_episode_ids: Set[str] = set()
+        self.tier1_rejected_updates: List[Dict[str, Any]] = []
         self.decision_policy = PredictionDecisionPolicy(
             pilot_collection=bool(pilot_collection),
             model_production_certified=bool(model_production_certified),
@@ -1177,28 +1181,71 @@ class WorkerModeController:
                 )
             )
             if self.online_worker is not None and self.session.active_task is not None and qc_ok_for_tier1:
-                if not prov_ok_for_tier1:
+                target_label = self.session.active_task.ground_truth_label
+                model_classes = list(getattr(getattr(self.online_worker, "adapter", None), "class_names", ()))
+                if not self.online_learning_enabled:
                     self._tier1_skipped_episode_ids.add(rec.episode_id)
+                    self.tier1_rejected_updates.append(
+                        {
+                            "episode_id": rec.episode_id,
+                            "label": target_label,
+                            "reason": "online_learning_disabled",
+                            "active_model_classes": model_classes,
+                            "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                        }
+                    )
+                    self._event("tier1 online update skipped (online_learning_disabled)")
+                elif not prov_ok_for_tier1:
+                    self._tier1_skipped_episode_ids.add(rec.episode_id)
+                    self.tier1_rejected_updates.append(
+                        {
+                            "episode_id": rec.episode_id,
+                            "label": target_label,
+                            "reason": f"non_physical_provenance:{eff_prov}",
+                            "active_model_classes": model_classes,
+                            "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                        }
+                    )
                     self._event(
                         f"tier1 online update skipped (replay={eff_is_replay}, provenance={eff_prov})"
                     )
                 else:
-                    try:
-                        ep_tensors = self._pinch_to_episode_tensors(pinch)
-                        qc_tier = (
-                            str(qc_info.get("status", "GOLD")).strip().upper()
-                            if qc_info is not None
-                            else "GOLD"
+                    vocab_ok, vocab_reason = check_label_vocabulary_compatibility(
+                        target_label,
+                        model_classes,
+                        allow_new_non_condition_classes=False,
+                    )
+                    if not vocab_ok:
+                        self._tier1_skipped_episode_ids.add(rec.episode_id)
+                        self.tier1_rejected_updates.append(
+                            {
+                                "episode_id": rec.episode_id,
+                                "label": target_label,
+                                "reason": vocab_reason,
+                                "active_model_classes": model_classes,
+                                "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                            }
                         )
-                        self.online_worker.submit_update(
-                            ep_tensors,
-                            self.session.active_task.ground_truth_label,
-                            trust_tier=qc_tier if qc_tier in ("GOLD", "SILVER") else "GOLD",
-                            was_correction=False,
-                            episode_id=rec.episode_id,
+                        self._event(
+                            f"tier1 online update blocked ({vocab_reason}): label={target_label!r}"
                         )
-                    except Exception as exc:
-                        self._event(f"tier1 online submit failed: {exc}")
+                    else:
+                        try:
+                            ep_tensors = self._pinch_to_episode_tensors(pinch)
+                            qc_tier = (
+                                str(qc_info.get("status", "GOLD")).strip().upper()
+                                if qc_info is not None
+                                else "GOLD"
+                            )
+                            self.online_worker.submit_update(
+                                ep_tensors,
+                                target_label,
+                                trust_tier=qc_tier if qc_tier in ("GOLD", "SILVER") else "GOLD",
+                                was_correction=False,
+                                episode_id=rec.episode_id,
+                            )
+                        except Exception as exc:
+                            self._event(f"tier1 online submit failed: {exc}")
             self.last_model_feedback = dict(prediction) if prediction is not None else None
             self.calibration.mark_sample_recorded()
             self.sync.mark_new_data(1)
@@ -1990,6 +2037,7 @@ def run_worker_mode(
     sensor_part: Optional[str] = None,
     sync_interval_s: float = 600.0,
     pilot_collection: bool = True,
+    disable_online_learning: bool = False,
 ) -> int:
     """Launch the dedicated real-hardware Worker Mode in Rerun (blocks until quit / Ctrl+C).
 
@@ -2065,21 +2113,41 @@ def run_worker_mode(
         print(f"[worker] Could not write session policy metadata: {exc}")
     session = BatchCollectionSession(paths.state_dir / "batch_collection", worker_id=worker_id)
 
-    # Local Tier-1 non-blocking online learning worker (strictly reconciled against active backbone)
+    # Local Tier-1 non-blocking online learning worker (strictly reconciled against active backbone).
+    # Disabled cleanly when --disable-online-learning is set while keeping collection & read-only
+    # experimental prediction feedback fully functional.
     online_worker = None
+    readonly_predictor: Optional[Predictor] = None
     online_state_path = paths.state_dir / "worker_online_state.npz"
     if report.model.ok and report.model.model is not None:
-        try:
-            from .blind_classifier import AsyncOnlineLearningWorker, OnlineRecursiveAdapter
+        if disable_online_learning:
+            _loaded_model = report.model.model
 
-            adapter = OnlineRecursiveAdapter(report.model.model)
-            if online_state_path.exists():
-                compat = adapter.check_state_compatibility(online_state_path)
-                if compat.get("compatible"):
-                    adapter.load_state(online_state_path)
-            online_worker = AsyncOnlineLearningWorker(adapter, state_path=online_state_path)
-        except Exception as exc:
-            print(f"[worker] Tier-1 online worker unavailable (continuing read-only): {exc}")
+            def _readonly_predict(pinch: CapturedPinch) -> Optional[Dict[str, Any]]:
+                if not pinch.timestamps_s:
+                    return None
+                ep = WorkerModeController._pinch_to_episode_tensors(pinch)
+                pred = _loaded_model.predict(ep)
+                return {
+                    "predicted_class": pred.predicted_class,
+                    "confidence": round(float(pred.confidence), 4),
+                    "is_ood": bool(pred.is_ood),
+                    "model_generation": int(getattr(_loaded_model, "model_generation", 1)),
+                }
+
+            readonly_predictor = _readonly_predict
+        else:
+            try:
+                from .blind_classifier import AsyncOnlineLearningWorker, OnlineRecursiveAdapter
+
+                adapter = OnlineRecursiveAdapter(report.model.model)
+                if online_state_path.exists():
+                    compat = adapter.check_state_compatibility(online_state_path)
+                    if compat.get("compatible"):
+                        adapter.load_state(online_state_path)
+                online_worker = AsyncOnlineLearningWorker(adapter, state_path=online_state_path)
+            except Exception as exc:
+                print(f"[worker] Tier-1 online worker unavailable (continuing read-only): {exc}")
 
     token = None
     dataset_repo = cfg.hf_dataset_repo if cfg else ""
@@ -2128,12 +2196,14 @@ def run_worker_mode(
         sync=sync,
         schedule=schedule,
         episode_sink=_queued_sink,
+        predictor=readonly_predictor,
         metrics_fn=make_contact_metrics_fn(coords_by_name, n_pts_by_name),
         on_calibrated=_persist_calibration,
         on_batch_complete=lambda _bid: sync_request.set(),
         on_undo=_on_undo,
         validate_undo=sink.validate_undo,
         online_worker=online_worker,
+        online_learning_enabled=(not disable_online_learning),
         admin_diagnostics=admin_diagnostics,
         pilot_collection=pilot_collection,
         model_production_certified=False,

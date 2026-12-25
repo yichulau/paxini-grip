@@ -742,6 +742,7 @@ def cmd_worker(a):
         duration=a.duration,
         sensor_part=a.sensor_part,
         pilot_collection=a.pilot_collection,
+        disable_online_learning=a.disable_online_learning,
     )
     if rc:
         sys.exit(rc)
@@ -1466,6 +1467,12 @@ def build_parser() -> argparse.ArgumentParser:
             "recordings; live model predictions are EXPERIMENTAL FEEDBACK ONLY and never "
             "autonomous production pass/fail decisions"
         ),
+    )
+    p.add_argument(
+        "--disable-online-learning",
+        action="store_true",
+        default=False,
+        help="disable Tier-1 local adaptive learning while keeping recording, QC, labelling, undo, corrections, and export fully functional",
     )
     p.set_defaults(func=cmd_worker)
 

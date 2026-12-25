@@ -57,9 +57,20 @@ GROUP_SPLIT_DIMENSIONS: Tuple[str, ...] = (
 
 BENCHMARK_LOCK_SCHEMA = "paxini_protected_benchmark_v2"
 
+BENCHMARK_ROLE_HISTORICAL_REFERENCE = "historical_reference"
+BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL = "prospective_physical"
+VALID_BENCHMARK_ROLES: Tuple[str, ...] = (
+    BENCHMARK_ROLE_HISTORICAL_REFERENCE,
+    BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
+)
+
 
 class GroupLeakageError(AssertionError):
     """Raised when any protected group overlaps across train / val / benchmark splits."""
+
+
+class BenchmarkContaminationError(GroupLeakageError):
+    """Raised when known pretrained training specimens contaminate an evaluation benchmark."""
 
 
 class ForcePromoteForbiddenError(PermissionError):
@@ -173,10 +184,129 @@ def assert_zero_group_leakage(
     return {"leakage_count": 0, "checked_dimensions": checked}
 
 
+def assert_no_pretrained_training_contamination(
+    benchmark_items: Sequence[Dict[str, Any]],
+    *,
+    known_train_specimens: Optional[Iterable[str]] = None,
+    known_train_raw_hashes: Optional[Iterable[str]] = None,
+    context: str = "evaluation benchmark",
+) -> Dict[str, Any]:
+    """Fail-closed check guaranteeing 0 overlap between an evaluation benchmark and known training specimens."""
+    train_specs = {str(s).strip() for s in (known_train_specimens or ()) if str(s).strip()}
+    train_hashes = {str(h).strip().lower() for h in (known_train_raw_hashes or ()) if str(h).strip()}
+
+    contaminated_eps: List[str] = []
+    contaminated_specs: Set[str] = set()
+    contaminated_hashes: Set[str] = set()
+
+    for it in benchmark_items:
+        ep_id = str(it.get("episode_id") or "")
+        sid = _item_group_value(it, "physical_specimen_id")
+        alt_sid = str(it.get("sample_id") or "").strip()
+        raw_h = _item_group_value(it, "raw_tactile_sha256")
+        hit_spec = (sid in train_specs) or (bool(alt_sid) and alt_sid in train_specs)
+        hit_hash = bool(raw_h) and (raw_h in train_hashes)
+        if hit_spec or hit_hash:
+            contaminated_eps.append(ep_id)
+            if sid in train_specs:
+                contaminated_specs.add(sid)
+            if alt_sid in train_specs:
+                contaminated_specs.add(alt_sid)
+            if hit_hash:
+                contaminated_hashes.add(raw_h)
+
+    if contaminated_eps:
+        raise BenchmarkContaminationError(
+            f"Pretrained training contamination detected in {context}: "
+            f"{len(contaminated_eps)}/{len(benchmark_items)} benchmark episodes "
+            f"({len(contaminated_specs)} specimens, {len(contaminated_hashes)} raw hashes) "
+            f"overlap known training pool (sample specimens: {sorted(contaminated_specs)[:5]})"
+        )
+    return {
+        "contaminated_episodes": 0,
+        "contaminated_specimens": 0,
+        "checked_benchmark_episodes": len(benchmark_items),
+        "known_train_specimens_checked": len(train_specs),
+    }
+
+
+def build_prospective_physical_benchmark(
+    items: Sequence[Dict[str, Any]],
+    *,
+    historical_specimen_ids: Optional[Iterable[str]] = None,
+    known_train_specimens: Optional[Iterable[str]] = None,
+    historical_raw_hashes: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Build a fresh prospective evaluation dataset exclusively from newly collected physical worker specimens.
+
+    Excludes every historical specimen (both historical training and historical reference benchmark
+    specimens), every known pretrained training specimen, every historical raw tactile hash, and
+    every non-physical provenance episode.
+    """
+    from .episode_qc import is_production_eligible_provenance
+
+    excluded_specs = {
+        str(s).strip()
+        for s in (*(historical_specimen_ids or ()), *(known_train_specimens or ()))
+        if str(s).strip()
+    }
+    excluded_hashes = {str(h).strip().lower() for h in (historical_raw_hashes or ()) if str(h).strip()}
+
+    prospective_items: List[Dict[str, Any]] = []
+    excluded_historical_episodes = 0
+    excluded_non_physical_episodes = 0
+
+    for it in items:
+        prov_ok, _prov_reason = is_production_eligible_provenance(
+            it,
+            trust_legacy_missing=False,
+            allow_non_physical=False,
+        )
+        if not prov_ok:
+            excluded_non_physical_episodes += 1
+            continue
+        sid = _item_group_value(it, "physical_specimen_id")
+        alt_sid = str(it.get("sample_id") or "").strip()
+        raw_h = _item_group_value(it, "raw_tactile_sha256")
+        if (
+            (sid and sid in excluded_specs)
+            or (alt_sid and alt_sid in excluded_specs)
+            or (raw_h and raw_h in excluded_hashes)
+        ):
+            excluded_historical_episodes += 1
+            continue
+        prospective_items.append(it)
+
+    assert_no_pretrained_training_contamination(
+        prospective_items,
+        known_train_specimens=excluded_specs,
+        known_train_raw_hashes=excluded_hashes,
+        context="prospective_physical benchmark",
+    )
+    prospective_sids = sorted(
+        {_item_group_value(it, "physical_specimen_id") for it in prospective_items if _item_group_value(it, "physical_specimen_id")}
+    )
+    prospective_classes = sorted(
+        {str(it.get("label") or it.get("object_label") or "") for it in prospective_items if str(it.get("label") or it.get("object_label") or "")}
+    )
+    return {
+        "benchmark_role": BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
+        "independent_evaluation": True,
+        "n_episodes": len(prospective_items),
+        "unique_specimens": len(prospective_sids),
+        "specimen_ids": prospective_sids,
+        "classes": prospective_classes,
+        "excluded_historical_episodes": excluded_historical_episodes,
+        "excluded_non_physical_episodes": excluded_non_physical_episodes,
+        "items": prospective_items,
+    }
+
+
 def build_strict_group_splits(
     items: Sequence[Dict[str, Any]],
     *,
     protected_benchmark_specimens: Optional[Set[str]] = None,
+    forbidden_benchmark_specimens: Optional[Set[str]] = None,
     val_fraction: float = 0.15,
     test_fraction: float = 0.20,
     seed: int = 42,
@@ -185,10 +315,12 @@ def build_strict_group_splits(
     """Assign items to strictly disjoint `train`, `val`, and `benchmark` (test) splits.
 
     - Preserves any locked `protected_benchmark_specimens` strictly inside `benchmark`.
+    - Hard-excludes any `forbidden_benchmark_specimens` (e.g., known pretrained training
+      specimens or historical specimens in prospective mode) from EVER entering `benchmark`.
     - Clusters episodes by all `enforce_dimensions` (at minimum `physical_specimen_id` and
       `raw_tactile_sha256` when present) so no enforced group or identical raw tactile
       recording can ever straddle two splits.
-    - Runs `assert_zero_group_leakage` before returning.
+    - Runs `assert_zero_group_leakage` and `assert_no_pretrained_training_contamination` before returning.
     """
     dims = list(dict.fromkeys(["physical_specimen_id", *enforce_dimensions]))
     for hash_dim in ("raw_tactile_sha256", "active_contact_tactile_sha256"):
@@ -196,7 +328,17 @@ def build_strict_group_splits(
             dims.append(hash_dim)
     comps = _disjoint_group_components(items, enforce_dimensions=dims)
 
-    locked_bench = set(protected_benchmark_specimens or set())
+    locked_bench = {str(s).strip() for s in (protected_benchmark_specimens or set()) if str(s).strip()}
+    forbidden_bench = {str(s).strip() for s in (forbidden_benchmark_specimens or set()) if str(s).strip()}
+
+    overlap_locked_forbidden = sorted(locked_bench & forbidden_bench)
+    if overlap_locked_forbidden:
+        raise BenchmarkContaminationError(
+            "Locked protected_benchmark_specimens overlaps forbidden_benchmark_specimens "
+            f"(known training/excluded specimens): {overlap_locked_forbidden[:5]} "
+            f"(total {len(overlap_locked_forbidden)})"
+        )
+
     train_items: List[Dict[str, Any]] = []
     val_items: List[Dict[str, Any]] = []
     bench_items: List[Dict[str, Any]] = []
@@ -205,7 +347,15 @@ def build_strict_group_splits(
     free_comps: List[List[int]] = []
     for comp in comps:
         comp_sids = {_item_group_value(items[i], "physical_specimen_id") for i in comp}
-        if comp_sids & locked_bench:
+        comp_alt_sids = {str(items[i].get("sample_id") or "").strip() for i in comp} - {""}
+        all_comp_sids = comp_sids | comp_alt_sids
+        if all_comp_sids & locked_bench:
+            if all_comp_sids & forbidden_bench:
+                raise BenchmarkContaminationError(
+                    "Enforced group component links locked benchmark specimen(s) "
+                    f"{sorted(all_comp_sids & locked_bench)[:3]} with forbidden training specimen(s) "
+                    f"{sorted(all_comp_sids & forbidden_bench)[:3]}"
+                )
             locked_comps.append(comp)
         else:
             free_comps.append(comp)
@@ -225,36 +375,63 @@ def build_strict_group_splits(
     for lbl in sorted(by_label.keys()):
         c_list = list(by_label[lbl])
         rng.shuffle(c_list)
+
+        # Separate components eligible for benchmark from components forbidden from benchmark
+        bench_eligible: List[List[int]] = []
+        bench_forbidden: List[List[int]] = []
+        for comp in c_list:
+            comp_sids = {_item_group_value(items[i], "physical_specimen_id") for i in comp}
+            comp_alt_sids = {str(items[i].get("sample_id") or "").strip() for i in comp} - {""}
+            if (comp_sids | comp_alt_sids) & forbidden_bench:
+                bench_forbidden.append(comp)
+            else:
+                bench_eligible.append(comp)
+
         n_c = len(c_list)
+        n_elig = len(bench_eligible)
 
         # Count how many benchmark components already cover this class
         bench_has_lbl = any(
             str(it.get("label") or it.get("object_label") or "") == lbl for it in bench_items
         )
         n_bench = 0
-        if not bench_has_lbl and test_fraction > 0.0 and n_c >= 2:
-            n_bench = max(1, int(round(n_c * test_fraction)))
-            n_bench = min(n_bench, max(1, n_c - 1))
-        elif test_fraction > 0.0 and n_c >= 3 and not locked_bench:
-            n_bench = max(1, int(round(n_c * test_fraction)))
-            n_bench = min(n_bench, n_c - 2)
+        if n_elig > 0:
+            if not bench_has_lbl and test_fraction > 0.0 and n_c >= 2:
+                n_bench = max(1, int(round(n_elig * test_fraction)))
+                # Always leave at least 1 component outside benchmark when n_c >= 2
+                max_bench = n_elig if bench_forbidden else max(1, n_elig - 1)
+                n_bench = min(n_bench, max_bench)
+            elif test_fraction > 0.0 and n_c >= 3 and not locked_bench:
+                n_bench = max(1, int(round(n_elig * test_fraction)))
+                max_bench = n_elig if len(bench_forbidden) >= 2 else max(0, n_elig - (2 - len(bench_forbidden)))
+                n_bench = min(n_bench, max(1, max_bench)) if max_bench > 0 else 0
 
-        rem_after_bench = n_c - n_bench
+        for comp in bench_eligible[:n_bench]:
+            bench_items.extend(items[i] for i in comp)
+
+        selected_bench_ids = {id(comp) for comp in bench_eligible[:n_bench]}
+        rem_comps = [comp for comp in c_list if id(comp) not in selected_bench_ids]
+        rem_after_bench = len(rem_comps)
         n_val = 0
         if val_fraction > 0.0 and rem_after_bench >= 2:
             n_val = max(1, int(round(rem_after_bench * val_fraction)))
             n_val = min(n_val, rem_after_bench - 1)
 
-        for idx, comp in enumerate(c_list):
-            if idx < n_bench:
-                bench_items.extend(items[i] for i in comp)
-            elif idx < n_bench + n_val:
+        for idx, comp in enumerate(rem_comps):
+            if idx < n_val:
                 val_items.extend(items[i] for i in comp)
             else:
                 train_items.extend(items[i] for i in comp)
 
     splits = {"train": train_items, "val": val_items, "benchmark": bench_items}
     audit = assert_zero_group_leakage(splits, dimensions=dims)
+    if forbidden_bench:
+        contam_audit = assert_no_pretrained_training_contamination(
+            bench_items,
+            known_train_specimens=forbidden_bench,
+            context="build_strict_group_splits benchmark",
+        )
+        audit["pretrained_contamination_check"] = contam_audit
     return splits, audit
 
 
@@ -287,14 +464,41 @@ class ProtectedBenchmarkSplit:
         benchmark_classes: Optional[Iterable[str]] = None,
         version: Optional[str] = None,
         allow_append_new_classes: bool = False,
+        benchmark_role: str = BENCHMARK_ROLE_HISTORICAL_REFERENCE,
+        excluded_specimen_ids: Optional[Iterable[str]] = None,
+        independent_evaluation: Optional[bool] = None,
+        membership_source: str = "",
     ) -> Dict[str, Any]:
         """Lock benchmark specimen IDs; refuses to drop or mutate already-locked specimens."""
+        if benchmark_role not in VALID_BENCHMARK_ROLES:
+            raise ValueError(
+                f"Invalid benchmark_role {benchmark_role!r}; expected one of {VALID_BENCHMARK_ROLES}"
+            )
         new_sids = sorted({str(s).strip() for s in benchmark_specimen_ids if str(s).strip()})
         new_classes = sorted({str(c).strip() for c in (benchmark_classes or ()) if str(c).strip()})
+        excl_sids = sorted({str(s).strip() for s in (excluded_specimen_ids or ()) if str(s).strip()})
+        overlap = sorted(set(new_sids) & set(excl_sids))
+        if overlap:
+            raise BenchmarkContaminationError(
+                f"Refusing to save protected benchmark ({benchmark_role}): "
+                f"{len(overlap)} benchmark specimen(s) overlap excluded/training pool ({overlap[:5]})"
+            )
         existing = self.load()
         if existing is not None:
+            old_role = str(existing.get("benchmark_role") or BENCHMARK_ROLE_HISTORICAL_REFERENCE)
+            if old_role != benchmark_role:
+                raise ValueError(
+                    f"Protected benchmark role mismatch at {self.path}: locked as {old_role!r}, "
+                    f"cannot silently switch to {benchmark_role!r}"
+                )
             old_sids = sorted(str(s) for s in existing.get("benchmark_specimen_ids", []))
             old_classes = sorted(str(c) for c in existing.get("benchmark_classes", []))
+            old_overlap = sorted(set(old_sids) & set(excl_sids))
+            if old_overlap:
+                raise BenchmarkContaminationError(
+                    f"Existing locked protected benchmark at {self.path} contains {len(old_overlap)} "
+                    f"excluded/pretrained-training specimen(s): {old_overlap[:5]}"
+                )
             missing = set(old_sids) - set(new_sids)
             if missing:
                 raise ValueError(
@@ -316,15 +520,25 @@ class ProtectedBenchmarkSplit:
             merged_classes = new_classes
 
         sha = hashlib.sha256(json.dumps(merged).encode("utf-8")).hexdigest()
+        excl_sha = (
+            hashlib.sha256(json.dumps(excl_sids).encode("utf-8")).hexdigest()
+            if excl_sids
+            else None
+        )
         payload = {
             "schema": BENCHMARK_LOCK_SCHEMA,
             "version": ver,
+            "benchmark_role": benchmark_role,
             "locked": True,
             "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "benchmark_specimen_ids": merged,
             "benchmark_classes": merged_classes,
             "specimen_count": len(merged),
             "benchmark_sha256": sha,
+            "excluded_specimen_ids_count": len(excl_sids),
+            "excluded_specimen_ids_sha256": excl_sha,
+            "independent_evaluation": independent_evaluation,
+            "membership_source": str(membership_source or ""),
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
@@ -656,6 +870,8 @@ class NoRegressionGateConfig:
     max_far_increase_pp: float = 2.0            # Max tolerated FAR increase
     allow_unchanged_only: bool = False          # Forbid promoting solely on unchanged aggregate accuracy
     production_mode: bool = True                # Block --force-promote in production/automated runs
+    allow_auto_promote: bool = True             # Set False to disable automatic promotion (e.g. collection-only pilot)
+    reject_experimental_candidates: bool = True # Fail-closed: experimental candidates cannot replace production
 
 
 @dataclass
@@ -663,7 +879,7 @@ class PromotionDecision:
     """Structured promotion gate outcome with explicit audit reasons."""
 
     promoted: bool
-    decision_code: str  # PROMOTED | HELD_REGRESSION | HELD_INSUFFICIENT_DATA | HELD_NO_IMPROVEMENT | FORCED_NONPROD
+    decision_code: str  # PROMOTED | HELD_REGRESSION | HELD_INSUFFICIENT_DATA | HELD_NO_IMPROVEMENT | HELD_COLLECTION_ONLY_MODE | HELD_EXPERIMENTAL_CANDIDATE | HELD_UNVERIFIED_EVALUATION | FORCED_NONPROD
     reasons: List[str] = field(default_factory=list)
     metrics_delta: Dict[str, Any] = field(default_factory=dict)
 
@@ -713,9 +929,21 @@ def evaluate_promotion_gate(
     force_promote: bool = False,
     manual_override_nonprod: bool = False,
     override_reason: str = "",
+    pilot_collection_only: bool = False,
+    candidate_is_experimental: bool = False,
+    independent_evaluation: Optional[bool] = None,
+    evaluation_independence_reason: str = "",
 ) -> PromotionDecision:
     """Apply the hardened Section 17 No-Regression Gate.
 
+    - Fail-closed guards:
+      * Blocks ``--force-promote`` in production/automated mode.
+      * Blocks automatic replacement of production in collection-only / pilot mode
+        (``pilot_collection_only=True`` or ``config.allow_auto_promote=False``).
+      * Blocks experimental candidates (``candidate_is_experimental=True``) from
+        automatically replacing production.
+      * Blocks automatic promotion over an existing production model when
+        ``independent_evaluation is False`` (unknown/unverified pretrained training membership).
     - Enforces minimum evidence (`min_eval_episodes`, `min_eval_specimens`) and
       per-class recall floor (`min_per_class_recall`) across ALL candidate classes
       in `cand_metrics` (including newly added classes!).
@@ -731,11 +959,46 @@ def evaluate_promotion_gate(
         manual_override_nonprod=manual_override_nonprod,
         override_reason=override_reason,
     )
+
+    # Hard guard: collection-only / pilot mode & disabled auto-promotion NEVER replace production
+    if pilot_collection_only or not cfg.allow_auto_promote:
+        return PromotionDecision(
+            promoted=False,
+            decision_code="HELD_COLLECTION_ONLY_MODE",
+            reasons=[
+                "Automatic model promotion is disabled in collection-only / pilot mode "
+                "(production model preserved unchanged)."
+            ],
+        )
+
+    # Hard guard: experimental candidates NEVER automatically replace production
+    if candidate_is_experimental and cfg.reject_experimental_candidates:
+        return PromotionDecision(
+            promoted=False,
+            decision_code="HELD_EXPERIMENTAL_CANDIDATE",
+            reasons=[
+                "Experimental candidate cannot automatically replace the production model "
+                "(fail-closed promotion gate)."
+            ],
+        )
+
     if force_allowed:
         return PromotionDecision(
             promoted=True,
             decision_code="FORCED_NONPROD",
             reasons=[f"Non-production manual override applied: {override_reason}"],
+        )
+
+    # Hard guard: refuse automatic promotion over an existing production model when evaluation independence is unverified
+    if independent_evaluation is False and prod_metrics is not None:
+        detail = evaluation_independence_reason or (
+            "Pretrained production model training membership is unknown; refusing to claim "
+            "independent evaluation or auto-promote."
+        )
+        return PromotionDecision(
+            promoted=False,
+            decision_code="HELD_UNVERIFIED_EVALUATION",
+            reasons=[detail],
         )
 
     # 1. Minimum sample & unique specimen evidence check against FULL candidate benchmark metrics

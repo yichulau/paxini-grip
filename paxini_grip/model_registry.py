@@ -277,6 +277,8 @@ class CentralModelRegistry:
         promotion_decision: Dict[str, Any],
         rollback_reference: Optional[Dict[str, Any]] = None,
         min_software_version: str = "0.1.0",
+        training_membership: Optional[Dict[str, Any]] = None,
+        experimental: bool = False,
     ) -> Dict[str, Any]:
         """Record a new candidate/promoted generation atomically with all 13 provenance fields."""
         reg = self.load()
@@ -316,7 +318,10 @@ class CentralModelRegistry:
             "compatibility_info": compat,
             "creation_timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "rollback_reference": rb_ref,
+            "experimental": bool(experimental),
         }
+        if training_membership is not None:
+            entry["training_membership"] = dict(training_membership)
 
         errs = validate_registry_entry(entry)
         if errs:
@@ -486,9 +491,13 @@ class WorkerModelUpdater:
             promoted_gens = [
                 g for g in reg_obj.get("generations", [])
                 if bool(g.get("promotion_decision", {}).get("promoted", False))
+                and not bool(g.get("experimental", False))
+                and not bool(g.get("training_configuration", {}).get("candidate_is_experimental", False))
+                and str(g.get("promotion_decision", {}).get("decision_code", ""))
+                not in ("HELD_EXPERIMENTAL_CANDIDATE", "HELD_COLLECTION_ONLY_MODE", "FORCED_NONPROD")
             ]
             if not promoted_gens:
-                return {"updated": False, "deferred": False, "reason": "No promoted generation found in registry"}
+                return {"updated": False, "deferred": False, "reason": "No production-promoted generation found in registry"}
             candidate_entry = promoted_gens[-1]
 
             # 2. Verify all 13 provenance fields

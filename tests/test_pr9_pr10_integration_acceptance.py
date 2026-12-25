@@ -176,6 +176,33 @@ def _make_hw_frame(t: float, fz_val: float, z_lsb: int) -> HardwareFrameSample:
 # ---------------------------------------------------------------------------
 
 
+def _make_condition_backbone_from_gen3() -> TacNet91Hz:
+    """Create a 2-class condition-vocabulary backbone (`verified_fresh`, `verified_stale`) for Tier-1 tests.
+
+    Legacy Gen-3 (`REAL_MODEL_NPZ`) uses 7 product classes and intentionally blocks `verified_*`
+    condition labels via fail-closed vocabulary compatibility checks.
+    """
+    base = TacNet91Hz.load(REAL_MODEL_NPZ)
+    w = base.weight_dict()
+    w["head_w"] = w["head_w"][:2].copy()
+    w["head_b"] = w["head_b"][:2].copy()
+    w["class_centroids"] = w["class_centroids"][:2].copy()
+    meta = {
+        **base.metadata_dict(),
+        "class_names": ["verified_fresh", "verified_stale"],
+        "display_names": {
+            "verified_fresh": "Independently verified fresh",
+            "verified_stale": "Independently verified stale",
+        },
+        "qa_status_map": {"verified_fresh": "PASS", "verified_stale": "REJECT"},
+        "spoken_templates": {
+            "verified_fresh": "Verified fresh",
+            "verified_stale": "Verified stale",
+        },
+    }
+    return TacNet91Hz(weights=w, meta=meta)
+
+
 class TestPR9PR10NativeIntegration:
     def test_worker_mode_22_field_capture_qc_tier1_async_learning_and_undo(self, tmp_path: Path):
         """Worker Mode recordings flow natively through 22-field capture, QC, Tier-1 async learning & undo."""
@@ -189,7 +216,7 @@ class TestPR9PR10NativeIntegration:
             run_qc=True,
         )
         session = BatchCollectionSession(tmp_path / "batch_state", worker_id="glove_01")
-        backbone = TacNet91Hz.load(REAL_MODEL_NPZ)
+        backbone = _make_condition_backbone_from_gen3()
         adapter = OnlineRecursiveAdapter(backbone)
         online_state = tmp_path / "state" / "worker_online_state.npz"
         online_worker = AsyncOnlineLearningWorker(adapter, state_path=online_state)
@@ -1363,7 +1390,7 @@ class TestRepairCycle1ReviewFixes:
         shift_dir = tmp_path / "shift_qc_gate"
         sink = WorkerDatasetSink(shift_dir, device_id="glove_01", run_qc=True)
         session = BatchCollectionSession(tmp_path / "batch_qc_gate", worker_id="glove_01")
-        backbone = TacNet91Hz.load(REAL_MODEL_NPZ)
+        backbone = _make_condition_backbone_from_gen3()
         adapter = OnlineRecursiveAdapter(backbone)
         online_worker = AsyncOnlineLearningWorker(adapter, state_path=tmp_path / "state" / "online.npz")
 

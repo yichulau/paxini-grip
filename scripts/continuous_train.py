@@ -70,6 +70,10 @@ from paxini_grip.blind_classifier import (
     extract_episode_tensors,
     merge_and_export_colab_bundle,
 )
+from paxini_grip.batch_collection import (
+    check_label_vocabulary_compatibility,
+    is_verified_condition_label,
+)
 from paxini_grip.episode_qc import (
     compute_active_contact_tactile_sha256,
     compute_raw_tactile_sha256,
@@ -86,10 +90,16 @@ from paxini_grip.hf_sync import (
 )
 from paxini_grip.model_registry import CentralModelRegistry, get_git_commit_sha
 from paxini_grip.validation import (
+    BENCHMARK_ROLE_HISTORICAL_REFERENCE,
+    BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
     GROUP_SPLIT_DIMENSIONS,
+    VALID_BENCHMARK_ROLES,
+    BenchmarkContaminationError,
     NoRegressionGateConfig,
     ProtectedBenchmarkSplit,
+    assert_no_pretrained_training_contamination,
     assert_zero_group_leakage,
+    build_prospective_physical_benchmark,
     build_strict_group_splits,
     compute_comprehensive_metrics,
     enforce_force_promote_guard,
@@ -184,14 +194,262 @@ def _prepare_bundle_sources(
     return unique, unique_base
 
 
+def _discover_historical_benchmark_split(
+    *,
+    split_path: Path,
+    trusted_legacy_base_dirs: Sequence[Path],
+    dataset_dirs: Sequence[Path],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Locate canonical `benchmark_split.json` from state_dir or unpacked seed/base bundles.
+
+    If a bundled `benchmark_split.json` is discovered inside `trusted_legacy_base_dirs`
+    (e.g. unpacked `paper_bag_joint_391.zip`) and `split_path` does not yet exist on a fresh
+    deployment, seed `split_path` from it so `benchmark_split.json` and
+    `protected_benchmark_split.json` stay strictly reconciled.
+    """
+    candidates: List[Tuple[Path, str]] = []
+    if split_path.exists():
+        candidates.append((split_path, "state_benchmark_split.json"))
+    for d in trusted_legacy_base_dirs:
+        p = Path(d) / "benchmark_split.json"
+        if p.exists():
+            candidates.append((p, "bundled_benchmark_split.json"))
+    for d in dataset_dirs:
+        p = Path(d) / "benchmark_split.json"
+        if p.exists() and all(p.resolve() != c[0].resolve() for c in candidates):
+            candidates.append((p, "dataset_benchmark_split.json"))
+
+    for cand_path, source_tag in candidates:
+        try:
+            raw = json.loads(cand_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        sa = raw.get("sample_assignments")
+        train_sids = raw.get("train_sample_ids")
+        test_sids = raw.get("test_sample_ids")
+        if isinstance(sa, dict) and sa:
+            if not split_path.exists():
+                split_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(split_path, raw)
+            return raw, f"{source_tag}:{cand_path}"
+        if isinstance(train_sids, list) or isinstance(test_sids, list):
+            if not split_path.exists():
+                split_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(split_path, raw)
+            return raw, f"{source_tag}:{cand_path}"
+    return None, None
+
+
+def _extract_split_specimen_sets(split_obj: Optional[Dict[str, Any]]) -> Tuple[set[str], set[str]]:
+    """Return ``(train_specimen_ids, test_specimen_ids)`` from a `benchmark_split.json` dict."""
+    if not isinstance(split_obj, dict):
+        return set(), set()
+    train_sids: set[str] = {str(s).strip() for s in (split_obj.get("train_sample_ids") or ()) if str(s).strip()}
+    test_sids: set[str] = {str(s).strip() for s in (split_obj.get("test_sample_ids") or ()) if str(s).strip()}
+    sa = split_obj.get("sample_assignments")
+    if isinstance(sa, dict):
+        for sid, sp in sa.items():
+            s = str(sid).strip()
+            if not s:
+                continue
+            if sp == "train":
+                train_sids.add(s)
+            elif sp == "test":
+                test_sids.add(s)
+    return train_sids, test_sids
+
+
+def resolve_pretrained_training_membership(
+    *,
+    prod_model_path: Path,
+    prod_model: Optional[TacNet91Hz],
+    registry: CentralModelRegistry,
+    historical_split: Optional[Dict[str, Any]],
+    historical_split_source: Optional[str],
+    pretrained_training_manifest_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Resolve known training specimen membership for `prod_model` (fail-closed when unknown).
+
+    Checks in priority order:
+      1. No existing `prod_model` -> fresh bootstrap training (no pretrained leakage possible).
+      2. Explicit `pretrained_training_manifest_path`.
+      3. Sibling `<model_stem>_training_membership.json` or `<model_stem>_meta.json["training_membership"]`
+         verified against `prod_model.backbone_fingerprint()`.
+      4. `CentralModelRegistry` entry matching `prod_model_path`'s exact artifact SHA-256.
+      5. Bundled/state `benchmark_split.json` when its training/test episode totals match
+         `prod_model` (e.g., Gen-3 391 eps = 286 train / 75 specimens + 105 test / 19 specimens).
+      6. Otherwise -> `membership_known=False` (caller MUST NOT claim `independent_evaluation=True`).
+    """
+    if prod_model is None:
+        return {
+            "membership_known": True,
+            "membership_source": "fresh_bootstrap_no_pretrained_model",
+            "train_specimen_ids": set(),
+            "val_specimen_ids": set(),
+            "reference_benchmark_specimen_ids": set(),
+            "train_raw_tactile_sha256": set(),
+            "reason": "No pretrained production model present; fresh split independence verified.",
+        }
+
+    def _parse_manifest_payload(payload: Dict[str, Any], source: str) -> Optional[Dict[str, Any]]:
+        tr = {
+            str(s).strip()
+            for s in (
+                payload.get("train_specimen_ids")
+                or payload.get("train_sample_ids")
+                or ()
+            )
+            if str(s).strip()
+        }
+        va = {
+            str(s).strip()
+            for s in (payload.get("val_specimen_ids") or ())
+            if str(s).strip()
+        }
+        bm = {
+            str(s).strip()
+            for s in (
+                payload.get("benchmark_specimen_ids")
+                or payload.get("test_sample_ids")
+                or ()
+            )
+            if str(s).strip()
+        }
+        sa = payload.get("sample_assignments")
+        if isinstance(sa, dict):
+            for sid, sp in sa.items():
+                s = str(sid).strip()
+                if not s:
+                    continue
+                if sp == "train":
+                    tr.add(s)
+                elif sp == "test":
+                    bm.add(s)
+        hashes = {
+            str(h).strip().lower()
+            for h in (payload.get("train_raw_tactile_sha256") or ())
+            if str(h).strip()
+        }
+        if not tr:
+            return None
+        return {
+            "membership_known": True,
+            "membership_source": source,
+            "train_specimen_ids": tr | va,
+            "val_specimen_ids": va,
+            "reference_benchmark_specimen_ids": bm,
+            "train_raw_tactile_sha256": hashes,
+            "reason": f"Verified pretrained training membership from {source} ({len(tr | va)} specimens).",
+        }
+
+    # 1. Explicit training-membership manifest
+    if pretrained_training_manifest_path is not None and Path(pretrained_training_manifest_path).exists():
+        raw = json.loads(Path(pretrained_training_manifest_path).read_text(encoding="utf-8"))
+        parsed = _parse_manifest_payload(raw, f"explicit_manifest:{pretrained_training_manifest_path}")
+        if parsed is not None:
+            return parsed
+
+    # 2. Sibling `<stem>_training_membership.json` or `<stem>_meta.json["training_membership"]`
+    cur_fp = prod_model.backbone_fingerprint()
+    sidecar = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_training_membership.json")
+    if sidecar.exists():
+        try:
+            raw = json.loads(sidecar.read_text(encoding="utf-8"))
+            fp_ok = (not raw.get("backbone_fingerprint")) or (str(raw.get("backbone_fingerprint")) == cur_fp)
+            if fp_ok:
+                parsed = _parse_manifest_payload(raw, f"model_sidecar:{sidecar.name}")
+                if parsed is not None:
+                    return parsed
+        except Exception:
+            pass
+    meta_p = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_meta.json")
+    if meta_p.exists():
+        try:
+            m_raw = json.loads(meta_p.read_text(encoding="utf-8"))
+            tm = m_raw.get("training_membership")
+            if isinstance(tm, dict):
+                fp_ok = (not tm.get("backbone_fingerprint")) or (str(tm.get("backbone_fingerprint")) == cur_fp)
+                if fp_ok:
+                    parsed = _parse_manifest_payload(tm, f"model_meta:{meta_p.name}")
+                    if parsed is not None:
+                        return parsed
+        except Exception:
+            pass
+
+    # 3. CentralModelRegistry entry matching exact artifact SHA-256
+    if Path(prod_model_path).exists():
+        prod_sha = _sha256_file(Path(prod_model_path))
+        reg_data = registry.load()
+        for entry in reversed(reg_data.get("generations", [])):
+            if str(entry.get("artifact_checksum") or "") == prod_sha:
+                tm = entry.get("training_membership")
+                if isinstance(tm, dict):
+                    parsed = _parse_manifest_payload(tm, f"model_registry:{entry.get('model_id', 'unknown')}")
+                    if parsed is not None:
+                        return parsed
+
+    # 4. Bundled / historical `benchmark_split.json` matching `prod_model`
+    if isinstance(historical_split, dict):
+        tr_sids, te_sids = _extract_split_specimen_sets(historical_split)
+        tr_eps = len(historical_split.get("train_episode_ids") or ())
+        te_eps = len(historical_split.get("test_episode_ids") or ())
+        tot_eps = tr_eps + te_eps
+        hist_match = False
+        if tr_sids:
+            if tot_eps > 0 and int(prod_model.total_episodes) == tot_eps:
+                hist_match = True
+            elif prod_model.accuracy_history:
+                last_h = prod_model.accuracy_history[-1]
+                if (
+                    tr_eps > 0
+                    and int(last_h.get("train_episodes", -1)) == tr_eps
+                    and int(last_h.get("test_episodes", -1)) == te_eps
+                ):
+                    hist_match = True
+        if hist_match:
+            src = historical_split_source or "bundled_benchmark_split.json"
+            return {
+                "membership_known": True,
+                "membership_source": src,
+                "train_specimen_ids": tr_sids,
+                "val_specimen_ids": set(),
+                "reference_benchmark_specimen_ids": te_sids,
+                "train_raw_tactile_sha256": set(),
+                "reason": (
+                    f"Verified pretrained training membership from {src} "
+                    f"({len(tr_sids)} train specimens / {tr_eps} eps, {len(te_sids)} test specimens / {te_eps} eps)."
+                ),
+            }
+
+    # 5. Fail-closed: unknown training membership
+    return {
+        "membership_known": False,
+        "membership_source": "unknown",
+        "train_specimen_ids": set(),
+        "val_specimen_ids": set(),
+        "reference_benchmark_specimen_ids": set(),
+        "train_raw_tactile_sha256": set(),
+        "reason": (
+            f"Pretrained model {prod_model_path} (gen={prod_model.model_generation}, "
+            f"fp={cur_fp[:12]}) has unknown training specimen membership; refusing to claim "
+            "independent_evaluation=True."
+        ),
+    }
+
+
 def _load_tensors_from_bundle(
     bundle_zip: Path,
     *,
     allow_non_physical_provenance: bool = False,
+    allowed_labels: Optional[Sequence[str]] = None,
+    reject_mixed_condition_labels: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Extract EpisodeTensors & metadata for every eligible episode in the merged bundle.
 
-    Enforces defense-in-depth provenance & raw tactile hash deduplication even at load time.
+    Enforces defense-in-depth provenance, vocabulary compatibility, & raw tactile hash
+    deduplication even at load time.
     """
     items: List[Dict[str, Any]] = []
     seen_raw_hashes: set[str] = set()
@@ -206,6 +464,15 @@ def _load_tensors_from_bundle(
             )
             if not prov_ok:
                 continue
+            lbl = str(rec.get("object_label") or "").strip()
+            if allowed_labels is not None:
+                v_ok, _v_reason = check_label_vocabulary_compatibility(
+                    lbl,
+                    allowed_labels,
+                    allow_new_non_condition_classes=False,
+                )
+                if not v_ok:
+                    continue
             with np.load(io.BytesIO(zf.read(rec["npz_file"]))) as d:
                 tax = d["tactile_taxels"]
                 wr = d["resultant_wrench"]
@@ -248,6 +515,11 @@ def _load_tensors_from_bundle(
                 "timestamp": str(rec.get("timestamp") or ""),
                 "tensors": ep,
             })
+    if allowed_labels is None and reject_mixed_condition_labels and items:
+        has_prod = any(not is_verified_condition_label(it["label"]) for it in items)
+        has_cond = any(is_verified_condition_label(it["label"]) for it in items)
+        if has_prod and has_cond:
+            items = [it for it in items if not is_verified_condition_label(it["label"])]
     return items, manifest
 
 
@@ -837,6 +1109,13 @@ def run_continuous_training(
     allow_non_physical_provenance: bool = False,
     prevent_duplicate_runs: bool = True,
     enforce_group_dimensions: Optional[Sequence[str]] = None,
+    allowed_labels: Optional[Sequence[str]] = None,
+    allow_vocabulary_expansion: bool = False,
+    pilot_collection_only: bool = False,
+    allow_auto_promote: bool = True,
+    candidate_is_experimental: bool = False,
+    benchmark_role: str = BENCHMARK_ROLE_HISTORICAL_REFERENCE,
+    pretrained_training_manifest: Optional[Path] = None,
     pull_hf: bool = False,
     push_hf: bool = False,
     model_repo: Optional[str] = None,
@@ -846,6 +1125,13 @@ def run_continuous_training(
     publish_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute one full nightly factory continuous-training & hardened No-Regression Gate cycle."""
+    if benchmark_role not in VALID_BENCHMARK_ROLES:
+        raise ValueError(f"Invalid benchmark_role {benchmark_role!r}; expected one of {VALID_BENCHMARK_ROLES}")
+
+    env_pilot_only = os.environ.get("PAXINI_PILOT_COLLECTION_ONLY", "").strip().lower() in ("1", "true", "yes")
+    effective_pilot_collection_only = bool(pilot_collection_only) or env_pilot_only
+    effective_experimental = bool(candidate_is_experimental) or bool(allow_non_physical_provenance)
+
     # Fail-closed check for --force-promote BEFORE doing any work
     enforce_force_promote_guard(
         force_promote=force_promote,
@@ -895,6 +1181,46 @@ def run_continuous_training(
         if not dataset_dirs:
             raise RuntimeError("No factory or seed datasets found. Pass --pull-hf, --seed-bundle, or --extra-datasets.")
 
+        # Load active production model & registry upfront so vocabulary compatibility and
+        # pretrained training membership are enforced fail-closed BEFORE dataset merge/split.
+        prod_model: Optional[TacNet91Hz] = None
+        if Path(prod_model_path).exists():
+            prod_model = TacNet91Hz.load(prod_model_path)
+        registry = CentralModelRegistry(resolved_registry_path)
+
+        # Reconcile any bundled/historical benchmark_split.json BEFORE merge overwrites/generates it.
+        historical_split, historical_split_source = _discover_historical_benchmark_split(
+            split_path=split_path,
+            trusted_legacy_base_dirs=trusted_legacy_base_dirs,
+            dataset_dirs=dataset_dirs,
+        )
+        hist_train_sids, hist_test_sids = _extract_split_specimen_sets(historical_split)
+        all_historical_sids = hist_train_sids | hist_test_sids
+
+        membership = resolve_pretrained_training_membership(
+            prod_model_path=Path(prod_model_path),
+            prod_model=prod_model,
+            registry=registry,
+            historical_split=historical_split,
+            historical_split_source=historical_split_source,
+            pretrained_training_manifest_path=pretrained_training_manifest,
+        )
+        known_pretrained_train_sids: set[str] = set(membership["train_specimen_ids"])
+        known_pretrained_ref_bench_sids: set[str] = set(membership["reference_benchmark_specimen_ids"])
+        known_pretrained_train_hashes: set[str] = set(membership["train_raw_tactile_sha256"])
+
+        # Target vocabulary compatibility (fail-closed): never silently mix condition labels
+        # (`verified_*`) or expand a product classifier's vocabulary without explicit opt-in.
+        effective_allowed_labels: Optional[Tuple[str, ...]] = None
+        prod_is_product_classifier = bool(
+            prod_model is not None
+            and not any(is_verified_condition_label(c) for c in prod_model.class_names)
+        )
+        if allowed_labels is not None:
+            effective_allowed_labels = tuple(dict.fromkeys(str(c).strip() for c in allowed_labels if str(c).strip()))
+        elif prod_model is not None and not allow_vocabulary_expansion:
+            effective_allowed_labels = tuple(prod_model.class_names)
+
         merge_summary = merge_and_export_colab_bundle(
             dataset_dirs=dataset_dirs,
             out_zip=merged_zip,
@@ -903,15 +1229,21 @@ def run_continuous_training(
             seed=42,
             allow_non_physical_provenance=bool(allow_non_physical_provenance),
             trusted_legacy_base_dirs=trusted_legacy_base_dirs,
+            allowed_labels=effective_allowed_labels,
+            reject_mixed_condition_labels=True,
+            reject_condition_labels=prod_is_product_classifier,
         )
         items, merged_manifest = _load_tensors_from_bundle(
             merged_zip,
             allow_non_physical_provenance=bool(allow_non_physical_provenance),
+            allowed_labels=effective_allowed_labels,
+            reject_mixed_condition_labels=True,
         )
         if not items:
             raise RuntimeError(
                 "Merged dataset has 0 eligible episodes "
                 f"(skipped_non_physical={merge_summary.get('skipped_non_physical', 0)}, "
+                f"skipped_incompatible_labels={merge_summary.get('skipped_incompatible_labels', 0)}, "
                 f"skipped_unverified={merge_summary.get('skipped_unverified', 0)})."
             )
 
@@ -940,7 +1272,7 @@ def run_continuous_training(
         resolved_dims = _resolve_enforced_group_dimensions(items, enforce_group_dimensions)
         prot_bench = ProtectedBenchmarkSplit(protected_bench_path)
         existing_bench = prot_bench.load()
-        locked_bench_sids = (
+        locked_bench_sids: Optional[set[str]] = (
             set(existing_bench.get("benchmark_specimen_ids", []))
             if existing_bench is not None
             else None
@@ -953,9 +1285,55 @@ def run_continuous_training(
                     str(it["label"]) for it in items if it.get("physical_specimen_id") in locked_bench_sids
                 }
 
+        # Reconcile benchmark_split.json -> protected_benchmark_split.json on fresh deployments
+        # AND enforce hard exclusion of known pretrained training specimens (plus all historical
+        # specimens when building a fresh prospective_physical benchmark).
+        forbidden_bench_sids: set[str] = set(known_pretrained_train_sids)
+        if benchmark_role == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL:
+            forbidden_bench_sids |= all_historical_sids | known_pretrained_ref_bench_sids
+        else:
+            # historical_reference: on a fresh deployment without protected_benchmark_split.json,
+            # seed locked benchmark from the canonical benchmark_split.json test_sample_ids
+            # (e.g. Gen-3's 19 unseen test specimens / 105 eps) and hard-exclude the 75 train specimens!
+            if locked_bench_sids is None:
+                if known_pretrained_ref_bench_sids:
+                    locked_bench_sids = set(known_pretrained_ref_bench_sids)
+                elif hist_test_sids and prod_model is None:
+                    # Only adopt a historical seed split on fresh bootstrap (no pretrained model)
+                    # when its train/test groups are compatible with all enforced group dimensions.
+                    hist_test_groups = {
+                        dim: {
+                            str(it.get(dim) or "").strip()
+                            for it in items
+                            if (it.get("physical_specimen_id") in hist_test_sids or it.get("sample_id") in hist_test_sids)
+                            and str(it.get(dim) or "").strip()
+                        }
+                        for dim in resolved_dims
+                        if dim != "physical_specimen_id"
+                    }
+                    hist_train_groups = {
+                        dim: {
+                            str(it.get(dim) or "").strip()
+                            for it in items
+                            if (it.get("physical_specimen_id") in hist_train_sids or it.get("sample_id") in hist_train_sids)
+                            and str(it.get(dim) or "").strip()
+                        }
+                        for dim in resolved_dims
+                        if dim != "physical_specimen_id"
+                    }
+                    dims_compatible = all(
+                        hist_test_groups[dim].isdisjoint(hist_train_groups[dim])
+                        for dim in hist_test_groups
+                    )
+                    if dims_compatible:
+                        locked_bench_sids = set(hist_test_sids)
+                        if hist_train_sids:
+                            forbidden_bench_sids |= hist_train_sids
+
         splits, leakage_audit = build_strict_group_splits(
             items,
             protected_benchmark_specimens=locked_bench_sids,
+            forbidden_benchmark_specimens=(forbidden_bench_sids or None),
             val_fraction=0.15,
             test_fraction=0.25,
             seed=42,
@@ -974,25 +1352,73 @@ def run_continuous_training(
         )
         assert_zero_group_leakage(splits, dimensions=leakage_check_dims)
 
+        # Hard pretrained-training contamination check whenever training membership is known
+        if forbidden_bench_sids or known_pretrained_train_hashes:
+            contam_audit = assert_no_pretrained_training_contamination(
+                bench_items,
+                known_train_specimens=forbidden_bench_sids,
+                known_train_raw_hashes=known_pretrained_train_hashes,
+                context=f"{benchmark_role} evaluation benchmark",
+            )
+            leakage_audit["pretrained_contamination_check"] = contam_audit
+
+        # Determine verifiable evaluation independence status (fail-closed when unknown!)
+        if prod_model is None:
+            independent_evaluation = True
+            eval_independence_status = "verified_fresh_training_split"
+            eval_independence_reason = "No pretrained model evaluated; strict group holdout verified."
+        elif membership["membership_known"]:
+            independent_evaluation = True
+            eval_independence_status = (
+                "verified_prospective_physical"
+                if benchmark_role == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
+                else "verified_historical_reference_excluding_pretrained_train"
+            )
+            eval_independence_reason = str(membership["reason"])
+        else:
+            independent_evaluation = False
+            eval_independence_status = "unverified_unknown_pretrained_training_membership"
+            eval_independence_reason = str(membership["reason"])
+
+        # Structured summary of newly collected prospective physical worker specimens (excluding all historical)
+        prospective_pool = build_prospective_physical_benchmark(
+            items,
+            historical_specimen_ids=all_historical_sids | known_pretrained_ref_bench_sids,
+            known_train_specimens=known_pretrained_train_sids,
+            historical_raw_hashes=known_pretrained_train_hashes,
+        )
+        prospective_summary = {
+            "benchmark_role": BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
+            "n_episodes": prospective_pool["n_episodes"],
+            "unique_specimens": prospective_pool["unique_specimens"],
+            "classes": prospective_pool["classes"],
+            "excluded_historical_episodes": prospective_pool["excluded_historical_episodes"],
+            "excluded_non_physical_episodes": prospective_pool["excluded_non_physical_episodes"],
+        }
+
         # Fail closed when protected final benchmark split is empty — NEVER substitute `val`!
         if not bench_items:
             return {
                 "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "candidate_generation": (
-                    (TacNet91Hz.load(prod_model_path).model_generation + 1)
-                    if Path(prod_model_path).exists()
+                    (prod_model.model_generation + 1)
+                    if prod_model is not None
                     else 1
                 ),
                 "skipped_duplicate": False,
                 "promoted": False,
                 "decision_code": "HELD_INSUFFICIENT_DATA",
                 "gate_reason": (
-                    "Protected final benchmark split is empty after strict group separation "
+                    f"Protected final benchmark split ({benchmark_role}) is empty after strict group separation "
                     f"(enforced dimensions={list(resolved_dims)}); refusing to substitute val split."
                 ),
                 "train_episodes": len(train_items),
                 "val_episodes": len(val_items),
                 "test_episodes": 0,
+                "benchmark_role": benchmark_role,
+                "independent_evaluation": independent_evaluation,
+                "evaluation_independence_status": eval_independence_status,
+                "prospective_physical_summary": prospective_summary,
                 "leakage_audit": leakage_audit,
                 "enforced_group_dimensions": list(resolved_dims),
             }
@@ -1015,17 +1441,16 @@ def run_continuous_training(
             benchmark_specimen_ids=bench_sids,
             benchmark_classes=bench_classes,
             allow_append_new_classes=has_new_classes,
+            benchmark_role=benchmark_role,
+            excluded_specimen_ids=forbidden_bench_sids,
+            independent_evaluation=independent_evaluation,
+            membership_source=str(membership["membership_source"]),
         )
 
         class_names = sorted({it["label"] for it in train_items})
         if len(class_names) < 2:
             raise RuntimeError(f"Need at least 2 classes to train; found {class_names}")
 
-        prod_model: Optional[TacNet91Hz] = None
-        if Path(prod_model_path).exists():
-            prod_model = TacNet91Hz.load(prod_model_path)
-
-        registry = CentralModelRegistry(resolved_registry_path)
         prev_reg_entry = registry.latest_promoted()
         next_gen = (prod_model.model_generation + 1) if prod_model is not None else 1
 
@@ -1082,6 +1507,8 @@ def run_continuous_training(
             max_per_class_recall_drop_pp=float(max_per_class_recall_drop_pp),
             allow_unchanged_only=bool(allow_unchanged_only),
             production_mode=bool(production_mode),
+            allow_auto_promote=bool(allow_auto_promote) and (not effective_pilot_collection_only),
+            reject_experimental_candidates=True,
         )
         # Pass FULL cand_metrics (enforcing per-class recall floor on ALL classes incl. new classes)
         # AND cand_overlap_metrics (for regression deltas on existing classes vs prod_metrics)
@@ -1097,6 +1524,10 @@ def run_continuous_training(
             force_promote=force_promote,
             manual_override_nonprod=manual_override_nonprod,
             override_reason=override_reason,
+            pilot_collection_only=effective_pilot_collection_only,
+            candidate_is_experimental=effective_experimental,
+            independent_evaluation=independent_evaluation,
+            evaluation_independence_reason=eval_independence_reason,
         )
         promoted = bool(decision.promoted)
         gate_reason = "; ".join(decision.reasons)
@@ -1135,6 +1566,14 @@ def run_continuous_training(
                 "unique_physical_specimens": total_unique_specimens,
                 "dataset_fingerprint": ds_fp,
                 "benchmark_version": bench_meta["version"],
+                "benchmark_role": benchmark_role,
+                "independent_evaluation": independent_evaluation,
+                "evaluation_independence_status": eval_independence_status,
+                "evaluation_independence_reason": eval_independence_reason,
+                "pretrained_membership_source": str(membership["membership_source"]),
+                "prospective_physical_summary": prospective_summary,
+                "pilot_collection_only": effective_pilot_collection_only,
+                "candidate_is_experimental": effective_experimental,
                 "leakage_audit": leakage_audit,
                 "candidate_accuracy": cand_metrics["accuracy"],
                 "candidate_macro_f1": cand_metrics["macro_f1"],
@@ -1185,9 +1624,17 @@ def run_continuous_training(
                 ]
                 cand_model.save(prod_model_path)
 
-            # Register generation with all 13 provenance fields in CentralModelRegistry
+            # Register generation with all 13 provenance fields + training membership in CentralModelRegistry
             reg_model_file = Path(prod_model_path) if promoted else cand_tmp
             class_dist = dict(Counter(it["label"] for it in items))
+            cand_training_membership = {
+                "backbone_fingerprint": cand_model.backbone_fingerprint(),
+                "benchmark_role": benchmark_role,
+                "train_specimen_ids": sorted({it["physical_specimen_id"] for it in train_items if it.get("physical_specimen_id")}),
+                "val_specimen_ids": sorted({it["physical_specimen_id"] for it in val_items if it.get("physical_specimen_id")}),
+                "benchmark_specimen_ids": sorted(bench_sids),
+                "train_raw_tactile_sha256": sorted({it["raw_tactile_sha256"] for it in train_items if it.get("raw_tactile_sha256")}),
+            }
             registry_entry = registry.register_generation(
                 generation=next_gen,
                 model_path=reg_model_file,
@@ -1208,6 +1655,10 @@ def run_continuous_training(
                     "min_eval_episodes": int(min_eval_episodes),
                     "min_eval_specimens": int(min_eval_specimens),
                     "enforce_group_dimensions": list(resolved_dims),
+                    "benchmark_role": benchmark_role,
+                    "independent_evaluation": independent_evaluation,
+                    "pilot_collection_only": effective_pilot_collection_only,
+                    "candidate_is_experimental": effective_experimental,
                 },
                 unique_episode_count=len(items),
                 unique_physical_specimen_count=total_unique_specimens,
@@ -1215,6 +1666,8 @@ def run_continuous_training(
                 evaluation_metrics=cand_metrics,
                 promotion_decision=decision.to_dict(),
                 rollback_reference=rollback_ref,
+                training_membership=cand_training_membership,
+                experimental=effective_experimental,
             )
 
         _write_factory_report(
@@ -1299,6 +1752,44 @@ def build_parser() -> argparse.ArgumentParser:
             "or pass 'physical_specimen_id,batch_id,collection_date,operator_id,device_id,site_id')"
         ),
     )
+    p.add_argument(
+        "--pilot-collection-only",
+        action="store_true",
+        default=False,
+        help="collection-only pilot mode: merge/evaluate cleanly while strictly disabling automatic production model promotion",
+    )
+    p.add_argument(
+        "--disable-promotion",
+        "--no-auto-promote",
+        dest="disable_promotion",
+        action="store_true",
+        default=False,
+        help="disable automatic production model replacement (candidate is logged and held)",
+    )
+    p.add_argument(
+        "--experimental-candidate",
+        action="store_true",
+        default=False,
+        help="mark candidate as experimental (fail-closed: cannot automatically replace production model)",
+    )
+    p.add_argument(
+        "--benchmark-role",
+        choices=list(VALID_BENCHMARK_ROLES),
+        default=BENCHMARK_ROLE_HISTORICAL_REFERENCE,
+        help="benchmark role: 'historical_reference' (reconciled reference split) or 'prospective_physical' (newly collected worker specimens only)",
+    )
+    p.add_argument(
+        "--pretrained-training-manifest",
+        type=Path,
+        default=None,
+        help="optional explicit JSON manifest listing pretrained model training specimen IDs to hard-exclude from evaluation",
+    )
+    p.add_argument(
+        "--allow-vocabulary-expansion",
+        action="store_true",
+        default=False,
+        help="allow non-condition SKU classes outside the active production model's vocabulary (condition labels verified_* remain blocked for product models)",
+    )
     p.add_argument("--pull-hf", action="store_true", help="pull new shift zips from private HF Dataset repo before training")
     p.add_argument("--push-hf", action="store_true", help="publish promoted Gen-(N+1) weights to private HF Model repo")
     p.add_argument("--model-repo", default=None, help="override PAXINI_HF_MODEL_REPO")
@@ -1331,6 +1822,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         override_reason=args.override_reason,
         allow_non_physical_provenance=bool(args.allow_non_physical_provenance),
         enforce_group_dimensions=enforced_dims,
+        allow_vocabulary_expansion=bool(args.allow_vocabulary_expansion),
+        pilot_collection_only=bool(args.pilot_collection_only),
+        allow_auto_promote=(not bool(args.disable_promotion)),
+        candidate_is_experimental=bool(args.experimental_candidate),
+        benchmark_role=str(args.benchmark_role),
+        pretrained_training_manifest=args.pretrained_training_manifest,
         pull_hf=args.pull_hf,
         push_hf=args.push_hf,
         model_repo=args.model_repo,

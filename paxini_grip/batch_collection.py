@@ -117,6 +117,42 @@ class VerifiedCondition(str, Enum):
         )
 
 
+VERIFIED_CONDITION_LABELS: frozenset[str] = frozenset(m.value for m in VerifiedCondition)
+
+
+def is_verified_condition_label(label: Union[str, VerifiedCondition]) -> bool:
+    """Return True if ``label`` belongs to the bread-condition vocabulary (``verified_*``)."""
+    if isinstance(label, VerifiedCondition):
+        return True
+    slug = _slug(str(label or ""))
+    return bool(slug) and (slug in VERIFIED_CONDITION_LABELS or slug.startswith("verified_"))
+
+
+def check_label_vocabulary_compatibility(
+    label: Union[str, VerifiedCondition],
+    active_model_classes: Sequence[str],
+    *,
+    allow_new_non_condition_classes: bool = False,
+) -> Tuple[bool, str]:
+    """Fail-closed check that ``label`` is compatible with ``active_model_classes``.
+
+    Prevents bread condition labels (``verified_fresh``, ``verified_stale``, ...) or
+    other out-of-vocabulary labels from silently mutating or expanding a legacy product
+    classifier (such as Gen-3's 7-class product model).
+    """
+    slug = _slug(label.value if isinstance(label, VerifiedCondition) else str(label or ""))
+    if not slug:
+        return False, "empty_label"
+    vocab = {_slug(str(c)) for c in active_model_classes if str(c).strip()}
+    if slug in vocab:
+        return True, "compatible"
+    if is_verified_condition_label(slug):
+        return False, f"condition_label_incompatible_with_model_vocabulary:{slug}"
+    if allow_new_non_condition_classes:
+        return True, "allowed_new_non_condition_class"
+    return False, f"label_outside_model_vocabulary:{slug}"
+
+
 class LabelProvenance(str, Enum):
     """Allowed independent sources for ``ground_truth_label``."""
 
@@ -1224,7 +1260,10 @@ __all__ = [
     "SpecimenRecord",
     "TaskSchedule",
     "UndoResult",
+    "VERIFIED_CONDITION_LABELS",
     "VerifiedCondition",
+    "check_label_vocabulary_compatibility",
+    "is_verified_condition_label",
     "load_task_schedule",
     "parse_batch_code",
     "specimen_id_for",
