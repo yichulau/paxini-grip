@@ -581,6 +581,66 @@ def cmd_factory_shift(a):
         sys.exit(rc)
 
 
+def cmd_provision_worker(a):
+    from .worker_lifecycle import DEFAULT_PRODUCT_CATALOG, WorkerPaths, provision_worker
+
+    token = a.hf_token
+    if not token and a.hf_token_env:
+        token = os.environ.get(a.hf_token_env, "").strip() or None
+    products = (
+        [p.strip() for p in a.products.split(",") if p.strip()]
+        if a.products
+        else list(DEFAULT_PRODUCT_CATALOG)
+    )
+    paths = WorkerPaths.resolve(a.worker_home)
+    res = provision_worker(
+        paths,
+        device_id=a.device_id,
+        site_id=a.site_id,
+        default_language=a.language,
+        product_catalog=products,
+        hf_model_repo=a.model_repo,
+        hf_dataset_repo=a.dataset_repo,
+        hf_token=token,
+        use_macos_keychain=a.macos_keychain,
+        update_manifest_url=a.update_manifest_url,
+        worker_mode=a.worker_mode,
+        seed_model_path=a.seed_model if a.seed_model and a.seed_model.exists() else None,
+    )
+    _print(res)
+
+
+def cmd_worker_status(a):
+    from .worker_lifecycle import run_worker_startup
+
+    report = run_worker_startup(
+        root_dir=a.worker_home,
+        fallback_model_path=a.fallback_model,
+        pull_from_hf=not a.no_sync,
+    )
+    _print(report.to_summary_dict())
+    if not report.ok:
+        sys.exit(1)
+
+
+def cmd_worker_rollback(a):
+    from .worker_lifecycle import ModelReleaseManager, WorkerPaths
+
+    paths = WorkerPaths.resolve(a.worker_home)
+    res = ModelReleaseManager(paths).rollback(target_version=a.target_version)
+    _print(
+        {
+            "ok": res.ok,
+            "active_version": res.active_version,
+            "previous_version": res.previous_version,
+            "rolled_back": res.rolled_back,
+            "reason": res.reason,
+        }
+    )
+    if not res.ok:
+        sys.exit(1)
+
+
 def cmd_sniff(a):
     from . import sniff as sn
 
@@ -1164,6 +1224,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n", type=int, default=150)
     p.add_argument("--out", default="data/demo")
     p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser(
+        "provision-worker",
+        help="admin-only setup: configure workstation device/site ID, language, catalog, and optional private HF credentials",
+    )
+    p.add_argument("--device-id", required=True, help="unique glove/workstation ID (e.g. glove_01)")
+    p.add_argument("--site-id", required=True, help="factory/site ID (e.g. bakery_line_a)")
+    p.add_argument("--language", choices=["en", "zh", "vi", "es", "fr"], default="en", help="default UI language")
+    p.add_argument("--products", default=None, help="comma-separated bread/product catalog labels")
+    p.add_argument("--model-repo", default="", help="optional private HF model repo ID")
+    p.add_argument("--dataset-repo", default="", help="optional private HF shift dataset repo ID")
+    p.add_argument("--hf-token", default=None, help="optional private HF token (prefer --hf-token-env)")
+    p.add_argument("--hf-token-env", default=None, help="read private HF token from this environment variable")
+    p.add_argument("--macos-keychain", action="store_true", help="store optional HF token in macOS Keychain")
+    p.add_argument("--update-manifest-url", default="", help="optional versioned update manifest URL or path")
+    p.add_argument("--worker-mode", choices=["worker", "collect", "game"], default="worker")
+    p.add_argument("--seed-model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="initial TacNet91Hz .npz to seed")
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.set_defaults(func=cmd_provision_worker)
+
+    p = sub.add_parser(
+        "worker-status",
+        help="run worker startup environment check, model integrity check, update check, and hardware auto-discovery",
+    )
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--fallback-model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
+    p.add_argument("--no-sync", action="store_true", help="skip remote HF sync (offline status check)")
+    p.set_defaults(func=cmd_worker_status)
+
+    p = sub.add_parser(
+        "worker-rollback",
+        help="atomically roll back the worker active model and config release to a previous known-good version",
+    )
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--target-version", default=None, help="specific release version ID (defaults to previous known-good)")
+    p.set_defaults(func=cmd_worker_rollback)
 
 
     for name in _GEN_COMMANDS:
