@@ -1261,3 +1261,249 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
         assert res["audit"]["action"] == "correct_label"
         assert pq.total() == 1
         assert st.status == "queued_offline"
+
+
+# ---------------------------------------------------------------------------
+# Repair Cycle 1: Independent Review Findings & Clean Nits Regression Tests
+# ---------------------------------------------------------------------------
+
+
+class TestRepairCycle1ReviewFixes:
+    def test_worker_undo_fails_closed_on_corrupt_or_missing_meta_without_session_divergence(
+        self, tmp_path: Path
+    ):
+        """Blocking Finding 1a: corrupt or missing _meta.json refuses WorkerModeController.undo() before session mutates."""
+        shift_dir = tmp_path / "shift_undo_guard"
+        sink = WorkerDatasetSink(shift_dir, device_id="glove_01")
+        session = BatchCollectionSession(tmp_path / "batch_guard", worker_id="glove_01")
+        ctrl = WorkerModeController(
+            session,
+            audio=AudioFeedback(enabled=False),
+            episode_sink=sink,
+            on_undo=sink.mark_undone,
+            validate_undo=sink.validate_undo,
+        )
+        dt = 1.0 / 91.0
+        t = 0.0
+        ctrl.on_glove_connected(FINGERS_2, now=t)
+        for _ in range(int(2.4 / dt)):
+            t += dt
+            ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+        ctrl.handle_scan("PROD=white_sandwich_bread|BATCH=B20261225-55|COND=verified_fresh|TARGET=5", now=t)
+        for _ in range(int(2.0 / dt)):
+            t += dt
+            ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+        for _ in range(int(0.5 / dt)):
+            t += dt
+            ctrl.process_frame(_make_hw_frame(t, 2.2, 12), t)
+        for _ in range(int(0.5 / dt)):
+            t += dt
+            ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+
+        assert session.progress().accepted == 1
+        ep_npz = Path(session.episodes()[0].data_ref)
+        meta_path = ep_npz.with_name(f"{ep_npz.stem}_meta.json")
+        manifest_path = WorkerDatasetSink._dataset_root_for_npz(ep_npz) / "manifest.json"
+        manifest_before = manifest_path.read_text(encoding="utf-8")
+
+        # 1. Corrupt _meta.json -> undo MUST fail closed before committing to session journal
+        meta_path.write_text("{corrupt json", encoding="utf-8")
+        assert ctrl.undo(now=t) is None
+        assert ctrl.feedback_key == "undo_failed"
+        assert session.progress().accepted == 1
+        assert session.episodes()[0].status == "accepted"
+        assert manifest_path.read_text(encoding="utf-8") == manifest_before
+
+        # 2. Missing _meta.json -> undo MUST also fail closed without session divergence
+        meta_path.unlink()
+        assert ctrl.undo(now=t) is None
+        assert ctrl.feedback_key == "undo_failed"
+        assert session.progress().accepted == 1
+        assert session.episodes()[0].status == "accepted"
+        assert manifest_path.read_text(encoding="utf-8") == manifest_before
+
+    def test_merge_bundle_fails_closed_on_corrupt_or_missing_meta_json(self, tmp_path: Path):
+        """Blocking Finding 1b: corrupt or missing declared _meta.json is NEVER silently treated as GOLD in cloud merge."""
+        ds_dir = tmp_path / "corrupt_meta_ds"
+        rec = VisuoTactileDatasetRecorder(ds_dir, finger_names=FINGERS_2, device_id="glove_01")
+        _record_n_eligible_episodes(rec, start_idx=0, count=3, shift_tag="CM")
+
+        # Corrupt ep 0 _meta.json, delete ep 1 _meta.json, keep ep 2 healthy
+        (ds_dir / "episodes" / "CM_ep_0000_meta.json").write_text("{broken_json", encoding="utf-8")
+        (ds_dir / "episodes" / "CM_ep_0001_meta.json").unlink()
+
+        merged_zip = tmp_path / "merged_cm.zip"
+        summary = merge_and_export_colab_bundle([ds_dir], merged_zip)
+        assert summary["total_episodes"] == 1
+        assert summary["skipped_unverified"] == 2
+        with zipfile.ZipFile(merged_zip, "r") as zf:
+            man = json.loads(zf.read("merged_manifest.json"))
+            assert [ep["source_episode_id"] for ep in man["episodes"]] == ["CM_ep_0002"]
+
+    def test_qc_rejected_pinches_never_accepted_and_never_train_tier1_online_worker(self, tmp_path: Path):
+        """Blocking Finding 2: QC-rejected pinches (0.55N, 5.0s, or QC-quarantined duplicate) are not accepted & never train Tier-1."""
+        shift_dir = tmp_path / "shift_qc_gate"
+        sink = WorkerDatasetSink(shift_dir, device_id="glove_01", run_qc=True)
+        session = BatchCollectionSession(tmp_path / "batch_qc_gate", worker_id="glove_01")
+        backbone = TacNet91Hz.load(REAL_MODEL_NPZ)
+        adapter = OnlineRecursiveAdapter(backbone)
+        online_worker = AsyncOnlineLearningWorker(adapter, state_path=tmp_path / "state" / "online.npz")
+
+        try:
+            ctrl = WorkerModeController(
+                session,
+                audio=AudioFeedback(enabled=False),
+                episode_sink=sink,
+                online_worker=online_worker,
+            )
+            dt = 1.0 / 91.0
+            t = 0.0
+            ctrl.on_glove_connected(FINGERS_2, now=t)
+            for _ in range(int(2.4 / dt)):
+                t += dt
+                ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+            ctrl.handle_scan("PROD=white_sandwich_bread|BATCH=B20261225-66|COND=verified_fresh|TARGET=5", now=t)
+            for _ in range(int(2.0 / dt)):
+                t += dt
+                ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+
+            def _do_pinch(peak_n: float, hold_s: float, z_lsb: int) -> None:
+                nonlocal t
+                for _ in range(int(hold_s / dt)):
+                    t += dt
+                    ctrl.process_frame(_make_hw_frame(t, peak_n, z_lsb), t)
+                for _ in range(int(0.4 / dt)):
+                    t += dt
+                    ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+                for _ in range(int(2.0 / dt)):
+                    t += dt
+                    ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+
+            # 1. 0.55 N pinch (< QCConfig.min_peak_fz_n=0.60 N) -> rejected, zero Tier-1 updates
+            _do_pinch(peak_n=0.55, hold_s=0.5, z_lsb=6)
+            assert online_worker.flush(timeout=5.0)
+            assert session.progress().accepted == 0
+            assert session.progress().rejected == 1
+            assert adapter.online_updates == 0
+
+            # 2. 5.0 s pinch (> QCConfig.max_contact_duration_s=4.5 s) -> rejected, zero Tier-1 updates
+            _do_pinch(peak_n=2.0, hold_s=5.0, z_lsb=10)
+            assert online_worker.flush(timeout=5.0)
+            assert session.progress().accepted == 0
+            assert session.progress().rejected == 2
+            assert adapter.online_updates == 0
+
+            # 3. Genuine valid pinch -> accepted (1) and trains Tier-1 once (1)
+            _do_pinch(peak_n=2.2, hold_s=0.5, z_lsb=12)
+            assert online_worker.flush(timeout=5.0)
+            assert session.progress().accepted == 1
+            assert session.progress().rejected == 2
+            assert adapter.online_updates == 1
+
+            # 4. Exact duplicate pinch -> passes assess_pinch_quality, quarantined by evaluate_episode_qc
+            # as REJECTED (duplicate_recordings) -> MUST NOT count as accepted & MUST NOT train Tier-1!
+            _do_pinch(peak_n=2.2, hold_s=0.5, z_lsb=12)
+            assert online_worker.flush(timeout=5.0)
+            assert sink.last_qc_status == "REJECTED"
+            assert sink.last_qc_training_eligible is False
+            assert session.progress().accepted == 1
+            assert session.progress().rejected == 3
+            assert adapter.online_updates == 1
+        finally:
+            online_worker.close(timeout=3.0)
+
+    def test_clean_nits_object_label_orphan_prune_and_unpack_stem_disambiguation(self, tmp_path: Path):
+        """Clean Nits 1-3: ground-truth object_label on run_qc=False, pull_all_shifts orphan prune, unpack stem disambiguation."""
+        from paxini_grip.hf_sync import pack_shift_archive
+
+        # Nit 1: WorkerDatasetSink(run_qc=False) uses ground_truth_label as object_label
+        shift_dir = tmp_path / "nit1_shift"
+        sink = WorkerDatasetSink(shift_dir, device_id="glove_01", run_qc=False)
+        session = BatchCollectionSession(tmp_path / "nit1_batch", worker_id="glove_01")
+        ctrl = WorkerModeController(session, audio=AudioFeedback(enabled=False), episode_sink=sink)
+        dt = 1.0 / 91.0
+        t = 0.0
+        ctrl.on_glove_connected(FINGERS_2, now=t)
+        for _ in range(int(2.4 / dt)):
+            t += dt
+            ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+        ctrl.handle_scan("PROD=white_sandwich_bread|BATCH=B20261225-77|COND=verified_fresh|TARGET=5", now=t)
+        for _ in range(int(2.0 / dt)):
+            t += dt
+            ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+        for _ in range(int(0.5 / dt)):
+            t += dt
+            ctrl.process_frame(_make_hw_frame(t, 2.2, 12), t)
+        for _ in range(int(0.5 / dt)):
+            t += dt
+            ctrl.process_frame(_make_hw_frame(t, 0.0, 0), t)
+        ep_npz = Path(session.episodes()[0].data_ref)
+        saved_meta = json.loads(ep_npz.with_name(f"{ep_npz.stem}_meta.json").read_text(encoding="utf-8"))
+        assert saved_meta["object_label"] == "verified_fresh"
+        assert saved_meta["product_identity"] == "white_sandwich_bread"
+
+        # Nit 2: pull_all_shifts prunes orphaned unprefixed zip when cross-day basename collision arises
+        staging = LocalStagingHFBackend(tmp_path / "nit2_staging")
+        dataset_repo = "org/paxini-factory-shifts"
+        bootstrap_private_repos(
+            model_repo="org/paxini-factory-model",
+            dataset_repo=dataset_repo,
+            seed_model_path=None,
+            seed_dataset_zip=None,
+            role=CredentialRole.ADMIN,
+            api_client=staging,
+        )
+        d1 = tmp_path / "day1_ds"
+        d2 = tmp_path / "day2_ds"
+        _record_n_eligible_episodes(VisuoTactileDatasetRecorder(d1, finger_names=FINGERS_2), start_idx=0, count=2, shift_tag="D1")
+        _record_n_eligible_episodes(VisuoTactileDatasetRecorder(d2, finger_names=FINGERS_2), start_idx=2, count=2, shift_tag="D2")
+        z1 = tmp_path / "src_a" / "shift_same.zip"
+        z2 = tmp_path / "src_b" / "shift_same.zip"
+        pack_shift_archive(d1, z1, worker_id="g1", shift_id="shift_same")
+        pack_shift_archive(d2, z2, worker_id="g1", shift_id="shift_same")
+
+        staging.upload_file(
+            path_or_fileobj=str(z1),
+            path_in_repo="shifts/2026-12-25/shift_same.zip",
+            repo_id=dataset_repo,
+            repo_type="dataset",
+        )
+        inbox = tmp_path / "nit2_inbox"
+        p1 = pull_all_shifts(
+            dataset_repo=dataset_repo,
+            inbox_dir=inbox,
+            include_seed=False,
+            role=CredentialRole.CENTRAL_TRAINING,
+            api_client=staging,
+        )
+        assert [p.name for p in p1["shift_zips"]] == ["shift_same.zip"]
+        assert (inbox / "shifts" / "shift_same.zip").exists()
+
+        # Upload second archive with colliding basename under another day
+        staging.upload_file(
+            path_or_fileobj=str(z2),
+            path_in_repo="shifts/2026-12-26/shift_same.zip",
+            repo_id=dataset_repo,
+            repo_type="dataset",
+        )
+        p2 = pull_all_shifts(
+            dataset_repo=dataset_repo,
+            inbox_dir=inbox,
+            include_seed=False,
+            role=CredentialRole.CENTRAL_TRAINING,
+            api_client=staging,
+        )
+        assert sorted(p.name for p in p2["shift_zips"]) == [
+            "2026-12-25__shift_same.zip",
+            "2026-12-26__shift_same.zip",
+        ]
+        # Orphaned unprefixed zip MUST have been pruned!
+        assert not (inbox / "shifts" / "shift_same.zip").exists()
+
+        # Nit 3: unpack_shift_archives disambiguates two input zips sharing the same stem from different dirs
+        unpacked = unpack_shift_archives([z1, z2], tmp_path / "nit3_unpacked")
+        assert len(unpacked) == 2
+        assert unpacked[0] != unpacked[1]
+        merged_nit3 = merge_and_export_colab_bundle(unpacked, tmp_path / "nit3_merged.zip")
+        assert merged_nit3["total_episodes"] == 4
+

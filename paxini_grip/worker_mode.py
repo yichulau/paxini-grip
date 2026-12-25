@@ -392,8 +392,8 @@ class WorkerQualityConfig:
     contact_threshold_n: float = 0.35
     contact_threshold_lsb: int = 3
     min_pinch_s: float = 0.25
-    max_pinch_s: float = 8.0
-    min_peak_n: float = 0.5
+    max_pinch_s: float = 4.5
+    min_peak_n: float = 0.60
     max_peak_n: float = 24.0
     min_fingers_in_contact: int = 2
     release_debounce_s: float = 0.15
@@ -881,6 +881,45 @@ class WorkerModeController:
         ):
             self._enter_idle()
 
+    @staticmethod
+    def _qc_reason_to_guidance(reason_codes: Sequence[str], pinch: CapturedPinch, cfg: WorkerQualityConfig) -> str:
+        reasons = set(str(r) for r in reason_codes)
+        if "insufficient_contact" in reasons or "accidental_touches" in reasons:
+            return "quality_too_light"
+        if "unusable_contact_duration" in reasons:
+            return "quality_too_long" if pinch.duration_s > cfg.max_pinch_s else "quality_too_short"
+        if "excessive_sensor_saturation" in reasons:
+            return "quality_too_hard"
+        return "quality_sensor_fault"
+
+    @staticmethod
+    def _resolve_sink_qc(sink: Optional[EpisodeSink], data_ref: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Read structured QC status from ``sink.last_qc_result`` (or saved ``_meta.json`` fallback)."""
+        if sink is not None:
+            qc_res = getattr(sink, "last_qc_result", None)
+            if isinstance(qc_res, Mapping):
+                return dict(qc_res)
+        if data_ref:
+            try:
+                p = Path(data_ref)
+                meta_p = p.with_name(f"{p.stem}_meta.json")
+                if meta_p.exists():
+                    import json
+
+                    raw = json.loads(meta_p.read_text(encoding="utf-8"))
+                    dq = raw.get("data_quality_status") if isinstance(raw, Mapping) else None
+                    if isinstance(dq, Mapping):
+                        st = str(dq.get("status", "")).strip().upper()
+                        elig = bool(dq.get("training_eligible", st in ("GOLD", "SILVER")))
+                        return {
+                            "status": st,
+                            "training_eligible": elig,
+                            "reason_codes": tuple(str(r) for r in (dq.get("reason_codes") or ())),
+                        }
+            except Exception:
+                return None
+        return None
+
     def _finalize_pinch(self, t_now: float) -> None:
         pinch = self._pinch
         self._pinch = None
@@ -903,6 +942,7 @@ class WorkerModeController:
             except Exception as exc:
                 self._event(f"predictor failed: {exc}")
         data_ref: Optional[str] = None
+        qc_info: Optional[Dict[str, Any]] = None
         progress = self.session.progress()
         if accepted and self.episode_sink is not None:
             task = self.session.active_task
@@ -923,6 +963,19 @@ class WorkerModeController:
                 accepted, reason = False, "quality_sensor_fault"
                 summary["data_save_error"] = str(exc)
                 self._event(f"episode save failed: {exc}")
+            else:
+                qc_info = self._resolve_sink_qc(self.episode_sink, data_ref)
+                if qc_info is not None:
+                    qc_status = str(qc_info.get("status", "")).strip().upper()
+                    qc_eligible = bool(qc_info.get("training_eligible", False))
+                    qc_reasons = tuple(str(r) for r in (qc_info.get("reason_codes") or ()))
+                    summary["qc_status"] = qc_status
+                    summary["qc_training_eligible"] = qc_eligible
+                    summary["qc_reason_codes"] = list(qc_reasons)
+                    if not qc_eligible or qc_status not in ("GOLD", "SILVER"):
+                        accepted = False
+                        reason = self._qc_reason_to_guidance(qc_reasons, pinch, self.cfg)
+                        self._event(f"qc rejected ({qc_status}: {list(qc_reasons)})")
         try:
             rec = self.session.record_episode(
                 accepted=accepted,
@@ -935,13 +988,25 @@ class WorkerModeController:
             self._show_feedback("warning", "batch_not_ready_no_record", t_now)
             return
         if accepted:
-            if self.online_worker is not None and self.session.active_task is not None:
+            qc_ok_for_tier1 = (
+                qc_info is None
+                or (
+                    bool(qc_info.get("training_eligible", False))
+                    and str(qc_info.get("status", "")).strip().upper() in ("GOLD", "SILVER")
+                )
+            )
+            if self.online_worker is not None and self.session.active_task is not None and qc_ok_for_tier1:
                 try:
                     ep_tensors = self._pinch_to_episode_tensors(pinch)
+                    qc_tier = (
+                        str(qc_info.get("status", "GOLD")).strip().upper()
+                        if qc_info is not None
+                        else "GOLD"
+                    )
                     self.online_worker.submit_update(
                         ep_tensors,
                         self.session.active_task.ground_truth_label,
-                        trust_tier="GOLD",
+                        trust_tier=qc_tier if qc_tier in ("GOLD", "SILVER") else "GOLD",
                         was_correction=False,
                         episode_id=rec.episode_id,
                     )
@@ -1248,6 +1313,20 @@ class WorkerDatasetSink:
         self.model_version = str(model_version or "none")
         self.run_qc = bool(run_qc)
         self._recorders: Dict[Path, Any] = {}
+        self.last_qc_status: Optional[str] = None
+        self.last_qc_training_eligible: Optional[bool] = None
+        self.last_qc_reason_codes: Tuple[str, ...] = ()
+        self.last_saved_meta: Optional[Dict[str, Any]] = None
+
+    @property
+    def last_qc_result(self) -> Optional[Dict[str, Any]]:
+        if self.last_qc_status is None:
+            return None
+        return {
+            "status": self.last_qc_status,
+            "training_eligible": bool(self.last_qc_training_eligible),
+            "reason_codes": self.last_qc_reason_codes,
+        }
 
     @staticmethod
     def _dataset_root_for_npz(npz_path: Path) -> Path:
@@ -1263,6 +1342,11 @@ class WorkerDatasetSink:
 
     @staticmethod
     def _load_valid_manifest(root: Path, episode_id: str) -> Tuple[str, List[str], int]:
+        task, finger_names, n_taxels, _entry = WorkerDatasetSink._load_valid_manifest_entry(root, episode_id)
+        return task, finger_names, n_taxels
+
+    @staticmethod
+    def _load_valid_manifest_entry(root: Path, episode_id: str) -> Tuple[str, List[str], int, Dict[str, Any]]:
         from .dataset_recorder import load_dataset_manifest
 
         mpath = root / "manifest.json"
@@ -1294,11 +1378,35 @@ class WorkerDatasetSink:
             raise RuntimeError(
                 f"Cannot undo {episode_id}: dataset manifest metadata is incomplete or invalid ({mpath})"
             )
-        if not any(isinstance(e, dict) and e.get("episode_id") == episode_id for e in episodes):
+        entry = next((e for e in episodes if isinstance(e, dict) and e.get("episode_id") == episode_id), None)
+        if entry is None:
             raise RuntimeError(
                 f"Cannot undo {episode_id}: episode not found in dataset manifest ({mpath})"
             )
-        return task, list(finger_names), int(n_taxels)
+        return task, list(finger_names), int(n_taxels), dict(entry)
+
+    @staticmethod
+    def _validate_episode_meta_file(root: Path, episode_id: str, entry: Mapping[str, Any]) -> Path:
+        """Strictly validate that the episode's `_meta.json` exists and parses as a JSON dict."""
+        import json
+
+        meta_rel = str(entry.get("meta_file", f"episodes/{episode_id}_meta.json"))
+        meta_path = root / meta_rel
+        if not meta_path.exists():
+            raise RuntimeError(
+                f"Cannot undo {episode_id}: episode metadata missing ({meta_path})"
+            )
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Cannot undo {episode_id}: episode metadata unreadable or corrupt ({meta_path}): {exc}"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise RuntimeError(
+                f"Cannot undo {episode_id}: episode metadata is not a JSON object ({meta_path})"
+            )
+        return meta_path
 
     def _recorder(self, fingers: Sequence[str], n_taxels: int):
         from .dataset_recorder import VisuoTactileDatasetRecorder, load_dataset_manifest
@@ -1370,7 +1478,7 @@ class WorkerDatasetSink:
             metrics_seq=[[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics],
             metadata={
                 **meta,
-                "object_label": meta.get("product_identity", "bread"),
+                "object_label": meta.get("ground_truth_label") or meta.get("product_identity", "bread"),
                 "product_id": meta.get("product_identity", "bread"),
                 "sample_id": meta.get("specimen_id"),
                 "physical_specimen_id": meta.get("specimen_id"),
@@ -1390,21 +1498,37 @@ class WorkerDatasetSink:
             run_qc=self.run_qc,
             camera_enabled=False,
         )
+        dq = saved.get("data_quality_status")
+        if isinstance(dq, Mapping):
+            qc_status = str(dq.get("status", "GOLD")).strip().upper()
+            qc_eligible = bool(dq.get("training_eligible", qc_status in ("GOLD", "SILVER")))
+            qc_reasons = tuple(str(r) for r in (dq.get("reason_codes") or ()))
+        else:
+            qc_status = str(dq or "GOLD").strip().upper()
+            qc_eligible = qc_status in ("GOLD", "SILVER")
+            qc_reasons = ()
+        self.last_qc_status = qc_status
+        self.last_qc_training_eligible = qc_eligible
+        self.last_qc_reason_codes = qc_reasons
+        self.last_saved_meta = dict(saved)
         return str(rec.root_dir / str(saved["npz_file"]))
 
     def validate_undo(self, ep: EpisodeRecord) -> None:
-        """Verify that ``ep``'s on-disk manifest is readable and complete before committing an undo."""
+        """Verify that ``ep``'s on-disk manifest AND `_meta.json` are readable and complete before committing an undo."""
         if not ep.data_ref:
             return
         path = Path(ep.data_ref)
-        self._load_valid_manifest(self._dataset_root_for_npz(path), path.stem)
+        root = self._dataset_root_for_npz(path)
+        _task, _fingers, _n_taxels, entry = self._load_valid_manifest_entry(root, path.stem)
+        self._validate_episode_meta_file(root, path.stem, entry)
 
     def mark_undone(self, ep: EpisodeRecord) -> None:
         if not ep.data_ref:
             return
         path = Path(ep.data_ref)
         root = self._dataset_root_for_npz(path)
-        task, finger_names, n_taxels = self._load_valid_manifest(root, path.stem)
+        task, finger_names, n_taxels, entry = self._load_valid_manifest_entry(root, path.stem)
+        self._validate_episode_meta_file(root, path.stem, entry)
         actor = ep.worker_id or self.device_id or "worker"
         reason = ep.reject_reason or "worker_undo"
         cached = self._recorders.get(root)
@@ -1704,10 +1828,21 @@ def run_worker_mode(
         sync.mark_new_data(sync_queue.total())  # offline data from earlier launches / days
     sync_request = threading.Event()
 
-    def _queued_sink(pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
-        ref = sink(pinch, meta)
-        sync_queue.add(shift_id, shift_dir, 1)
-        return ref
+    class _QueuedSink:
+        def __call__(self, pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
+            ref = sink(pinch, meta)
+            if sink.last_qc_training_eligible is not False:
+                sync_queue.add(shift_id, shift_dir, 1)
+            return ref
+
+        @property
+        def last_qc_result(self) -> Optional[Dict[str, Any]]:
+            return sink.last_qc_result
+
+        def validate_undo(self, ep: EpisodeRecord) -> None:
+            sink.validate_undo(ep)
+
+    _queued_sink = _QueuedSink()
 
     def _on_undo(ep: EpisodeRecord) -> None:
         _handle_shift_undo(ep, sink=sink, sync_queue=sync_queue, sync=sync)

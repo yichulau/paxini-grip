@@ -540,18 +540,33 @@ def unpack_shift_archives(
     *,
     expected_sha256_map: Optional[Dict[str, str]] = None,
 ) -> List[Path]:
-    """Atomically unpack shift `.zip` archives deterministically with SHA-256 verification."""
+    """Atomically unpack shift `.zip` archives deterministically with SHA-256 verification.
+
+    Disambiguates extract target directories whenever two input archives from different
+    source folders share the same filename stem so they never overwrite each other.
+    """
     root = Path(extract_root)
     root.mkdir(parents=True, exist_ok=True)
+    sorted_zips = sorted(Path(p) for p in archive_zips)
+    stem_counts: Dict[str, int] = {}
+    for zp in sorted_zips:
+        if zp.exists() and zipfile.is_zipfile(zp):
+            stem_counts[zp.stem] = stem_counts.get(zp.stem, 0) + 1
+
     dataset_dirs: List[Path] = []
-    for zpath in sorted(Path(p) for p in archive_zips):
+    for zpath in sorted_zips:
         if not zpath.exists() or not zipfile.is_zipfile(zpath):
             continue
         z_sha = _sha256_file(zpath)
         if expected_sha256_map and zpath.name in expected_sha256_map:
             verify_file_sha256(zpath, expected_sha256_map[zpath.name])
 
-        dest = root / zpath.stem
+        if stem_counts.get(zpath.stem, 0) > 1:
+            path_tag = hashlib.sha256(str(zpath.resolve()).encode("utf-8")).hexdigest()[:8]
+            dest_name = f"{zpath.stem}_{path_tag}"
+        else:
+            dest_name = zpath.stem
+        dest = root / dest_name
         marker = dest / ".unpacked_sha256"
         already_current = (
             dest.exists()
@@ -559,8 +574,8 @@ def unpack_shift_archives(
             and marker.read_text(encoding="utf-8").strip() == z_sha
         )
         if not already_current:
-            staging = root / f".unpack_{zpath.stem}_{os.getpid()}"
-            backup = root / f".old_{zpath.stem}_{os.getpid()}"
+            staging = root / f".unpack_{dest_name}_{os.getpid()}"
+            backup = root / f".old_{dest_name}_{os.getpid()}"
             if staging.exists():
                 shutil.rmtree(staging)
             if backup.exists():
@@ -1618,11 +1633,33 @@ def pull_all_shifts(
         rel_sub = rf[len("shifts/") :].replace("/", "__")
         return shifts_dir / rel_sub
 
+    active_local_paths: Set[Path] = {
+        _local_shift_path(rf).resolve() for rf in shift_rfs
+    } | {
+        (seed_dir / Path(rf).name).resolve() for rf in seed_rfs
+    }
+
     downloaded_shifts: List[Path] = []
     updated_shifts: List[Path] = []
     downloaded_seeds: List[Path] = []
     seen_hashes: Set[str] = set()
     skipped_duplicates: List[str] = []
+
+    def _prune_superseded_local(prev_rec: Mapping[str, Any], new_local_p: Path) -> None:
+        old_str = str(prev_rec.get("local_path") or "").strip()
+        if not old_str:
+            return
+        old_p = Path(old_str)
+        try:
+            old_res = old_p.resolve()
+            new_res = new_local_p.resolve()
+        except OSError:
+            return
+        if old_res != new_res and old_res not in active_local_paths and old_p.exists():
+            try:
+                old_p.unlink()
+            except OSError:
+                pass
 
     def _reconcile_archive(rf: str, local_p: Path) -> Tuple[str, bool]:
         remote_ver, remote_sha = _get_remote_file_version(
@@ -1654,6 +1691,7 @@ def pull_all_shifts(
                 }
                 pull_state["files"] = files_state
                 _atomic_write_json(state_path, pull_state)
+                _prune_superseded_local(prev, local_p)
 
         was_updated = False
         if need_download:
@@ -1677,6 +1715,9 @@ def pull_all_shifts(
             pull_state["repo_id"] = dataset_repo
             pull_state["files"] = files_state
             _atomic_write_json(state_path, pull_state)
+            _prune_superseded_local(prev, local_p)
+        else:
+            _prune_superseded_local(prev, local_p)
         return local_sha, was_updated
 
     for rf in shift_rfs:

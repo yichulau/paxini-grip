@@ -2937,7 +2937,13 @@ def _episode_content_sha256(npz_path: Path) -> str:
 
 
 def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path], Dict[str, Any]]]:
-    """Read episode records from `manifest.json` (with fallback scan of `episodes/*.npz`)."""
+    """Read episode records from `manifest.json` (with fallback scan of `episodes/*.npz`).
+
+    Fail-closed on corrupt/unreadable or missing declared `_meta.json`: marks the episode
+    ineligible (`excluded_from_training=True`, `trust_tier="UNVERIFIED"`,
+    `data_quality_status="REJECTED"`) so a damaged metadata file can never allow an undone
+    or unverified episode to silently enter training as `GOLD`.
+    """
     out: List[Tuple[Path, Optional[Path], Dict[str, Any]]] = []
     manifest_path = root_dir / "manifest.json"
     if manifest_path.exists():
@@ -2957,8 +2963,22 @@ def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path
                     loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     if isinstance(loaded_meta, dict):
                         meta.update(loaded_meta)
-                except Exception:
-                    pass
+                    else:
+                        meta["excluded_from_training"] = True
+                        meta["trust_tier"] = "UNVERIFIED"
+                        meta["data_quality_status"] = "REJECTED"
+                        meta["meta_corrupt"] = True
+                except (OSError, json.JSONDecodeError, ValueError):
+                    meta["excluded_from_training"] = True
+                    meta["trust_tier"] = "UNVERIFIED"
+                    meta["data_quality_status"] = "REJECTED"
+                    meta["meta_corrupt"] = True
+            elif meta_rel:
+                # Declared meta_file in manifest is missing on disk -> fail closed!
+                meta["excluded_from_training"] = True
+                meta["trust_tier"] = "UNVERIFIED"
+                meta["data_quality_status"] = "REJECTED"
+                meta["meta_missing"] = True
             out.append((npz_path, meta_path if meta_path.exists() else None, meta))
         return out
 
@@ -2969,9 +2989,23 @@ def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path
             meta = {}
             if meta_path.exists():
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except Exception:
-                    meta = {}
+                    loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_meta, dict):
+                        meta = loaded_meta
+                    else:
+                        meta = {
+                            "excluded_from_training": True,
+                            "trust_tier": "UNVERIFIED",
+                            "data_quality_status": "REJECTED",
+                            "meta_corrupt": True,
+                        }
+                except (OSError, json.JSONDecodeError, ValueError):
+                    meta = {
+                        "excluded_from_training": True,
+                        "trust_tier": "UNVERIFIED",
+                        "data_quality_status": "REJECTED",
+                        "meta_corrupt": True,
+                    }
             out.append((npz_path, meta_path if meta_path.exists() else None, meta))
     return out
 
