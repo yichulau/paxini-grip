@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Paxini Grip – Worker Quick Start (__VERSION__-__SHA__ · Schema v2.0.0)</title>
+<style>
+  @page { size: A4 portrait; margin: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 210mm; height: 297mm; }
+  body {
+    font-family: -apple-system, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
+    color: #111; background: #fff;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  .page { width: 210mm; height: 297mm; padding: 9mm 10mm 8mm; display: flex; flex-direction: column; gap: 4mm; overflow: hidden; }
+
+  header { display: flex; align-items: center; gap: 5mm; border-bottom: 1.2mm solid #111; padding-bottom: 3mm; }
+  header svg { width: 19mm; height: 19mm; flex: none; }
+  header h1 { font-size: 24pt; line-height: 1; letter-spacing: -0.3pt; }
+  header .sub { font-size: 10.5pt; margin-top: 1.6mm; font-weight: 600; }
+  header .sub span { white-space: nowrap; }
+  header .sub .sep { color: #888; padding: 0 1.4mm; }
+
+  .notice { border: 0.9mm solid #111; background: #ffd400; padding: 2.5mm 4mm; display: flex; gap: 4mm; align-items: center; }
+  .notice svg { width: 12mm; height: 12mm; flex: none; }
+  .notice b { font-size: 10.6pt; display: block; text-transform: uppercase; letter-spacing: 0.2pt; }
+  .notice p { font-size: 9pt; line-height: 1.28; }
+  .notice p + p { margin-top: 0.6mm; }
+
+  .steps { flex: 1; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 4mm; min-height: 0; }
+  .step { border: 0.7mm solid #111; border-radius: 3mm; padding: 3mm 3.5mm 3mm; display: flex; flex-direction: column; min-height: 0; }
+  .step .head { display: flex; align-items: center; gap: 3mm; }
+  .num { width: 13mm; height: 13mm; border-radius: 50%; background: #111; color: #fff; font-size: 24pt; font-weight: 800;
+         display: flex; align-items: center; justify-content: center; flex: none; }
+  .step h2 { font-size: 15.5pt; line-height: 1.05; }
+  .step h2 small { display: block; font-size: 10.5pt; font-weight: 600; color: #333; margin-top: 0.6mm; }
+  .art { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; padding: 1.5mm 0; }
+  .art svg { width: 100%; height: 100%; max-height: 50mm; }
+  .tri { font-size: 9.1pt; line-height: 1.25; border-top: 0.3mm solid #bbb; padding-top: 1.6mm; }
+  .tri div { display: flex; gap: 1.6mm; }
+  .tri div + div { margin-top: 0.7mm; }
+  .tri i { font-style: normal; font-weight: 800; font-size: 7.6pt; background: #111; color: #fff; border-radius: 0.8mm;
+           padding: 0.2mm 1mm; height: fit-content; margin-top: 0.4mm; flex: none; width: 6.2mm; text-align: center; }
+
+  footer { display: grid; grid-template-columns: 1.25fr 1fr; gap: 4mm; font-size: 8.5pt; line-height: 1.3; }
+  footer .box { border: 0.4mm solid #111; border-radius: 2mm; padding: 2mm 3mm; }
+  footer h3 { font-size: 9.5pt; margin-bottom: 0.8mm; }
+  footer .legend { display: grid; grid-template-columns: auto 1fr; gap: 0.6mm 2mm; align-items: center; }
+  .dot { width: 3.6mm; height: 3.6mm; border-radius: 50%; display: inline-block; border: 0.3mm solid #111; }
+  .meta { font-size: 7.1pt; color: #444; text-align: right; margin-top: -1mm; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header>
+    <!-- App icon (matches the real Paxini Grip.app icon) -->
+    <svg viewBox="0 0 100 100" aria-hidden="true">
+      <rect x="4" y="4" width="92" height="92" rx="21" fill="#10262c"/>
+      <rect x="7" y="7" width="86" height="86" rx="19" fill="none" stroke="#70e8be" stroke-width="2"/>
+      <ellipse cx="50" cy="49" rx="31" ry="27" fill="#244a52" stroke="#70e8be" stroke-width="1.6"/>
+      <ellipse cx="50" cy="49" rx="22" ry="17.5" fill="#f5c451" stroke="#ffecb3" stroke-width="1.2"/>
+      <g fill="#10262c"><circle cx="37" cy="40" r="1.9"/><circle cx="50" cy="40" r="1.9"/><circle cx="63" cy="40" r="1.9"/>
+        <circle cx="37" cy="49" r="1.9"/><circle cx="63" cy="49" r="1.9"/><circle cx="37" cy="58" r="1.9"/><circle cx="50" cy="58" r="1.9"/><circle cx="63" cy="58" r="1.9"/></g>
+      <circle cx="50" cy="49" r="2.7" fill="#f24e48"/>
+    </svg>
+    <div>
+      <h1>Paxini Grip – Worker Quick Start</h1>
+      <div class="sub"><span>Bread QA tactile glove (__VERSION__-__SHA__ · 13-field Schema v2.0.0)</span><span class="sep">|</span><span>面包质检触觉手套</span><span class="sep">|</span><span>Sarung tangan QA roti</span></div>
+    </div>
+  </header>
+
+  <div class="notice" role="note">
+    <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 3 46 43H2Z" fill="#111"/><path d="M24 9 41 40H7Z" fill="#ffd400"/><rect x="21.6" y="17" width="4.8" height="13" rx="1.2" fill="#111"/><circle cx="24" cy="35" r="2.6" fill="#111"/></svg>
+    <div>
+      <b>Collection-Only Pilot Mode (Schema v2.0.0 · Model Frozen · Online Learning OFF) · 仅采集模式 · Mod Pengumpulan Sahaja</b>
+      <p><strong>EN</strong> Records verified physical pinches with 13-field schema v2.0.0 (online learning &amp; auto-promotion OFF). Unverified labels stay <em>unknown</em>. Predictions are experimental feedback only — never autonomous pass/fail decisions.</p>
+      <p><strong>中文</strong> 本站按 v2.0.0 13 字段规范仅采集物理按压（在线学习与自动升级已关闭，未核实标签保持未知）；预测仅为实验反馈。 &nbsp; <strong>BM</strong> Merekod data fizikal skema 13-medan v2.0.0 sahaja (pembelajaran dalam talian DIMATIKAN); ramalan hanya eksperimen, bukan keputusan automatik.</p>
+    </div>
+  </div>
+
+  <main class="steps">
+
+    <!-- STEP 1 -->
+    <section class="step">
+      <div class="head"><div class="num">1</div><h2>Plug in glove<small>插上手套 · Pasang sarung tangan</small></h2></div>
+      <div class="art">
+        <svg viewBox="0 0 240 140" aria-hidden="true">
+          <rect x="128" y="22" width="96" height="64" rx="5" fill="#fff" stroke="#111" stroke-width="3.5"/>
+          <rect x="135" y="29" width="82" height="50" rx="2" fill="#e6f6f0"/>
+          <path d="M116 88h120l-8 12H124Z" fill="#111"/>
+          <rect x="114" y="90" width="9" height="5" rx="2" fill="#fff" stroke="#111" stroke-width="1.5"/>
+          <path d="M62 96C70 128 98 126 104 106 107 98 110 93 114 92.5" fill="none" stroke="#111" stroke-width="4.5" stroke-linecap="round"/>
+          <rect x="102" y="88" width="13" height="9" rx="3" fill="#111"/>
+          <g stroke="#111" stroke-width="3.2" stroke-linejoin="round" fill="#cfe8ff">
+            <path d="M30 104V60c0-6 9-6 9 0v20V44c0-6 9-6 9 0v34V40c0-6 9-6 9 0v38V46c0-6 9-6 9 0v40c4-8 8-14 13-12 5 2 1 9-3 16L72 112c-4 6-9 8-16 8H46c-10 0-16-6-16-16Z"/>
+          </g>
+          <g fill="#f24e48"><circle cx="34.5" cy="61" r="3.4"/><circle cx="43.5" cy="45" r="3.4"/><circle cx="52.5" cy="41" r="3.4"/><circle cx="61.5" cy="47" r="3.4"/></g>
+          <rect x="38" y="106" width="26" height="12" rx="2" fill="#244a52" stroke="#111" stroke-width="2"/>
+          <g font-family="Helvetica, Arial, sans-serif" font-weight="800">
+            <rect x="128" y="105" width="108" height="32" rx="5" fill="#1d9e55"/>
+            <text x="182" y="119" font-size="11.5" fill="#fff" text-anchor="middle">✓ USB-C DATA</text>
+            <text x="182" y="131" font-size="7.6" fill="#fff" text-anchor="middle">数据线 · kabel data</text>
+          </g>
+          <g transform="translate(141 39)">
+            <circle cx="10" cy="10" r="9" fill="none" stroke="#c62828" stroke-width="3"/><path d="M4 16 16 4" stroke="#c62828" stroke-width="3"/>
+            <text x="24" y="9" font-family="Helvetica, Arial, sans-serif" font-size="8" font-weight="800" fill="#c62828">NO 5A</text>
+            <text x="24" y="18" font-family="Helvetica, Arial, sans-serif" font-size="7" font-weight="700" fill="#c62828">charge-only</text>
+          </g>
+        </svg>
+      </div>
+      <div class="tri">
+        <div><i>EN</i><span>Connect the glove to the Mac with the <b>USB-C data cable</b>. Never a charge-only cable.</span></div>
+        <div><i>中</i><span>用 <b>USB-C 数据线</b> 把手套连接到 Mac。不要用只能充电的线。</span></div>
+        <div><i>BM</i><span>Sambung sarung tangan ke Mac dengan <b>kabel data USB-C</b>. Jangan guna kabel cas sahaja.</span></div>
+      </div>
+    </section>
+
+    <!-- STEP 2 -->
+    <section class="step">
+      <div class="head"><div class="num">2</div><h2>Open Paxini Grip<small>打开 Paxini Grip · Buka Paxini Grip</small></h2></div>
+      <div class="art">
+        <svg viewBox="0 0 240 140" aria-hidden="true">
+          <g transform="translate(10 18)">
+            <rect x="0" y="0" width="82" height="82" rx="19" fill="#10262c"/>
+            <rect x="3" y="3" width="76" height="76" rx="17" fill="none" stroke="#70e8be" stroke-width="2"/>
+            <ellipse cx="41" cy="41" rx="27" ry="23" fill="#244a52" stroke="#70e8be" stroke-width="1.6"/>
+            <ellipse cx="41" cy="41" rx="19" ry="15" fill="#f5c451"/>
+            <circle cx="41" cy="41" r="3" fill="#f24e48"/>
+            <text x="41" y="98" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="800" text-anchor="middle">Paxini Grip</text>
+          </g>
+          <path d="M70 70v32l8-7 6 13 6-3-6-13h11Z" fill="#fff" stroke="#111" stroke-width="2.6" stroke-linejoin="round"/>
+          <text x="96" y="74" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="900">×2</text>
+          <path d="M118 62h16" stroke="#111" stroke-width="4" stroke-linecap="round"/><path d="M132 54l10 8-10 8Z" fill="#111"/>
+          <circle cx="190" cy="62" r="44" fill="#e5f7ec" stroke="#1d9e55" stroke-width="5"/>
+          <g stroke="#111" stroke-width="2.8" stroke-linejoin="round" fill="#cfe8ff" transform="translate(166 30) scale(0.78)">
+            <path d="M8 74V34c0-6 9-6 9 0v18V18c0-6 9-6 9 0v32V12c0-6 9-6 9 0v38V18c0-6 9-6 9 0v36 0c4-8 8-12 13-10 5 2 1 9-3 16L50 82c-4 6-9 8-16 8H24C14 90 8 84 8 74Z"/>
+          </g>
+          <g fill="#1d9e55"><path d="M222 18v22a6 5 0 1 1-3-4.5V22l14-4v18a6 5 0 1 1-3-4.5V14Z"/></g>
+          <text x="190" y="124" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="900" text-anchor="middle" fill="#1d9e55">OPEN HAND ~1 s</text>
+          <text x="190" y="136" font-family="Helvetica, Arial, sans-serif" font-size="8.5" font-weight="700" text-anchor="middle" fill="#1d9e55">green + chime = ready</text>
+        </svg>
+      </div>
+      <div class="tri">
+        <div><i>EN</i><span><b>Double-click</b> the app. Hold your hand <b>open and still ~1 s</b> until it turns <b>green</b> with a chime.</span></div>
+        <div><i>中</i><span><b>双击</b>应用。手掌<b>张开静止约 1 秒</b>，直到变<b>绿色</b>并响起提示音。</span></div>
+        <div><i>BM</i><span><b>Klik dua kali</b> aplikasi. Buka tangan dan <b>diam ~1 saat</b> sehingga <b>hijau</b> dan berbunyi.</span></div>
+      </div>
+    </section>
+
+    <!-- STEP 3 -->
+    <section class="step">
+      <div class="head"><div class="num">3</div><h2>Pinch bread &amp; follow chimes<small>捏面包，听提示音 · Picit roti, ikut bunyi</small></h2></div>
+      <div class="art">
+        <svg viewBox="0 0 240 140" aria-hidden="true">
+          <g transform="rotate(-8 80 70)">
+            <ellipse cx="78" cy="74" rx="68" ry="19" fill="#e0a043" stroke="#111" stroke-width="3"/>
+            <g stroke="#8a5a17" stroke-width="3" stroke-linecap="round" fill="none"><path d="M36 66q8 8 16 2"/><path d="M62 64q8 8 16 2"/><path d="M88 64q8 8 16 2"/><path d="M114 66q7 7 14 2"/></g>
+          </g>
+          <g stroke="#111" stroke-width="3" fill="#cfe8ff" stroke-linejoin="round">
+            <path d="M66 10c4-4 12-4 14 2l6 34c1 6-9 8-11 2L64 20c-2-4-1-8 2-10Z"/>
+            <path d="M70 128c4 4 12 3 14-3l4-24c1-6-9-8-11-2l-9 20c-2 4-1 7 2 9Z"/>
+          </g>
+          <circle cx="80" cy="47" r="4" fill="#f24e48"/><circle cx="82" cy="101" r="4" fill="#f24e48"/>
+          <g stroke="#111" stroke-width="2.4" stroke-linecap="round"><path d="M98 38l7-5"/><path d="M100 46l9-1"/><path d="M98 108l7 5"/></g>
+          <g font-family="Helvetica, Arial, sans-serif" font-weight="800">
+            <rect x="150" y="6" width="86" height="36" rx="6" fill="#1d9e55"/>
+            <path d="M160 16v12a3.5 3 0 1 1-2-2.6V18l9-2.4v10a3.5 3 0 1 1-2-2.6V13Z" fill="#fff"/>
+            <text x="171" y="21" font-size="9" fill="#fff">happy chime</text>
+            <text x="171" y="34" font-size="10.5" fill="#fff">✓ SAVED</text>
+
+            <rect x="150" y="50" width="86" height="36" rx="6" fill="#e65100"/>
+            <path d="M157 68h4l3-7 4 14 4-14 4 14 3-7h4" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+            <text x="183" y="65" font-size="9" fill="#fff">dull buzz</text>
+            <text x="183" y="78" font-size="10.5" fill="#fff">↻ RETRY</text>
+
+            <rect x="150" y="94" width="86" height="36" rx="6" fill="#fff" stroke="#111" stroke-width="3"/>
+            <path d="M166 106l-7 6 7 6" fill="none" stroke="#111" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M160 112h12a7 7 0 0 1 0 14h-3" fill="none" stroke="#111" stroke-width="3" stroke-linecap="round"/>
+            <text x="184" y="109" font-size="10.5" fill="#111">UNDO</text>
+            <text x="184" y="122" font-size="8.5" fill="#111">if mistake</text>
+          </g>
+        </svg>
+      </div>
+      <div class="tri">
+        <div><i>EN</i><span><b>Pinch steadily</b>, then release. Happy chime = <b>saved</b>. Dull buzz = <b>retry</b>. Mistake? Click <b>Undo</b>.</span></div>
+        <div><i>中</i><span><b>稳定地捏</b>，然后松开。欢快提示音 = <b>已保存</b>；低沉嗡声 = <b>重试</b>；出错请点 <b>撤销 Undo</b>。</span></div>
+        <div><i>BM</i><span><b>Picit dengan stabil</b>, lepaskan. Bunyi ceria = <b>disimpan</b>. Dengung = <b>cuba lagi</b>. Salah? Klik <b>Undo</b>.</span></div>
+      </div>
+    </section>
+
+    <!-- STEP 4 -->
+    <section class="step">
+      <div class="head"><div class="num">4</div><h2>Close window when done<small>完成后关闭窗口 · Tutup tetingkap</small></h2></div>
+      <div class="art">
+        <svg viewBox="0 0 240 140" aria-hidden="true">
+          <rect x="8" y="14" width="124" height="92" rx="7" fill="#fff" stroke="#111" stroke-width="3.5"/>
+          <path d="M8 36h124" stroke="#111" stroke-width="3"/>
+          <circle cx="24" cy="25" r="6" fill="#ff5f57" stroke="#111" stroke-width="1.5"/>
+          <circle cx="40" cy="25" r="6" fill="#febc2e" stroke="#111" stroke-width="1.2"/>
+          <circle cx="56" cy="25" r="6" fill="#28c840" stroke="#111" stroke-width="1.2"/>
+          <path d="M21 22l6 6M27 22l-6 6" stroke="#7a0d08" stroke-width="2" stroke-linecap="round"/>
+          <circle cx="24" cy="25" r="12" fill="none" stroke="#c62828" stroke-width="3" stroke-dasharray="4 3"/>
+          <path d="M28 32v24l6-5 4.5 10 4.5-2-4.5-10h8Z" fill="#fff" stroke="#111" stroke-width="2.2" stroke-linejoin="round"/>
+          <g fill="#e6f6f0"><rect x="62" y="46" width="60" height="10" rx="2"/><rect x="62" y="62" width="44" height="10" rx="2"/><rect x="62" y="78" width="52" height="10" rx="2"/></g>
+          <path d="M140 60h12" stroke="#111" stroke-width="4" stroke-linecap="round"/><path d="M150 52l10 8-10 8Z" fill="#111"/>
+          <circle cx="198" cy="48" r="30" fill="#fff" stroke="#111" stroke-width="4"/>
+          <path d="M198 48V28" stroke="#111" stroke-width="4" stroke-linecap="round"/>
+          <path d="M198 48 214 38" stroke="#111" stroke-width="3" stroke-linecap="round"/>
+          <path d="M198 18A30 30 0 0 1 226 38" fill="none" stroke="#1d9e55" stroke-width="7"/>
+          <text x="198" y="95" font-family="Helvetica, Arial, sans-serif" font-size="17" font-weight="900" text-anchor="middle">WAIT 5 s</text>
+          <g transform="translate(160 108)">
+            <rect x="0" y="6" width="22" height="12" rx="3" fill="#111"/><path d="M22 12h12" stroke="#111" stroke-width="4" stroke-linecap="round"/>
+            <path d="M-14 12H0" stroke="#111" stroke-width="4.5" stroke-linecap="round"/>
+            <text x="40" y="17" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="800">then unplug</text>
+          </g>
+        </svg>
+      </div>
+      <div class="tri">
+        <div><i>EN</i><span>Click the <b>red ×</b> to close. <b>Wait 5 seconds</b> (data is saving), then unplug the glove.</span></div>
+        <div><i>中</i><span>点击<b>红色 ×</b> 关闭。<b>等待 5 秒</b>（正在保存数据），再拔下手套。</span></div>
+        <div><i>BM</i><span>Klik <b>× merah</b> untuk tutup. <b>Tunggu 5 saat</b> (data sedang disimpan), kemudian cabut sarung tangan.</span></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="box">
+      <h3>Colours on screen · 屏幕颜色 · Warna di skrin</h3>
+      <div class="legend">
+        <span class="dot" style="background:#28c840"></span><span><b>Green</b> ready / saved · 绿色 就绪/已保存 · Hijau sedia/disimpan</span>
+        <span class="dot" style="background:#ffb300"></span><span><b>Amber</b> hold still / pinch again · 琥珀色 保持静止/再捏 · Kuning tahan/picit lagi</span>
+        <span class="dot" style="background:#e53935"></span><span><b>Red</b> check cable, ask supervisor · 红色 检查线缆，找主管 · Merah semak kabel, panggil penyelia</span>
+      </div>
+    </div>
+    <div class="box">
+      <h3>Problem? · 有问题？ · Masalah?</h3>
+      <div>Unplug &amp; re-plug the glove, then open the app again. Still red? Call your supervisor.</div>
+      <div>拔出并重新插上手套，再打开应用。仍是红色？请找主管。</div>
+      <div>Cabut &amp; pasang semula, buka aplikasi lagi. Masih merah? Panggil penyelia.</div>
+    </div>
+  </footer>
+  <div class="meta">Paxini Grip __VERSION__-__SHA__ · commit __SHA__ · 13-Field Schema v2.0.0 · Collection-Only Pilot (Online Learning OFF) · macOS Apple Silicon · data in ~/Library/Application Support/PaxiniGrip</div>
+</div>
+</body>
+</html>

@@ -1,5 +1,8 @@
 # Paxini Grip — Worker Quick Guide (1 page)
 
+> 🇮🇩 **Bahasa Indonesia:** [`worker_quick_guide_id.md`](worker_quick_guide_id.md) · PDF 1 halaman:
+> [`quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf`](quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf)
+
 You do **not** need a keyboard, a terminal, or any passwords. Keep your gloves on.
 
 ## The 5 steps
@@ -66,22 +69,30 @@ flowchart LR
 | **U** | **Undo** the last sample (it will be recorded again) |
 | **R** | Recalibrate (hand open, no bread) |
 | **P** | Pause / continue |
-| **L** | Language: English → 中文 → Bahasa Melayu |
+| **L** | Language: English → 中文 → Bahasa Melayu → Bahasa Indonesia |
+| **1**–**4** | First-launch language screen: 1 Bahasa Indonesia · 2 English · 3 中文 · 4 Bahasa Melayu |
 | **C** | Confirm the last sample |
 
-## Key phrases · 关键提示 · Frasa utama
+## Key phrases · 关键提示 · Frasa utama · Frasa penting
 
-| English | 中文 | Bahasa Melayu |
-| :--- | :--- | :--- |
-| Please connect your glove. | 请连接您的手套。 | Sila sambungkan sarung tangan anda. |
-| Hold your hand open and keep still. | 请张开手并保持不动。 | Buka tangan anda dan jangan bergerak. |
-| Calibration complete. | 校准完成。 | Kalibrasi selesai. |
-| Please gently pinch the bread. | 请轻轻捏住面包。 | Sila picit roti dengan perlahan. |
-| Please release the bread. | 请松开面包。 | Sila lepaskan roti. |
-| Sample recorded successfully. | 样本记录成功。 | Sampel berjaya direkodkan. |
-| Please try again. | 请重试。 | Sila cuba lagi. |
-| Scan the batch QR code or barcode to begin. | 请扫描批次二维码或条形码以开始。 | Imbas kod QR atau kod bar kelompok untuk bermula. |
-| Batch complete! | 批次完成！ | Kelompok selesai! |
+| English | 中文 | Bahasa Melayu | Bahasa Indonesia |
+| :--- | :--- | :--- | :--- |
+| Please connect your glove. | 请连接您的手套。 | Sila sambungkan sarung tangan anda. | Silakan hubungkan sarung tangan. |
+| Hold your hand open and keep still. | 请张开手并保持不动。 | Buka tangan anda dan jangan bergerak. | Buka tangan dan jangan bergerak. |
+| Calibration complete. | 校准完成。 | Kalibrasi selesai. | Kalibrasi berhasil. |
+| Please gently pinch the bread. | 请轻轻捏住面包。 | Sila picit roti dengan perlahan. | Cubit roti perlahan. |
+| Hold for one and a half seconds. | 保持一秒半。 | Tahan selama satu setengah saat. | Tahan selama satu setengah detik. |
+| Please release the bread. | 请松开面包。 | Sila lepaskan roti. | Lepaskan roti. |
+| Sample recorded successfully. | 样本记录成功。 | Sampel berjaya direkodkan. | Sampel berhasil direkam. |
+| Please try again. | 请重试。 | Sila cuba lagi. | Silakan coba lagi. |
+| Go on to the next bread. | 请继续下一个面包。 | Teruskan ke roti seterusnya. | Lanjutkan ke roti berikutnya. |
+| Scan the batch QR code or barcode to begin. | 请扫描批次二维码或条形码以开始。 | Imbas kod QR atau kod bar kelompok untuk bermula. | Pindai kode QR atau barcode batch untuk mulai. |
+| Batch complete! | 批次完成！ | Kelompok selesai! | Batch selesai! |
+| All data sent successfully. | 所有数据已成功发送。 | Semua data berjaya dihantar. | Semua data berhasil dikirim. |
+| Today's work is complete. | 今天的工作已完成。 | Kerja hari ini selesai. | Pekerjaan hari ini selesai. |
+
+Every instruction is also **spoken aloud offline** (macOS voices; no internet needed). On the first day the app
+asks once: *Choose your language · Pilih bahasa Anda · 请选择语言 · Pilih bahasa anda* — tap your language.
 
 > **Remember:** the screen never decides whether bread is fresh or stale for the records — the batch tag
 > (verified by QA) does. Your job is a clean pinch on the right batch.

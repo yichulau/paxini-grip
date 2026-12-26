@@ -6,7 +6,7 @@ Everyday flow (gloved hands, almost no keyboard / mouse):
     -> scan / select batch once -> pinch & release bread, repeat.
 
 - 100% Rerun UI (``paxini_grip.rerun_ui.WorkerRerunHud``): large localised instructions
-  (``en`` / ``zh`` / ``ms``), colour-coded glove / calibration / sync badges, current
+  (``en`` / ``zh`` / ``ms`` / ``id``), colour-coded glove / calibration / sync badges, current
   product / batch / task progress, accepted / rejected / today's counts and the live
   3D tactile domes. Technical telemetry lives only in ``--admin-diagnostics``.
 - Hands-free progression: contact / release events from the canonical
@@ -17,6 +17,12 @@ Everyday flow (gloved hands, almost no keyboard / mouse):
   (single ``stream_auto_push_resilient`` gateway). Unit tests drive
   :class:`WorkerModeController` with synthetic ``HardwareFrameSample`` objects; the live
   runner has no synthetic / demo data path.
+- Hands-free offline spoken guidance (:class:`paxini_grip.voice_guidance.SpokenGuidance`,
+  macOS ``say`` + auto-detected voice such as ``Damayanti`` for Bahasa Indonesia) speaks one
+  current instruction at a time; earcons + the big on-screen text remain the fallback.
+- First launch: a large 4-tile language selector (Bahasa Indonesia / English / 中文 / Bahasa
+  Melayu) is shown until the worker taps one; the choice persists in the worker home
+  (:mod:`paxini_grip.language_prefs`), outside the ``.app`` bundle.
 """
 from __future__ import annotations
 
@@ -50,7 +56,8 @@ from .batch_collection import (
 from .episode_qc import SourceProvenance, normalize_source_provenance
 from .features import count_drops
 from .i18n import DEFAULT_LANGUAGE, next_language, normalize_language, prompt_overrides_for, t
-from .rerun_ui import WorkerHudSnapshot
+from .rerun_ui import WORKER_LANGUAGE_CHOICES, WorkerHudSnapshot
+from .voice_guidance import VOICE_CUE_KEYS, SpokenGuidance
 from .voxel_map import is_fingertip_contact
 from .worker_hardware import (
     CalibrationMetadata,
@@ -162,6 +169,11 @@ WORKER_KEY_ACTIONS: Dict[str, str] = {
     "c": "confirm",
     "d": "diagnostics",
     "q": "quit",
+    # First-launch language selector (also clickable as large Rerun tiles)
+    "1": "lang_id",
+    "2": "lang_en",
+    "3": "lang_zh",
+    "4": "lang_ms",
 }
 
 
@@ -402,6 +414,16 @@ class WorkerQualityConfig:
     feedback_hold_s: float = 1.6
     calibration_retry_s: float = 1.0
     crackle_drop_n: float = 0.2
+    # Guided hold (seconds): when > 0 the worker is told "Hold for one and a half seconds."
+    # as soon as the pinch starts and "Please release the bread." only after this hold.
+    # Purely a prompt-timing aid: QC acceptance still uses min_pinch_s / max_pinch_s.
+    # 0 keeps the legacy prompt timing (release prompt after min_pinch_s). The live runner
+    # uses LIVE_GUIDED_HOLD_S.
+    guided_hold_s: float = 0.0
+
+
+LIVE_GUIDED_HOLD_S = 1.5
+_VOICE_CUES = frozenset(VOICE_CUE_KEYS)
 
 
 @dataclass
@@ -662,9 +684,20 @@ class WorkerModeController:
         allow_replay_online_learning: bool = False,
         pilot_collection: bool = True,
         model_production_certified: bool = False,
+        voice: Optional[SpokenGuidance] = None,
+        language_selection: bool = False,
+        language_selection_timeout_s: float = 45.0,
+        on_language_change: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self.session = session
         self.lang = normalize_language(lang)
+        self.voice = voice or SpokenGuidance(enabled=False)
+        self.language_selection_pending = bool(language_selection)
+        self.language_selection_timeout_s = float(language_selection_timeout_s)
+        self._language_selection_started: Optional[float] = None
+        self.on_language_change = on_language_change
+        self._last_voice_event: Optional[Tuple[str, Tuple[Tuple[str, Any], ...]]] = None
+        self._last_sync_status: Optional[str] = None
         self.calibration = calibration or SafeCalibrationManager()
         self.calibration.set_prompt_overrides(prompt_overrides_for(self.lang))
         self.audio = audio or AudioFeedback(enabled=False)
@@ -768,13 +801,67 @@ class WorkerModeController:
         self.events.append(f"{self._last_t:8.2f}s {text}")
 
     def _set_instruction(self, key: str, kind: str = "action", **kwargs: Any) -> None:
+        changed = (key, dict(kwargs)) != (self.instruction_key, self.instruction_kwargs)
         self.instruction_key, self.instruction_kind, self.instruction_kwargs = key, kind, dict(kwargs)
+        if changed:
+            self._say(key, **kwargs)
 
     def _set_feedback(self, kind: str, key: Optional[str], **kwargs: Any) -> None:
+        changed = (key, dict(kwargs)) != (self.feedback_key, self.feedback_kwargs)
         self.feedback_kind, self.feedback_key, self.feedback_kwargs = kind, key, dict(kwargs)
+        if changed and key:
+            self._say(key, **kwargs)
 
     def _set_guidance(self, key: Optional[str], **kwargs: Any) -> None:
+        changed = (key, dict(kwargs)) != (self.guidance_key, self.guidance_kwargs)
         self.guidance_key, self.guidance_kwargs = key, dict(kwargs)
+        if changed and key:
+            self._say(key, **kwargs)
+
+    # ---- hands-free spoken guidance ---------------------------------------------
+    _INTERRUPTING_VOICE_KEYS = frozenset({
+        "connect_glove", "reconnecting_glove", "release_bread", "pressure_detected_release",
+        "choose_language", "language_name",
+    })
+
+    def _say(self, key: str, *, force: bool = False, interrupt: Optional[bool] = None, **kwargs: Any) -> None:
+        """Speak one localised cue (offline). Never raises; skipped while choosing a language."""
+        if key not in _VOICE_CUES or (self.language_selection_pending and not force):
+            return
+        event = (key, tuple(sorted(kwargs.items())))
+        if event == self._last_voice_event and not force:
+            return  # e.g. _show_feedback() sets the same key as feedback AND instruction
+        last_key = self._last_voice_event[0] if self._last_voice_event else None
+        if key == "pinch_bread" and last_key == "next_bread" and not force:
+            return  # "Go on to the next bread." already covers the next pinch
+        self._last_voice_event = event
+        try:
+            urgent = key in self._INTERRUPTING_VOICE_KEYS if interrupt is None else bool(interrupt)
+            self.voice.say_key(key, self.lang, interrupt=urgent, **kwargs)
+        except Exception as exc:  # audio must never break the sensor loop
+            self._event(f"voice failed: {exc}")
+
+    def announce(self) -> None:
+        """(Re)speak the current screen: the language prompt, or the instruction + guidance."""
+        if self.language_selection_pending:
+            order = [self.lang] + [c for c in WORKER_LANGUAGE_CHOICES if c != self.lang]
+            for i, code in enumerate(order):
+                try:
+                    self.voice.say_key("choose_language", code, interrupt=(i == 0))
+                except Exception as exc:
+                    self._event(f"voice failed: {exc}")
+            return
+        self._last_voice_event = None
+        self._say(self.instruction_key, force=True, interrupt=False, **self.instruction_kwargs)
+        if self.guidance_key:
+            self._say(self.guidance_key, force=True, interrupt=False, **self.guidance_kwargs)
+
+    def shift_complete(self) -> bool:
+        """True when every task of today's preassigned schedule has its full specimen count."""
+        if self.schedule is None or not self.schedule.tasks:
+            return False
+        done = set(self._completed_batch_ids())
+        return all(task.batch_id in done for task in self.schedule.tasks)
 
     def _calibrated(self) -> bool:
         cal = self.calibration.active_calibration
@@ -802,7 +889,10 @@ class WorkerModeController:
         elif phase == WorkerPhase.NEEDS_BATCH:
             self._set_instruction("batch_select_prompt" if self.schedule else "batch_scan_prompt", "warning")
         elif phase == WorkerPhase.BATCH_COMPLETE:
-            self._set_instruction("batch_complete", "success", target=self.session.progress().target)
+            if self.shift_complete():
+                self._set_instruction("shift_complete", "success")
+            else:
+                self._set_instruction("batch_complete", "success", target=self.session.progress().target)
         elif phase == WorkerPhase.CALIBRATING:
             self._set_instruction("hold_hand_open", "action")
         elif phase == WorkerPhase.DISCONNECTED:
@@ -863,8 +953,8 @@ class WorkerModeController:
     def process_frame(self, frame: HardwareFrameSample, now: Optional[float] = None) -> Optional[CalibratedReading]:
         t_now = float(frame.timestamp_s if now is None else now)
         self._last_t = t_now
-        if self.phase == WorkerPhase.DISCONNECTED:
-            return None
+        if self.phase == WorkerPhase.DISCONNECTED or self.language_selection_pending:
+            return None  # calibration waits until the worker has chosen a language
         self._last_frame = frame
 
         missing = [n for n in self.fingers if n not in frame.forces_n]
@@ -931,6 +1021,8 @@ class WorkerModeController:
                 self._release_t = None
                 self.phase = WorkerPhase.PINCHING
                 self._set_feedback("", None)
+                if self.cfg.guided_hold_s > 0:
+                    self._set_instruction("hold_pinch", "action")
                 self._event("pinch started")
 
         if self.phase == WorkerPhase.PINCHING and self._pinch is not None:
@@ -962,7 +1054,8 @@ class WorkerModeController:
             if any_contact:
                 p.last_contact_s = t_now
                 self._release_t = None
-                if t_now - self._pinch_start_t >= self.cfg.min_pinch_s and self.instruction_key != "release_bread":
+                hold_s = max(self.cfg.min_pinch_s, self.cfg.guided_hold_s)
+                if t_now - self._pinch_start_t >= hold_s and self.instruction_key != "release_bread":
                     self.calibration.prompt_release_bread()
                     self._set_instruction("release_bread", "action")
             else:
@@ -1030,8 +1123,24 @@ class WorkerModeController:
             self._set_instruction(key, kind if kind in ("success", "error", "warning") else "info", **kwargs)
 
     def tick(self, now: float) -> None:
-        """Advance timers without a new frame (feedback hold expiry)."""
+        """Advance timers without a new frame (feedback hold expiry, language selector, sync)."""
         self._last_t = float(now)
+        if self.language_selection_pending:
+            if self._language_selection_started is None:
+                self._language_selection_started = float(now)
+            elif now - self._language_selection_started >= self.language_selection_timeout_s:
+                # Never block a hands-free worker: keep the admin default and save it.
+                self.choose_language(self.lang, source="first_launch_timeout")
+        status = self.sync.status
+        if status != self._last_sync_status:
+            if (
+                self._last_sync_status == "syncing"
+                and status == "synced"
+                and self.sync.pending == 0
+            ):
+                self._set_feedback("success", "all_data_sent")
+                self._event("all queued data uploaded")
+            self._last_sync_status = status
         if (
             self.phase == WorkerPhase.FEEDBACK
             and now >= self._feedback_until
@@ -1256,6 +1365,9 @@ class WorkerModeController:
             if prog.complete:
                 self.audio.play("batch_complete")
                 self._show_feedback("success", "batch_complete", t_now, target=prog.target)
+                if self.shift_complete():
+                    self._set_instruction("shift_complete", "success")
+                    self._event("shift complete: every scheduled batch recorded")
                 if self.on_batch_complete is not None:
                     try:
                         self.on_batch_complete(prog.batch_id or "")
@@ -1263,6 +1375,7 @@ class WorkerModeController:
                         self._event(f"batch-complete hook failed: {exc}")
             else:
                 self._show_feedback("success", "sample_recorded", t_now)
+                self._say("next_bread")
         else:
             self.calibration.mark_try_again(reason)
             self.audio.play("sample_rejected")
@@ -1292,6 +1405,7 @@ class WorkerModeController:
 
     def _after_selection(self, sel: BatchSelection, t_now: float) -> BatchSelection:
         self.audio.play("scan")
+        self._say("batch_ready")
         self._event(f"batch {sel.task.batch_id} selected (resumed={sel.resumed})")
         if sel.resumed:
             self._show_feedback("success", "batch_resumed", t_now, batch_id=sel.task.batch_id, index=sel.next_specimen_index)
@@ -1308,7 +1422,10 @@ class WorkerModeController:
         current = self.session.active_task
         task = self.schedule.next_after(current.task_id if current else None, skip=done)
         if task is None:
-            self._show_feedback("warning", "no_assigned_tasks", t_now)
+            if self.shift_complete():
+                self._show_feedback("success", "shift_complete", t_now)
+            else:
+                self._show_feedback("warning", "no_assigned_tasks", t_now)
             return None
         try:
             sel = self.session.select_batch(task)
@@ -1436,13 +1553,58 @@ class WorkerModeController:
         self._event(f"paused at {t_now:.2f}s")
         return True
 
-    def switch_language(self, lang: Optional[str] = None) -> str:
-        self.lang = normalize_language(lang) if lang else next_language(self.lang)
+    def _apply_language(self, lang: str) -> None:
+        self.lang = normalize_language(lang)
         self.calibration.set_prompt_overrides(prompt_overrides_for(self.lang))
+
+    def _persist_language(self, source: str) -> None:
+        if self.on_language_change is None:
+            return
+        try:
+            self.on_language_change(self.lang, source)
+        except Exception as exc:
+            self._event(f"language preference not saved: {exc}")
+
+    def switch_language(self, lang: Optional[str] = None) -> str:
+        self._apply_language(normalize_language(lang) if lang else next_language(self.lang))
+        if self.language_selection_pending:
+            # Previewing on the first-launch selector: speak the language name, do not save yet.
+            self._say("language_name", force=True)
+            return self.lang
         self._set_feedback("info", "language_switched", language=t("language_name", self.lang))
+        self._say("language_name", force=True)
+        self._persist_language("worker_switch")
+        return self.lang
+
+    def choose_language(self, lang: Optional[str] = None, *, source: str = "first_launch") -> str:
+        """Complete the first-launch selector (tile tap / 1-4 key / Confirm / timeout) and persist it."""
+        self._apply_language(lang or self.lang)
+        was_pending = self.language_selection_pending
+        self.language_selection_pending = False
+        self._persist_language(source)
+        self._event(f"language chosen: {self.lang} ({source})")
+        if was_pending:
+            self._set_feedback("success", "language_saved", language=t("language_name", self.lang))
+            self.announce()
         return self.lang
 
     def handle_action(self, action: str, now: Optional[float] = None) -> None:
+        if action.startswith("lang_"):
+            code = action[len("lang_"):]
+            if code in WORKER_LANGUAGE_CHOICES:
+                if self.language_selection_pending:
+                    self.choose_language(code)
+                else:
+                    self.switch_language(code)
+            return
+        if self.language_selection_pending:
+            if action == "language":
+                self.switch_language()
+            elif action == "confirm":
+                self.choose_language(self.lang)
+            elif action == "quit":
+                self.quit_requested = True
+            return
         if action == "undo":
             self.undo(now)
         elif action == "recalibrate":
@@ -1526,6 +1688,7 @@ class WorkerModeController:
             autonomous_decision_allowed=self.decision_policy.autonomous_decision_allowed,
             decision_mode=self.decision_policy.decision_mode,
             model_feedback=dict(self.last_model_feedback) if self.last_model_feedback else None,
+            language_selection=self.language_selection_pending,
         )
 
 
@@ -2175,8 +2338,16 @@ def run_worker_mode(
     sync_interval_s: float = 600.0,
     pilot_collection: bool = True,
     disable_online_learning: bool = False,
+    voice: bool = True,
+    language_selector: bool = True,
 ) -> int:
     """Launch the dedicated real-hardware Worker Mode in Rerun (blocks until quit / Ctrl+C).
+
+    Language precedence: ``lang`` (CLI ``--lang`` / ``--language``) > saved worker preference >
+    ``PAXINI_DEFAULT_LANGUAGE`` (env or ``<worker-home>/pilot_config.env``) > provisioned
+    ``default_language`` > English. When neither ``lang`` nor a saved preference exists, the
+    first-launch language selector is shown (``language_selector=False`` skips it). Spoken
+    guidance (``voice=True``) is 100% offline macOS ``say``; ``audio=False`` mutes everything.
 
     ``pilot_collection=True`` (default, CLI ``--pilot-collection``) runs the Collection-First
     Pilot: the objective is clean, independently labelled physical recordings and live model
@@ -2196,12 +2367,21 @@ def run_worker_mode(
     )
     from .tactile_mapper import _open_boards, detect_paxini_ports
     from .worker_hardware import GloveConnectionSupervisor, HardwareAutoDetector
+    from .language_prefs import resolve_worker_language, save_language_preference
     from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token, run_worker_startup
 
     paths = WorkerPaths.resolve(worker_home)
     paths.ensure_dirs()
     cfg = load_worker_config(paths)
-    lang_code = normalize_language(lang or (cfg.default_language if cfg else DEFAULT_LANGUAGE))
+    lang_resolution = resolve_worker_language(
+        cli_language=lang,
+        worker_home=paths.root,
+        provisioned_language=(cfg.default_language if cfg else None),
+    )
+    lang_code = lang_resolution.language
+    for warning in lang_resolution.warnings:
+        print(f"[worker] language: {warning}", flush=True)
+    spoken = SpokenGuidance(enabled=bool(audio) and bool(voice))
     worker_id = (cfg.device_id if cfg and cfg.device_id else os.environ.get("USER", "worker")) or "worker"
 
     calibration = SafeCalibrationManager(prompt_overrides=prompt_overrides_for(lang_code))
@@ -2330,6 +2510,10 @@ def run_worker_mode(
         lang=lang_code,
         calibration=calibration,
         audio=AudioFeedback(enabled=audio),
+        voice=spoken,
+        language_selection=bool(language_selector) and lang_resolution.first_launch,
+        on_language_change=lambda code, source: save_language_preference(paths.root, code, source=source),
+        quality=WorkerQualityConfig(guided_hold_s=LIVE_GUIDED_HOLD_S),
         sync=sync,
         schedule=schedule,
         episode_sink=_queued_sink,
@@ -2356,6 +2540,8 @@ def run_worker_mode(
             "app_version": report.update.current_app_version,
             "dataset_dir": str(shift_dir),
             "startup_issues": startup_issues,
+            "language": lang_resolution.to_dict(),
+            "voice": spoken.status() if admin_diagnostics else {"enabled": spoken.enabled},
         }
     )
     if batch_qr:
@@ -2393,6 +2579,7 @@ def run_worker_mode(
     hud.listen()
     hud.set_fingers([])
     keybuf = ScannerKeyBuffer()
+    controller.announce()  # first spoken prompt (language selector or "connect your glove")
 
     workers: List[Any] = []
     finger_specs: List[Tuple[str, str]] = []
@@ -2414,7 +2601,12 @@ def run_worker_mode(
         workers.clear()
 
     t0 = time.monotonic()
-    print(f"[worker] Worker Mode ({controller.lang}) | home={paths.root} | Ctrl+C to quit", flush=True)
+    print(
+        f"[worker] Worker Mode ({controller.lang}, source={lang_resolution.source}, "
+        f"first_launch_selector={controller.language_selection_pending}, voice={spoken.backend_for(controller.lang)}) "
+        f"| home={paths.root} | Ctrl+C to quit",
+        flush=True,
+    )
     _pol = controller.decision_policy
     print(
         f"[worker] pilot_collection_mode={_pol.pilot_collection} | decision_mode={_pol.decision_mode} | "
@@ -2539,6 +2731,7 @@ def run_worker_mode(
                 pass
         # Anything not yet uploaded stays in state/sync_queue.json and is retried next launch.
         hud.close()
+        spoken.close()
     prog = session.progress()
     print(
         f"[worker] Stopped. Today: {prog.today_accepted} accepted / {prog.today_rejected} rejected | "
@@ -2552,6 +2745,7 @@ __all__ = [
     "AUDIO_CUES",
     "AudioFeedback",
     "CapturedPinch",
+    "LIVE_GUIDED_HOLD_S",
     "DECISION_MODE_EXPERIMENTAL",
     "DECISION_MODE_PRODUCTION_CERTIFIED",
     "PRODUCTION_VERDICT_KEYS",

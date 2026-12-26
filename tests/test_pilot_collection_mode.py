@@ -53,16 +53,19 @@ EXPERIMENTAL_MARKERS = {
     "en": "EXPERIMENTAL FEEDBACK ONLY",
     "zh": "仅为实验性反馈",
     "ms": "MAKLUM BALAS PERCUBAAN SAHAJA",
+    "id": "HANYA UMPAN BALIK UJI COBA",
 }
 OBJECTIVE_MARKERS = {
     "en": "independently labelled physical recordings",
     "zh": "经独立标注的真实物理记录",
     "ms": "dilabel secara bebas",
+    "id": "diberi label secara independen",
 }
 FEEDBACK_MARKERS = {
     "en": "experimental feedback only, not a production decision",
     "zh": "仅为实验性反馈，并非生产判定",
     "ms": "maklum balas percubaan sahaja, bukan keputusan pengeluaran",
+    "id": "hanya umpan balik uji coba, bukan keputusan produksi",
 }
 VERDICT_TOKENS = ("PASS", "REJECT", "ALERT", "WARN", "LULUS", "GAGAL")
 RAW_PRED = {

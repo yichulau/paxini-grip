@@ -720,6 +720,76 @@ def cmd_worker_status(a):
         sys.exit(1)
 
 
+_LEGACY_PROVISION_LANGUAGES = ("vi", "es", "fr")  # accepted for old configs; Worker Mode falls back to English
+
+
+def _worker_language_arg(value: str) -> str:
+    """argparse type: accept en / zh / ms / id plus aliases (id-ID, id_ID, indonesian, zh-CN, BM...)."""
+    from .i18n import validate_language
+
+    try:
+        return validate_language(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{exc}. Use one of: id (id-ID, Bahasa Indonesia), en, zh (zh-CN), ms (ms-MY, BM)"
+        ) from None
+
+
+def _provision_language_arg(value: str) -> str:
+    if str(value).strip().lower() in _LEGACY_PROVISION_LANGUAGES:
+        return str(value).strip().lower()
+    return _worker_language_arg(value)
+
+
+def cmd_voice_check(a):
+    """Report installed offline macOS voices per worker language and optionally synthesise/speak cues."""
+    from .i18n import SUPPORTED_LANGUAGES, language_tag, t
+    from .voice_guidance import REQUIRED_VOICE_KEYS, SpokenGuidance
+
+    guide = SpokenGuidance(enabled=True, synchronous=True)
+    langs = [a.language] if a.language else list(SUPPORTED_LANGUAGES)
+    report = {"status": guide.status(), "languages": {}}
+    for code in langs:
+        entry = {
+            "language_tag": language_tag(code),
+            "voice": guide.voice_for(code),
+            "backend": guide.backend_for(code),
+            "phrases": {key: t(key, code) for key in REQUIRED_VOICE_KEYS},
+        }
+        if a.synthesize_dir:
+            out_dir = Path(a.synthesize_dir) / code
+            files = {}
+            for idx, key in enumerate(REQUIRED_VOICE_KEYS, start=1):
+                res = guide.synthesize_to_file(key, code, out_dir / f"{idx:02d}_{key}.aiff")
+                files[key] = {"path": str(res), "bytes": res.stat().st_size} if res else None
+            entry["synthesized"] = files
+        if a.speak:
+            entry["spoken_backends"] = [guide.say_key(key, code) for key in REQUIRED_VOICE_KEYS]
+        report["languages"][code] = entry
+    _print(report)
+
+
+def cmd_set_default_language(a):
+    """Admin: preconfigure the Worker Mode default language in <worker-home>/pilot_config.env."""
+    from .language_prefs import (
+        clear_language_preference,
+        resolve_worker_language,
+        set_admin_default_language,
+    )
+    from .worker_lifecycle import WorkerPaths, load_worker_config
+
+    paths = WorkerPaths.resolve(a.worker_home)
+    path = set_admin_default_language(paths.root, a.language)
+    cleared = clear_language_preference(paths.root) if a.reset_worker_choice else False
+    cfg = load_worker_config(paths)
+    res = resolve_worker_language(
+        worker_home=paths.root,
+        provisioned_language=(cfg.default_language if cfg else None),
+        env={},
+    )
+    _print({"pilot_config": str(path), "worker_choice_cleared": cleared, "effective": res.to_dict()})
+
+
 def cmd_worker(a):
     from .i18n import validate_language
     from .worker_mode import run_worker_mode
@@ -743,6 +813,8 @@ def cmd_worker(a):
         sensor_part=a.sensor_part,
         pilot_collection=a.pilot_collection,
         disable_online_learning=a.disable_online_learning,
+        voice=not a.no_voice,
+        language_selector=not a.no_language_selector,
     )
     if rc:
         sys.exit(rc)
@@ -1416,7 +1488,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--device-id", required=True, help="unique glove/workstation ID (e.g. glove_01)")
     p.add_argument("--site-id", required=True, help="factory/site ID (e.g. bakery_line_a)")
-    p.add_argument("--language", choices=["en", "zh", "ms", "vi", "es", "fr"], default="en", help="default UI language (Worker Mode: en, zh, ms)")
+    p.add_argument(
+        "--language",
+        type=_provision_language_arg,
+        default="en",
+        help="default Worker Mode language: id (id-ID, Bahasa Indonesia), en, zh (zh-CN), ms (ms-MY / BM)",
+    )
     p.add_argument("--products", default=None, help="comma-separated bread/product catalog labels")
     p.add_argument("--model-repo", default="", help="optional private HF model repo ID")
     p.add_argument("--dataset-repo", default="", help="optional private HF shift dataset repo ID")
@@ -1442,7 +1519,17 @@ def build_parser() -> argparse.ArgumentParser:
         "worker",
         help="dedicated hands-free Rerun Worker Mode (real GEN4 glove): calibrate, scan batch once, pinch & release",
     )
-    p.add_argument("--lang", choices=["en", "zh", "ms"], default=None, help="worker language (default: provisioned language)")
+    p.add_argument(
+        "--lang",
+        "--language",
+        dest="lang",
+        type=_worker_language_arg,
+        default=None,
+        help=(
+            "worker language: id (id-ID), en, zh (zh-CN), ms (ms-MY). Precedence: this flag > saved "
+            "worker choice > PAXINI_DEFAULT_LANGUAGE > provisioned default > en"
+        ),
+    )
     p.add_argument("--batch-qr", default=None, help="pre-select a batch from a QR/barcode payload, e.g. 'PROD=white_sandwich_bread|BATCH=B20261225-01|COND=verified_fresh|TARGET=50'")
     p.add_argument("--task-id", default=None, help="pre-select a preassigned task ID from the task schedule")
     p.add_argument("--task-schedule", type=Path, default=None, help="preassigned batch task JSON (default: <worker-home>/config/batch_tasks.json)")
@@ -1452,7 +1539,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-sync", action="store_true", help="offline: skip HF model pull and cloud dataset upload")
     p.add_argument("--port", action="append", default=None, help="explicit Paxini serial port (repeat for 2 boards; auto-detected if omitted)")
     p.add_argument("--baud", type=int, default=921600)
-    p.add_argument("--no-audio", action="store_true", help="disable audio cues")
+    p.add_argument("--no-audio", action="store_true", help="disable audio cues and spoken guidance")
+    p.add_argument("--no-voice", action="store_true", help="disable offline spoken guidance (keep earcons)")
+    p.add_argument(
+        "--no-language-selector",
+        action="store_true",
+        help="skip the first-launch language selector (use the admin default without asking)",
+    )
     p.add_argument("--no-controls", action="store_true", help="hide the clickable Rerun control tiles")
     p.add_argument("--connect", action="store_true", help="connect to an already-open Rerun viewer instead of spawning one")
     p.add_argument("--duration", type=float, default=None, help="stop after N seconds (default: until quit)")
@@ -1475,6 +1568,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="disable Tier-1 local adaptive learning while keeping recording, QC, labelling, undo, corrections, and export fully functional",
     )
     p.set_defaults(func=cmd_worker)
+
+    p = sub.add_parser(
+        "set-default-language",
+        help="admin: preconfigure the worker default language (PAXINI_DEFAULT_LANGUAGE in pilot_config.env), e.g. id-ID",
+    )
+    p.add_argument("language", type=_worker_language_arg, help="id (id-ID), en, zh (zh-CN) or ms (ms-MY)")
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument(
+        "--reset-worker-choice",
+        action="store_true",
+        help="also forget the worker's saved language so the first-launch selector appears again",
+    )
+    p.set_defaults(func=cmd_set_default_language)
+
+    p = sub.add_parser(
+        "voice-check",
+        help="admin: list offline macOS voices per worker language (e.g. Damayanti for id-ID) and test spoken cues",
+    )
+    p.add_argument("--language", type=_worker_language_arg, default=None, help="only check one language (id, en, zh, ms)")
+    p.add_argument("--synthesize-dir", type=Path, default=None, help="render the 11 workflow phrases to AIFF files here (offline)")
+    p.add_argument("--speak", action="store_true", help="speak the 11 workflow phrases aloud on this Mac")
+    p.set_defaults(func=cmd_voice_check)
 
     p = sub.add_parser(
         "worker-rollback",

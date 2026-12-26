@@ -57,8 +57,16 @@ DEFAULT_PRODUCT_CATALOG: Tuple[str, ...] = (
     "water_bottle",
 )
 
-# Worker Mode is fully localised for en / zh / ms (paxini_grip.i18n); legacy codes fall back to English.
-SUPPORTED_LANGUAGES: Tuple[str, ...] = ("en", "zh", "ms", "vi", "es", "fr")
+# Worker Mode is fully localised for en / zh / ms / id (paxini_grip.i18n); legacy codes fall back to English.
+SUPPORTED_LANGUAGES: Tuple[str, ...] = ("en", "zh", "ms", "id", "vi", "es", "fr")
+
+
+def _normalize_provisioned_language(lang: Optional[str]) -> str:
+    """Store Worker Mode languages canonically (``id-ID`` -> ``id``); keep legacy vi/es/fr verbatim."""
+    from .i18n import is_supported_language, normalize_language
+
+    raw = str(lang or "en").strip() or "en"
+    return normalize_language(raw) if is_supported_language(raw) else raw
 KEYCHAIN_SERVICE_NAME = "com.paxini.grip.worker.hf_token"
 ENV_WORKER_HOME = "PAXINI_WORKER_HOME"
 
@@ -352,7 +360,7 @@ def provision_worker(
     cfg = AdminProvisioningConfig(
         device_id=clean_device,
         site_id=clean_site,
-        default_language=str(default_language or "en").strip() or "en",
+        default_language=_normalize_provisioned_language(default_language),
         product_catalog=tuple(product_catalog) if product_catalog else DEFAULT_PRODUCT_CATALOG,
         hf_model_repo=str(hf_model_repo or "").strip(),
         hf_dataset_repo=str(hf_dataset_repo or "").strip(),

@@ -1,4 +1,5 @@
-"""Localisation catalogue for Worker Mode: English (``en``), Mandarin (``zh``), Bahasa Malaysia (``ms``).
+"""Localisation catalogue for Worker Mode: English (``en``), Mandarin (``zh``), Bahasa Malaysia (``ms``)
+and Bahasa Indonesia (``id`` / ``id-ID``).
 
 Single source of truth for every worker-facing string:
 
@@ -18,14 +19,22 @@ Rules:
   *language*: it cleanly falls back to English. Unknown *keys* raise ``KeyError``
   (programming error, caught by the unit-test parity checks).
 - :func:`missing_translations` / :func:`assert_catalog_complete` let tests assert
-  100% key parity and non-empty strings across ``en``, ``zh`` and ``ms``.
+  100% key parity and non-empty strings across ``en``, ``zh``, ``ms`` and ``id``.
+- Bahasa Indonesia (``id``) is written in natural, everyday Indonesian for factory
+  workers and is never a copy of the Bahasa Malaysia strings (no ``sila`` / ``cuba`` /
+  ``berjaya`` / ``sambungkan`` false friends; enforced by ``tests/test_i18n_indonesian.py``).
+- The built-in fallback stays English (``DEFAULT_LANGUAGE``); Indonesian deployments set
+  ``PAXINI_DEFAULT_LANGUAGE=id-ID`` (see :mod:`paxini_grip.language_prefs`).
 """
 from __future__ import annotations
 
 from typing import Dict, List, Mapping, Optional, Tuple
 
 DEFAULT_LANGUAGE = "en"
-SUPPORTED_LANGUAGES: Tuple[str, ...] = ("en", "zh", "ms")
+SUPPORTED_LANGUAGES: Tuple[str, ...] = ("en", "zh", "ms", "id")
+
+# BCP-47 tags shown to admins / used for docs (``id`` -> ``id-ID``).
+LANGUAGE_TAGS: Dict[str, str] = {"en": "en", "zh": "zh-CN", "ms": "ms-MY", "id": "id-ID"}
 
 LANGUAGE_ALIASES: Dict[str, str] = {
     "en": "en",
@@ -47,6 +56,15 @@ LANGUAGE_ALIASES: Dict[str, str] = {
     "bahasa": "ms",
     "bahasa_malaysia": "ms",
     "bahasa_melayu": "ms",
+    "melayu": "ms",
+    "id": "id",
+    "id_id": "id",
+    "in": "id",  # legacy ISO 639 / Java locale code for Indonesian
+    "in_id": "id",
+    "ind": "id",
+    "indonesian": "id",
+    "indonesia": "id",
+    "bahasa_indonesia": "id",
 }
 
 # ---------------------------------------------------------------------------
@@ -195,6 +213,16 @@ _EN: Dict[str, str] = {
     "model_feedback_value": (
         "{label} · {confidence}% — experimental feedback only, not a production decision"
     ),
+    # ---- Hands-free voice workflow cues / shift lifecycle ----
+    "hold_pinch": "Hold for one and a half seconds.",
+    "next_bread": "Go on to the next bread.",
+    "all_data_sent": "All data sent successfully.",
+    "shift_complete": "Today's work is complete.",
+    "batch_ready": "Batch ready.",
+    # ---- First-launch language selector ----
+    "choose_language": "Choose your language",
+    "choose_language_hint": "Tap a language button below.",
+    "language_saved": "Language saved: {language}",
     # ---- Language names ----
     "language_name": "English",
 }
@@ -316,6 +344,14 @@ _ZH: Dict[str, str] = {
     "pilot_banner_disclaimer": "实时模型预测仅为实验性反馈，绝不能用于生产合格/不合格质量判定。",
     "hud_model_feedback": "模型反馈（实验性）",
     "model_feedback_value": "{label} · {confidence}%——仅为实验性反馈，并非生产判定",
+    "hold_pinch": "保持一秒半。",
+    "next_bread": "请继续下一个面包。",
+    "all_data_sent": "所有数据已成功发送。",
+    "shift_complete": "今天的工作已完成。",
+    "batch_ready": "批次已就绪。",
+    "choose_language": "请选择语言",
+    "choose_language_hint": "请点击下方的语言按钮。",
+    "language_saved": "已保存语言：{language}",
     "language_name": "中文",
 }
 
@@ -457,10 +493,177 @@ _MS: Dict[str, str] = {
     "model_feedback_value": (
         "{label} · {confidence}% — maklum balas percubaan sahaja, bukan keputusan pengeluaran"
     ),
+    "hold_pinch": "Tahan selama satu setengah saat.",
+    "next_bread": "Teruskan ke roti seterusnya.",
+    "all_data_sent": "Semua data berjaya dihantar.",
+    "shift_complete": "Kerja hari ini selesai.",
+    "batch_ready": "Kelompok sedia.",
+    "choose_language": "Pilih bahasa anda",
+    "choose_language_hint": "Tekan butang bahasa di bawah.",
+    "language_saved": "Bahasa disimpan: {language}",
     "language_name": "Bahasa Melayu",
 }
 
-CATALOG: Dict[str, Dict[str, str]] = {"en": _EN, "zh": _ZH, "ms": _MS}
+# ---------------------------------------------------------------------------
+# Bahasa Indonesia (id-ID) — natural everyday Indonesian for factory workers.
+# NEVER copy Bahasa Malaysia here (no sila / cuba / berjaya / sambungkan / imbas /
+# kelompok / penyelia / ralat / butang / tetapan / paparan / peranti).
+# ---------------------------------------------------------------------------
+
+_ID: Dict[str, str] = {
+    # ---- Phase 1 canonical prompts (spoken verbatim by the offline voice guide) ----
+    "connect_glove": "Silakan hubungkan sarung tangan.",
+    "glove_connected": "Sarung tangan terhubung.",
+    "hold_hand_open": "Buka tangan dan jangan bergerak.",
+    "calibration_complete": "Kalibrasi berhasil.",
+    "pinch_bread": "Cubit roti perlahan.",
+    "release_bread": "Lepaskan roti.",
+    "sample_recorded": "Sampel berhasil direkam.",
+    "try_again": "Silakan coba lagi.",
+    "pressure_detected_release": (
+        "Sarung tangan sedang tertekan. Buka tangan, lepaskan roti, lalu coba lagi."
+    ),
+    "hand_moved_retry": (
+        "Tangan bergerak saat kalibrasi. Buka tangan dan jangan bergerak, lalu coba lagi."
+    ),
+    "sensor_fault_check": "Ada masalah pada sensor. Periksa kabel sarung tangan, lalu coba lagi.",
+    "missing_finger": (
+        "Satu sensor ujung jari tidak terbaca. Periksa kabel sarung tangan, lalu coba lagi."
+    ),
+    "baseline_drift": (
+        "Sensor perlu diatur ulang. Buka tangan tanpa roti, lalu kalibrasi ulang."
+    ),
+    "reconnecting_glove": "Sarung tangan terlepas. Silakan hubungkan sarung tangan.",
+    "sampling_rate_warning": "Data sarung tangan tidak lancar. Periksa kabel data USB.",
+    # ---- Worker Mode HUD labels ----
+    "app_title": "Paxini Grip · Mode Pekerja",
+    "admin_title": "Mode Admin / Diagnostik",
+    "view_worker": "Pekerja",
+    "view_tactile": "Sentuhan langsung",
+    "view_diagnostics": "Diagnostik",
+    "hud_instruction": "Petunjuk",
+    "hud_glove_status": "Sarung tangan",
+    "hud_calibration_status": "Kalibrasi",
+    "hud_product": "Produk",
+    "hud_batch": "Batch",
+    "hud_condition": "Kondisi terverifikasi",
+    "hud_task": "Tugas",
+    "hud_specimen": "Sampel berikutnya",
+    "hud_accepted": "Sampel diterima",
+    "hud_rejected": "Sampel ditolak",
+    "hud_today": "Hasil hari ini",
+    "hud_sync": "Kirim data",
+    "hud_last_result": "Hasil terakhir",
+    "hud_shortcuts": "Tombol pintas",
+    "hud_language": "Bahasa",
+    "value_none": "—",
+    "task_progress": "{done} / {target} sampel",
+    "today_progress": "Hari ini: {accepted} diterima · {rejected} ditolak",
+    # ---- Status badges ----
+    "status_glove_connected": "Terhubung",
+    "status_glove_reconnecting": "Menghubungkan ulang",
+    "status_glove_disconnected": "Tidak terhubung",
+    "status_cal_ready": "Siap",
+    "status_cal_calibrating": "Sedang kalibrasi",
+    "status_cal_drift_warning": "Peringatan: sensor bergeser",
+    "status_cal_required": "Perlu kalibrasi ulang",
+    "status_sync_synced": "Semua data terkirim",
+    "status_sync_queued_offline": "Tersimpan, menunggu internet ({count})",
+    "status_sync_syncing": "Sedang mengirim data",
+    "status_sync_error": "Gagal mengirim — data tetap aman di komputer ini",
+    "status_sync_disabled": "Tersimpan di komputer ini",
+    "status_paused": "Dijeda",
+    "status_batch_complete": "Batch selesai",
+    "alert_missing_finger": "Ujung jari tidak terbaca",
+    "alert_baseline_drift": "Sensor bergeser",
+    "alert_recalibration_refused_under_load": (
+        "Kalibrasi ulang belum bisa: sarung tangan tertekan. Buka tangan, lepaskan roti dulu."
+    ),
+    # ---- Batch selection prompts ----
+    "batch_none_selected": "Belum ada batch yang dipilih.",
+    "batch_scan_prompt": "Pindai kode QR atau barcode batch untuk mulai.",
+    "batch_select_prompt": "Pindai kode batch, atau tekan N untuk tugas berikutnya.",
+    "batch_selected": "Batch {batch_id} dipilih: {product}.",
+    "batch_resumed": "Batch {batch_id} dilanjutkan dari sampel {index}.",
+    "batch_complete": "Batch selesai! {target} sampel sudah direkam. Pindai batch berikutnya.",
+    "batch_invalid_code": "Kode batch tidak dikenali. Pindai lagi atau tanya supervisor.",
+    "batch_conflict": "Kode batch ini tidak cocok dengan catatan batch. Tanya supervisor.",
+    "batch_not_ready_no_record": "Sampel tidak direkam: pindai batch dulu.",
+    "task_unknown": "Tugas {task_id} tidak ada di jadwal hari ini.",
+    "no_assigned_tasks": "Tidak ada tugas lagi. Tanya supervisor.",
+    # ---- Quality / error guidance ----
+    "sample_rejected": "Sampel ditolak.",
+    "quality_too_light": "Cubitan terlalu pelan. Cubit sedikit lebih kuat.",
+    "quality_too_short": "Cubitan terlalu cepat. Tahan sebentar, lalu lepaskan.",
+    "quality_too_long": "Cubitan terlalu lama. Cubit, lalu lepaskan dalam beberapa detik.",
+    "quality_too_hard": "Cubitan terlalu keras. Cubit lebih lembut.",
+    "quality_one_finger": "Hanya satu ujung jari yang menyentuh. Cubit dengan semua ujung jari.",
+    "quality_sensor_fault": "Sensor bermasalah saat merekam. Periksa kabel sarung tangan.",
+    "next_specimen": "Berikutnya: sampel {index} dari {target}.",
+    # ---- Undo / correction / supervisor confirmations ----
+    "confirm_saved": "Sampel sudah dikonfirmasi.",
+    "undo_done": "Sampel terakhir dibatalkan. Sampel {specimen_id} akan direkam ulang.",
+    "undo_rejected_done": "Percobaan terakhir yang ditolak sudah dihapus.",
+    "undo_nothing": "Tidak ada yang bisa dibatalkan.",
+    "undo_failed": "Sampel terakhir tidak bisa dibatalkan karena datanya rusak. Tanya supervisor.",
+    "correction_saved": "Koreksi untuk sampel {specimen_id} sudah disimpan.",
+    "supervisor_verified": "Supervisor {supervisor_id} sudah memverifikasi batch {batch_id}.",
+    "paused": "Dijeda. Tekan P untuk melanjutkan.",
+    "resumed": "Dilanjutkan.",
+    "language_switched": "Bahasa: {language}",
+    "shortcuts_help": "S pindai · N tugas berikutnya · U batal · R kalibrasi ulang · P jeda · L bahasa",
+    # ---- Audio cue labels ----
+    "audio_connected": "Bunyi sarung tangan terhubung",
+    "audio_calibrated": "Bunyi kalibrasi berhasil",
+    "audio_sample_accepted": "Bunyi sampel diterima",
+    "audio_sample_rejected": "Bunyi sampel ditolak",
+    "audio_batch_complete": "Bunyi batch selesai",
+    "audio_error": "Bunyi kesalahan",
+    "audio_undo": "Bunyi batal",
+    "audio_scan": "Bunyi batch dipindai",
+    # ---- Verified condition labels (bread QUALITY, never product identity) ----
+    "condition_verified_fresh": "Terverifikasi: segar",
+    "condition_verified_stale": "Terverifikasi: basi",
+    "condition_verified_underproofed": "Terverifikasi: kurang mengembang",
+    "condition_verified_overproofed": "Terverifikasi: terlalu mengembang",
+    "condition_verified_soft": "Terverifikasi: lembut",
+    "condition_verified_firm": "Terverifikasi: padat",
+    # ---- Large on-screen control buttons ----
+    "button_next_task": "Tugas berikutnya",
+    "button_undo": "Batal",
+    "button_recalibrate": "Kalibrasi ulang",
+    "button_pause": "Jeda",
+    "button_resume": "Lanjutkan",
+    "button_language": "Bahasa",
+    "button_confirm": "Konfirmasi",
+    "scan_manual_prompt": "Pindai atau ketik kode batch, lalu tekan Enter: ",
+    # ---- Collection-First Pilot Mode banner / experimental feedback ----
+    "pilot_banner_title": "🧪 MODE PENGUMPULAN DATA UJI COBA",
+    "pilot_banner_objective": (
+        "Tujuan: mengumpulkan rekaman fisik yang bersih dan diberi label secara independen."
+    ),
+    "pilot_banner_disclaimer": (
+        "Prediksi model secara langsung HANYA UMPAN BALIK UJI COBA. "
+        "Jangan pernah dipakai untuk keputusan kualitas lulus/gagal produksi."
+    ),
+    "hud_model_feedback": "Umpan balik model (uji coba)",
+    "model_feedback_value": (
+        "{label} · {confidence}% — hanya umpan balik uji coba, bukan keputusan produksi"
+    ),
+    # ---- Hands-free voice workflow cues / shift lifecycle ----
+    "hold_pinch": "Tahan selama satu setengah detik.",
+    "next_bread": "Lanjutkan ke roti berikutnya.",
+    "all_data_sent": "Semua data berhasil dikirim.",
+    "shift_complete": "Pekerjaan hari ini selesai.",
+    "batch_ready": "Batch siap.",
+    # ---- First-launch language selector ----
+    "choose_language": "Pilih bahasa Anda",
+    "choose_language_hint": "Tekan tombol bahasa di bawah.",
+    "language_saved": "Bahasa disimpan: {language}",
+    "language_name": "Bahasa Indonesia",
+}
+
+CATALOG: Dict[str, Dict[str, str]] = {"en": _EN, "zh": _ZH, "ms": _MS, "id": _ID}
 
 
 class _SafeFormatDict(dict):
@@ -478,13 +681,13 @@ def is_supported_language(lang: Optional[str]) -> bool:
 
 
 def normalize_language(lang: Optional[str], *, strict: bool = False) -> str:
-    """Map a language code or alias (``"BM"``, ``"zh-CN"``) to ``en`` / ``zh`` / ``ms``.
+    """Map a language code or alias (``"BM"``, ``"zh-CN"``, ``"id-ID"``) to ``en`` / ``zh`` / ``ms`` / ``id``.
 
     Unsupported languages fall back to English unless ``strict=True`` (then ``ValueError``).
     """
     if lang is None or not str(lang).strip():
         if strict:
-            raise ValueError("Language code must be non-empty (supported: en, zh, ms)")
+            raise ValueError("Language code must be non-empty (supported: en, zh, ms, id)")
         return DEFAULT_LANGUAGE
     key = str(lang).strip().lower().replace("-", "_").replace(" ", "_")
     resolved = LANGUAGE_ALIASES.get(key)
@@ -519,6 +722,11 @@ def t(key: str, lang: Optional[str] = DEFAULT_LANGUAGE, /, **kwargs: object) -> 
     return template
 
 
+def language_tag(lang: Optional[str]) -> str:
+    """BCP-47 tag for a (normalised) language code, e.g. ``"id"`` -> ``"id-ID"``."""
+    return LANGUAGE_TAGS[normalize_language(lang)]
+
+
 def has_key(key: str) -> bool:
     return key in _EN
 
@@ -528,7 +736,7 @@ def all_keys() -> Tuple[str, ...]:
 
 
 def next_language(lang: Optional[str]) -> str:
-    """Cycle ``en -> zh -> ms -> en`` (single-key language switch)."""
+    """Cycle ``en -> zh -> ms -> id -> en`` (single-key language switch)."""
     code = normalize_language(lang)
     idx = SUPPORTED_LANGUAGES.index(code)
     return SUPPORTED_LANGUAGES[(idx + 1) % len(SUPPORTED_LANGUAGES)]
@@ -574,7 +782,7 @@ def missing_translations(
 
 
 def assert_catalog_complete() -> None:
-    """Raise ``AssertionError`` unless en/zh/ms have 100% key parity and non-empty strings."""
+    """Raise ``AssertionError`` unless en/zh/ms/id have 100% key parity and non-empty strings."""
     from .worker_hardware import PROMPT_KEYS
 
     problems = missing_translations()
@@ -589,11 +797,13 @@ __all__ = [
     "CATALOG",
     "DEFAULT_LANGUAGE",
     "LANGUAGE_ALIASES",
+    "LANGUAGE_TAGS",
     "SUPPORTED_LANGUAGES",
     "all_keys",
     "assert_catalog_complete",
     "has_key",
     "is_supported_language",
+    "language_tag",
     "missing_translations",
     "next_language",
     "normalize_language",

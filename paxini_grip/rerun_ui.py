@@ -1299,6 +1299,9 @@ WORKER_SYNC_BADGES = {"synced": "🟢", "syncing": "🔵", "queued_offline": "�
 WORKER_FEEDBACK_BADGES = {"success": "✅", "error": "❌", "warning": "⚠️", "info": "ℹ️", "": ""}
 WORKER_INSTRUCTION_BADGES = {"success": "🟢", "error": "🔴", "warning": "🟡", "action": "🔵", "info": "⚪"}
 WORKER_CONTROL_KEYS = ("next_task", "undo", "recalibrate", "pause", "language", "confirm")
+# First-launch language selector: one large tile per language (Indonesian first for id-ID sites).
+WORKER_LANGUAGE_CHOICES = ("id", "en", "zh", "ms")
+WORKER_LANGUAGE_CONTROL_KEYS = tuple(f"lang_{code}" for code in WORKER_LANGUAGE_CHOICES)
 
 _WORKER_BANNER_COLORS = {
     "success": (32, 158, 104),
@@ -1346,6 +1349,8 @@ class WorkerHudSnapshot:
     autonomous_decision_allowed: bool = False
     decision_mode: str = "experimental_feedback_only"
     model_feedback: Optional[Dict[str, object]] = None
+    # First-launch language selector (large 4-language tiles replace the normal controls)
+    language_selection: bool = False
 
 
 def format_worker_pilot_banner_markdown(s: WorkerHudSnapshot) -> str:
@@ -1403,6 +1408,14 @@ def format_worker_instruction_markdown(s: WorkerHudSnapshot) -> str:
     """Large, colour-coded instruction panel in the worker's language."""
     from .i18n import t
 
+    if s.language_selection:
+        order = [s.lang] + [c for c in WORKER_LANGUAGE_CHOICES if c != s.lang]
+        lines = ["# 🌐 " + " · ".join(t("choose_language", c) for c in order)]
+        lines.append(f"## {t('choose_language_hint', s.lang)}")
+        for idx, code in enumerate(WORKER_LANGUAGE_CHOICES, start=1):
+            mark = "🟢 " if code == s.lang else ""
+            lines.append(f"### {mark}{idx} · {t('language_name', code)}")
+        return "\n\n".join(lines)
     badge = WORKER_INSTRUCTION_BADGES.get(s.instruction_kind, "🔵")
     lines = [f"# {badge} {t(s.instruction_key, s.lang, **s.instruction_kwargs)}"]
     if s.feedback_key:
@@ -1661,6 +1674,42 @@ def _wrap_text(draw, text: str, font, max_width: int) -> List[str]:
     return lines
 
 
+def worker_banner_text(s: WorkerHudSnapshot) -> Tuple[str, List[str]]:
+    """Headline + secondary lines shown on the big banner (pure text; used by layout tests)."""
+    from .i18n import t
+
+    if s.language_selection:
+        others = [t("choose_language", c) for c in WORKER_LANGUAGE_CHOICES if c != s.lang]
+        return t("choose_language", s.lang), [" · ".join(others), t("choose_language_hint", s.lang)]
+    headline = t(s.instruction_key, s.lang, **s.instruction_kwargs)
+    sub_parts = []
+    if s.feedback_key:
+        sub_parts.append(t(s.feedback_key, s.lang, **s.feedback_kwargs))
+    if s.guidance_key:
+        sub_parts.append(t(s.guidance_key, s.lang, **s.guidance_kwargs))
+    sub_parts += [t(k, s.lang) for k in s.alerts]
+    return headline, sub_parts
+
+
+WORKER_BANNER_HEADLINE_PT = 68
+WORKER_BANNER_SUB_PT = 32
+WORKER_BANNER_MAX_HEADLINE_LINES = 2
+
+
+WORKER_BANNER_MIN_HEADLINE_PT = 44
+
+
+def fit_worker_headline(draw, text: str, max_width: int) -> Tuple[int, List[str]]:
+    """Largest headline size (68 -> 44 pt) whose word-wrap fits in 2 lines; never truncates silently
+    above the minimum size. Returns ``(font_size, lines)``; lines are capped at 2 only as a last resort."""
+    size = WORKER_BANNER_HEADLINE_PT
+    while True:
+        lines = _wrap_text(draw, text, _worker_font(size, True), max_width)
+        if len(lines) <= WORKER_BANNER_MAX_HEADLINE_LINES or size <= WORKER_BANNER_MIN_HEADLINE_PT:
+            return size, lines[:WORKER_BANNER_MAX_HEADLINE_LINES]
+        size -= 4
+
+
 def render_worker_banner(s: WorkerHudSnapshot, width: int = 1600, height: int = 230) -> np.ndarray:
     """Large high-contrast instruction banner (RGB uint8) readable from arm's length with gloves on."""
     from PIL import Image, ImageDraw
@@ -1672,22 +1721,17 @@ def render_worker_banner(s: WorkerHudSnapshot, width: int = 1600, height: int = 
     img = Image.new("RGB", (width, height), (16, 38, 44))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle((8, 8, width - 8, height - 8), radius=26, fill=bg)
-    headline = t(s.instruction_key, s.lang, **s.instruction_kwargs)
-    sub_parts = []
-    if s.feedback_key:
-        sub_parts.append(t(s.feedback_key, s.lang, **s.feedback_kwargs))
-    if s.guidance_key:
-        sub_parts.append(t(s.guidance_key, s.lang, **s.guidance_kwargs))
-    sub_parts += [t(k, s.lang) for k in s.alerts]
+    headline, sub_parts = worker_banner_text(s)
     sub = "  ·  ".join(p for p in sub_parts if p and p != headline)
-    big = _worker_font(68, True)
-    lines = _wrap_text(draw, headline, big, width - 80)[:2]
-    y = 30 if sub else (height - 82 * len(lines)) // 2
+    size, lines = fit_worker_headline(draw, headline, width - 80)
+    big = _worker_font(size, True)
+    step = int(round(size * 1.2))
+    y = 30 if sub else (height - step * len(lines)) // 2
     for line in lines:
         draw.text((40, y), line, font=big, fill=(255, 255, 255))
-        y += 82
+        y += step
     if sub:
-        small = _worker_font(32, False)
+        small = _worker_font(WORKER_BANNER_SUB_PT, False)
         for line in _wrap_text(draw, sub, small, width - 80)[: max(1, 3 - len(lines))]:
             draw.text((40, y + 4), line, font=small, fill=(240, 246, 244))
             y += 40
@@ -1754,10 +1798,26 @@ class WorkerRerunHud:
         self._events: "SimpleQueue[str]" = SimpleQueue()
         self._closing = threading.Event()
         self._viewer = None
+        self.language_selection = False
 
     # ---- layout -----------------------------------------------------------
     def control_keys(self) -> Tuple[str, ...]:
-        return WORKER_CONTROL_KEYS if self.controls_enabled else ()
+        if not self.controls_enabled:
+            return ()
+        return WORKER_LANGUAGE_CONTROL_KEYS if self.language_selection else WORKER_CONTROL_KEYS
+
+    def set_language_selection(self, active: bool) -> None:
+        """Swap the control row between the 4 language tiles and the normal worker buttons."""
+        active = bool(active)
+        if active == self.language_selection:
+            return
+        self.language_selection = active
+        if self.controls_enabled:
+            for path in self._buttons.values():
+                self.rr.log(path, self.rr.Clear.flat(), static=True)
+            self._buttons.clear()
+            self._last_controls_key = None
+        self.send_blueprint()
 
     def send_blueprint(self) -> None:
         self.rr.send_blueprint(
@@ -1810,6 +1870,7 @@ class WorkerRerunHud:
     def render(self, s: WorkerHudSnapshot) -> None:
         rr = self.rr
         self.set_language(s.lang)
+        self.set_language_selection(s.language_selection)
         instr = format_worker_instruction_markdown(s)
         status = format_worker_status_markdown(s)
         admin = format_worker_admin_markdown(s) if self.admin else ""
@@ -1820,14 +1881,15 @@ class WorkerRerunHud:
                 rr.log("admin/diagnostics", rr.TextDocument(admin, media_type="text/markdown"))
             self._last_text = (instr, status, admin)
         if self.banner:
-            key = (s.lang, s.instruction_key, tuple(sorted(s.instruction_kwargs.items())), s.instruction_kind,
+            key = (s.lang, s.language_selection, s.instruction_key,
+                   tuple(sorted(s.instruction_kwargs.items())), s.instruction_kind,
                    s.feedback_kind, s.feedback_key, tuple(sorted(s.feedback_kwargs.items())), s.guidance_key,
                    tuple(sorted(s.guidance_kwargs.items())), s.alerts)
             if key != self._last_banner_key:
                 rr.log("worker/banner", rr.Image(render_worker_banner(s)))
                 self._last_banner_key = key
         if self.controls_enabled:
-            ckey = (s.lang, s.paused)
+            ckey = (s.lang, s.paused, s.language_selection)
             if ckey != self._last_controls_key:
                 self._paint_controls(s)
                 self._last_controls_key = ckey
@@ -1835,6 +1897,10 @@ class WorkerRerunHud:
     def _paint_controls(self, s: WorkerHudSnapshot) -> None:
         from .i18n import t
 
+        if self.language_selection:
+            for code, key in zip(WORKER_LANGUAGE_CHOICES, WORKER_LANGUAGE_CONTROL_KEYS):
+                self._button(key, t("language_name", code), primary=(code == s.lang))
+            return
         labels = {
             "next_task": t("button_next_task", s.lang),
             "undo": t("button_undo", s.lang),

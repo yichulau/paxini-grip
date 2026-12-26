@@ -16,6 +16,17 @@ This packaging system cleanly separates **one-time administrative setup** from *
 
 ---
 
+### Worker language & quick-start sheets
+- First launch shows a large 4-tile language screen (**Bahasa Indonesia** · English · 中文 · Bahasa Melayu); the choice is
+  saved in `~/Library/Application Support/PaxiniGrip/config/language_preference.json` (outside the `.app`).
+- Admin default: `paxini-grip set-default-language id-ID` (writes `PAXINI_DEFAULT_LANGUAGE` into `pilot_config.env`;
+  templates: [`pilot_config.env`](pilot_config.env), [`pilot_config.id-ID.env`](pilot_config.id-ID.env)).
+- Offline spoken guidance with macOS `say` (Damayanti for `id-ID`): `paxini-grip voice-check --language id`.
+- Quick-start sheets: `bash packaging/macos/quick_start/render_quick_start.sh <out> <version> <sha7>` renders and verifies
+  (exactly 1 A4 page, no overflow) the EN/中文/BM sheet **and** the Indonesian sheet; `build_macos_worker_app.py` bundles the
+  rendered sheets from `docs/quick_start/` into `Contents/Resources/quick_start/`.
+- Standalone DMG admin guide template: [`ADMIN_PROVISIONING.md`](ADMIN_PROVISIONING.md).
+
 ## 2. One-Time Administrative Setup & Provisioning
 
 ### A. Install Runtime & Build `Paxini Grip.app`
@@ -34,7 +45,7 @@ export HF_TOKEN="<fine-grained-private-hf-token>"
 .venv/bin/paxini-grip provision-worker \
   --device-id glove_01 \
   --site-id bakery_line_a \
-  --language en \
+  --language id-ID \
   --model-repo YiChuLau/paxini-factory-model \
   --dataset-repo YiChuLau/paxini-factory-shifts \
   --hf-token-env HF_TOKEN
