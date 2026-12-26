@@ -70,7 +70,7 @@ flowchart LR
 | **R** | Recalibrate (hand open, no bread) |
 | **P** | Pause / continue |
 | **L** | Language: English → 中文 → Bahasa Melayu → Bahasa Indonesia |
-| **1**–**4** | First-launch language screen: 1 Bahasa Indonesia · 2 English · 3 中文 · 4 Bahasa Melayu |
+| **1**–**4** | Choose a language directly, anytime (first-launch screen and during work): 1 Bahasa Indonesia · 2 English · 3 中文 · 4 Bahasa Melayu. The same four tiles are always shown on screen — tap one. |
 | **C** | Confirm the last sample |
 
 ## Key phrases · 关键提示 · Frasa utama · Frasa penting

@@ -23,6 +23,9 @@ Everyday flow (gloved hands, almost no keyboard / mouse):
 - First launch: a large 4-tile language selector (Bahasa Indonesia / English / 中文 / Bahasa
   Melayu) is shown until the worker taps one; the choice persists in the worker home
   (:mod:`paxini_grip.language_prefs`), outside the ``.app`` bundle.
+- Throughout Worker Mode the same 4 native-name tiles stay visible as a direct-select language
+  bar (keys 1-4 do the same; L still cycles). A live switch re-localises the HUD, buttons,
+  feedback and spoken guidance at once and is saved, without touching the batch session.
 """
 from __future__ import annotations
 
@@ -169,7 +172,8 @@ WORKER_KEY_ACTIONS: Dict[str, str] = {
     "c": "confirm",
     "d": "diagnostics",
     "q": "quit",
-    # First-launch language selector (also clickable as large Rerun tiles)
+    # Direct language selection (no cycling) on the first-launch selector AND anytime during
+    # Worker Mode; also clickable as the persistent native-name Rerun language tiles.
     "1": "lang_id",
     "2": "lang_en",
     "3": "lang_zh",
@@ -1571,9 +1575,11 @@ class WorkerModeController:
             # Previewing on the first-launch selector: speak the language name, do not save yet.
             self._say("language_name", force=True)
             return self.lang
+        # Live switch: never touches the phase, calibration or batch session (no progress lost).
         self._set_feedback("info", "language_switched", language=t("language_name", self.lang))
         self._say("language_name", force=True)
         self._persist_language("worker_switch")
+        self.announce()  # re-speak the current instruction + guidance in the new language
         return self.lang
 
     def choose_language(self, lang: Optional[str] = None, *, source: str = "first_launch") -> str:

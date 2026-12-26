@@ -1299,9 +1299,22 @@ WORKER_SYNC_BADGES = {"synced": "🟢", "syncing": "🔵", "queued_offline": "�
 WORKER_FEEDBACK_BADGES = {"success": "✅", "error": "❌", "warning": "⚠️", "info": "ℹ️", "": ""}
 WORKER_INSTRUCTION_BADGES = {"success": "🟢", "error": "🔴", "warning": "🟡", "action": "🔵", "info": "⚪"}
 WORKER_CONTROL_KEYS = ("next_task", "undo", "recalibrate", "pause", "language", "confirm")
-# First-launch language selector: one large tile per language (Indonesian first for id-ID sites).
+# One large native-name tile per language (Indonesian first for id-ID sites). These tiles are the
+# whole control row on the first-launch selector AND a persistent direct-select language bar
+# (no cycling) throughout Worker Mode; keys 1-4 select the same languages directly.
 WORKER_LANGUAGE_CHOICES = ("id", "en", "zh", "ms")
 WORKER_LANGUAGE_CONTROL_KEYS = tuple(f"lang_{code}" for code in WORKER_LANGUAGE_CHOICES)
+
+
+def format_worker_language_bar_markdown(lang: str) -> str:
+    """Always-visible direct-select line: ``🌐 1 Bahasa Indonesia · 2 **English** · 3 中文 · 4 Bahasa Melayu``."""
+    from .i18n import t
+
+    parts = []
+    for idx, code in enumerate(WORKER_LANGUAGE_CHOICES, start=1):
+        name = t("language_name", code)
+        parts.append(f"`{idx}` 🟢 **{name}**" if code == lang else f"`{idx}` {name}")
+    return "🌐 " + " · ".join(parts)
 
 _WORKER_BANNER_COLORS = {
     "success": (32, 158, 104),
@@ -1476,7 +1489,8 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
     if s.batch_id and s.task_target:
         out += ["", f"`{worker_progress_bar(s.task_done, s.task_target)}`"]
     out += ["", f"*{t('hud_shortcuts', lang)}: {t('shortcuts_help', lang)}*",
-            f"*{t('hud_language', lang)}: {t('language_name', lang)}*"]
+            f"*{t('hud_language', lang)}: {t('language_name', lang)}*",
+            "", format_worker_language_bar_markdown(lang)]
     return "\n".join(out)
 
 
@@ -1531,7 +1545,9 @@ def worker_mode_layout_spec(
         "status": "worker/status",
         "domes": [f"sensor/{slug}/surface" for _, slug in finger_specs],
         "force_trace": "signals/fz",
-        "controls": [f"worker/controls/{k}" for k in control_keys],
+        "controls": [f"worker/controls/{k}" for k in control_keys if k not in WORKER_LANGUAGE_CONTROL_KEYS],
+        # Persistent native-name direct-select language tiles (own row, never cycles).
+        "language_bar": [f"worker/controls/{k}" for k in control_keys if k in WORKER_LANGUAGE_CONTROL_KEYS],
     }
     spec: Dict[str, object] = {"primary": primary, "diagnostics": None}
     if admin_diagnostics:
@@ -1593,9 +1609,13 @@ def build_worker_mode_blueprint(
     body = rrb.Horizontal(status_view, tactile, column_shares=[0.38, 0.62])
     rows = [instruction_view, body]
     shares = [0.22, 0.78]
-    if prim["controls"]:
-        rows.append(rrb.Horizontal(*[tile(o) for o in prim["controls"]]))
+    control_rows = [o for o in (prim["controls"], prim["language_bar"]) if o]
+    for origins in control_rows:
+        rows.append(rrb.Horizontal(*[tile(o) for o in origins]))
+    if len(control_rows) == 1:
         shares = [0.20, 0.68, 0.12]
+    elif len(control_rows) == 2:
+        shares = [0.19, 0.61, 0.10, 0.10]
     primary = rrb.Vertical(*rows, row_shares=shares, name=t("view_worker", lang))
 
     root = primary
@@ -1804,7 +1824,10 @@ class WorkerRerunHud:
     def control_keys(self) -> Tuple[str, ...]:
         if not self.controls_enabled:
             return ()
-        return WORKER_LANGUAGE_CONTROL_KEYS if self.language_selection else WORKER_CONTROL_KEYS
+        if self.language_selection:
+            return WORKER_LANGUAGE_CONTROL_KEYS
+        # Normal Worker Mode: worker buttons + the persistent direct-select language bar.
+        return WORKER_CONTROL_KEYS + WORKER_LANGUAGE_CONTROL_KEYS
 
     def set_language_selection(self, active: bool) -> None:
         """Swap the control row between the 4 language tiles and the normal worker buttons."""
@@ -1897,16 +1920,16 @@ class WorkerRerunHud:
     def _paint_controls(self, s: WorkerHudSnapshot) -> None:
         from .i18n import t
 
+        for code, key in zip(WORKER_LANGUAGE_CHOICES, WORKER_LANGUAGE_CONTROL_KEYS):
+            self._button(key, t("language_name", code), primary=(code == s.lang))
         if self.language_selection:
-            for code, key in zip(WORKER_LANGUAGE_CHOICES, WORKER_LANGUAGE_CONTROL_KEYS):
-                self._button(key, t("language_name", code), primary=(code == s.lang))
             return
         labels = {
             "next_task": t("button_next_task", s.lang),
             "undo": t("button_undo", s.lang),
             "recalibrate": t("button_recalibrate", s.lang),
             "pause": t("button_resume" if s.paused else "button_pause", s.lang),
-            "language": t("language_name", s.lang),
+            "language": f"{t('button_language', s.lang)} (L)",  # cycle key; direct tiles are below
             "confirm": t("button_confirm", s.lang),
         }
         for key in WORKER_CONTROL_KEYS:

@@ -449,7 +449,9 @@ def test_rerun_hud_swaps_control_row_to_four_language_tiles(tmp_path: Path):
     assert rr.blueprints, "blueprint re-sent for the selector layout"
     rig.c.handle_action("lang_ms", now=0.0)
     hud.render(rig.c.hud_snapshot())
-    assert hud.control_keys() == WORKER_CONTROL_KEYS and set(hud._buttons) == set(WORKER_CONTROL_KEYS)
+    # Normal Worker Mode keeps the worker buttons AND the persistent direct-select language bar.
+    normal = WORKER_CONTROL_KEYS + WORKER_LANGUAGE_CONTROL_KEYS
+    assert hud.control_keys() == normal and set(hud._buttons) == set(normal)
     assert any(p.startswith("worker/controls/lang_id/") and payload == "clear" for p, payload in rr.logged)
     bp = build_worker_mode_blueprint([], lang="id", control_keys=WORKER_LANGUAGE_CONTROL_KEYS)
     assert bp is not None
