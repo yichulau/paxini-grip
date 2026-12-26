@@ -1575,6 +1575,7 @@ class WorkerDatasetSink:
         self.last_qc_training_eligible: Optional[bool] = None
         self.last_qc_reason_codes: Tuple[str, ...] = ()
         self.last_saved_meta: Optional[Dict[str, Any]] = None
+        self.last_canonical_record: Optional[Dict[str, Any]] = None
 
     @property
     def last_qc_result(self) -> Optional[Dict[str, Any]]:
@@ -1758,6 +1759,44 @@ class WorkerDatasetSink:
             )
         )
         eff_src_spec = meta.get("source_specimen_id") or pinch.source_specimen_id
+        # Validate all explicitly provided ground-truth source fields fail-closed
+        # (never silently overwrite ground_truth_source='model_prediction' with a valid default!)
+        from .task_schema import is_missing_label, validate_label_source
+
+        explicit_gt_src = meta.get("ground_truth_source")
+        explicit_lbl_src = meta.get("label_source")
+        explicit_prov_src = meta.get("label_provenance")
+        for cand_src in (explicit_gt_src, explicit_lbl_src, explicit_prov_src):
+            if cand_src is not None and str(cand_src).strip():
+                validate_label_source(str(cand_src), allow_unlabelled=True)
+
+        eff_gt_source = (
+            str(explicit_gt_src).strip()
+            if explicit_gt_src not in (None, "")
+            else (
+                str(explicit_lbl_src).strip()
+                if explicit_lbl_src not in (None, "")
+                else (
+                    str(explicit_prov_src).strip()
+                    if explicit_prov_src not in (None, "")
+                    else "independent_batch_verification"
+                )
+            )
+        )
+
+        # Never fabricate a synthetic SKU like "bread" when product_identity is omitted!
+        raw_prod_id = meta.get("product_identity")
+        eff_product_id = (
+            str(raw_prod_id).strip()
+            if not is_missing_label(raw_prod_id)
+            else "unspecified"
+        )
+        eff_object_label = (
+            meta.get("ground_truth_label")
+            or (eff_product_id if eff_product_id != "unspecified" else None)
+            or "unlabelled"
+        )
+
         saved = rec.save_episode(
             timestamps_s=pinch.timestamps_s,
             taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
@@ -1767,8 +1806,8 @@ class WorkerDatasetSink:
                 **meta,
                 "model_prediction_before_update": pred_obj,
                 **policy.to_metadata(),
-                "object_label": meta.get("ground_truth_label") or meta.get("product_identity", "bread"),
-                "product_id": meta.get("product_identity", "bread"),
+                "object_label": eff_object_label,
+                "product_id": eff_product_id,
                 "sample_id": meta.get("specimen_id"),
                 "physical_specimen_id": meta.get("specimen_id"),
                 "operator_id": meta.get("worker_id", ""),
@@ -1777,7 +1816,7 @@ class WorkerDatasetSink:
                 "session_id": self.session_id,
                 "calibration_version": str(meta.get("calibration_id") or "cal_v1"),
                 "model_version": self.model_version,
-                "ground_truth_source": meta.get("label_provenance", "independent_batch_verification"),
+                "ground_truth_source": eff_gt_source,
                 "prediction": dict(pred_obj) if isinstance(pred_obj, Mapping) else None,
                 "confidence": conf_val,
                 "derived_features": dict(meta.get("quality") or {}),
@@ -1803,8 +1842,81 @@ class WorkerDatasetSink:
         self.last_qc_status = qc_status
         self.last_qc_training_eligible = qc_eligible
         self.last_qc_reason_codes = qc_reasons
+
+        # Emit and validate canonical 13-field v2.0.0 worker collection record (Section 5)
+        from .worker_collection_schema import (
+            build_calibration_health_snapshot,
+            upgrade_legacy_record,
+            validate_worker_collection_record,
+        )
+
+        cal_health_in = meta.get("calibration_and_sensor_health")
+        if isinstance(cal_health_in, Mapping):
+            cal_health = build_calibration_health_snapshot(
+                calibration_id=str(cal_health_in.get("calibration_id") or meta.get("calibration_id") or "cal_v1"),
+                calibration_timestamp=cal_health_in.get("calibration_timestamp"),
+                tare_offset=cal_health_in.get("tare_offset"),
+                dead_finger_flags=cal_health_in.get("dead_finger_flags"),
+                active_taxel_count=cal_health_in.get("active_taxel_count", len(names) * n_tax),
+                firmware_version=str(cal_health_in.get("firmware_version") or meta.get("firmware_version") or "unknown"),
+                driver_version=str(cal_health_in.get("driver_version") or saved.get("software_version") or "paxini_grip_0.1.0"),
+                calibration_valid=bool(cal_health_in.get("calibration_valid", True)),
+                sensor_faults=tuple(cal_health_in.get("sensor_faults") or sorted(pinch.sensor_faults)),
+            )
+        else:
+            cal_health = build_calibration_health_snapshot(
+                calibration_id=str(meta.get("calibration_id") or saved.get("calibration_version") or "cal_v1"),
+                calibration_timestamp=meta.get("calibration_timestamp"),
+                tare_offset=meta.get("tare_offset") if isinstance(meta.get("tare_offset"), Mapping) else {},
+                dead_finger_flags={n: (n in pinch.sensor_faults) for n in names},
+                active_taxel_count=len(names) * n_tax,
+                firmware_version=str(meta.get("firmware_version") or "unknown"),
+                driver_version=str(saved.get("software_version") or "paxini_grip_0.1.0"),
+                calibration_valid=bool(meta.get("calibration_valid", True)),
+                sensor_faults=sorted(pinch.sensor_faults),
+            )
+        enriched_for_canonical = dict(saved)
+        enriched_for_canonical["calibration_and_sensor_health"] = cal_health
+        canonical = upgrade_legacy_record(enriched_for_canonical)
+        val_errs = validate_worker_collection_record(canonical)
+        if val_errs:
+            raise ValueError("Invalid canonical worker collection record: " + "; ".join(val_errs))
+
+        # Persist additive Section 5 canonical fields cleanly onto _meta.json without breaking v1/v2 keys
+        meta_file_rel = str(saved.get("meta_file") or f"episodes/{saved['episode_id']}_meta.json")
+        meta_path = rec.root_dir / meta_file_rel
+        if meta_path.exists():
+            saved = self._sync_canonical_fields_on_disk(meta_path, canonical)
+
+        self.last_canonical_record = canonical
         self.last_saved_meta = dict(saved)
         return str(rec.root_dir / str(saved["npz_file"]))
+
+    @staticmethod
+    def _sync_canonical_fields_on_disk(meta_path: Path, canonical: Dict[str, Any]) -> Dict[str, Any]:
+        """Atomically mirror canonical v2.0.0 fields + `worker_collection_record` onto `_meta.json`."""
+        import json
+        from .dataset_recorder import _atomic_write_text
+
+        disk_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        disk_meta["schema_version"] = canonical["schema_version"]
+        disk_meta["original_recording_id"] = canonical["original_recording_id"]
+        disk_meta["product_identity"] = canonical["product_identity"]
+        disk_meta["freshness"] = canonical["freshness"]
+        disk_meta["proofing_condition"] = canonical["proofing_condition"]
+        disk_meta["texture_firmness"] = canonical["texture_firmness"]
+        disk_meta["physical_properties"] = canonical["physical_properties"]
+        disk_meta["operator_pseudonym"] = canonical["operator_pseudonym"]
+        disk_meta["device_pseudonym"] = canonical["device_pseudonym"]
+        disk_meta["provenance"] = canonical["provenance"]
+        disk_meta["calibration_and_sensor_health"] = canonical["calibration_and_sensor_health"]
+        disk_meta["label_source"] = canonical["label_source"]
+        disk_meta["label_corrections"] = canonical["label_corrections"]
+        disk_meta["missing_label_indicators"] = canonical["missing_label_indicators"]
+        disk_meta["training_eligibility_by_task"] = canonical["training_eligibility_by_task"]
+        disk_meta["worker_collection_record"] = canonical
+        _atomic_write_text(meta_path, json.dumps(disk_meta, indent=2, default=str))
+        return disk_meta
 
     def validate_undo(self, ep: EpisodeRecord) -> None:
         """Verify that ``ep``'s on-disk manifest AND `_meta.json` are readable and complete before committing an undo."""
@@ -1821,7 +1933,7 @@ class WorkerDatasetSink:
         path = Path(ep.data_ref)
         root = self._dataset_root_for_npz(path)
         task, finger_names, n_taxels, entry = self._load_valid_manifest_entry(root, path.stem)
-        self._validate_episode_meta_file(root, path.stem, entry)
+        meta_path = self._validate_episode_meta_file(root, path.stem, entry)
         actor = ep.worker_id or self.device_id or "worker"
         reason = ep.reject_reason or "worker_undo"
         cached = self._recorders.get(root)
@@ -1832,6 +1944,7 @@ class WorkerDatasetSink:
                 and int(cached.n_taxels) == n_taxels
             ):
                 cached.undo_episode(path.stem, actor=actor, reason=reason)
+                self._refresh_canonical_after_disk_mutation(meta_path)
                 return
             self._recorders.pop(root, None)
         from .dataset_recorder import VisuoTactileDatasetRecorder
@@ -1845,6 +1958,26 @@ class WorkerDatasetSink:
             n_taxels=n_taxels,
         )
         rec.undo_episode(path.stem, actor=actor, reason=reason)
+        self._refresh_canonical_after_disk_mutation(meta_path)
+
+    def _refresh_canonical_after_disk_mutation(self, meta_path: Path) -> Optional[Dict[str, Any]]:
+        """Re-sync canonical v2.0.0 top-level fields and embedded record on disk after undo/correction."""
+        if not meta_path.exists():
+            return None
+        import json
+        from .worker_collection_schema import (
+            upgrade_legacy_record,
+            validate_worker_collection_record,
+        )
+
+        disk_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        canonical = upgrade_legacy_record(disk_meta)
+        val_errs = validate_worker_collection_record(canonical)
+        if val_errs:
+            raise ValueError("Invalid canonical record after disk mutation: " + "; ".join(val_errs))
+        self._sync_canonical_fields_on_disk(meta_path, canonical)
+        self.last_canonical_record = canonical
+        return canonical
 
     def correct_episode_label(
         self,
@@ -1858,35 +1991,39 @@ class WorkerDatasetSink:
         """Apply an auditable supervisor label correction on disk (fail-closed + `corrections.jsonl`)."""
         path = Path(data_ref)
         root = self._dataset_root_for_npz(path)
-        task, finger_names, n_taxels = self._load_valid_manifest(root, path.stem)
+        task, finger_names, n_taxels, entry = self._load_valid_manifest_entry(root, path.stem)
+        meta_path = self._validate_episode_meta_file(root, path.stem, entry)
         cached = self._recorders.get(root)
         if cached is not None and (
             cached.task == task
             and list(cached.finger_names) == finger_names
             and int(cached.n_taxels) == n_taxels
         ):
-            return cached.correct_episode_label(
+            res = cached.correct_episode_label(
                 path.stem,
                 new_label,
                 supervisor_id=supervisor_id,
                 reason=reason,
                 actor=actor,
             )
-        from .dataset_recorder import VisuoTactileDatasetRecorder
+        else:
+            from .dataset_recorder import VisuoTactileDatasetRecorder
 
-        rec = VisuoTactileDatasetRecorder(
-            root_dir=root,
-            task=task,
-            finger_names=finger_names,
-            n_taxels=n_taxels,
-        )
-        return rec.correct_episode_label(
-            path.stem,
-            new_label,
-            supervisor_id=supervisor_id,
-            reason=reason,
-            actor=actor,
-        )
+            rec = VisuoTactileDatasetRecorder(
+                root_dir=root,
+                task=task,
+                finger_names=finger_names,
+                n_taxels=n_taxels,
+            )
+            res = rec.correct_episode_label(
+                path.stem,
+                new_label,
+                supervisor_id=supervisor_id,
+                reason=reason,
+                actor=actor,
+            )
+        self._refresh_canonical_after_disk_mutation(meta_path)
+        return res
 
 
 def _handle_shift_undo(
