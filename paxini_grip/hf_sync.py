@@ -537,7 +537,7 @@ def pack_shift_archive(
             }
             zf.writestr("shift_meta.json", json.dumps(meta, indent=2))
 
-        with tmp_zip.open("rb") as fh:
+        with tmp_zip.open("r+b") as fh:
             os.fsync(fh.fileno())
         os.replace(tmp_zip, out_zip)
     finally:
@@ -1575,7 +1575,10 @@ def _atomic_download_verified_zip(
         )
         if expected_sha256:
             verify_file_sha256(cached, expected_sha256)
-        shutil.copy2(cached, tmp_p)
+        with Path(cached).open("rb") as src_fh, tmp_p.open("wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh, length=1 << 20)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
         if expected_sha256:
             verify_file_sha256(tmp_p, expected_sha256)
         if not zipfile.is_zipfile(tmp_p):
@@ -1586,8 +1589,6 @@ def _atomic_download_verified_zip(
                 raise IntegrityCheckError(
                     f"Corrupted zip member {bad_member!r} inside {remote_filename}"
                 )
-        with tmp_p.open("rb") as fh:
-            os.fsync(fh.fileno())
         os.replace(tmp_p, local_path)
         return _sha256_file(local_path)
     finally:

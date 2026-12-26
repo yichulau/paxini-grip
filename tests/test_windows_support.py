@@ -563,3 +563,62 @@ def test_verify_windows_installer_pe_subsystem_parser(tmp_path: Path):
         p = tmp_path / f"sample_{sub}.exe"
         p.write_bytes(bytes(buf))
         assert verifier.read_pe_subsystem(p) == sub
+
+
+def test_no_readonly_fsync_calls_in_repo():
+    """Windows raises EBADF when os.fsync() is called on a read-only ('r'/'rb') file handle."""
+    import ast
+
+    offenders: list[str] = []
+    for folder in ("paxini_grip", "scripts", "packaging"):
+        base = REPO_ROOT / folder
+        if not base.exists():
+            continue
+        for py in sorted(base.rglob("*.py")):
+            if "__pycache__" in py.parts:
+                continue
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.With):
+                    continue
+                ro_vars: set[str] = set()
+                for item in node.items:
+                    call = item.context_expr
+                    if not isinstance(call, ast.Call):
+                        continue
+                    func = call.func
+                    is_open = (isinstance(func, ast.Name) and func.id == "open") or (
+                        isinstance(func, ast.Attribute) and func.attr == "open"
+                    )
+                    if not is_open:
+                        continue
+                    mode_arg = None
+                    if isinstance(func, ast.Attribute) and call.args:
+                        mode_arg = call.args[0]
+                    elif isinstance(func, ast.Name) and len(call.args) >= 2:
+                        mode_arg = call.args[1]
+                    for kw in call.keywords:
+                        if kw.arg == "mode":
+                            mode_arg = kw.value
+                    mode_val = mode_arg.value if isinstance(mode_arg, ast.Constant) else "r"
+                    if isinstance(mode_val, str) and mode_val in ("r", "rb", "rt"):
+                        if isinstance(item.optional_vars, ast.Name):
+                            ro_vars.add(item.optional_vars.id)
+                if not ro_vars:
+                    continue
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "fsync"
+                        and sub.args
+                        and isinstance(sub.args[0], ast.Call)
+                        and isinstance(sub.args[0].func, ast.Attribute)
+                        and sub.args[0].func.attr == "fileno"
+                        and isinstance(sub.args[0].func.value, ast.Name)
+                        and sub.args[0].func.value.id in ro_vars
+                    ):
+                        rel = py.relative_to(REPO_ROOT).as_posix()
+                        offenders.append(f"{rel}:{sub.lineno}")
+    assert offenders == [], f"Found Windows-incompatible os.fsync() on read-only handle(s): {offenders}"
+
