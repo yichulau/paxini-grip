@@ -30,6 +30,9 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
@@ -187,9 +190,13 @@ static int launch_bundled_python(int argc, wchar_t **argv) {
     wchar_t sysroot[MAX_PATH_BUF];
     DWORD sr_len = GetEnvironmentVariableW(L"SystemRoot", sysroot, MAX_PATH_BUF);
     if (sr_len == 0 || sr_len >= MAX_PATH_BUF) {
-        wcscpy_s(sysroot, MAX_PATH_BUF, L"C:\\Windows");
+        swprintf(sysroot, MAX_PATH_BUF, L"%ls", L"C:\\Windows");
     }
-    wchar_t path_env[MAX_CMD_LEN];
+    wchar_t *path_env = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));
+    if (!path_env) {
+        report_fatal(L"Out of memory constructing PATH environment.");
+        return 70;
+    }
     swprintf(
         path_env,
         MAX_CMD_LEN,
@@ -203,6 +210,7 @@ static int launch_bundled_python(int argc, wchar_t **argv) {
         sysroot
     );
     SetEnvironmentVariableW(L"PATH", path_env);
+    free(path_env);
 
     /* Construct command line: "<python_exe>" -I -B "<script_path>" [args...] */
     wchar_t *cmdline = (wchar_t *)calloc(MAX_CMD_LEN, sizeof(wchar_t));

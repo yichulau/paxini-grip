@@ -237,26 +237,30 @@ def _compile_windows_launchers(
 
     vcvars = _find_vcvars64()
     if shutil.which("cl.exe") is not None or vcvars is not None:
-        prefix = f'call "{vcvars}" && ' if (vcvars is not None and shutil.which("cl.exe") is None) else ""
         res_file = build_c / "PaxiniGrip.res"
-        rc_cmd = f'{prefix}rc.exe /nologo /fo "{res_file}" "{rc_file}"'
-        res_rc = subprocess.run(["cmd.exe", "/c", rc_cmd], cwd=str(build_c), check=False)
-        res_arg = f'"{res_file}"' if (res_rc.returncode == 0 and res_file.is_file()) else ""
-
-        gui_cmd = (
-            f'{prefix}cl.exe /nologo /O2 /W4 /WX /DUNICODE /D_UNICODE /DPAXINI_GUI_LAUNCHER '
-            f'"{c_source}" {res_arg} /Fe:"{gui_exe}" '
-            f'/link /SUBSYSTEM:WINDOWS kernel32.lib user32.lib shell32.lib'
-        )
-        cli_cmd = (
-            f'{prefix}cl.exe /nologo /O2 /W4 /WX /DUNICODE /D_UNICODE '
-            f'"{c_source}" {res_arg} /Fe:"{cli_exe}" '
-            f'/link /SUBSYSTEM:CONSOLE kernel32.lib user32.lib shell32.lib'
-        )
-        print("  Compiling PaxiniGrip.exe (MSVC /SUBSYSTEM:WINDOWS) ...", flush=True)
-        subprocess.run(["cmd.exe", "/c", gui_cmd], cwd=str(build_c), check=True)
-        print("  Compiling PaxiniGripCLI.exe (MSVC /SUBSYSTEM:CONSOLE) ...", flush=True)
-        subprocess.run(["cmd.exe", "/c", cli_cmd], cwd=str(build_c), check=True)
+        bat_lines: List[str] = ["@echo off", "setlocal"]
+        if vcvars is not None and shutil.which("cl.exe") is None:
+            bat_lines.append(f'call "{vcvars}"')
+            bat_lines.append("if errorlevel 1 exit /b 1")
+        bat_lines.extend([
+            f'rc.exe /nologo /fo "{res_file}" "{rc_file}"',
+            f'if exist "{res_file}" goto with_res',
+            f'cl.exe /nologo /O2 /W4 /WX /DUNICODE /D_UNICODE /DPAXINI_GUI_LAUNCHER "{c_source}" /Fe:"{gui_exe}" /link /SUBSYSTEM:WINDOWS kernel32.lib user32.lib shell32.lib',
+            "if errorlevel 1 exit /b 1",
+            f'cl.exe /nologo /O2 /W4 /WX /DUNICODE /D_UNICODE "{c_source}" /Fe:"{cli_exe}" /link /SUBSYSTEM:CONSOLE kernel32.lib user32.lib shell32.lib',
+            "if errorlevel 1 exit /b 1",
+            "exit /b 0",
+            ":with_res",
+            f'cl.exe /nologo /O2 /W4 /WX /DUNICODE /D_UNICODE /DPAXINI_GUI_LAUNCHER "{c_source}" "{res_file}" /Fe:"{gui_exe}" /link /SUBSYSTEM:WINDOWS kernel32.lib user32.lib shell32.lib',
+            "if errorlevel 1 exit /b 1",
+            f'cl.exe /nologo /O2 /W4 /WX /DUNICODE /D_UNICODE "{c_source}" "{res_file}" /Fe:"{cli_exe}" /link /SUBSYSTEM:CONSOLE kernel32.lib user32.lib shell32.lib',
+            "if errorlevel 1 exit /b 1",
+            "exit /b 0",
+        ])
+        bat_path = build_c / "compile_msvc.cmd"
+        bat_path.write_bytes(("\r\n".join(bat_lines) + "\r\n").encode("utf-8"))
+        print("  Compiling PaxiniGrip.exe (GUI) & PaxiniGripCLI.exe (CLI) via MSVC ...", flush=True)
+        subprocess.run(["cmd.exe", "/d", "/c", str(bat_path)], cwd=str(build_c), check=True)
         return gui_exe, cli_exe
 
     gcc = shutil.which("gcc")
