@@ -4,6 +4,29 @@ This packaging system cleanly separates **one-time administrative setup** from *
 
 ---
 
+## 0. Standalone `.dmg` release (recommended — zero dev dependencies on the worker Mac)
+
+```bash
+bash packaging/macos/make_release.sh            # -> ~/paxini-grip-releases/<ver>-<sha7>-standalone/
+bash packaging/macos/selfcheck_dmg.sh <dmg>     # mount, copy, run with env -i / stripped PATH
+bash packaging/macos/sign_and_notarize_macos.sh <dmg> --check        # signing preflight
+bash packaging/macos/sign_and_notarize_macos.sh <dmg> --adhoc-test   # hardened-runtime rehearsal
+```
+
+| File | Purpose |
+| --- | --- |
+| `build_standalone_dmg.sh` | Copies a relocatable python-build-standalone CPython 3.12 arm64 into `Paxini Grip.app/Contents/Resources/runtime/`, installs the `paxini-grip` wheel built from `git archive HEAD` (never editable) plus all runtime deps (binary wheels only), slims the runtime, rewrites shebangs to bundle-relative trampolines, deletes dead absolute rpaths, runs a host-path leak audit, writes `Info.plist` + `BUILD_INFO.json`, bundles the Gen-3 model (SHA-256 `618add74…`), and builds a UDZO `.dmg` with an `Applications` symlink and `Extras/`. |
+| `launcher/PaxiniGrip.c` | Native arm64 `Contents/MacOS/PaxiniGrip` stub: isolated env (`-I`, `PYTHONNOUSERSITE=1`, scrubbed `PYTHON*`/`VIRTUAL_ENV`/`CONDA_*`/`PAXINI_REPO_ROOT`), then exec of the bundled interpreter. |
+| `launcher/paxini_app_launcher.py` | No args / `-psn_*` → Worker Mode (logs to `~/Library/Application Support/PaxiniGrip/logs/launcher.log`). `--dry-run` → read-only self-test JSON. Any other args go straight to the `paxini-grip` CLI, with the bundled model injected. |
+| `Uninstall Paxini Grip.command` | Moves the app to the Trash. Worker data is kept unless the admin types `DELETE` and then confirms. |
+| `entitlements.plist`, `sign_and_notarize_macos.sh` | Developer ID signing kit: bottom-up `codesign --options runtime --timestamp`, then `notarytool --wait`, `stapler` and `spctl`. |
+| `quick_start/` | 1-page A4 worker sheets (EN/中文/BM + Bahasa Indonesia HTML sources, `render_quick_start.sh`, and `check_quick_start.py` layout/1-page verifier). |
+| `ADMIN_PROVISIONING.md` | Admin guide shipped with every release. |
+
+The legacy venv-based flow below (`scripts/install_worker_macos.sh`) still works for developer machines. It needs a repo checkout and an editable install, so do not use it for worker laptops.
+
+---
+
 ## 1. Everyday Worker Experience (Zero Terminal)
 1. Plug in the PaXini GEN4 USB-C tactile glove (use a verified USB data cable, never a 5A PD charging-only cable).
 2. Double-click **`Paxini Grip.app`** in `/Applications` (or `~/Applications`).
