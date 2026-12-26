@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Paxini Grip.app - minimal hardened-runtime entitlements (Developer ID, non-sandboxed).
+  Applied to the main executable (Contents/MacOS/PaxiniGrip), the bundled interpreter
+  (Contents/Resources/runtime/bin/python3.12) and the app bundle itself.
+
+  Deliberately NOT granted: allow-jit, allow-dyld-environment-variables,
+  disable-library-validation (every bundled .so/.dylib is re-signed with the same Team ID),
+  get-task-allow, disable-executable-page-protection.
+-->
+<plist version="1.0">
+<dict>
+	<!-- CPython ctypes/libffi closures (pyserial macOS port enumeration, rerun/pyarrow FFI)
+	     may need writable+executable memory under the hardened runtime. -->
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+	<!-- PaXini GEN4 adapter is a USB CDC-ACM device (28E9:018A, /dev/cu.usbmodem*). These two
+	     keys are only enforced inside the App Sandbox; declared so a future sandboxed build
+	     keeps hardware access, inert for the current non-sandboxed Developer ID build. -->
+	<key>com.apple.security.device.usb</key>
+	<true/>
+	<key>com.apple.security.device.serial</key>
+	<true/>
+	<!-- Outbound HTTPS for optional private Hugging Face model/dataset sync (sandbox-only key). -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>
