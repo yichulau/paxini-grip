@@ -1,4 +1,4 @@
-"""Localisation parity tests for Worker Mode (en / zh / ms)."""
+"""Localisation parity tests for Worker Mode (en / zh / ms / id)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -25,9 +25,9 @@ from paxini_grip.worker_hardware import PROMPT_KEYS, SafeCalibrationManager
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_supported_languages_are_en_zh_ms():
-    assert SUPPORTED_LANGUAGES == ("en", "zh", "ms")
-    assert set(CATALOG) == {"en", "zh", "ms"}
+def test_supported_languages_are_en_zh_ms_id():
+    assert SUPPORTED_LANGUAGES == ("en", "zh", "ms", "id")
+    assert set(CATALOG) == {"en", "zh", "ms", "id"}
 
 
 def test_full_key_parity_and_non_empty_translations():
@@ -45,6 +45,8 @@ def test_translations_are_actually_translated():
     for key in ("pinch_bread", "release_bread", "connect_glove", "sample_recorded", "batch_scan_prompt"):
         assert CATALOG["zh"][key] != CATALOG["en"][key]
         assert CATALOG["ms"][key] != CATALOG["en"][key]
+        assert CATALOG["id"][key] != CATALOG["en"][key]
+        assert CATALOG["id"][key] != CATALOG["ms"][key]
     assert re.search(r"[\u4e00-\u9fff]", CATALOG["zh"]["pinch_bread"])
 
 
@@ -100,7 +102,7 @@ def test_language_normalisation_and_strict_validation():
         validate_language("vi")
     with pytest.raises(ValueError):
         validate_language("")
-    assert [next_language("en"), next_language("zh"), next_language("ms")] == ["zh", "ms", "en"]
+    assert [next_language(c) for c in ("en", "zh", "ms", "id")] == ["zh", "ms", "id", "en"]
 
 
 def test_placeholder_mismatch_is_detected():

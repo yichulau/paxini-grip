@@ -238,7 +238,7 @@ Enforces the **100% Rerun-only visualization policy** (zero Streamlit/Gradio/Plo
 
 ---
 
-## Factory Worker Mode (EN / 中文 / BM)
+## Factory Worker Mode (Bahasa Indonesia / EN / 中文 / BM)
 
 Everyday operators double-click `Paxini Grip.app` (or run `paxini-grip worker`): hold hand open to
 auto-calibrate, scan the batch QR once, then pinch & release — every specimen inherits the verified
@@ -247,6 +247,12 @@ strictly separate from the independently verified condition (e.g. `verified_fres
 predictions are never accepted as ground truth.
 
 - Worker guide (1 page): [`docs/worker_quick_guide.md`](docs/worker_quick_guide.md)
+- **Bahasa Indonesia (`id-ID`)**: full worker localisation, first-launch language screen, offline spoken
+  guidance via macOS `say` + **Damayanti** (zero paid APIs) — [`docs/worker_quick_guide_id.md`](docs/worker_quick_guide_id.md),
+  illustrated 1-page A4 PDF [`docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf`](docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf)
+  (source + renderer in [`packaging/macos/quick_start/`](packaging/macos/quick_start/)). Admins preconfigure stations with
+  `paxini-grip set-default-language id-ID` (`PAXINI_DEFAULT_LANGUAGE` in `pilot_config.env`) and check voices with
+  `paxini-grip voice-check --language id`.
 - Admin provisioning, QR/task formats, diagnostics, rollback & signing: [`docs/admin_provisioning_guide.md`](docs/admin_provisioning_guide.md)
 
 ## Wearable Glove Hardware & 3D-Printable PAXINI-DexUMI Exoskeleton

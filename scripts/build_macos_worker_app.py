@@ -8,6 +8,7 @@ Generates a clean, self-contained macOS `.app` bundle:
         MacOS/paxini-grip-launcher          (0o755 executable, zero terminal needed)
         Resources/PaxiniGrip.png            (and PaxiniGrip.icns when macOS iconutil is available)
         Resources/version_manifest.json     (app version, build SHA, signing instructions)
+        Resources/quick_start/*.pdf|*.html  (worker quick-start sheets, incl. Bahasa Indonesia)
 
 Security & Apple Gatekeeper compliance:
 - NEVER removes `com.apple.quarantine` extended attributes or weakens Gatekeeper.
@@ -175,6 +176,30 @@ def generate_app_icon(resources_dir: Path) -> Dict[str, Optional[str]]:
     }
 
 
+QUICK_START_DIR_CANDIDATES = ("docs/quick_start",)
+QUICK_START_SUFFIXES = (".pdf", ".html")
+
+
+def bundle_quick_start_sheets(resources_dir: Path, repo_root: Path = REPO_ROOT) -> List[str]:
+    """Copy pre-rendered worker quick-start sheets (e.g. the Indonesian 1-page A4 PDF) into the app.
+
+    Sheets are rendered & verified (exactly 1 A4 page, no overflow) by
+    ``packaging/macos/quick_start/render_quick_start.sh``; this only copies existing files.
+    """
+    copied: List[str] = []
+    for rel in QUICK_START_DIR_CANDIDATES:
+        src_dir = repo_root / rel
+        if not src_dir.is_dir():
+            continue
+        for src in sorted(src_dir.iterdir()):
+            if src.suffix.lower() in QUICK_START_SUFFIXES and src.is_file():
+                dst_dir = resources_dir / "quick_start"
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst_dir / src.name)
+                copied.append(f"Contents/Resources/quick_start/{src.name}")
+    return copied
+
+
 def _render_launcher_script(*, default_repo_dir: Path, default_python: Optional[Path]) -> str:
     py_hint = str(default_python) if default_python else ""
     return f"""#!/usr/bin/env bash
@@ -340,6 +365,9 @@ def build_macos_app_bundle(
             shutil.copy2(src_meta, res_models / src_meta.name)
         bundled_model_rel = f"Contents/Resources/models/{src_model.name}"
 
+    # 3b. Worker quick-start sheets (EN/ZH/BM + Bahasa Indonesia), shipped offline with the app
+    quick_start_files = bundle_quick_start_sheets(resources_dir, repo_root)
+
     # 4. Executable launcher script (0o755)
     # Preserve venv symlink paths (abspath, NOT resolve) so Python locates pyvenv.cfg.
     launcher_path = macos_dir / EXECUTABLE_NAME
@@ -373,6 +401,7 @@ def build_macos_app_bundle(
         "signing_status": signing_status,
         "developer_id_identities_found": identities,
         "bundled_model": bundled_model_rel,
+        "quick_start": quick_start_files,
         "icons": icon_paths,
         "signing_commands": commands,
     }
@@ -388,6 +417,7 @@ def build_macos_app_bundle(
         "signing_status": signing_status,
         "developer_id_identities": identities,
         "signing_commands": commands,
+        "quick_start": quick_start_files,
     }
 
 

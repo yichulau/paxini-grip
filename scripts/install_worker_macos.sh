@@ -60,8 +60,17 @@ fi
   --out "$TARGET_APPS" \
   --python "$VENV_DIR/bin/python"
 
+if [[ -n "${PAXINI_DEFAULT_LANGUAGE:-}" ]]; then
+  # Admin preconfiguration, e.g. PAXINI_DEFAULT_LANGUAGE=id-ID bash scripts/install_worker_macos.sh
+  echo "[+] Setting worker default language: $PAXINI_DEFAULT_LANGUAGE (pilot_config.env)"
+  "$VENV_DIR/bin/paxini-grip" set-default-language "$PAXINI_DEFAULT_LANGUAGE" --worker-home "$WORKER_HOME" >/dev/null
+fi
+
 echo ""
 echo "Installation complete!"
 echo "  App bundle : $TARGET_APPS/Paxini Grip.app"
 echo "  Next (Admin): $VENV_DIR/bin/paxini-grip provision-worker --device-id glove_01 --site-id bakery_main"
+echo "  Language (Admin): $VENV_DIR/bin/paxini-grip set-default-language id-ID   # Bahasa Indonesia default"
+echo "  Voice check (Admin): $VENV_DIR/bin/paxini-grip voice-check --language id   # Damayanti offline voice"
 echo "  Daily Worker: Double-click '$TARGET_APPS/Paxini Grip.app' (no terminal required)."
+echo "  Pekerja: klik dua kali 'Paxini Grip' — panduan cepat ada di Contents/Resources/quick_start/."

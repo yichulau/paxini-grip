@@ -58,13 +58,35 @@ unset PAXINI_HF_TOKEN_ADMIN
 | Flag | Notes |
 | :--- | :--- |
 | `--device-id`, `--site-id` | Stamped on every episode / journal event (`worker_id`). |
-| `--language en\|zh\|ms` | Default Worker Mode language. Workers can switch live with **L**. (`vi/es/fr` are accepted for legacy configs and fall back to English.) |
+| `--language id-ID\|en\|zh\|ms` | Default Worker Mode language (aliases: `id`, `id_ID`, `indonesian`, `zh-CN`, `ms-MY`, `bm`). Workers can switch live with **L** / the **Language** tile; their choice is saved. (`vi/es/fr` are accepted for legacy configs and fall back to English.) |
 | `--model-repo`, `--dataset-repo` | Optional private Hugging Face repos. Leave empty for fully offline sites (HUD shows ⚪ *Saved on this computer*). |
 | `--hf-token-env` / `--macos-keychain` | Token is stored **only** in the macOS Keychain or `secrets/credentials.json` (`0600` in a `0700` dir). Never in `worker_config.json`, never shown to workers, never logged. Prefer `--hf-token-env` over `--hf-token` so the token is not in shell history. |
 | `--worker-mode worker` | Default. `Paxini Grip.app` always opens Worker Mode; the legacy `collect` / `game` flows remain available via `python -m paxini_grip.worker_lifecycle launch`. |
 | `--seed-model` | Initial `TacNet91Hz` `.npz` copied into an atomic versioned release. |
 
 Verify with `paxini-grip worker-status --no-sync` (prints the redacted startup report).
+
+### Worker language (Bahasa Indonesia, English, 中文, Bahasa Melayu)
+
+Precedence, highest first: `paxini-grip worker --language id-ID` (alias `--lang`) > the worker's saved choice
+(`<worker-home>/config/language_preference.json`, written by the first-launch language screen or the
+**Language** tile) > `PAXINI_DEFAULT_LANGUAGE` (environment, or `<worker-home>/pilot_config.env`) >
+`provision-worker --language` > English. Everything lives outside `Paxini Grip.app`, so it survives restarts and upgrades.
+
+```bash
+paxini-grip set-default-language id-ID                       # Indonesian station default (pilot_config.env)
+paxini-grip set-default-language id-ID --reset-worker-choice  # ...and show the language screen again
+paxini-grip voice-check --language id                        # offline voice (Damayanti) status
+PAXINI_DEFAULT_LANGUAGE=id-ID bash scripts/install_worker_macos.sh   # preconfigure at install time
+```
+
+On first launch (no saved choice, no `--language`), Worker Mode opens a big 4-tile language screen with the
+admin default preselected and spoken first; one tap (or keys `1`–`4`) saves it, and after 45 s the admin default
+is kept automatically. Spoken guidance is 100% offline macOS `say` with an auto-detected voice per language
+(Damayanti `id_ID`, Amira `ms_MY`, Tingting `zh_CN`, Samantha `en_US`); without a matching voice the app falls back
+to offline system sounds — never another language's voice. Install Damayanti via **System Settings → Accessibility →
+Spoken Content → System Voice → Manage Voices → Indonesian**. `--no-voice`, `PAXINI_VOICE=0` mute speech only.
+See [`packaging/macos/ADMIN_PROVISIONING.md`](../packaging/macos/ADMIN_PROVISIONING.md) for the standalone-DMG flow.
 
 ## 3. Batch tasks: QR / barcode payloads and preassigned schedules
 
