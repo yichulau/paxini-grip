@@ -44,6 +44,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -988,6 +989,25 @@ class TrainingRunLock:
     def _pid_alive(self, pid: int) -> bool:
         if pid <= 0:
             return False
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                STILL_ACTIVE = 259
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+                if not handle:
+                    return False
+                try:
+                    code = ctypes.c_ulong()
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                        return int(code.value) == STILL_ACTIVE
+                    return False
+                finally:
+                    kernel32.CloseHandle(handle)
+            except Exception:
+                return False
         try:
             os.kill(pid, 0)
             return True

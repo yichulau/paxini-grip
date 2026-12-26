@@ -34,7 +34,7 @@ def main() -> int:
 
     port = args.port or detect_paxini_port("")
     if not port:
-        sys.exit("No Paxini USB port found (/dev/cu.usbmodem* or /dev/cu.usbserial*). Plug board in first.")
+        sys.exit("No Paxini USB port found (COM*, /dev/cu.usbmodem*, or /dev/cu.usbserial*). Plug board in first.")
 
     with generation(4):
         reader = open_sensor_reader(port, backend="paxini-sdk", gen=4, calibrate=args.calibrate)

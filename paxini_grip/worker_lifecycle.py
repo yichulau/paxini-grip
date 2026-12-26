@@ -90,21 +90,77 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any], *, mode: Optional
         json.dump(payload, fh, indent=2, sort_keys=True)
         fh.flush()
         os.fsync(fh.fileno())
-    if mode is not None:
+    if mode is not None and os.name != "nt":
         os.chmod(tmp, mode)
     tmp.replace(path)
-    if mode is not None:
+    if mode is not None and os.name != "nt":
         os.chmod(path, mode)
 
 
 def _atomic_symlink(link_path: Path, target: Path) -> None:
-    """Atomically switch a symlink so readers never observe a missing or partial pointer."""
+    """Atomically switch a release pointer (symlink on POSIX; symlink or atomic pointer file on Windows)."""
     link_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_link = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
     if tmp_link.exists() or tmp_link.is_symlink():
         tmp_link.unlink()
-    os.symlink(str(target), str(tmp_link))
+
+    is_win = sys.platform == "win32" or os.name == "nt"
+    try:
+        if is_win:
+            os.symlink(str(target), str(tmp_link), target_is_directory=True)
+            if link_path.is_symlink():
+                link_path.unlink()
+        else:
+            os.symlink(str(target), str(tmp_link))
+        os.replace(str(tmp_link), str(link_path))
+        return
+    except (OSError, NotImplementedError):
+        try:
+            if tmp_link.exists() or tmp_link.is_symlink():
+                tmp_link.unlink()
+        except OSError:
+            pass
+        if not is_win:
+            raise
+
+    # Windows non-admin fallback (WinError 1314 without Developer Mode): atomic UTF-8 pointer file.
+    with tmp_link.open("w", encoding="utf-8") as fh:
+        fh.write(str(Path(target).resolve()) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    if link_path.is_symlink():
+        link_path.unlink()
     os.replace(str(tmp_link), str(link_path))
+
+
+def _resolve_release_pointer(link_path: Path) -> Optional[Path]:
+    """Resolve a release pointer created by ``_atomic_symlink`` (symlink OR Windows pointer file)."""
+    try:
+        if link_path.is_symlink():
+            resolved = link_path.resolve(strict=True)
+            return resolved if resolved.is_dir() else None
+        if link_path.is_dir():
+            return link_path.resolve(strict=True)
+        if link_path.is_file():
+            raw = link_path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return None
+            cand = Path(raw)
+            if not cand.is_absolute():
+                cand = link_path.parent / cand
+            resolved = cand.resolve(strict=True)
+            return resolved if resolved.is_dir() else None
+    except OSError:
+        return None
+    return None
+
+
+def _clear_release_pointer(link_path: Path) -> None:
+    try:
+        if link_path.is_symlink() or link_path.is_file():
+            link_path.unlink()
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +183,12 @@ class WorkerPaths:
             return cls(root=Path(env_root).expanduser().resolve())
         if sys.platform == "darwin":
             base = Path.home() / "Library" / "Application Support" / "PaxiniGrip"
+        elif sys.platform == "win32":
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app_data:
+                base = Path(local_app_data) / "PaxiniGrip"
+            else:
+                base = Path.home() / "AppData" / "Local" / "PaxiniGrip"
         else:
             base = Path.home() / ".local" / "share" / "paxini-grip"
         return cls(root=base.resolve())
@@ -195,10 +257,11 @@ class WorkerPaths:
         ):
             d.mkdir(parents=True, exist_ok=True)
         self.secrets_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.secrets_dir, 0o700)
-        except OSError:
-            pass
+        if os.name != "nt":
+            try:
+                os.chmod(self.secrets_dir, 0o700)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -719,34 +782,15 @@ class ModelReleaseManager:
         _atomic_write_json(self.paths.release_history_path, list(entries))  # type: ignore[arg-type]
 
     def active_version_id(self) -> Optional[str]:
-        if self.paths.current_link.is_symlink() or self.paths.current_link.exists():
-            try:
-                resolved = self.paths.current_link.resolve(strict=True)
-                if resolved.is_dir():
-                    return resolved.name
-            except OSError:
-                return None
-        return None
+        resolved = _resolve_release_pointer(self.paths.current_link)
+        return resolved.name if resolved is not None else None
 
     def previous_version_id(self) -> Optional[str]:
-        if self.paths.previous_link.is_symlink() or self.paths.previous_link.exists():
-            try:
-                resolved = self.paths.previous_link.resolve(strict=True)
-                if resolved.is_dir():
-                    return resolved.name
-            except OSError:
-                return None
-        return None
+        resolved = _resolve_release_pointer(self.paths.previous_link)
+        return resolved.name if resolved is not None else None
 
     def active_release_dir(self) -> Optional[Path]:
-        if self.paths.current_link.is_symlink() or self.paths.current_link.exists():
-            try:
-                resolved = self.paths.current_link.resolve(strict=True)
-                if resolved.is_dir():
-                    return resolved
-            except OSError:
-                return None
-        return None
+        return _resolve_release_pointer(self.paths.current_link)
 
     def list_releases(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -865,8 +909,7 @@ class ModelReleaseManager:
                         reason=f"Self-test failed ({test_reason}); automatically rolled back to {prior_ver}",
                         release_dir=prior_dir,
                     )
-                if self.paths.current_link.is_symlink():
-                    self.paths.current_link.unlink()
+                _clear_release_pointer(self.paths.current_link)
                 return ReleaseOperationResult(
                     ok=False,
                     version_id=clean_ver,

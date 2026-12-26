@@ -742,25 +742,29 @@ def _provision_language_arg(value: str) -> str:
 
 
 def cmd_voice_check(a):
-    """Report installed offline macOS voices per worker language and optionally synthesise/speak cues."""
+    """Report installed offline OS voices (macOS say / Windows SAPI5+WinRT) and optionally synthesise/speak cues."""
     from .i18n import SUPPORTED_LANGUAGES, language_tag, t
-    from .voice_guidance import REQUIRED_VOICE_KEYS, SpokenGuidance
+    from .voice_guidance import REQUIRED_VOICE_KEYS, SpokenGuidance, voice_install_hint
 
     guide = SpokenGuidance(enabled=True, synchronous=True)
     langs = [a.language] if a.language else list(SUPPORTED_LANGUAGES)
+    audio_ext = ".wav" if sys.platform == "win32" else ".aiff"
     report = {"status": guide.status(), "languages": {}}
     for code in langs:
+        voice = guide.voice_for(code)
         entry = {
             "language_tag": language_tag(code),
-            "voice": guide.voice_for(code),
+            "voice": voice,
             "backend": guide.backend_for(code),
             "phrases": {key: t(key, code) for key in REQUIRED_VOICE_KEYS},
         }
+        if voice is None:
+            entry["install_hint"] = voice_install_hint(code)
         if a.synthesize_dir:
             out_dir = Path(a.synthesize_dir) / code
             files = {}
             for idx, key in enumerate(REQUIRED_VOICE_KEYS, start=1):
-                res = guide.synthesize_to_file(key, code, out_dir / f"{idx:02d}_{key}.aiff")
+                res = guide.synthesize_to_file(key, code, out_dir / f"{idx:02d}_{key}{audio_ext}")
                 files[key] = {"path": str(res), "bytes": res.stat().st_size} if res else None
             entry["synthesized"] = files
         if a.speak:

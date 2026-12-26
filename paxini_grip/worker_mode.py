@@ -84,14 +84,25 @@ AUDIO_CUES: Dict[str, str] = {
     "undo": "Tink",
     "scan": "Morse",
 }
+WINDOWS_AUDIO_TONES: Dict[str, Tuple[int, int]] = {
+    "connected": (880, 120),
+    "calibrated": (1046, 160),
+    "sample_accepted": (784, 90),
+    "sample_rejected": (262, 220),
+    "batch_complete": (1175, 240),
+    "error": (220, 280),
+    "undo": (523, 80),
+    "scan": (659, 80),
+}
 MACOS_SYSTEM_SOUNDS_DIR = Path("/System/Library/Sounds")
 
 
 class AudioFeedback:
     """Distinct non-blocking audio cues for gloved, eyes-on-bread operation.
 
-    Uses ``afplay`` + ``/System/Library/Sounds/*.aiff`` on macOS. On headless / CI /
-    non-macOS machines (or ``PAXINI_AUDIO=0``) it degrades to a silent no-op while still
+    Uses ``afplay`` + ``/System/Library/Sounds/*.aiff`` on macOS and stdlib ``winsound``
+    tones on Windows (non-blocking background thread, zero console window). On headless /
+    CI / Linux machines (or ``PAXINI_AUDIO=0``) it degrades to a silent no-op while still
     recording ``history`` so behaviour stays testable. A custom ``player(cue, path)`` can
     be injected for tests or alternative sound devices.
     """
@@ -113,6 +124,7 @@ class AudioFeedback:
         self._player = player
         self._platform = platform or sys.platform
         self._afplay = which("afplay") if (player is None and self._platform == "darwin") else None
+        self._winsound_enabled = bool(player is None and self._platform == "win32")
         self.history: List[str] = []
         self.last_error = ""
 
@@ -124,12 +136,30 @@ class AudioFeedback:
             return "custom"
         if self._afplay:
             return "afplay"
+        if self._winsound_enabled:
+            return "winsound"
         return "silent"
 
     def sound_path(self, cue: str) -> Path:
         if cue not in AUDIO_CUES:
             raise ValueError(f"Unknown audio cue {cue!r}; expected one of {sorted(AUDIO_CUES)}")
         return self.sounds_dir / f"{AUDIO_CUES[cue]}.aiff"
+
+    def _play_winsound_async(self, cue: str) -> None:
+        freq, dur = WINDOWS_AUDIO_TONES.get(cue, (660, 100))
+
+        def _beep() -> None:
+            try:
+                import winsound  # type: ignore[import-not-found]
+
+                try:
+                    winsound.Beep(int(freq), int(dur))
+                except RuntimeError:
+                    winsound.MessageBeep(getattr(winsound, "MB_OK", 0))
+            except Exception as exc:
+                self.last_error = str(exc)
+
+        threading.Thread(target=_beep, name="paxini-audio", daemon=True).start()
 
     def play(self, cue: str) -> bool:
         """Play ``cue``; returns True when a sound was actually dispatched."""
@@ -142,6 +172,9 @@ class AudioFeedback:
             if backend == "custom":
                 assert self._player is not None
                 self._player(cue, path)
+                return True
+            if backend == "winsound":
+                self._play_winsound_async(cue)
                 return True
             if not path.exists():
                 return False
@@ -2376,6 +2409,12 @@ def run_worker_mode(
     from .language_prefs import resolve_worker_language, save_language_preference
     from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token, run_worker_startup
 
+    # Defense-in-depth: honor Collection-Only Pilot environment locks (e.g. from pilot_config.env)
+    if os.environ.get("PAXINI_PILOT_COLLECTION_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        pilot_collection = True
+    if os.environ.get("PAXINI_DISABLE_ONLINE_LEARNING", "").strip().lower() in ("1", "true", "yes"):
+        disable_online_learning = True
+
     paths = WorkerPaths.resolve(worker_home)
     paths.ensure_dirs()
     cfg = load_worker_config(paths)
@@ -2388,7 +2427,11 @@ def run_worker_mode(
     for warning in lang_resolution.warnings:
         print(f"[worker] language: {warning}", flush=True)
     spoken = SpokenGuidance(enabled=bool(audio) and bool(voice))
-    worker_id = (cfg.device_id if cfg and cfg.device_id else os.environ.get("USER", "worker")) or "worker"
+    worker_id = (
+        cfg.device_id
+        if cfg and cfg.device_id
+        else (os.environ.get("USER") or os.environ.get("USERNAME") or "worker")
+    ) or "worker"
 
     calibration = SafeCalibrationManager(prompt_overrides=prompt_overrides_for(lang_code))
     report = run_worker_startup(

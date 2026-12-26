@@ -1,0 +1,123 @@
+name: Build & Verify Windows x64 Standalone Installer
+
+on:
+  pull_request:
+    paths:
+      - "paxini_grip/**"
+      - "packaging/windows/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/build-windows-installer.yml"
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify-windows:
+    name: Windows x64 Standalone .exe Build & Clean-Env Verification
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository (full history for git archive + build number)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12 (for test suite & build orchestration)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install project + test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,game,factory,parquet]" pypdf requests scipy
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $default = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $default) {
+              Write-Host "Found preinstalled Inno Setup at $default"
+              "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              Write-Host "Installing Inno Setup via Chocolatey..."
+              choco install innosetup -y --no-progress
+              "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /? | Select-Object -First 3
+
+      - name: Run full Windows verification gate (policy lint + syntax + CLI + pytest)
+        shell: pwsh
+        run: |
+          python scripts/verify_repo.py
+
+      - name: Build standalone Windows x64 installer (.exe)
+        shell: pwsh
+        run: |
+          python packaging/windows/build_standalone_windows.py --out dist/windows-standalone
+
+      - name: Clean-environment silent install, verification & silent uninstall
+        shell: pwsh
+        run: |
+          python packaging/windows/verify_windows_installer.py --dist-dir dist/windows-standalone
+
+      - name: Publish build metadata & checksums to job log and step summary
+        shell: pwsh
+        run: |
+          $info = Get-Content dist/windows-standalone/BUILD_INFO.json -Raw | ConvertFrom-Json
+          $name = $info.installer_filename
+          $bytes = [int64]$info.installer_bytes
+          $mb = [math]::Round($bytes / 1MB, 2)
+          $sha = $info.installer_sha256
+          $modelSha = $info.bundled_model_sha256
+          $ver = $info.version
+
+          Write-Host "============================================================"
+          Write-Host "Windows x64 Standalone Installer Artifact"
+          Write-Host "  Filename  : $name"
+          Write-Host "  Version   : $ver"
+          Write-Host "  Size      : $bytes bytes ($mb MB)"
+          Write-Host "  SHA-256   : $sha"
+          Write-Host "  Gen-3 SHA : $modelSha"
+          Write-Host "============================================================"
+
+          $summary = @(
+            ('## Windows x64 Standalone Installer (`{0}`)' -f $ver)
+            ''
+            '| Field | Value |'
+            '| :--- | :--- |'
+            ('| **Artifact** | `{0}` |' -f $name)
+            ('| **Byte Size** | `{0}` bytes ({1} MB) |' -f $bytes, $mb)
+            ('| **Installer SHA-256** | `{0}` |' -f $sha)
+            ('| **Gen-3 Model SHA-256** | `{0}` |' -f $modelSha)
+            '| **PrivilegesRequired** | `lowest` (zero UAC admin prompt) |'
+            '| **Install Dir** | `%LOCALAPPDATA%\Programs\Paxini Grip` |'
+            '| **Collection-Only Locks** | `PAXINI_PILOT_COLLECTION_ONLY=1`, `PAXINI_DISABLE_ONLINE_LEARNING=1`, `PAXINI_ALLOW_AUTO_PROMOTE=0` |'
+            '| **Clean-Env Verification** | Silent install, PE GUI subsystem, `--version`, `--dry-run`, override/tamper resistance, 0 `.py` diffs, full `pytest`, silent uninstall — **PASSED** |'
+          )
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload installer, SHA256SUMS.txt & BUILD_INFO.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: paxini-grip-windows-x64-installer
+          path: |
+            dist/windows-standalone/Paxini-Grip-Setup-*.exe
+            dist/windows-standalone/SHA256SUMS.txt
+            dist/windows-standalone/BUILD_INFO.json
+          if-no-files-found: error
+          retention-days: 30

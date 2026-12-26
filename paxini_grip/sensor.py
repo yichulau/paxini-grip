@@ -32,6 +32,7 @@ paxini-sdk API used (verified against paxini-sdk 0.1.0 source):
 """
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections import deque
@@ -598,7 +599,19 @@ def paxini_sdk_available() -> bool:
 
 
 def detect_paxini_port(default: str = "/dev/ttyUSB1") -> str:
-    """Return the first attached USB serial port (macOS usbmodem/usbserial or Linux ttyACM/ttyUSB)."""
+    """Return the first attached PaXini/USB serial port (Windows COM*, macOS /dev/cu.*, Linux /dev/tty*)."""
+    try:
+        from .worker_hardware import discover_candidate_ports
+
+        found = discover_candidate_ports()
+        if found:
+            return found[0][0].device
+    except Exception:
+        pass
+
+    if sys.platform == "win32":
+        return default
+
     import glob
 
     candidates = sorted(

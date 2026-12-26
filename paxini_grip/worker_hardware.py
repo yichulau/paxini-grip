@@ -29,6 +29,8 @@ import json
 import math
 import os
 from pathlib import Path
+import re
+import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from uuid import uuid4
@@ -88,8 +90,42 @@ def get_prompt(key: str, *, overrides: Optional[Mapping[str, str]] = None) -> st
 # ---------------------------------------------------------------------------
 
 PAXINI_USB_VID_PID = "28E9:018A"
-PAXINI_ADAPTER_KEYWORDS = ("paxini", "usbmodem", "usbserial", "ch340", "cp210", "ftdi", "gd32")
-IGNORED_PORT_SUBSTRINGS = ("bluetooth", "debug-console", "wlan-debug", "airpods")
+KNOWN_USB_SERIAL_VIDS: Tuple[str, ...] = (
+    "28e9:",  # GigaDevice / PaXini USB-CDC
+    "0403:",  # FTDI FT232 / FT2232
+    "10c4:",  # Silicon Labs CP210x
+    "1a86:",  # WCH CH340 / CH341 / CH9102
+    "067b:",  # Prolific PL2303
+    "0483:",  # STMicroelectronics Virtual COM Port
+)
+PAXINI_ADAPTER_KEYWORDS = (
+    "paxini",
+    "usbmodem",
+    "usbserial",
+    "usb serial",
+    "usb-serial",
+    "usb to uart",
+    "ch340",
+    "ch341",
+    "ch9102",
+    "cp210",
+    "silicon labs",
+    "ftdi",
+    "gd32",
+    "cdc",
+)
+IGNORED_PORT_SUBSTRINGS = (
+    "bluetooth",
+    "bthenum",
+    "debug-console",
+    "wlan-debug",
+    "airpods",
+    "communications port",
+    "acpi\\pnp0501",
+    "active management technology",
+    "amt sol",
+)
+_WIN_COM_RE = re.compile(r"^com(\d+)$", re.IGNORECASE)
 
 DEFAULT_GEN4_RATE_HZ = 91.0
 DEFAULT_GEN3_RATE_HZ = 80.0
@@ -579,28 +615,52 @@ def detect_zero_stuck_sensors(
 # ---------------------------------------------------------------------------
 
 
+def _port_sort_key(item: Tuple[PortInfo, bool]) -> Tuple[int, int, str, int]:
+    """Order confirmed PaXini adapters first, then known USB-serial VIDs, then natural COM/path order."""
+    port_info, confirmed = item
+    hwid_l = port_info.hwid.lower()
+    known_vid = any(vid in hwid_l for vid in KNOWN_USB_SERIAL_VIDS)
+    m = _WIN_COM_RE.match(port_info.device.strip())
+    if m:
+        return (0 if confirmed else 1, 0 if known_vid else 1, "com", int(m.group(1)))
+    return (0 if confirmed else 1, 0 if known_vid else 1, port_info.device.lower(), 0)
+
+
 def _is_candidate_paxini_port(port_info: PortInfo) -> Tuple[bool, bool]:
-    """Return ``(is_candidate, is_confirmed_paxini_usb)`` for a serial port."""
-    dev_l = port_info.device.lower()
+    """Return ``(is_candidate, is_confirmed_paxini_usb)`` for a serial port (macOS, Linux, Windows)."""
+    dev_l = port_info.device.strip().lower()
     desc_l = port_info.description.lower()
     hwid_l = port_info.hwid.lower()
 
-    if any(bad in dev_l or bad in desc_l for bad in IGNORED_PORT_SUBSTRINGS):
+    if any(bad in dev_l or bad in desc_l or bad in hwid_l for bad in IGNORED_PORT_SUBSTRINGS):
         return False, False
 
     is_paxini_vid = PAXINI_USB_VID_PID.lower() in hwid_l or "paxini" in desc_l
     if is_paxini_vid:
         return True, True
 
-    path_match = (
+    vid_match = any(vid in hwid_l for vid in KNOWN_USB_SERIAL_VIDS) or "usb vid:pid=" in hwid_l
+    kw_match = any(kw in desc_l or kw in hwid_l for kw in PAXINI_ADAPTER_KEYWORDS)
+    if vid_match or kw_match:
+        return True, False
+
+    posix_usb_match = (
         dev_l.startswith("/dev/cu.usbmodem")
         or dev_l.startswith("/dev/cu.usbserial")
         or dev_l.startswith("/dev/ttyacm")
         or dev_l.startswith("/dev/ttyusb")
-        or dev_l.startswith("com")
     )
-    kw_match = any(kw in desc_l or kw in hwid_l for kw in PAXINI_ADAPTER_KEYWORDS)
-    return (path_match or kw_match), False
+    if posix_usb_match:
+        return True, False
+
+    # Windows COM* port without ignored ACPI/PCI/Bluetooth markers: allow USB/unknown COM ports
+    # (skip legacy PCI/ACPI motherboard UARTs that lack any USB descriptor).
+    if _WIN_COM_RE.match(dev_l):
+        if hwid_l.startswith(("acpi\\", "pci\\", "pnp\\")):
+            return False, False
+        return True, False
+
+    return False, False
 
 
 def discover_candidate_ports(
@@ -615,29 +675,33 @@ def discover_candidate_ports(
         try:
             raw_ports = list(list_ports())
         except Exception:
-            raw_ports = [
-                PortInfo(device=p, description="USB Serial", hwid="")
-                for p in sorted(
-                    set(
-                        glob.glob("/dev/cu.usbmodem*")
-                        + glob.glob("/dev/cu.usbserial*")
-                        + glob.glob("/dev/ttyACM*")
-                        + glob.glob("/dev/ttyUSB*")
+            if sys.platform == "win32":
+                raw_ports = []
+            else:
+                raw_ports = [
+                    PortInfo(device=p, description="USB Serial", hwid="")
+                    for p in sorted(
+                        set(
+                            glob.glob("/dev/cu.usbmodem*")
+                            + glob.glob("/dev/cu.usbserial*")
+                            + glob.glob("/dev/ttyACM*")
+                            + glob.glob("/dev/ttyUSB*")
+                        )
                     )
-                )
-            ]
+                ]
 
     candidates: List[Tuple[PortInfo, bool]] = []
     seen_devs: set[str] = set()
     for p in raw_ports:
-        if p.device in seen_devs:
+        norm_dev = p.device.strip().upper() if _WIN_COM_RE.match(p.device.strip()) else p.device
+        if norm_dev in seen_devs:
             continue
         ok, confirmed = _is_candidate_paxini_port(p)
         if ok:
-            seen_devs.add(p.device)
+            seen_devs.add(norm_dev)
             candidates.append((p, confirmed))
 
-    candidates.sort(key=lambda item: (0 if item[1] else 1, item[0].device))
+    candidates.sort(key=_port_sort_key)
     return candidates
 
 

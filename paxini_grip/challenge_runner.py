@@ -513,14 +513,26 @@ def match_vision_to_class(
 
 
 class _TerminalKeyReader:
-    """Non-blocking single-key terminal listener that always restores ``termios`` state."""
+    """Non-blocking single-key terminal listener (POSIX ``termios`` or Windows ``msvcrt``)."""
 
     def __init__(self) -> None:
         self._fd: Optional[int] = None
         self._old_attrs = None
+        self._win_console = False
         self.active = False
 
     def __enter__(self) -> "_TerminalKeyReader":
+        if sys.platform == "win32":
+            try:
+                if sys.stdin is not None and sys.stdin.isatty():
+                    import msvcrt  # noqa: F401
+
+                    self._win_console = True
+                    self.active = True
+            except Exception:
+                self._win_console = False
+                self.active = False
+            return self
         if termios is None or tty is None:
             return self
         try:
@@ -547,10 +559,28 @@ class _TerminalKeyReader:
                 pass
         self._fd = None
         self._old_attrs = None
+        self._win_console = False
         self.active = False
 
     def poll_key(self) -> Optional[str]:
-        if not self.active or self._fd is None:
+        if not self.active:
+            return None
+        if self._win_console:
+            try:
+                import msvcrt
+
+                if not msvcrt.kbhit():
+                    return None
+                ch = msvcrt.getwch()
+                if ch in ("\x00", "\xe0"):
+                    # Consume extended key scan code cleanly.
+                    if msvcrt.kbhit():
+                        msvcrt.getwch()
+                    return None
+                return ch if ch else None
+            except Exception:
+                return None
+        if self._fd is None:
             return None
         try:
             rlist, _, _ = select.select([self._fd], [], [], 0.0)
@@ -563,7 +593,14 @@ class _TerminalKeyReader:
 
     def read_line_blocking(self, prompt: str) -> str:
         """Temporarily restore canonical line mode so the operator can type a new class name cleanly."""
-        if not self.active or self._fd is None or self._old_attrs is None or termios is None:
+        if not self.active:
+            return ""
+        if self._win_console:
+            try:
+                return input(prompt).strip()
+            except (EOFError, KeyboardInterrupt):
+                return ""
+        if self._fd is None or self._old_attrs is None or termios is None:
             return ""
         try:
             termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_attrs)
