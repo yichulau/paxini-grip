@@ -35,6 +35,11 @@ ENV_DEFAULT_LANGUAGE = "PAXINI_DEFAULT_LANGUAGE"
 PILOT_CONFIG_FILENAME = "pilot_config.env"
 LANGUAGE_PREF_FILENAME = "language_preference.json"
 LANGUAGE_PREF_SCHEMA = "paxini_worker_language_pref_v1"
+PILOT_LOCKED_ENV: Dict[str, str] = {
+    "PAXINI_PILOT_COLLECTION_ONLY": "1",
+    "PAXINI_DISABLE_ONLINE_LEARNING": "1",
+    "PAXINI_ALLOW_AUTO_PROMOTE": "0",
+}
 
 SOURCE_CLI = "cli"
 SOURCE_SAVED = "saved_preference"
@@ -130,6 +135,122 @@ def clear_language_preference(worker_home: Path) -> bool:
         return False
 
 
+def _default_pilot_config_lines() -> List[str]:
+    loc = (
+        r"%LOCALAPPDATA%\PaxiniGrip\pilot_config.env"
+        if os.name == "nt"
+        else "~/Library/Application Support/PaxiniGrip/pilot_config.env"
+    )
+    return [
+        "# Paxini Grip Collection-First Pilot Configuration",
+        f"# Persisted at {loc}",
+        "# Survives application restart, machine reboot, and application upgrades.",
+        "PAXINI_PILOT_COLLECTION_ONLY=1",
+        "PAXINI_DISABLE_ONLINE_LEARNING=1",
+        "PAXINI_ALLOW_AUTO_PROMOTE=0",
+    ]
+
+
+def _extract_env_key(line: str) -> str:
+    bare = line.strip()
+    if bare.startswith("export "):
+        bare = bare[len("export "):].strip()
+    return bare.split("=", 1)[0].strip() if "=" in bare else ""
+
+
+def ensure_pilot_config(
+    worker_home: Path,
+    *,
+    seed_template: Optional[Path] = None,
+    enforce_locks: bool = True,
+) -> Dict[str, str]:
+    """Ensure ``<worker_home>/pilot_config.env`` exists and enforces collection-only pilot locks.
+
+    Preserves comments and non-locked admin keys (e.g. ``PAXINI_DEFAULT_LANGUAGE``), while
+    atomically seeding missing files and repairing any missing or tampered locked keys when
+    ``enforce_locks=True``.
+    """
+    path = pilot_config_path(worker_home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    changed = False
+    if path.exists():
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            lines = _default_pilot_config_lines()
+            changed = True
+    else:
+        if seed_template is not None and Path(seed_template).is_file():
+            try:
+                lines = Path(seed_template).read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
+                lines = _default_pilot_config_lines()
+        else:
+            lines = _default_pilot_config_lines()
+        changed = True
+
+    if enforce_locks:
+        seen_locked: Dict[str, bool] = {k: False for k in PILOT_LOCKED_ENV}
+        rebuilt: List[str] = []
+        for line in lines:
+            k = _extract_env_key(line)
+            if k in PILOT_LOCKED_ENV:
+                expected_line = f"{k}={PILOT_LOCKED_ENV[k]}"
+                if not seen_locked[k]:
+                    if line.strip() != expected_line:
+                        changed = True
+                    rebuilt.append(expected_line)
+                    seen_locked[k] = True
+                else:
+                    changed = True  # remove duplicate entry
+            else:
+                rebuilt.append(line)
+        for k, v in PILOT_LOCKED_ENV.items():
+            if not seen_locked[k]:
+                rebuilt.append(f"{k}={v}")
+                changed = True
+        lines = rebuilt
+
+    if changed:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+
+    return parse_env_file(path)
+
+
+def enforce_pilot_collection_env(
+    env: Optional[Dict[str, str]] = None,
+    *,
+    worker_home: Optional[Path] = None,
+    seed_template: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Seed/repair ``pilot_config.env``, export non-locked keys, and force collection-only locks.
+
+    Resists hostile caller environment overrides (e.g. ``PAXINI_PILOT_COLLECTION_ONLY=0``).
+    """
+    target_env = os.environ if env is None else env
+    file_vals: Dict[str, str] = {}
+    if worker_home is not None:
+        file_vals = ensure_pilot_config(
+            worker_home,
+            seed_template=seed_template,
+            enforce_locks=True,
+        )
+        for k, v in file_vals.items():
+            if k not in PILOT_LOCKED_ENV and k not in target_env:
+                target_env[k] = v
+    for k, v in PILOT_LOCKED_ENV.items():
+        target_env[k] = v
+    return {**file_vals, **PILOT_LOCKED_ENV}
+
+
 def set_admin_default_language(worker_home: Path, lang: str) -> Path:
     """Admin provisioning: set ``PAXINI_DEFAULT_LANGUAGE`` in ``<home>/pilot_config.env``.
 
@@ -142,30 +263,18 @@ def set_admin_default_language(worker_home: Path, lang: str) -> Path:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        lines = [
-            "# Paxini Grip Collection-First Pilot Configuration",
-            "# Persisted at ~/Library/Application Support/PaxiniGrip/pilot_config.env",
-            "# Survives application restart, machine reboot, and application upgrades.",
-            "PAXINI_PILOT_COLLECTION_ONLY=1",
-            "PAXINI_DISABLE_ONLINE_LEARNING=1",
-            "PAXINI_ALLOW_AUTO_PROMOTE=0",
-        ]
-    def _key(line: str) -> str:
-        bare = line.strip()
-        if bare.startswith("export "):
-            bare = bare[len("export "):].strip()
-        return bare.split("=", 1)[0].strip() if "=" in bare else ""
+        lines = _default_pilot_config_lines()
 
     def _is_placeholder(line: str) -> bool:  # e.g. "# PAXINI_DEFAULT_LANGUAGE=id-ID" in the template
         bare = line.strip()
-        return bare.startswith("#") and _key(bare.lstrip("#")) == ENV_DEFAULT_LANGUAGE
+        return bare.startswith("#") and _extract_env_key(bare.lstrip("#")) == ENV_DEFAULT_LANGUAGE
 
-    has_active = any(_key(line) == ENV_DEFAULT_LANGUAGE for line in lines)
+    has_active = any(_extract_env_key(line) == ENV_DEFAULT_LANGUAGE for line in lines)
     new_line = f"{ENV_DEFAULT_LANGUAGE}={language_tag(code)}"
     out: List[str] = []
     replaced = False
     for line in lines:
-        target = _key(line) == ENV_DEFAULT_LANGUAGE if has_active else _is_placeholder(line)
+        target = _extract_env_key(line) == ENV_DEFAULT_LANGUAGE if has_active else _is_placeholder(line)
         if target:
             if not replaced:
                 out.append(new_line)
@@ -180,7 +289,8 @@ def set_admin_default_language(worker_home: Path, lang: str) -> Path:
         ]
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o644)
+    if os.name != "nt":
+        os.chmod(tmp, 0o644)
     os.replace(tmp, path)
     return path
 
@@ -269,7 +379,10 @@ def resolve_worker_language(
 
 __all__ = [
     "ENV_DEFAULT_LANGUAGE",
+    "PILOT_LOCKED_ENV",
     "clear_language_preference",
+    "enforce_pilot_collection_env",
+    "ensure_pilot_config",
     "set_admin_default_language",
     "LANGUAGE_PREF_FILENAME",
     "LanguageResolution",

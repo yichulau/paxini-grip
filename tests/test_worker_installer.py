@@ -101,10 +101,11 @@ def test_admin_provisioning_separates_secrets_from_worker_config(tmp_path: Path)
     assert cfg.default_language == "vi"
     assert cfg.product_catalog == ("flaky_croissant", "stale_baguette", "fresh_soft_bun")
 
-    # Secrets file has strict 0o600 permissions inside 0o700 directory
+    # Secrets file has strict 0o600 permissions inside 0o700 directory on POSIX (NTFS ACLs on Windows)
     assert paths.secrets_path.exists()
-    assert stat.S_IMODE(paths.secrets_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(paths.secrets_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(paths.secrets_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(paths.secrets_path.stat().st_mode) == 0o600
     assert load_worker_secret_token(paths) == sample_cred
 
     # Log redaction never exposes token
@@ -304,9 +305,10 @@ def test_macos_app_bundle_build_smoke_dry_run_and_no_gatekeeper_bypass(tmp_path:
     assert plist["CFBundleExecutable"] == "paxini-grip-launcher"
     assert plist["CFBundlePackageType"] == "APPL"
 
-    # Launcher must have executable bit set
-    mode = launcher_path.stat().st_mode
-    assert bool(mode & stat.S_IXUSR)
+    # Launcher must have executable bit set on POSIX
+    if sys.platform != "win32":
+        mode = launcher_path.stat().st_mode
+        assert bool(mode & stat.S_IXUSR)
 
     # Validate version manifest & signing instructions
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -329,24 +331,25 @@ def test_macos_app_bundle_build_smoke_dry_run_and_no_gatekeeper_bypass(tmp_path:
         for bad in forbidden_security_bypasses:
             assert bad not in txt, f"Forbidden Gatekeeper/quarantine bypass {bad!r} found in {checked_path}"
 
-    # Execute launcher --dry-run end-to-end with isolated PAXINI_WORKER_HOME (relying on embedded DEFAULT_PYTHON)!
-    env = dict(os.environ)
-    env["PAXINI_WORKER_HOME"] = str(tmp_path / "dry_run_home")
-    env.pop("PAXINI_PYTHON", None)
-    proc = subprocess.run(
-        [str(launcher_path), "--dry-run"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert proc.returncode == 0, f"Launcher dry-run failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
-    payload = json.loads(proc.stdout)
-    assert payload["ok"] is True
-    assert payload["environment"]["ok"] is True
-    assert payload["model"]["ok"] is True
-    assert (tmp_path / "dry_run_home" / "logs" / "launcher.log").exists()
+    # Execute bash launcher --dry-run end-to-end on POSIX hosts (Windows has its own PE launcher)
+    if sys.platform != "win32":
+        env = dict(os.environ)
+        env["PAXINI_WORKER_HOME"] = str(tmp_path / "dry_run_home")
+        env.pop("PAXINI_PYTHON", None)
+        proc = subprocess.run(
+            [str(launcher_path), "--dry-run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Launcher dry-run failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is True
+        assert payload["environment"]["ok"] is True
+        assert payload["model"]["ok"] is True
+        assert (tmp_path / "dry_run_home" / "logs" / "launcher.log").exists()
 
 
 def test_worker_cli_subcommands_parse_cleanly():

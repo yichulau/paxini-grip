@@ -76,9 +76,10 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
     try:
-        shutil.copy2(src, tmp)
-        with tmp.open("rb") as fh:
-            os.fsync(fh.fileno())
+        with Path(src).open("rb") as src_fh, tmp.open("wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh, length=1 << 20)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
         os.replace(tmp, dst)
     finally:
         if tmp.exists():

@@ -136,7 +136,19 @@ class _LiveSessionLogger:
 
 
 def detect_paxini_ports() -> List[str]:
-    """Return all attached Paxini USB serial ports (1 board = 2 tips, 2 boards = 4 tips)."""
+    """Return all attached Paxini USB serial ports (Windows COM*, macOS /dev/cu.*, Linux /dev/tty*)."""
+    try:
+        from .worker_hardware import discover_candidate_ports
+
+        found = [p.device for p, _ in discover_candidate_ports()]
+        if found:
+            return found
+    except Exception:
+        pass
+
+    if sys.platform == "win32":
+        return []
+
     return sorted(
         set(
             glob.glob("/dev/cu.usbmodem*")
@@ -875,7 +887,7 @@ def _open_boards(ports: Optional[List[str]], baud: int, calibrate: bool):
     resolved_ports = ports if ports else detect_paxini_ports()
     if not resolved_ports:
         sys.exit(
-            "No Paxini USB serial ports found (/dev/cu.usbmodem*, /dev/cu.usbserial*).\n"
+            "No Paxini USB serial ports found (COM*, /dev/cu.usbmodem*, /dev/cu.usbserial*, /dev/ttyACM*).\n"
             "Plug in 1 board (2 fingertips) or 2 boards (4 fingertips) and retry."
         )
     workers: List[_BoardWorker] = []

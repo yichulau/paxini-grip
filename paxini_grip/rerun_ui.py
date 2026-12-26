@@ -418,6 +418,46 @@ def log_finger_frame(
             )
 
 
+def ensure_rerun_on_path(
+    *,
+    executable: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """Prepend bundled Python bin/Scripts and ``rerun_cli`` dirs to PATH so ``rerun`` / ``rerun.exe`` resolves."""
+    target_env = os.environ if env is None else env
+    exe_dir = Path(executable or sys.executable).resolve().parent
+    candidate_dirs: List[Path] = [exe_dir]
+    scripts_dir = exe_dir / "Scripts"
+    if scripts_dir.is_dir():
+        candidate_dirs.append(scripts_dir)
+    bin_dir = exe_dir / "bin"
+    if bin_dir.is_dir():
+        candidate_dirs.append(bin_dir)
+    try:
+        import rerun_cli  # type: ignore[import-not-found]
+
+        cli_file = getattr(rerun_cli, "__file__", None)
+        if cli_file:
+            cli_dir = Path(cli_file).resolve().parent
+            if cli_dir.is_dir():
+                candidate_dirs.append(cli_dir)
+    except Exception:
+        pass
+
+    existing = [p for p in target_env.get("PATH", "").split(os.pathsep) if p]
+    existing_norm = {os.path.normcase(p) for p in existing}
+    prepended: List[str] = []
+    for d in candidate_dirs:
+        s = str(d)
+        norm = os.path.normcase(s)
+        if norm not in existing_norm:
+            prepended.append(s)
+            existing_norm.add(norm)
+    if prepended:
+        target_env["PATH"] = os.pathsep.join(prepended + existing)
+    return prepended
+
+
 def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) -> None:
     """Attach to an already-running Rerun viewer on 127.0.0.1:9876, else spawn one."""
     import socket
@@ -438,10 +478,7 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
         rr.init(app_id, spawn=False)
         rr.connect_grpc()
     else:
-        venv_bin = str(Path(sys.executable).parent)
-        path_parts = os.environ.get("PATH", "").split(os.pathsep)
-        if venv_bin not in path_parts:
-            os.environ["PATH"] = venv_bin + os.pathsep + os.environ.get("PATH", "")
+        ensure_rerun_on_path()
         rr.init(app_id, spawn=True)
 
 
@@ -520,7 +557,7 @@ def run_live(
     resolved_port = port or detect_paxini_port("")
     if not resolved_port:
         sys.exit(
-            "No Paxini USB serial port found (/dev/cu.usbmodem*, /dev/cu.usbserial*).\n"
+            "No Paxini USB serial port found (COM*, /dev/cu.usbmodem*, /dev/cu.usbserial*, /dev/ttyACM*).\n"
             "Plug the board in or pass --port explicitly."
         )
     active_only = not stream_all

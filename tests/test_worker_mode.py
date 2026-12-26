@@ -568,6 +568,7 @@ def test_worker_mode_is_guarded_as_real_hardware_runner(tmp_path: Path):
     assert "stream_auto_push(" not in src and "_open_boards" in src
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS bash launcher test requires POSIX /bin/bash")
 def test_macos_launcher_starts_worker_mode_with_zero_args(tmp_path: Path):
     spec = importlib.util.spec_from_file_location("build_macos_worker_app", REPO_ROOT / "scripts" / "build_macos_worker_app.py")
     builder = importlib.util.module_from_spec(spec)
