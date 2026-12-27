@@ -1,15 +1,10 @@
 /**
- * Fail-closed server configuration & optional timing-safe access-secret verification
- * for the Vercel upload backend.
+ * Fail-closed server configuration for the Vercel upload backend.
  *
- * All secrets live strictly in server-side Vercel Environment Variables
- * (NEVER `NEXT_PUBLIC_*`). If required env vars (`PAXINI_HF_WRITE_TOKEN`) are
- * missing or placeholders, every upload endpoint fails closed with HTTP 503.
- * `PAXINI_UPLOAD_ACCESS_SECRET` is optional: when unset/empty, uploads are
- * accepted without a password; when set, every upload request must present it.
+ * The Hugging Face write token lives strictly in server-side Vercel Environment
+ * Variables (`PAXINI_HF_WRITE_TOKEN`, NEVER `NEXT_PUBLIC_*`). If required env
+ * vars are missing or placeholders, every upload endpoint fails closed with HTTP 503.
  */
-
-import { createHash, timingSafeEqual } from "node:crypto";
 
 export const DEFAULT_PUBLIC_DATASET_REPO =
   "YiChuLau/paxini-paper-bag-tactile-91hz";
@@ -18,7 +13,6 @@ export const MAX_UPLOAD_BODY_BYTES = 4 * 1024 * 1024; // 4.0 MiB (< Vercel's ~4.
 
 export interface ServerUploadConfig {
   hfWriteToken: string;
-  uploadAccessSecret: string | null;
   datasetRepo: string;
   datasetAllowlist: string[];
   hfHubBaseUrl: string;
@@ -59,19 +53,6 @@ export function loadServerUploadConfig(
     missing.push("PAXINI_HF_WRITE_TOKEN");
   }
 
-  const rawUploadAccessSecret = (env.PAXINI_UPLOAD_ACCESS_SECRET ?? "").trim();
-  let uploadAccessSecret: string | null = null;
-  if (rawUploadAccessSecret.length > 0) {
-    if (
-      isPlaceholderOrEmpty(rawUploadAccessSecret) ||
-      rawUploadAccessSecret.length < 12
-    ) {
-      missing.push("PAXINI_UPLOAD_ACCESS_SECRET");
-    } else {
-      uploadAccessSecret = rawUploadAccessSecret;
-    }
-  }
-
   if (missing.length > 0) {
     throw new ServerConfigError(
       `Upload endpoint misconfigured (fail-closed): missing or invalid server environment variable(s): ${missing.join(", ")}`,
@@ -104,39 +85,8 @@ export function loadServerUploadConfig(
 
   return {
     hfWriteToken,
-    uploadAccessSecret,
     datasetRepo,
     datasetAllowlist: rawAllowlist,
     hfHubBaseUrl,
   };
-}
-
-/**
- * Extract bearer token or `X-Paxini-Access-Secret` header from a request.
- */
-export function extractPresentedSecret(headers: Headers): string | null {
-  const auth = headers.get("authorization") ?? "";
-  const match = auth.match(/^Bearer\s+(.+)$/i);
-  if (match && match[1].trim()) {
-    return match[1].trim();
-  }
-  const alt = headers.get("x-paxini-access-secret") ?? "";
-  if (alt.trim()) {
-    return alt.trim();
-  }
-  return null;
-}
-
-/**
- * Constant-time access secret comparison via SHA-256 digests so length mismatches
- * never leak timing information.
- */
-export function verifyAccessSecret(
-  presented: string | null | undefined,
-  expected: string,
-): boolean {
-  if (!presented || !expected) return false;
-  const a = createHash("sha256").update(presented, "utf8").digest();
-  const b = createHash("sha256").update(expected, "utf8").digest();
-  return timingSafeEqual(a, b);
 }

@@ -9,3 +9,5 @@ coverage/
 *.tsbuildinfo
 next-env.d.ts
 e2e/shots/
+# Rust WASM build cache (compiled artifact public/rerun/rrd_encoder_bg.wasm IS committed)
+rrd-encoder-wasm/target/

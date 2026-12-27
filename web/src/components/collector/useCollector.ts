@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEMO_EPISODE_DB_NAME,
   DEFAULT_LANGUAGE,
+  DESKTOP_LANGUAGE_ORDER,
   HighSpeedWebSerialBoard,
   MockGen4Stream,
   PAXINI_USB_VENDOR_ID,
@@ -20,6 +21,10 @@ import {
   getNavigatorSerial,
   gloveUnsupportedReasonKey,
   labelSignature,
+  languageCodeForControlKey,
+  nextCollectorTask,
+  nextFreshnessLabel,
+  nextProductIdentity,
   nextSpecimenIndex,
   normalizeLanguage,
   requestPaxiniPort,
@@ -40,6 +45,7 @@ import {
   type PendingRow,
   type PinchState,
   type SerialPortLike,
+  type WorkerActionKey,
 } from "@/lib";
 
 export const DEFAULT_DATASET_REPO = "YiChuLau/paxini-paper-bag-tactile-91hz";
@@ -168,13 +174,15 @@ export function useCollector() {
   const [demoRows, setDemoRows] = useState<PendingRow[]>([]);
   const [storageError, setStorageError] = useState(false);
   const [restoredCount, setRestoredCount] = useState(0);
-  const [publicAck, setPublicAck] = useState(false);
   const [autoUpload, setAutoUpload] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [uploadNotice, setUploadNotice] = useState<Notice | null>(null);
   const [service, setService] = useState<ServiceStatus>({ kind: "checking" });
   const [savingCount, setSavingCount] = useState(0);
+
+  // Direct high-frequency calibrated-frame sink (used by Rerun stream controller without React re-renders)
+  const onCalibratedFrameRef = useRef<((frame: CalibratedFrameSample) => void) | null>(null);
 
   // ---------- refs used inside the 91 Hz frame path ----------
   const boardRef = useRef<HighSpeedWebSerialBoard | null>(null);
@@ -202,7 +210,7 @@ export function useCollector() {
   const uploadingRef = useRef(false);
   const retryOnOnlineRef = useRef(false);
   const autoUploadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const uploadParamsRef = useRef({ publicAck, autoUpload });
+  const uploadParamsRef = useRef({ autoUpload });
   const pinchPhaseRef = useRef<PinchState>("idle");
 
   formRef.current = form;
@@ -210,7 +218,7 @@ export function useCollector() {
   connectionRef.current = connection;
   modeRef.current = mode;
   recordingRef.current = recording;
-  uploadParamsRef.current = { publicAck, autoUpload };
+  uploadParamsRef.current = { autoUpload };
 
   const labelProblems = useMemo(() => validateLabelForm(form), [form]);
   const signature = useMemo(() => labelSignature(form), [form]);
@@ -430,6 +438,7 @@ export function useCollector() {
         setCalibration(calMgr.getSnapshot());
       }
       latestCalRef.current = step.calibrated;
+      onCalibratedFrameRef.current?.(step.calibrated);
       scheduleUiFrame();
 
       const cap = captureRef.current;
@@ -747,8 +756,6 @@ export function useCollector() {
   const upload = useCallback(
     async (trigger: "manual" | "auto" | "online" = "manual") => {
       if (uploadingRef.current || modeRef.current === "demo") return;
-      const { publicAck: ack } = uploadParamsRef.current;
-      if (!ack) return;
       uploadingRef.current = true;
       setUploading(true);
       setUploadProgress(null);
@@ -874,6 +881,58 @@ export function useCollector() {
     return () => window.removeEventListener("beforeunload", handler);
   }, [dataAtRisk]);
 
+  // ---------- Rerun tile action dispatcher ----------
+  const handleWorkerAction = useCallback(
+    (action: WorkerActionKey) => {
+      const langChoice = languageCodeForControlKey(action);
+      if (langChoice) {
+        setLang(langChoice);
+        return;
+      }
+      switch (action) {
+        case "calibrate":
+          calibrate();
+          return;
+        case "record":
+          if (recordingRef.current === "armed") pauseRecording();
+          else startRecording();
+          return;
+        case "undo":
+          void undoLast();
+          return;
+        case "task":
+          if (pinchPhaseRef.current !== "idle") return;
+          setForm((prev) => ({ ...prev, task: nextCollectorTask(prev.task) }));
+          return;
+        case "condition":
+          if (pinchPhaseRef.current !== "idle") return;
+          setForm((prev) => ({
+            ...prev,
+            freshness: nextFreshnessLabel(prev.freshness, prev.task),
+          }));
+          return;
+        case "product":
+          if (pinchPhaseRef.current !== "idle") return;
+          setForm((prev) => ({
+            ...prev,
+            productIdentity: nextProductIdentity(prev.productIdentity),
+          }));
+          return;
+        case "sim_soft":
+          if (modeRef.current === "demo" && recordingRef.current === "armed") {
+            simulatePinch(false);
+          }
+          return;
+        case "sim_firm":
+          if (modeRef.current === "demo" && recordingRef.current === "armed") {
+            simulatePinch(true);
+          }
+          return;
+      }
+    },
+    [calibrate, pauseRecording, setLang, simulatePinch, startRecording, undoLast],
+  );
+
   // ---------- keyboard shortcuts (Worker Mode parity) ----------
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -891,11 +950,19 @@ export function useCollector() {
       } else if (k === "r") {
         e.preventDefault();
         calibrate();
+      } else if (k === "l") {
+        e.preventDefault();
+        const idx = DESKTOP_LANGUAGE_ORDER.indexOf(langRef.current);
+        setLang(DESKTOP_LANGUAGE_ORDER[(idx + 1) % DESKTOP_LANGUAGE_ORDER.length]);
+      } else if (k === "1" || k === "2" || k === "3" || k === "4") {
+        e.preventDefault();
+        const code = DESKTOP_LANGUAGE_ORDER[Number(k) - 1];
+        if (code) setLang(code);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [calibrate, pauseRecording, startRecording, undoLast]);
+  }, [calibrate, pauseRecording, setLang, startRecording, undoLast]);
 
   return {
     // environment
@@ -911,11 +978,13 @@ export function useCollector() {
     streamWarning,
     measuredHz,
     liveFrame,
+    onCalibratedFrameRef,
     connectUsb,
     disconnect,
     startDemo,
     exitDemo,
     simulatePinch,
+    handleWorkerAction,
     // calibration
     calibration,
     calibrationReady,
@@ -944,8 +1013,6 @@ export function useCollector() {
     storageError,
     restoredCount,
     dismissRestored: () => setRestoredCount(0),
-    publicAck,
-    setPublicAck,
     autoUpload,
     setAutoUpload,
     uploading,

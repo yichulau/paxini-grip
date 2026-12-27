@@ -12,9 +12,7 @@ import {
 import {
   MAX_UPLOAD_BODY_BYTES,
   ServerConfigError,
-  extractPresentedSecret,
   loadServerUploadConfig,
-  verifyAccessSecret,
 } from "./config";
 import { HfDatasetHubClient, HfHubError } from "./hfHubClient";
 
@@ -46,22 +44,7 @@ export async function handleUploadRequest(
     throw err;
   }
 
-  // 2. Authenticate caller with timing-safe access secret check when configured
-  if (config.uploadAccessSecret !== null) {
-    const presented = extractPresentedSecret(request.headers);
-    if (!verifyAccessSecret(presented, config.uploadAccessSecret)) {
-      return {
-        status: 401,
-        body: {
-          ok: false,
-          code: "unauthorized",
-          error: "Invalid or missing upload access secret.",
-        },
-      };
-    }
-  }
-
-  // 3. Enforce Vercel-safe body size limit before reading unbounded payloads
+  // 2. Enforce Vercel-safe body size limit before reading unbounded payloads
   const declaredLen = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(declaredLen) && declaredLen > MAX_UPLOAD_BODY_BYTES) {
     return {
