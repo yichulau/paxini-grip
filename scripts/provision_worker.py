@@ -10,8 +10,7 @@ Usage:
         --device-id glove_01 \
         --site-id bakery_line_a \
         --language en \
-        --model-repo YiChuLau/paxini-factory-model \
-        --dataset-repo YiChuLau/paxini-factory-shifts \
+        --dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz \
         --hf-token-env HF_TOKEN
 """
 from __future__ import annotations
@@ -45,8 +44,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated product catalog labels (default: 7-class bakery catalog).",
     )
-    ap.add_argument("--model-repo", default="", help="Optional private HF model repo ID.")
-    ap.add_argument("--dataset-repo", default="", help="Optional private HF shift dataset repo ID.")
+    ap.add_argument("--model-repo", default="", help="Optional private HF model repo ID (not required for dataset-only sync).")
+    ap.add_argument(
+        "--dataset-repo",
+        default="YiChuLau/paxini-paper-bag-tactile-91hz",
+        help="HF shift dataset repo ID (default: YiChuLau/paxini-paper-bag-tactile-91hz; pass '' for offline-only).",
+    )
     ap.add_argument(
         "--hf-token",
         default=None,

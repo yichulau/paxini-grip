@@ -38,16 +38,15 @@ Or build the `.app` bundle directly into `dist/` without installing to `/Applica
 .venv/bin/python scripts/build_macos_worker_app.py --out dist
 ```
 
-### B. Provision Workstation Metadata & Optional Private HF Token
+### B. Provision Workstation Metadata & Optional HF Dataset Write Token
 Workers never enter API keys, serial ports, or repo URLs. An administrator runs once per workstation:
 ```bash
-export HF_TOKEN="<fine-grained-private-hf-token>"
+export HF_TOKEN="<fine-grained-write-token-for-paxini-paper-bag-tactile-91hz>"
 .venv/bin/paxini-grip provision-worker \
   --device-id glove_01 \
   --site-id bakery_line_a \
   --language id-ID \
-  --model-repo YiChuLau/paxini-factory-model \
-  --dataset-repo YiChuLau/paxini-factory-shifts \
+  --dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz \
   --hf-token-env HF_TOKEN
 ```
 - Non-secret config (`device_id`, `site_id`, `default_language`, `product_catalog`, repo IDs) is written to:

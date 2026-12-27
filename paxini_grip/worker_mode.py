@@ -347,18 +347,92 @@ class PendingSyncQueue:
         self.path = Path(path)
         self._lock = threading.Lock()
         self._shifts: Dict[str, Dict[str, Any]] = {}
+        self._synced_fingerprints: Dict[str, str] = {}
         if self.path.exists():
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict) and raw.get("schema") == self.SCHEMA:
                     self._shifts = {str(k): dict(v) for k, v in dict(raw.get("shifts", {})).items()}
+                    self._synced_fingerprints = {
+                        str(k): str(v)
+                        for k, v in dict(raw.get("synced_fingerprints", {})).items()
+                        if v
+                    }
             except (OSError, ValueError):
                 self._shifts = {}
+                self._synced_fingerprints = {}
 
     def _save(self) -> None:
         from .batch_collection import _atomic_write_json
 
-        _atomic_write_json(self.path, {"schema": self.SCHEMA, "shifts": self._shifts})
+        payload: Dict[str, Any] = {"schema": self.SCHEMA, "shifts": self._shifts}
+        if self._synced_fingerprints:
+            payload["synced_fingerprints"] = self._synced_fingerprints
+        _atomic_write_json(self.path, payload)
+
+    @staticmethod
+    def shift_dir_fingerprint(shift_dir: Path) -> Tuple[int, str]:
+        """Return ``(episode_count, deterministic_digest)`` for a shift directory containing manifests."""
+        import hashlib
+        import json
+
+        root = Path(shift_dir)
+        if not root.exists() or not root.is_dir():
+            return 0, ""
+        manifests = sorted(p for p in root.rglob("manifest.json") if p.is_file())
+        if not manifests:
+            return 0, ""
+        ep_count = 0
+        h = hashlib.sha256()
+        for mp in manifests:
+            rel = mp.relative_to(root).as_posix()
+            try:
+                raw_bytes = mp.read_bytes()
+                man = json.loads(raw_bytes.decode("utf-8"))
+                eps = man.get("episodes", [])
+                if isinstance(eps, list):
+                    ep_count += len(eps)
+                h.update(rel.encode("utf-8"))
+                h.update(b":")
+                h.update(hashlib.sha256(raw_bytes).hexdigest().encode("utf-8"))
+                h.update(b"\n")
+            except (OSError, ValueError):
+                continue
+        for cp in sorted(p for p in root.rglob("corrections.jsonl") if p.is_file()):
+            rel = cp.relative_to(root).as_posix()
+            try:
+                raw_bytes = cp.read_bytes()
+                h.update(rel.encode("utf-8"))
+                h.update(b":")
+                h.update(hashlib.sha256(raw_bytes).hexdigest().encode("utf-8"))
+                h.update(b"\n")
+            except OSError:
+                continue
+        return ep_count, (h.hexdigest() if ep_count > 0 else "")
+
+    def enqueue_untracked_shifts(self, shifts_root: Path) -> int:
+        """Discover and enqueue shift directories recorded offline / before provisioning."""
+        root = Path(shifts_root)
+        if not root.exists() or not root.is_dir():
+            return 0
+        added_total = 0
+        with self._lock:
+            changed = False
+            for cand in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
+                sid = cand.name
+                if sid in self._shifts and int(self._shifts[sid].get("pending", 0)) > 0:
+                    continue
+                ep_count, fp = self.shift_dir_fingerprint(cand)
+                if ep_count <= 0 or not fp:
+                    continue
+                if self._synced_fingerprints.get(sid) == fp:
+                    continue
+                self._shifts[sid] = {"dir": str(cand), "pending": int(ep_count)}
+                added_total += int(ep_count)
+                changed = True
+            if changed:
+                self._save()
+        return added_total
 
     def add(self, shift_id: str, shift_dir: Path, n: int = 1) -> None:
         with self._lock:
@@ -378,6 +452,7 @@ class PendingSyncQueue:
         Returns the net increase in ``pending`` (1 if newly queued / bumped from 0, 0 if already queued).
         """
         with self._lock:
+            self._synced_fingerprints.pop(shift_id, None)
             entry = self._shifts.get(shift_id)
             if entry is None:
                 self._shifts[shift_id] = {"dir": str(shift_dir), "pending": 1, "dirty_rev": 1}
@@ -397,7 +472,14 @@ class PendingSyncQueue:
             entry = self._shifts.get(shift_id)
             return int(entry.get("dirty_rev", 0)) if entry is not None else 0
 
-    def clear(self, shift_id: str, uploaded: int, *, expected_dirty_rev: Optional[int] = None) -> None:
+    def clear(
+        self,
+        shift_id: str,
+        uploaded: int,
+        *,
+        expected_dirty_rev: Optional[int] = None,
+        synced_fingerprint: Optional[str] = None,
+    ) -> None:
         with self._lock:
             if shift_id in self._shifts:
                 entry = self._shifts[shift_id]
@@ -409,6 +491,8 @@ class PendingSyncQueue:
                     entry["pending"] = max(left, 1)
                 elif left == 0:
                     del self._shifts[shift_id]
+                    if synced_fingerprint:
+                        self._synced_fingerprints[shift_id] = str(synced_fingerprint)
                 else:
                     entry["pending"] = left
                 self._save()
@@ -2299,6 +2383,7 @@ def _flush_pending_sync_queue(
             sync.mark_removed(q_pending)
             continue
         rev = sync_queue.dirty_rev(q_shift)
+        _ep_cnt, dir_fp = PendingSyncQueue.shift_dir_fingerprint(q_dir)
         try:
             push_fn(
                 q_dir,
@@ -2309,7 +2394,12 @@ def _flush_pending_sync_queue(
                 extra_files=extra_files,
                 token=token,
             )
-            sync_queue.clear(q_shift, q_pending, expected_dirty_rev=rev)
+            sync_queue.clear(
+                q_shift,
+                q_pending,
+                expected_dirty_rev=rev,
+                synced_fingerprint=dir_fp or None,
+            )
             sync.record_upload(q_pending, note=f"shift {q_shift}")
         except Exception as exc:
             sync.fail(exc)
@@ -2319,6 +2409,90 @@ def _flush_pending_sync_queue(
         sync.set_pending(sync_queue.total())
         sync.succeed(0)
     return not failed
+
+
+def sync_worker_pending_shifts(
+    *,
+    worker_home: Optional[Path] = None,
+    dataset_repo: Optional[str] = None,
+    token: Optional[str] = None,
+    push_fn: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Discover any offline/pre-provisioning shifts under ``worker_home`` and flush ``sync_queue.json``."""
+    from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token
+
+    paths = WorkerPaths.resolve(worker_home)
+    paths.ensure_dirs()
+    cfg = load_worker_config(paths)
+    resolved_repo = (
+        str(dataset_repo or "").strip()
+        or (cfg.hf_dataset_repo if cfg else "")
+        or os.environ.get("PAXINI_HF_DATASET_REPO", "").strip()
+    )
+    worker_id = (
+        (cfg.device_id if cfg and cfg.device_id else "")
+        or os.environ.get("USER")
+        or os.environ.get("USERNAME")
+        or "worker"
+    )
+    sync_queue = PendingSyncQueue(paths.state_dir / "sync_queue.json")
+    discovered_eps = sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
+    pending_before = sync_queue.total()
+    if not resolved_repo:
+        return {
+            "ok": False,
+            "reason": "No dataset repo configured (run provision-worker --dataset-repo ...)",
+            "discovered_untracked_episodes": discovered_eps,
+            "pending_before": pending_before,
+            "pending_after": pending_before,
+        }
+    resolved_token = token if token is not None else load_worker_secret_token(paths, config=cfg)
+    if push_fn is None and not resolved_token:
+        return {
+            "ok": False,
+            "dataset_repo": resolved_repo,
+            "worker_id": worker_id,
+            "discovered_untracked_episodes": discovered_eps,
+            "pending_before": pending_before,
+            "pending_after": pending_before,
+            "status": "missing_token",
+            "reason": (
+                f"No HF write token configured for upload to {resolved_repo}. "
+                "Provision a fine-grained dataset write token with "
+                "`provision-worker --hf-token-env HF_TOKEN` (shifts remain safely saved locally)."
+            ),
+            "last_error": "",
+            "log": [],
+        }
+    sync = SyncStatusTracker(enabled=True)
+    if pending_before > 0:
+        sync.mark_new_data(pending_before)
+    journal_path = paths.state_dir / "batch_collection" / "batch_events.jsonl"
+    extra_files = [journal_path] if journal_path.exists() else []
+    ok = _flush_pending_sync_queue(
+        sync_queue=sync_queue,
+        sync=sync,
+        dataset_repo=resolved_repo,
+        worker_id=worker_id,
+        extra_files=extra_files,
+        token=resolved_token,
+        push_fn=push_fn,
+    )
+    with sync._lock:
+        sync_status = sync.status
+        sync_last_error = sync.last_error
+        sync_log = list(sync.log)
+    return {
+        "ok": bool(ok),
+        "dataset_repo": resolved_repo,
+        "worker_id": worker_id,
+        "discovered_untracked_episodes": discovered_eps,
+        "pending_before": pending_before,
+        "pending_after": sync_queue.total(),
+        "status": sync_status,
+        "last_error": sync_last_error,
+        "log": sync_log,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2522,11 +2696,21 @@ def run_worker_mode(
             token = load_worker_secret_token(paths, config=cfg)
         except Exception:
             token = None
-    sync = SyncStatusTracker(enabled=bool(dataset_repo) and not no_sync)
+    sync_enabled = bool(dataset_repo) and bool(token) and not no_sync
+    if dataset_repo and not no_sync and not token:
+        print(
+            f"[worker] Cloud upload disabled for {dataset_repo} (no HF write token provisioned); "
+            "shifts stay saved locally in state/sync_queue.json until provisioned with --hf-token-env HF_TOKEN.",
+            flush=True,
+        )
+    sync = SyncStatusTracker(enabled=sync_enabled)
     sync_queue = PendingSyncQueue(paths.state_dir / "sync_queue.json")
-    if sync.enabled and sync_queue.total() > 0:
-        sync.mark_new_data(sync_queue.total())  # offline data from earlier launches / days
     sync_request = threading.Event()
+    if sync.enabled:
+        sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
+        if sync_queue.total() > 0:
+            sync.mark_new_data(sync_queue.total())  # offline / pre-provisioning data from earlier launches
+            sync_request.set()  # flush immediately on startup instead of waiting sync_interval_s
 
     class _QueuedSink:
         def __call__(self, pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
@@ -2811,5 +2995,6 @@ __all__ = [
     "assess_pinch_quality",
     "make_contact_metrics_fn",
     "run_worker_mode",
+    "sync_worker_pending_shifts",
     "write_session_policy",
 ]

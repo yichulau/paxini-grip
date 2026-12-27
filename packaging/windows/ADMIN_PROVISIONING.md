@@ -52,7 +52,7 @@ $PXG = "$env:LOCALAPPDATA\Programs\Paxini Grip\PaxiniGripCLI.exe"
 & $PXG provision-worker --device-id glove_id_01 --site-id pabrik_roti_a --language id-ID
 ```
 
-`set-default-language` preserves all Collection-Only Pilot locks in `%LOCALAPPDATA%\PaxiniGrip\pilot_config.env`. Add `--reset-worker-choice` to show the first-launch language screen again when reassigning a workstation.
+Omitting `--hf-token-env` keeps the station in safe local-only mode (shifts stay queued locally in `%LOCALAPPDATA%\PaxiniGrip\state\sync_queue.json` with no sync error until a fine-grained dataset write token is provisioned in Section 6; pass `--dataset-repo ""` to disable dataset sync permanently). `set-default-language` preserves all Collection-Only Pilot locks in `%LOCALAPPDATA%\PaxiniGrip\pilot_config.env`. Add `--reset-worker-choice` to show the first-launch language screen again when reassigning a workstation.
 
 ### Offline spoken guidance on Windows (no internet, no paid services)
 
@@ -95,23 +95,30 @@ Confirm:
 - Paxini Grip automatically discovers and prioritizes confirmed PaXini `COM*` ports — workers never select a COM port manually.
 - Verify detected ports via `& $PXG --dry-run` (see `hardware_detection.candidate_ports`).
 
-## 6. Private Hugging Face provisioning (optional)
+## 6. Hugging Face dataset sync provisioning (dataset-only, no model repo needed)
 
-Workers never enter API keys. For stations syncing shifts to private Hugging Face repos:
+Workers never enter API keys. Only **one** fine-grained write token scoped exclusively to the public dataset `YiChuLau/paxini-paper-bag-tactile-91hz` is needed on the Windows workstation. Worker shifts upload under `shifts/<YYYY-MM-DD>/<shift_id>.zip` (with collision protection so baseline `paper_bag_joint_391.zip`, `data/`, `README.md`, and earlier shift archives are never overwritten):
 
 ```powershell
-$env:HF_TOKEN = "<fine-grained-private-hf-token>"
+$env:HF_TOKEN = "<fine-grained-write-token-for-paxini-paper-bag-tactile-91hz>"
 & $PXG provision-worker `
   --device-id glove_win_01 `
   --site-id pabrik_roti_a `
   --language id-ID `
-  --model-repo YiChuLau/paxini-factory-model `
-  --dataset-repo YiChuLau/paxini-factory-shifts `
+  --dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz `
   --hf-token-env HF_TOKEN
 Remove-Item Env:HF_TOKEN
 ```
 
-Offline-only stations: omit the repo/token flags; shifts stay safely on disk in `%LOCALAPPDATA%\PaxiniGrip\data\shifts\`.
+(`--dataset-repo` defaults to `YiChuLau/paxini-paper-bag-tactile-91hz`; `--model-repo` is not required.)
+
+To immediately discover and upload any shifts recorded offline or before provisioning:
+
+```powershell
+& $PXG worker-sync
+```
+
+Offline-only stations: pass `--dataset-repo ""` and omit `--hf-token-env`; shifts stay safely on disk in `%LOCALAPPDATA%\PaxiniGrip\data\shifts\`.
 
 ## 7. Where data lives — upgrades, recovery & uninstall
 
@@ -126,5 +133,6 @@ Offline-only stations: omit the repo/token flags; shifts stay safely on disk in 
 ```
 
 - **Clean upgrade:** run the newer `Paxini-Grip-Setup-*.exe`. Worker recordings, `pilot_config.env`, and language preferences in `%LOCALAPPDATA%\PaxiniGrip\` stay untouched.
+- **Upgrading from `0.1.0-209ee3b` (re-provisioning required for public dataset sync):** because `%LOCALAPPDATA%\PaxiniGrip\config\worker_config.json` is preserved across upgrades, stations previously provisioned on `0.1.0-209ee3b` may still retain `hf_dataset_repo="YiChuLau/paxini-factory-shifts"` or `hf_model_repo="YiChuLau/paxini-factory-model"`. After installing the new build, re-run Section 6's `provision-worker` command (with `--dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz`, no `--model-repo`, and the single fine-grained write token via `--hf-token-env HF_TOKEN`), then run `& $PXG worker-sync` (or open `PaxiniGrip.exe`) to switch repos and upload any shifts recorded earlier.
 - **Model rollback:** `& $PXG worker-rollback`.
 - **Clean uninstall:** use **Settings → Apps → Paxini Grip → Uninstall** (or `%LOCALAPPDATA%\Programs\Paxini Grip\unins000.exe /VERYSILENT`). Removes program files cleanly while preserving recorded shifts in `%LOCALAPPDATA%\PaxiniGrip\`.

@@ -824,6 +824,18 @@ def cmd_worker(a):
         sys.exit(rc)
 
 
+def cmd_worker_sync(a):
+    from .worker_mode import sync_worker_pending_shifts
+
+    res = sync_worker_pending_shifts(
+        worker_home=a.worker_home,
+        dataset_repo=a.dataset_repo,
+    )
+    _print(res)
+    if not res.get("ok"):
+        sys.exit(1)
+
+
 def cmd_worker_rollback(a):
     from .worker_lifecycle import ModelReleaseManager, WorkerPaths
 
@@ -1391,7 +1403,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="create private Hugging Face model & shift-dataset repos and seed baseline TacNet-91Hz",
     )
     p.add_argument("--model-repo", default=None, help="private HF model repo ID (e.g. YiChuLau/paxini-factory-model)")
-    p.add_argument("--dataset-repo", default=None, help="private HF dataset repo ID (e.g. YiChuLau/paxini-factory-shifts)")
+    p.add_argument("--dataset-repo", default=None, help="HF dataset repo ID (default: YiChuLau/paxini-paper-bag-tactile-91hz)")
     p.add_argument("--seed-model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="initial TacNet91Hz .npz to seed")
     p.add_argument("--seed-dataset", type=Path, default=Path("data/exports/paper_bag_joint_391.zip"), help="optional baseline dataset zip to seed")
     p.set_defaults(func=cmd_factory_setup)
@@ -1499,8 +1511,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="default Worker Mode language: id (id-ID, Bahasa Indonesia), en, zh (zh-CN), ms (ms-MY / BM)",
     )
     p.add_argument("--products", default=None, help="comma-separated bread/product catalog labels")
-    p.add_argument("--model-repo", default="", help="optional private HF model repo ID")
-    p.add_argument("--dataset-repo", default="", help="optional private HF shift dataset repo ID")
+    p.add_argument("--model-repo", default="", help="optional private HF model repo ID (not required for dataset-only sync)")
+    p.add_argument(
+        "--dataset-repo",
+        default="YiChuLau/paxini-paper-bag-tactile-91hz",
+        help="HF shift dataset repo ID (default: YiChuLau/paxini-paper-bag-tactile-91hz; pass '' for offline-only)",
+    )
     p.add_argument("--hf-token", default=None, help="optional private HF token (prefer --hf-token-env)")
     p.add_argument("--hf-token-env", default=None, help="read private HF token from this environment variable")
     p.add_argument("--macos-keychain", action="store_true", help="store optional HF token in macOS Keychain")
@@ -1594,6 +1610,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--synthesize-dir", type=Path, default=None, help="render the 11 workflow phrases to AIFF files here (offline)")
     p.add_argument("--speak", action="store_true", help="speak the 11 workflow phrases aloud on this Mac")
     p.set_defaults(func=cmd_voice_check)
+
+    p = sub.add_parser(
+        "worker-sync",
+        help="discover any offline/pre-provisioning shifts and flush the worker upload queue to the configured HF dataset repo",
+    )
+    p.add_argument("--worker-home", type=Path, default=None, help="override worker Application Support directory")
+    p.add_argument("--dataset-repo", default=None, help="override configured HF dataset repo ID")
+    p.set_defaults(func=cmd_worker_sync)
 
     p = sub.add_parser(
         "worker-rollback",

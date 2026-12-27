@@ -1,19 +1,23 @@
-"""Private Hugging Face Hub Sync Bridge, Credential Separation & Durable Queue (Section 15).
+"""Hugging Face Hub Sync Bridge, Credential Separation & Durable Queue (Section 15).
 
-Connects factory-worker MacBooks (4-tip PaXini GEN4 gloves + optional webcam) to a central
-continuous-training server using two **private** Hugging Face repositories:
+Connects factory-worker workstations (PaXini GEN4 gloves + optional webcam) to a central
+continuous-training server using Hugging Face repositories:
 
-- Private Dataset repo (`YiChuLau/paxini-factory-shifts` / `PAXINI_HF_DATASET_REPO`)
-- Private Model repo (`YiChuLau/paxini-factory-model` / `PAXINI_HF_MODEL_REPO`)
+- Public Dataset repo (`YiChuLau/paxini-paper-bag-tactile-91hz` / `PAXINI_HF_DATASET_REPO`)
+  for shift uploads under `shifts/<date>/<shift_id>.zip` (never modifying baseline files)
+- Optional Private Model repo (`YiChuLau/paxini-factory-model` / `PAXINI_HF_MODEL_REPO`)
 
 Hardening guarantees:
-  1. **Fail-Closed Privacy Gate (`verify_repo_private`)**: verifies ``repo_info.private is True``
-     BEFORE any factory data upload or model publication. Public or unverifiable repos abort.
+  1. **Repo Access & Privacy Gate (`verify_repo_private`)**: verifies ``repo_info`` exists
+     and enforces ``repo_info.private is True`` for all model repos and non-allowlisted
+     dataset repos; allows the configured public dataset repo
+     (`YiChuLau/paxini-paper-bag-tactile-91hz` or `PAXINI_HF_ALLOW_PUBLIC_DATASET=1`)
+     for dataset sync while keeping SHA-256 integrity checks and protected-path guards.
   2. **Role & Credential Separation (`CredentialRole`)**:
        - ``worker_upload``          : upload shift/episode data ONLY (never publish models)
        - ``worker_model_download``  : download approved models ONLY (never upload or publish)
-       - ``central_training``       : read shift datasets & models for training
-       - ``model_publication``      : publish promoted models & registry entries
+       - ``central_training``       : read shift datasets & models for training (tokenless for public dataset)
+       - ``model_publication``      : publish promoted models & registry entries (always private + token)
        - ``admin``                  : repo bootstrap ONLY — strictly rejected in worker contexts
   3. **Incremental Shift-Time Sync (`IncrementalSyncManager`)**:
        - Durable on-disk pending upload queue (`sync_queue.json`, atomic write + `fsync`)
@@ -37,6 +41,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
@@ -47,8 +52,27 @@ from .vision_vlm import _read_dotenv
 
 DEFAULT_ENV_MODEL_REPO = "PAXINI_HF_MODEL_REPO"
 DEFAULT_ENV_DATASET_REPO = "PAXINI_HF_DATASET_REPO"
+DEFAULT_ENV_ALLOW_PUBLIC_DATASET = "PAXINI_HF_ALLOW_PUBLIC_DATASET"
 DEFAULT_FACTORY_MODEL_REPO = "YiChuLau/paxini-factory-model"
-DEFAULT_FACTORY_DATASET_REPO = "YiChuLau/paxini-factory-shifts"
+DEFAULT_PUBLIC_DATASET_REPO = "YiChuLau/paxini-paper-bag-tactile-91hz"
+DEFAULT_FACTORY_DATASET_REPO = DEFAULT_PUBLIC_DATASET_REPO
+
+PUBLIC_DATASET_ALLOWLIST: frozenset[str] = frozenset({
+    DEFAULT_PUBLIC_DATASET_REPO.lower(),
+})
+
+# Baseline & repo-root assets in the shared public dataset that shift sync MUST NEVER touch.
+PROTECTED_DATASET_ROOT_PREFIXES: Tuple[str, ...] = (
+    "data/",
+    "seed/",
+    "models/",
+)
+PROTECTED_DATASET_FILENAMES: frozenset[str] = frozenset({
+    "paper_bag_joint_391.zip",
+    "readme.md",
+    ".gitattributes",
+})
+_SAFE_SHIFT_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class RepoPrivacyError(PermissionError):
@@ -276,19 +300,65 @@ def load_hf_repo_config(
     return {"model_repo": m_repo, "dataset_repo": d_repo}
 
 
+def is_public_dataset_repo(
+    repo_id: Optional[str],
+    *,
+    repo_root: Optional[Path] = None,
+) -> bool:
+    """Return True if ``repo_id`` is explicitly allowed to use public HF dataset sync."""
+    norm = str(repo_id or "").strip().lower()
+    if not norm:
+        return False
+    if norm in PUBLIC_DATASET_ALLOWLIST:
+        return True
+    dotenv = _read_dotenv(repo_root)
+    flag = (
+        os.environ.get(DEFAULT_ENV_ALLOW_PUBLIC_DATASET, "").strip()
+        or dotenv.get(DEFAULT_ENV_ALLOW_PUBLIC_DATASET, "").strip()
+    ).lower()
+    return flag in ("1", "true", "yes")
+
+
+def _sanitize_shift_id(shift_id: str) -> str:
+    raw = str(shift_id or "").strip()
+    cleaned = _SAFE_SHIFT_ID_RE.sub("_", raw).strip("._-")
+    if not cleaned or cleaned.lower() in ("paper_bag_joint_391", "readme"):
+        cleaned = f"shift_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+    return cleaned
+
+
+def _validate_shift_remote_path(remote_path: str) -> str:
+    """Ensure shift uploads write strictly under ``shifts/<date>/<name>.zip`` and never touch protected repo assets."""
+    rp = str(remote_path or "").strip().replace("\\", "/")
+    if not rp.startswith("shifts/") or not rp.endswith(".zip"):
+        raise ValueError(
+            f"Shift upload path must be under 'shifts/<date>/<name>.zip', got {remote_path!r}."
+        )
+    parts = [p for p in rp.split("/") if p]
+    if len(parts) < 3 or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Invalid shift upload path {remote_path!r} (traversal or missing date folder).")
+    low = rp.lower()
+    if any(low.startswith(pref) for pref in PROTECTED_DATASET_ROOT_PREFIXES):
+        raise ValueError(f"Refusing to write to protected dataset prefix: {remote_path!r}")
+    if parts[-1].lower() in PROTECTED_DATASET_FILENAMES:
+        raise ValueError(f"Refusing to overwrite protected dataset file: {remote_path!r}")
+    return rp
+
+
 def _require_hf_api(
     token: Optional[str] = None,
     *,
     api_client: Optional[Any] = None,
     role: Optional[CredentialRole | str] = None,
     worker_context: bool = False,
+    allow_anonymous: bool = False,
 ):
     if worker_context and token is not None:
         validate_token_not_admin_for_worker(token)
     if api_client is not None:
-        return api_client, (token or "injected-backend-token")
+        return api_client, (token or ("anonymous-public-backend" if allow_anonymous else "injected-backend-token"))
     tok = token or load_hf_token(role=role, worker_context=worker_context)
-    if not tok:
+    if not tok and not allow_anonymous:
         raise RuntimeError(
             "HF_TOKEN not found. Set a role-scoped token in your environment or local `.env` file "
             "(see docs/factory_continuous_training.md)."
@@ -299,7 +369,7 @@ def _require_hf_api(
         raise RuntimeError(
             "huggingface_hub is not installed. Run: .venv/bin/pip install huggingface_hub"
         ) from exc
-    return HfApi(token=tok), tok
+    return HfApi(token=tok or None), (tok or None)
 
 
 def _sha256_file(path: Path) -> str:
@@ -325,11 +395,16 @@ def verify_repo_private(
     *,
     repo_id: str,
     repo_type: str = "dataset",
+    allow_public: Optional[bool] = None,
 ) -> bool:
-    """Fail-closed repository privacy verification BEFORE any upload or publication.
+    """Fail-closed repository reachability & privacy verification BEFORE any transfer.
 
-    Raises ``RepoPrivacyError`` if the repository is public (`private != True`) or if
-    privacy status cannot be verified (network/API failure or missing `private` attribute).
+    - Always queries ``api.repo_info`` and fails closed on empty repo IDs or network/API errors.
+    - For ``repo_type == "model"``: ALWAYS requires ``private is True`` (never allows public model push/pull).
+    - For ``repo_type == "dataset"``: allows public repos ONLY when ``allow_public=True`` OR
+      ``allow_public is None`` and ``is_public_dataset_repo(repo_id)`` is True (i.e. the
+      configured public dataset ``YiChuLau/paxini-paper-bag-tactile-91hz`` or
+      ``PAXINI_HF_ALLOW_PUBLIC_DATASET=1``). All other dataset repos strictly require ``private is True``.
     """
     if not repo_id or not str(repo_id).strip():
         raise RepoPrivacyError("Empty repository ID — cannot verify privacy (fail-closed).")
@@ -342,6 +417,15 @@ def verify_repo_private(
         ) from exc
 
     is_private = getattr(info, "private", None)
+    eff_allow_public = False
+    if repo_type == "dataset":
+        eff_allow_public = is_public_dataset_repo(repo_id) if allow_public is None else bool(allow_public)
+    if eff_allow_public:
+        if not isinstance(is_private, bool):
+            raise RepoPrivacyError(
+                f"Cannot verify repo metadata of {repo_type} repo {repo_id!r}: private={is_private!r}."
+            )
+        return True
     if is_private is not True:
         raise RepoPrivacyError(
             f"Refusing upload to {repo_type} repo {repo_id!r}: private={is_private!r} (must be strictly True)."
@@ -838,7 +922,7 @@ class LocalStagingHFBackend:
 def _download_from_backend(
     *,
     api: Any,
-    token: str,
+    token: Optional[str],
     repo_id: str,
     repo_type: str,
     filename: str,
@@ -852,7 +936,7 @@ def _download_from_backend(
             repo_id=repo_id,
             repo_type=repo_type,
             filename=filename,
-            token=token,
+            token=token or None,
         )
     )
 
@@ -945,6 +1029,7 @@ class IncrementalSyncManager:
         role: CredentialRole | str = CredentialRole.WORKER_UPLOAD,
         token: Optional[str] = None,
         api_client: Optional[Any] = None,
+        allow_public: Optional[bool] = None,
         base_backoff_s: float = 1.0,
         max_backoff_s: float = 300.0,
         max_retries: int = 8,
@@ -963,6 +1048,7 @@ class IncrementalSyncManager:
         self.worker_id = str(worker_id)
         self._token = token
         self._api_client = api_client
+        self.allow_public = allow_public
         self.base_backoff_s = float(base_backoff_s)
         self.max_backoff_s = float(max_backoff_s)
         self.max_retries = int(max_retries)
@@ -1099,13 +1185,14 @@ class IncrementalSyncManager:
 
             # Persist atomically under a unique content-addressed filename so re-enqueuing
             # the same shift_id with new episodes or corrections can never collide with an earlier queued batch
-            staged_zip = self.staged_dir / f"{shift_id}_{zip_sha[:12]}.zip"
+            safe_sid = _sanitize_shift_id(shift_id)
+            staged_zip = self.staged_dir / f"{safe_sid}_{zip_sha[:12]}.zip"
             os.replace(tmp_zip, staged_zip)
 
         day = day_tag or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        remote_path = f"shifts/{day}/{shift_id}_{zip_sha[:12]}.zip"
+        remote_path = _validate_shift_remote_path(f"shifts/{day}/{safe_sid}_{zip_sha[:12]}.zip")
         entry = SyncQueueEntry(
-            item_id=f"{shift_id}_{zip_sha[:12]}",
+            item_id=f"{safe_sid}_{zip_sha[:12]}",
             episode_ids=scoped_ep_ids,
             content_hashes=c_hashes,
             episode_state_hashes=ep_state_hashes,
@@ -1146,8 +1233,13 @@ class IncrementalSyncManager:
             role=self.role,
             worker_context=True,
         )
-        # Fail-closed privacy gate BEFORE any upload
-        verify_repo_private(api, repo_id=self.dataset_repo, repo_type="dataset")
+        # Fail-closed repo access & privacy gate BEFORE any upload
+        verify_repo_private(
+            api,
+            repo_id=self.dataset_repo,
+            repo_type="dataset",
+            allow_public=self.allow_public,
+        )
 
         remote_existing: Set[str] = set()
         try:
@@ -1189,16 +1281,23 @@ class IncrementalSyncManager:
                 failed_now.append({"item_id": entry.item_id, "error": entry.last_error, "quarantined": True})
                 continue
 
-            # Remote idempotency check: if identical remote_path already exists with matching sha256, mark synced
+            # Enforce protected shift path policy before any upload
+            try:
+                entry.remote_path = _validate_shift_remote_path(entry.remote_path)
+            except ValueError as exc:
+                entry.status = "failed"
+                entry.attempts = max(entry.attempts, self.max_retries)
+                entry.last_error = f"invalid_remote_path: {exc}"
+                self._persist_queue()
+                failed_now.append({"item_id": entry.item_id, "error": entry.last_error})
+                continue
+
+            # Remote idempotency & collision check: never overwrite an existing remote archive with different content
             if entry.remote_path in remote_existing:
-                remote_sha = (
-                    api.get_remote_sha256(
-                        repo_id=self.dataset_repo, repo_type="dataset", filename=entry.remote_path
-                    )
-                    if hasattr(api, "get_remote_sha256")
-                    else entry.archive_sha256
+                _rver, remote_sha = _get_remote_file_version(
+                    api, repo_id=self.dataset_repo, repo_type="dataset", filename=entry.remote_path
                 )
-                if remote_sha == entry.archive_sha256:
+                if remote_sha and remote_sha.lower() == entry.archive_sha256.lower():
                     entry.status = "synced"
                     entry.remote_sha256 = remote_sha
                     entry.synced_at_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1206,6 +1305,21 @@ class IncrementalSyncManager:
                     self._persist_queue()
                     skipped_dup.append(entry.item_id)
                     continue
+                if remote_sha is None and not hasattr(api, "get_remote_sha256"):
+                    # Content-addressed remote filename (<shift>_<sha[:12]>.zip) already exists
+                    if entry.archive_sha256[:12].lower() in Path(entry.remote_path).stem.lower():
+                        entry.status = "synced"
+                        entry.remote_sha256 = entry.archive_sha256
+                        entry.synced_at_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                        entry.last_error = ""
+                        self._persist_queue()
+                        skipped_dup.append(entry.item_id)
+                        continue
+                # Different content at same path: disambiguate so existing archive is never overwritten
+                p_rem = Path(entry.remote_path)
+                entry.remote_path = _validate_shift_remote_path(
+                    f"{p_rem.parent.as_posix()}/{p_rem.stem}_{entry.archive_sha256[:12]}.zip"
+                )
 
             # Mark uploading atomically BEFORE transfer so crash/interruption is detectable on restart
             entry.status = "uploading"
@@ -1457,34 +1571,80 @@ def push_shift_dataset(
     token: Optional[str] = None,
     role: CredentialRole | str = CredentialRole.WORKER_UPLOAD,
     api_client: Optional[Any] = None,
+    allow_public: Optional[bool] = None,
+    allow_overwrite: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Pack and upload one shift's episodes to the private HF Dataset repo (fail-closed privacy)."""
+    """Pack and upload one shift's episodes to the configured HF Dataset repo.
+
+    Writes strictly under ``shifts/<date>/<shift_id>.zip`` (never modifying baseline
+    ``paper_bag_joint_391.zip``, ``data/``, or ``README.md``). On public datasets (or when
+    ``allow_overwrite=False``), prevents collisions with existing shift archives by
+    deduplicating identical SHA-256 uploads and content-hash disambiguating updated archives.
+    """
     authorize_role_action(role, "upload_shift_data", worker_context=True)
     api, _ = _require_hf_api(token, api_client=api_client, role=role, worker_context=True)
 
-    # Mandatory fail-closed privacy check BEFORE any factory data upload
-    verify_repo_private(api, repo_id=dataset_repo, repo_type="dataset")
+    eff_allow_public = is_public_dataset_repo(dataset_repo) if allow_public is None else bool(allow_public)
+    verify_repo_private(api, repo_id=dataset_repo, repo_type="dataset", allow_public=eff_allow_public)
 
+    eff_allow_overwrite = (not eff_allow_public) if allow_overwrite is None else bool(allow_overwrite)
+    safe_sid = _sanitize_shift_id(shift_id)
     day_tag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with tempfile.TemporaryDirectory(prefix="paxini_shift_push_") as td:
-        zip_p = Path(td) / f"{shift_id}.zip"
+        zip_p = Path(td) / f"{safe_sid}.zip"
         meta = pack_shift_archive(
             shift_dir,
             zip_p,
             worker_id=worker_id,
-            shift_id=shift_id,
+            shift_id=safe_sid,
             mode=mode,
             extra_files=extra_files,
         )
         if meta["episode_count"] <= 0 and not extra_files:
             return {"uploaded": False, "reason": "No episodes recorded in shift", **meta}
-        remote_path = f"shifts/{day_tag}/{shift_id}.zip"
+
+        base_remote = _validate_shift_remote_path(f"shifts/{day_tag}/{safe_sid}.zip")
+        remote_path = base_remote
+        if not eff_allow_overwrite:
+            zip_sha = str(meta["zip_sha256"]).lower()
+            try:
+                remote_existing = set(api.list_repo_files(repo_id=dataset_repo, repo_type="dataset"))
+            except Exception:
+                # Fail-safe against silent overwrite if listing fails: use content-addressed filename
+                remote_existing = {base_remote}
+            if base_remote in remote_existing:
+                _rver, r_sha = _get_remote_file_version(
+                    api, repo_id=dataset_repo, repo_type="dataset", filename=base_remote
+                )
+                if r_sha and r_sha.lower() == zip_sha:
+                    return {
+                        "uploaded": False,
+                        "deduplicated_remote": True,
+                        "repo_id": dataset_repo,
+                        "remote_path": base_remote,
+                        **meta,
+                    }
+                # Collision with different content: never overwrite an existing shift archive!
+                content_tag = (str(meta.get("shift_content_sha256") or "").strip().lower() or zip_sha)[:12]
+                cand_short = _validate_shift_remote_path(f"shifts/{day_tag}/{safe_sid}_{content_tag}.zip")
+                if cand_short in remote_existing:
+                    # Deterministic content-addressed archive already exists remotely -> idempotent dedup!
+                    return {
+                        "uploaded": False,
+                        "deduplicated_remote": True,
+                        "repo_id": dataset_repo,
+                        "remote_path": cand_short,
+                        **meta,
+                    }
+                remote_path = cand_short
+
+        remote_path = _validate_shift_remote_path(remote_path)
         api.upload_file(
             path_or_fileobj=str(zip_p),
             path_in_repo=remote_path,
             repo_id=dataset_repo,
             repo_type="dataset",
-            commit_message=f"Upload shift {shift_id} ({meta['episode_count']} eps, worker={worker_id})",
+            commit_message=f"Upload shift {safe_sid} ({meta['episode_count']} eps, worker={worker_id})",
         )
         if hasattr(api, "get_remote_sha256"):
             r_sha = api.get_remote_sha256(repo_id=dataset_repo, repo_type="dataset", filename=remote_path)
@@ -1555,7 +1715,7 @@ def _get_remote_file_version(
 def _atomic_download_verified_zip(
     *,
     api: Any,
-    token: str,
+    token: Optional[str],
     repo_id: str,
     repo_type: str,
     remote_filename: str,
@@ -1607,8 +1767,14 @@ def pull_all_shifts(
     token: Optional[str] = None,
     role: CredentialRole | str = CredentialRole.CENTRAL_TRAINING,
     api_client: Optional[Any] = None,
+    allow_public: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Incrementally download & reconcile all shift `.zip` archives by content version + SHA-256.
+
+    Supports tokenless (anonymous) pulls against the configured public dataset repo
+    (``YiChuLau/paxini-paper-bag-tactile-91hz`` or ``allow_public=True``). Only downloads
+    archives under ``shifts/*.zip`` (and ``seed/*.zip`` when ``include_seed=True``), never
+    treating root ``paper_bag_joint_391.zip``, ``data/``, or ``README.md`` as worker shifts.
 
     NEVER skips an updated remote archive just because an earlier local zip with the same
     filename already exists. Tracks remote version/SHA-256 + local SHA-256 in an atomic
@@ -1616,8 +1782,14 @@ def pull_all_shifts(
     cleanly after interrupted transfers.
     """
     authorize_role_action(role, "download_shift_data", worker_context=False)
-    api, tok = _require_hf_api(token, api_client=api_client, role=role)
-    verify_repo_private(api, repo_id=dataset_repo, repo_type="dataset")
+    eff_allow_public = is_public_dataset_repo(dataset_repo) if allow_public is None else bool(allow_public)
+    api, tok = _require_hf_api(
+        token,
+        api_client=api_client,
+        role=role,
+        allow_anonymous=eff_allow_public,
+    )
+    verify_repo_private(api, repo_id=dataset_repo, repo_type="dataset", allow_public=eff_allow_public)
 
     inbox = Path(inbox_dir)
     shifts_dir = inbox / "shifts"
@@ -1637,8 +1809,22 @@ def pull_all_shifts(
     files_state: Dict[str, Dict[str, Any]] = dict(pull_state.get("files", {}))
 
     repo_files = sorted(api.list_repo_files(repo_id=dataset_repo, repo_type="dataset"))
-    shift_rfs = [rf for rf in repo_files if rf.startswith("shifts/") and rf.endswith(".zip")]
-    seed_rfs = [rf for rf in repo_files if include_seed and rf.startswith("seed/") and rf.endswith(".zip")]
+    shift_rfs = [
+        rf
+        for rf in repo_files
+        if rf.startswith("shifts/")
+        and rf.endswith(".zip")
+        and ".." not in Path(rf).parts
+        and Path(rf).name.lower() not in PROTECTED_DATASET_FILENAMES
+    ]
+    seed_rfs = [
+        rf
+        for rf in repo_files
+        if include_seed
+        and rf.startswith("seed/")
+        and rf.endswith(".zip")
+        and ".." not in Path(rf).parts
+    ]
 
     # Detect basename collisions across different shift subdirectories so distinct remote paths never clobber each other
     basename_counts: Dict[str, int] = {}

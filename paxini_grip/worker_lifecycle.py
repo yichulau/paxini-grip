@@ -456,7 +456,10 @@ def provision_worker(
         "site_id": cfg.site_id,
         "default_language": cfg.default_language,
         "product_count": len(cfg.product_catalog),
+        "hf_dataset_repo": cfg.hf_dataset_repo,
+        "hf_model_repo": cfg.hf_model_repo,
         "token_stored": token_stored,
+        "sync_ready": bool(cfg.hf_dataset_repo and (token_stored or load_worker_secret_token(paths, config=cfg))),
         "credential_backend": backend,
         "seeded_release": seeded_release,
     }
@@ -499,7 +502,12 @@ def load_worker_secret_token(
                 return tok
         except Exception:
             pass
-    for env_key in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+    for env_key in (
+        "PAXINI_HF_WORKER_UPLOAD_TOKEN",
+        "HF_WORKER_UPLOAD_TOKEN",
+        "HF_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+    ):
         val = os.environ.get(env_key, "").strip()
         if val:
             return val

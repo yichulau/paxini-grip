@@ -81,15 +81,24 @@ from paxini_grip.episode_qc import (
     is_production_eligible_provenance,
 )
 from paxini_grip.hf_sync import (
+    DEFAULT_PUBLIC_DATASET_REPO,
     CredentialRole,
     _atomic_write_json,
     _sha256_file,
+    is_public_dataset_repo,
     load_hf_repo_config,
     publish_promoted_model,
     pull_all_shifts,
     unpack_shift_archives,
 )
 from paxini_grip.model_registry import CentralModelRegistry, get_git_commit_sha
+from paxini_grip.task_schema import CANONICAL_TASK_NAMES
+from paxini_grip.task_training import (
+    compute_task_data_gate_counts_needed,
+    format_task_candidates_report_markdown,
+    load_task_samples_from_dataset_dirs,
+    run_task_scoped_training_suite,
+)
 from paxini_grip.validation import (
     BENCHMARK_ROLE_HISTORICAL_REFERENCE,
     BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
@@ -949,20 +958,32 @@ def _write_factory_report(
     *,
     evolution_log: Sequence[Dict[str, Any]],
     latest_matrix_md: str,
-    prod_model: TacNet91Hz,
+    prod_model: Optional[TacNet91Hz],
+    task_report_md: str = "",
 ) -> None:
     lines = [
         "# PaXini GEN4 Factory Continuous Training Report",
         "",
-        f"- **Active Production Model:** `Gen {prod_model.model_generation}` ({len(prod_model.class_names)} SKUs: `{', '.join(prod_model.class_names)}`)",
-        f"- **Total Verified Episodes:** `{prod_model.total_episodes}`",
-        f"- **Last Updated (UTC):** `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`",
-        "",
-        "## Continuous Learning Evolution (Nightly Gated Runs)",
-        "",
-        "| Run UTC | Candidate | Backend | Train / Test Eps | Holdout Acc | Macro-F1 | Prev Acc | Decision |",
-        "| :--- | :---: | :--- | :---: | ---: | ---: | ---: | :---: |",
     ]
+    if prod_model is not None:
+        lines.extend(
+            [
+                f"- **Active Production Model:** `Gen {prod_model.model_generation}` ({len(prod_model.class_names)} SKUs: `{', '.join(prod_model.class_names)}`)",
+                f"- **Total Verified Episodes:** `{prod_model.total_episodes}`",
+            ]
+        )
+    else:
+        lines.append("- **Active Production Model:** `None (task-scoped candidate mode)`")
+    lines.extend(
+        [
+            f"- **Last Updated (UTC):** `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`",
+            "",
+            "## Continuous Learning Evolution (Nightly Gated Runs)",
+            "",
+            "| Run UTC | Candidate | Backend | Train / Test Eps | Holdout Acc | Macro-F1 | Prev Acc | Decision |",
+            "| :--- | :---: | :--- | :---: | ---: | ---: | ---: | :---: |",
+        ]
+    )
     for row in evolution_log:
         dec = "✅ PROMOTED" if row.get("promoted") else "🛡️ HELD (Gate)"
         prev_str = f"{row['prod_accuracy']*100:.1f}%" if row.get("prod_accuracy") is not None else "—"
@@ -974,6 +995,8 @@ def _write_factory_report(
         )
     if latest_matrix_md:
         lines.extend(["", latest_matrix_md])
+    if task_report_md:
+        lines.extend(["", "---", "", task_report_md.strip()])
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1204,13 +1227,25 @@ def run_continuous_training(
     api_client: Optional[Any] = None,
     pull_token: Optional[str] = None,
     publish_token: Optional[str] = None,
+    run_task_training: bool = True,
+    tasks_only: bool = False,
+    tasks: Sequence[str] = CANONICAL_TASK_NAMES,
+    task_models_root: Optional[Path] = None,
+    task_report_md_path: Optional[Path] = None,
+    task_summary_json_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Execute one full nightly factory continuous-training & hardened No-Regression Gate cycle."""
     if benchmark_role not in VALID_BENCHMARK_ROLES:
         raise ValueError(f"Invalid benchmark_role {benchmark_role!r}; expected one of {VALID_BENCHMARK_ROLES}")
 
     env_pilot_only = os.environ.get("PAXINI_PILOT_COLLECTION_ONLY", "").strip().lower() in ("1", "true", "yes")
+    env_disallow_promote = os.environ.get("PAXINI_ALLOW_AUTO_PROMOTE", "").strip().lower() in ("0", "false", "no")
     effective_pilot_collection_only = bool(pilot_collection_only) or env_pilot_only
+    effective_allow_auto_promote = (
+        bool(allow_auto_promote)
+        and (not effective_pilot_collection_only)
+        and (not env_disallow_promote)
+    )
     effective_experimental = bool(candidate_is_experimental) or bool(allow_non_physical_provenance)
 
     # Fail-closed check for --force-promote BEFORE doing any work
@@ -1228,24 +1263,44 @@ def run_continuous_training(
         if registry_path is not None
         else Path(prod_model_path).parent / "model_registry.json"
     )
+    resolved_task_models_root = (
+        Path(task_models_root)
+        if task_models_root is not None
+        else (
+            Path(prod_model_path).parent.parent
+            if Path(prod_model_path).parent.name == "production"
+            else Path(prod_model_path).parent
+        )
+    )
+    resolved_task_report_md = (
+        Path(task_report_md_path)
+        if task_report_md_path is not None
+        else Path(report_md_path).parent / "TASK_CANDIDATES_REPORT.md"
+    )
+    resolved_task_summary_json = (
+        Path(task_summary_json_path)
+        if task_summary_json_path is not None
+        else Path(report_md_path).parent / "task_training_summary.json"
+    )
     lock_path = state_dir / "training.lock"
     runs_state_path = state_dir / "training_runs_state.json"
 
     with TrainingRunLock(lock_path):
         cfg = load_hf_repo_config(model_repo=model_repo, dataset_repo=dataset_repo)
         if pull_hf:
-            if not cfg["dataset_repo"]:
-                raise RuntimeError("PAXINI_HF_DATASET_REPO not configured for --pull-hf.")
+            pull_ds_repo = cfg["dataset_repo"] or DEFAULT_PUBLIC_DATASET_REPO
+            include_seed_pull = not (bool(seed_bundles) or is_public_dataset_repo(pull_ds_repo))
             pull_info = pull_all_shifts(
-                dataset_repo=cfg["dataset_repo"],
+                dataset_repo=pull_ds_repo,
                 inbox_dir=inbox_dir,
+                include_seed=include_seed_pull,
                 token=pull_token,
                 role=CredentialRole.CENTRAL_TRAINING,
                 api_client=api_client,
             )
             print(
                 f"[HF PULL] {len(pull_info['shift_zips'])} shift zips, {len(pull_info['seed_zips'])} seed zips "
-                f"from {cfg['dataset_repo']}"
+                f"from {pull_ds_repo}"
             )
 
         unpack_root = state_dir / "unpacked"
@@ -1262,12 +1317,178 @@ def run_continuous_training(
         if not dataset_dirs:
             raise RuntimeError("No factory or seed datasets found. Pass --pull-hf, --seed-bundle, or --extra-datasets.")
 
+        runs_state: Dict[str, Any] = {}
+        if runs_state_path.exists():
+            try:
+                runs_state = json.loads(runs_state_path.read_text(encoding="utf-8"))
+            except Exception:
+                runs_state = {}
+        completed_fps = dict(runs_state.get("completed_fingerprints", {}))
+        completed_task_fps = dict(runs_state.get("completed_task_fingerprints", {}))
+
+        def _execute_task_training_stage() -> Dict[str, Any]:
+            samples, ingestion_summary = load_task_samples_from_dataset_dirs(
+                dataset_dirs,
+                trusted_legacy_base_dirs=trusted_legacy_base_dirs,
+                allow_non_physical_provenance=bool(allow_non_physical_provenance),
+            )
+            task_fp = str(ingestion_summary.get("task_dataset_fingerprint") or "")
+            task_list = tuple(str(t).strip() for t in tasks if str(t).strip()) or CANONICAL_TASK_NAMES
+            task_run_fp = hashlib.sha256(
+                json.dumps(
+                    {
+                        "task_fp": task_fp,
+                        "tasks": list(task_list),
+                        "pilot_collection_only": effective_pilot_collection_only,
+                        "allow_auto_promote": effective_allow_auto_promote,
+                        "allow_non_physical": bool(allow_non_physical_provenance),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+
+            if (
+                prevent_duplicate_runs
+                and task_run_fp in completed_task_fps
+                and resolved_task_summary_json.exists()
+                and resolved_task_report_md.exists()
+            ):
+                prev_t = completed_task_fps[task_run_fp]
+                prev_summary = {}
+                try:
+                    prev_summary = json.loads(resolved_task_summary_json.read_text(encoding="utf-8"))
+                except Exception:
+                    prev_summary = {}
+                return {
+                    "skipped_duplicate": True,
+                    "task_dataset_fingerprint": task_fp,
+                    "task_run_fingerprint": task_run_fp,
+                    "ingestion_summary": ingestion_summary,
+                    "task_results": prev_summary.get("task_results", prev_t.get("task_results", {})),
+                    "task_models_root": str(resolved_task_models_root),
+                    "task_report_md": str(resolved_task_report_md),
+                    "task_summary_json": str(resolved_task_summary_json),
+                    "task_report_markdown": resolved_task_report_md.read_text(encoding="utf-8"),
+                }
+
+            task_objs = run_task_scoped_training_suite(
+                samples,
+                models_root=resolved_task_models_root,
+                tasks=task_list,
+                enforce_split_dimensions=("physical_specimen_id",),
+                allow_non_physical=bool(allow_non_physical_provenance),
+                pilot_collection_only=effective_pilot_collection_only,
+                allow_auto_promote=effective_allow_auto_promote,
+                candidate_is_experimental=effective_experimental,
+                force_promote=force_promote,
+                manual_override_nonprod=manual_override_nonprod,
+                override_reason=override_reason,
+                code_commit=get_git_commit_sha(Path(__file__).resolve().parents[1]),
+            )
+            task_dicts: Dict[str, Dict[str, Any]] = {}
+            for tname, tobj in task_objs.items():
+                td = tobj.to_dict()
+                td["counts_needed"] = compute_task_data_gate_counts_needed(td.get("data_gate") or {})
+                td["registry_path"] = str(resolved_task_models_root / "tasks" / tname / "registry.json")
+                task_dicts[tname] = td
+
+            report_text = format_task_candidates_report_markdown(
+                task_objs,
+                ingestion_summary=ingestion_summary,
+                pilot_collection_only=effective_pilot_collection_only,
+                models_root=resolved_task_models_root,
+                dataset_fingerprint=task_fp,
+            )
+            resolved_task_report_md.parent.mkdir(parents=True, exist_ok=True)
+            resolved_task_report_md.write_text(report_text, encoding="utf-8")
+
+            summary_payload = {
+                "schema": "paxini_task_training_summary_v1",
+                "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "pilot_collection_only": effective_pilot_collection_only,
+                "allow_auto_promote": effective_allow_auto_promote,
+                "task_models_root": str(resolved_task_models_root),
+                "task_report_md": str(resolved_task_report_md),
+                "task_dataset_fingerprint": task_fp,
+                "task_run_fingerprint": task_run_fp,
+                "ingestion_summary": ingestion_summary,
+                "task_results": task_dicts,
+            }
+            _atomic_write_json(resolved_task_summary_json, summary_payload)
+
+            completed_task_fps[task_run_fp] = {
+                "utc": summary_payload["utc"],
+                "task_dataset_fingerprint": task_fp,
+                "statuses": {k: v.get("status") for k, v in task_dicts.items()},
+                "artifacts": {k: v.get("artifact_path") for k, v in task_dicts.items()},
+            }
+            runs_state["completed_task_fingerprints"] = completed_task_fps
+            _atomic_write_json(runs_state_path, runs_state)
+
+            return {
+                "skipped_duplicate": False,
+                "task_dataset_fingerprint": task_fp,
+                "task_run_fingerprint": task_run_fp,
+                "ingestion_summary": ingestion_summary,
+                "task_results": task_dicts,
+                "task_models_root": str(resolved_task_models_root),
+                "task_report_md": str(resolved_task_report_md),
+                "task_summary_json": str(resolved_task_summary_json),
+                "task_report_markdown": report_text,
+            }
+
         # Load active production model & registry upfront so vocabulary compatibility and
         # pretrained training membership are enforced fail-closed BEFORE dataset merge/split.
         prod_model: Optional[TacNet91Hz] = None
         if Path(prod_model_path).exists():
             prod_model = TacNet91Hz.load(prod_model_path)
         registry = CentralModelRegistry(resolved_registry_path)
+
+        if tasks_only:
+            task_stage = _execute_task_training_stage()
+            evo_log_existing: List[Dict[str, Any]] = []
+            if Path(evolution_log_path).exists():
+                try:
+                    evo_log_existing = json.loads(Path(evolution_log_path).read_text(encoding="utf-8"))
+                except Exception:
+                    evo_log_existing = []
+            _write_factory_report(
+                report_md_path,
+                evolution_log=evo_log_existing,
+                latest_matrix_md="",
+                prod_model=prod_model,
+                task_report_md=str(task_stage.get("task_report_markdown") or ""),
+            )
+            any_trained = any(
+                v.get("artifact_path") for v in (task_stage.get("task_results") or {}).values()
+            )
+            return {
+                "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "tasks_only": True,
+                "skipped_duplicate": bool(task_stage.get("skipped_duplicate", False)),
+                "promoted": False,
+                "decision_code": (
+                    "SKIPPED_DUPLICATE"
+                    if task_stage.get("skipped_duplicate")
+                    else ("TASK_CANDIDATES_TRAINED" if any_trained else "INSUFFICIENT_DATA")
+                ),
+                "gate_reason": (
+                    "Task-scoped training skipped (unchanged task dataset)."
+                    if task_stage.get("skipped_duplicate")
+                    else (
+                        "Task-scoped candidate(s) trained and held (collection-only / no auto-promotion)."
+                        if any_trained
+                        else "All tasks reported INSUFFICIENT_DATA."
+                    )
+                ),
+                "pilot_collection_only": effective_pilot_collection_only,
+                "task_training": {k: v for k, v in task_stage.items() if k != "task_report_markdown"},
+                "task_results": task_stage.get("task_results", {}),
+                "task_models_root": str(resolved_task_models_root),
+                "task_report_md": str(resolved_task_report_md),
+                "task_summary_json": str(resolved_task_summary_json),
+                "report_md": str(report_md_path),
+            }
 
         # Reconcile any bundled/historical benchmark_split.json BEFORE merge overwrites/generates it.
         # Immutable seed splits always take precedence over mutable state_dir/benchmark_split.json
@@ -1326,7 +1547,62 @@ def run_continuous_training(
             allowed_labels=effective_allowed_labels,
             reject_mixed_condition_labels=True,
         )
+        def _fallback_to_task_training(legacy_reason: str) -> Optional[Dict[str, Any]]:
+            if not run_task_training:
+                return None
+            task_stage = _execute_task_training_stage()
+            if int((task_stage.get("ingestion_summary") or {}).get("reconciled_samples", 0)) <= 0:
+                return None
+            evo_log_existing: List[Dict[str, Any]] = []
+            if Path(evolution_log_path).exists():
+                try:
+                    evo_log_existing = json.loads(Path(evolution_log_path).read_text(encoding="utf-8"))
+                except Exception:
+                    evo_log_existing = []
+            _write_factory_report(
+                report_md_path,
+                evolution_log=evo_log_existing,
+                latest_matrix_md="",
+                prod_model=prod_model,
+                task_report_md=str(task_stage.get("task_report_markdown") or ""),
+            )
+            any_trained = any(
+                v.get("artifact_path") for v in (task_stage.get("task_results") or {}).values()
+            )
+            return {
+                "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "skipped_duplicate": bool(task_stage.get("skipped_duplicate", False)),
+                "legacy_skipped_no_eligible": True,
+                "promoted": False,
+                "decision_code": (
+                    "SKIPPED_DUPLICATE"
+                    if task_stage.get("skipped_duplicate")
+                    else ("TASK_CANDIDATES_TRAINED" if any_trained else "INSUFFICIENT_DATA")
+                ),
+                "gate_reason": (
+                    f"{legacy_reason}; "
+                    + (
+                        "task-scoped candidate(s) trained and held."
+                        if any_trained
+                        else "task-scoped trainers reported INSUFFICIENT_DATA."
+                    )
+                ),
+                "pilot_collection_only": effective_pilot_collection_only,
+                "merge_summary": merge_summary,
+                "task_training": {k: v for k, v in task_stage.items() if k != "task_report_markdown"},
+                "task_results": task_stage.get("task_results", {}),
+                "task_models_root": str(resolved_task_models_root),
+                "task_report_md": str(resolved_task_report_md),
+                "task_summary_json": str(resolved_task_summary_json),
+                "report_md": str(report_md_path),
+            }
+
         if not items:
+            fb = _fallback_to_task_training(
+                "Legacy Gen-3 product path had 0 eligible episodes (worker condition/schema-v2 dataset)"
+            )
+            if fb is not None:
+                return fb
             raise RuntimeError(
                 "Merged dataset has 0 eligible episodes "
                 f"(skipped_non_physical={merge_summary.get('skipped_non_physical', 0)}, "
@@ -1334,17 +1610,51 @@ def run_continuous_training(
                 f"skipped_unverified={merge_summary.get('skipped_unverified', 0)})."
             )
 
-        # Idempotent duplicate training prevention
+        # Idempotent duplicate training prevention (NEVER lets legacy duplicate skip block task training!)
         ds_fp = _dataset_fingerprint(merged_manifest, epochs=epochs, prefer_torch=prefer_torch)
-        runs_state: Dict[str, Any] = {}
-        if runs_state_path.exists():
-            try:
-                runs_state = json.loads(runs_state_path.read_text(encoding="utf-8"))
-            except Exception:
-                runs_state = {}
-        completed_fps = dict(runs_state.get("completed_fingerprints", {}))
         if prevent_duplicate_runs and ds_fp in completed_fps and Path(prod_model_path).exists():
             prev_run = completed_fps[ds_fp]
+            task_stage: Optional[Dict[str, Any]] = None
+            if run_task_training:
+                task_stage = _execute_task_training_stage()
+                if not task_stage.get("skipped_duplicate", False):
+                    evo_log_existing = []
+                    if Path(evolution_log_path).exists():
+                        try:
+                            evo_log_existing = json.loads(Path(evolution_log_path).read_text(encoding="utf-8"))
+                        except Exception:
+                            evo_log_existing = []
+                    _write_factory_report(
+                        report_md_path,
+                        evolution_log=evo_log_existing,
+                        latest_matrix_md="",
+                        prod_model=prod_model,
+                        task_report_md=str(task_stage.get("task_report_markdown") or ""),
+                    )
+                    any_trained = any(
+                        v.get("artifact_path") for v in (task_stage.get("task_results") or {}).values()
+                    )
+                    return {
+                        "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        "skipped_duplicate": False,
+                        "legacy_skipped_duplicate": True,
+                        "dataset_fingerprint": ds_fp,
+                        "promoted": False,
+                        "decision_code": "TASK_CANDIDATES_TRAINED" if any_trained else "INSUFFICIENT_DATA",
+                        "gate_reason": (
+                            f"Legacy dataset unchanged ({ds_fp[:12]}); task-scoped trainers executed on "
+                            f"schema-v2 recordings ({'candidates trained' if any_trained else 'INSUFFICIENT_DATA'})."
+                        ),
+                        "previous_run": prev_run,
+                        "candidate_generation": prev_run.get("candidate_generation"),
+                        "pilot_collection_only": effective_pilot_collection_only,
+                        "task_training": {k: v for k, v in task_stage.items() if k != "task_report_markdown"},
+                        "task_results": task_stage.get("task_results", {}),
+                        "task_models_root": str(resolved_task_models_root),
+                        "task_report_md": str(resolved_task_report_md),
+                        "task_summary_json": str(resolved_task_summary_json),
+                        "report_md": str(report_md_path),
+                    }
             return {
                 "skipped_duplicate": True,
                 "dataset_fingerprint": ds_fp,
@@ -1353,6 +1663,17 @@ def run_continuous_training(
                 "gate_reason": f"Duplicate training prevented: dataset fingerprint {ds_fp[:12]} already processed.",
                 "previous_run": prev_run,
                 "candidate_generation": prev_run.get("candidate_generation"),
+                **(
+                    {
+                        "task_training": {k: v for k, v in task_stage.items() if k != "task_report_markdown"},
+                        "task_results": task_stage.get("task_results", {}),
+                        "task_models_root": str(resolved_task_models_root),
+                        "task_report_md": str(resolved_task_report_md),
+                        "task_summary_json": str(resolved_task_summary_json),
+                    }
+                    if task_stage is not None
+                    else {}
+                ),
             }
 
         # Strict group-based train / val / protected benchmark separation across all enforced dimensions
@@ -1430,6 +1751,11 @@ def run_continuous_training(
         val_items = splits["val"]
         bench_items = splits["benchmark"]
         if not train_items:
+            fb = _fallback_to_task_training(
+                "Legacy Gen-3 product path had 0 training episodes after strict group split"
+            )
+            if fb is not None:
+                return fb
             raise RuntimeError("Merged dataset has 0 training episodes after strict group split.")
 
         # Final zero-leakage assertion across train / val / benchmark (incl. physical_specimen_id,
@@ -1485,6 +1811,7 @@ def run_continuous_training(
 
         # Fail closed when protected final benchmark split is empty — NEVER substitute `val`!
         if not bench_items:
+            task_stage_empty: Optional[Dict[str, Any]] = _execute_task_training_stage() if run_task_training else None
             return {
                 "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "candidate_generation": (
@@ -1508,6 +1835,17 @@ def run_continuous_training(
                 "prospective_physical_summary": prospective_summary,
                 "leakage_audit": leakage_audit,
                 "enforced_group_dimensions": list(resolved_dims),
+                **(
+                    {
+                        "task_training": {k: v for k, v in task_stage_empty.items() if k != "task_report_markdown"},
+                        "task_results": task_stage_empty.get("task_results", {}),
+                        "task_models_root": str(resolved_task_models_root),
+                        "task_report_md": str(resolved_task_report_md),
+                        "task_summary_json": str(resolved_task_summary_json),
+                    }
+                    if task_stage_empty is not None
+                    else {}
+                ),
             }
 
         # Align merged_zip manifest splits strictly with train / val / protected benchmark so
@@ -1536,6 +1874,11 @@ def run_continuous_training(
 
         class_names = sorted({it["label"] for it in train_items})
         if len(class_names) < 2:
+            fb = _fallback_to_task_training(
+                f"Legacy Gen-3 product path had < 2 training classes ({class_names})"
+            )
+            if fb is not None:
+                return fb
             raise RuntimeError(f"Need at least 2 classes to train; found {class_names}")
 
         prev_reg_entry = registry.latest_promoted()
@@ -1757,11 +2100,14 @@ def run_continuous_training(
                 experimental=effective_experimental,
             )
 
+        task_stage_final: Optional[Dict[str, Any]] = _execute_task_training_stage() if run_task_training else None
+
         _write_factory_report(
             report_md_path,
             evolution_log=evo_log,
             latest_matrix_md=matrix_md,
             prod_model=active_model,
+            task_report_md=str((task_stage_final or {}).get("task_report_markdown") or ""),
         )
 
         # Record completed fingerprint atomically for duplicate-training prevention
@@ -1775,7 +2121,7 @@ def run_continuous_training(
         _atomic_write_json(runs_state_path, runs_state)
 
         publish_info: Optional[Dict[str, Any]] = None
-        if promoted and push_hf:
+        if promoted and push_hf and (not effective_pilot_collection_only):
             if not cfg["model_repo"]:
                 raise RuntimeError("PAXINI_HF_MODEL_REPO not configured for --push-hf.")
             meta_p = Path(prod_model_path).with_name(f"{Path(prod_model_path).stem}_meta.json")
@@ -1803,6 +2149,17 @@ def run_continuous_training(
             "registry_path": str(resolved_registry_path),
             "report_md": str(report_md_path),
             "publish_info": publish_info,
+            **(
+                {
+                    "task_training": {k: v for k, v in task_stage_final.items() if k != "task_report_markdown"},
+                    "task_results": task_stage_final.get("task_results", {}),
+                    "task_models_root": str(resolved_task_models_root),
+                    "task_report_md": str(resolved_task_report_md),
+                    "task_summary_json": str(resolved_task_summary_json),
+                }
+                if task_stage_final is not None
+                else {}
+            ),
         }
 
 
@@ -1877,21 +2234,98 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="allow non-condition SKU classes outside the active production model's vocabulary (condition labels verified_* remain blocked for product models)",
     )
-    p.add_argument("--pull-hf", action="store_true", help="pull new shift zips from private HF Dataset repo before training")
+    p.add_argument("--pull-hf", action="store_true", help="pull new shift zips from HF Dataset repo before training")
     p.add_argument("--push-hf", action="store_true", help="publish promoted Gen-(N+1) weights to private HF Model repo")
     p.add_argument("--model-repo", default=None, help="override PAXINI_HF_MODEL_REPO")
     p.add_argument("--dataset-repo", default=None, help="override PAXINI_HF_DATASET_REPO")
+    p.add_argument(
+        "--tasks-only",
+        action="store_true",
+        default=False,
+        help="run isolated task-scoped trainers (freshness, product_identity, etc.) without running legacy Gen-3 product retraining",
+    )
+    p.add_argument(
+        "--skip-task-training",
+        action="store_true",
+        default=False,
+        help="skip isolated task-scoped trainers and run legacy Gen-3 path only",
+    )
+    p.add_argument(
+        "--tasks",
+        default=",".join(CANONICAL_TASK_NAMES),
+        help="comma-separated schema-v2 tasks to train/evaluate (default: freshness,product_identity,proofing_condition,texture_firmness)",
+    )
+    p.add_argument("--task-models-root", type=Path, default=None, help="root directory for tasks/<task>/ candidate artifacts and registries")
+    p.add_argument("--task-report-md", type=Path, default=None, help="Markdown report path for task-scoped candidates")
+    p.add_argument("--task-summary-json", type=Path, default=None, help="JSON summary path for task-scoped candidates")
     return p
 
 
+def _flag_was_passed(raw_argv: Sequence[str], flag: str) -> bool:
+    return any(tok == flag or tok.startswith(flag + "=") for tok in raw_argv)
+
+
+def _print_task_summary(task_results: Dict[str, Any], *, report_md: Optional[str] = None) -> None:
+    if not task_results:
+        return
+    print("\n--- Task-Scoped Candidate Training ---")
+    for tname, td in task_results.items():
+        status = td.get("status", "UNKNOWN")
+        gate = td.get("data_gate") or {}
+        needed = td.get("counts_needed") or compute_task_data_gate_counts_needed(gate)
+        cm = td.get("candidate_metrics") or {}
+        if cm:
+            print(
+                f"  [{tname}] {status} | acc={float(cm.get('accuracy', 0.0))*100:.1f}% "
+                f"macro_f1={float(cm.get('macro_f1', 0.0))*100:.1f}% | "
+                f"specimens={needed['unique_specimens_total']} | artifact={td.get('artifact_path')}"
+            )
+        else:
+            print(f"  [{tname}] {status} | {needed['summary']}")
+    if report_md:
+        print(f"Task report  : {report_md}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(raw_argv)
+
+    # When invoked on Lightsail with PAXINI_VAR_DIR exported (e.g. via /usr/local/bin/paxini-train
+    # sourcing /etc/paxini/paxini.env) and no explicit path flags, resolve defaults under PAXINI_VAR_DIR.
+    var_dir_env = os.environ.get("PAXINI_VAR_DIR", "").strip()
+    if var_dir_env:
+        vd = Path(var_dir_env)
+        if vd.exists():
+            if not _flag_was_passed(raw_argv, "--prod-model"):
+                args.prod_model = vd / "models" / "production" / "paper_bag_tacnet.npz"
+            if not _flag_was_passed(raw_argv, "--state-dir"):
+                args.state_dir = vd / "state"
+            if not _flag_was_passed(raw_argv, "--inbox-dir"):
+                args.inbox_dir = vd / "data" / "inbox"
+            if not _flag_was_passed(raw_argv, "--archive-dir"):
+                args.archive_dir = vd / "archive"
+            if not _flag_was_passed(raw_argv, "--evolution-log"):
+                args.evolution_log = vd / "reports" / "evolution_log.json"
+            if not _flag_was_passed(raw_argv, "--report-md"):
+                args.report_md = vd / "reports" / "FACTORY_REPORT.md"
+            if not _flag_was_passed(raw_argv, "--seed-bundle"):
+                baseline_zip = vd / "data" / "baseline" / "paper_bag_joint_391.zip"
+                if baseline_zip.exists():
+                    args.seed_bundle = [baseline_zip]
+            if not _flag_was_passed(raw_argv, "--task-models-root"):
+                args.task_models_root = vd / "models"
+            if not _flag_was_passed(raw_argv, "--task-report-md"):
+                args.task_report_md = vd / "reports" / "TASK_CANDIDATES_REPORT.md"
+            if not _flag_was_passed(raw_argv, "--task-summary-json"):
+                args.task_summary_json = vd / "reports" / "task_training_summary.json"
+
     raw_dims = str(args.enforce_group_dimensions or "auto").strip()
     enforced_dims = (
         None
         if raw_dims.lower() in ("", "auto")
         else tuple(d.strip() for d in raw_dims.split(",") if d.strip())
     )
+    requested_tasks = tuple(t.strip() for t in str(args.tasks or "").split(",") if t.strip()) or CANONICAL_TASK_NAMES
     res = run_continuous_training(
         prod_model_path=args.prod_model,
         state_dir=args.state_dir,
@@ -1919,18 +2353,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         push_hf=args.push_hf,
         model_repo=args.model_repo,
         dataset_repo=args.dataset_repo,
+        run_task_training=(not bool(args.skip_task_training)),
+        tasks_only=bool(args.tasks_only),
+        tasks=requested_tasks,
+        task_models_root=args.task_models_root,
+        task_report_md_path=args.task_report_md,
+        task_summary_json_path=args.task_summary_json,
     )
     if res.get("skipped_duplicate"):
-        print(f"\n=== Continuous Training Skipped (Duplicate Dataset) ===")
+        print("\n=== Continuous Training Skipped (Duplicate Dataset) ===")
         print(res["gate_reason"])
+        _print_task_summary(res.get("task_results") or {}, report_md=res.get("task_report_md"))
+        return 0
+    if res.get("tasks_only") or res.get("legacy_skipped_no_eligible") or res.get("legacy_skipped_duplicate"):
+        print(f"\n=== Task-Scoped Continuous Training Summary ({res.get('decision_code', '')}) ===")
+        print(res.get("gate_reason", ""))
+        _print_task_summary(res.get("task_results") or {}, report_md=res.get("task_report_md"))
         return 0
     if res.get("decision_code") == "HELD_INSUFFICIENT_DATA" and "backend" not in res:
-        print(f"\n=== Continuous Training Held (Insufficient Benchmark Evidence) ===")
+        print("\n=== Continuous Training Held (Insufficient Benchmark Evidence) ===")
         print(
             f"Train / Val / Bench : {res.get('train_episodes', 0)} / "
             f"{res.get('val_episodes', 0)} / {res.get('test_episodes', 0)} eps"
         )
         print(f"Gate Verdict : HELD ({res['decision_code']}) — {res.get('gate_reason', '')}")
+        _print_task_summary(res.get("task_results") or {}, report_md=res.get("task_report_md"))
         return 0
     print(f"\n=== Continuous Training Summary (Gen {res['candidate_generation']} · {res['backend']}) ===")
     print(f"Train / Val / Bench : {res['train_episodes']} / {res['val_episodes']} / {res['test_episodes']} eps | Classes: {res['classes']}")
@@ -1940,6 +2387,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Report saved : {res['report_md']}")
     if res.get("publish_info"):
         print(f"Published HF : {res['publish_info'].get('commit_url') or res['publish_info'].get('repo_id')}")
+    _print_task_summary(res.get("task_results") or {}, report_md=res.get("task_report_md"))
     return 0
 
 

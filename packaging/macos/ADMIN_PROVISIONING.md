@@ -105,25 +105,24 @@ cat "$HOME/Library/Application Support/PaxiniGrip/pilot_config.env"
 
 Confirm `"collection_only_enforced": true`, `"pilot_collection": true`, `"disable_online_learning": true` and `"bundled_model.sha256": "618add74fba2c50bf3be17b289bea259d6224ab5d87760eafa602177df48614b"`.
 
-## 5. Private Hugging Face provisioning (macOS Keychain, optional)
+## 5. Hugging Face dataset sync provisioning (macOS Keychain, optional)
 
-Workers never type credentials. Use a least-privilege **fine-grained** token (Read `YiChuLau/paxini-factory-model`, Write `YiChuLau/paxini-factory-shifts` only) stored in macOS Keychain:
+Workers never type credentials. Use a least-privilege **fine-grained** write token scoped only to `YiChuLau/paxini-paper-bag-tactile-91hz` (no model repo needed) stored in macOS Keychain:
 
 ```bash
-read -r -s -p "Enter fine-grained HF worker token: " HF_TOKEN; echo
+read -r -s -p "Enter fine-grained HF dataset write token: " HF_TOKEN; echo
 export HF_TOKEN
 "$PXG" provision-worker \
   --device-id glove_id_01 \
   --site-id pabrik_roti_a \
   --language id-ID \
-  --model-repo YiChuLau/paxini-factory-model \
-  --dataset-repo YiChuLau/paxini-factory-shifts \
+  --dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz \
   --hf-token-env HF_TOKEN \
   --macos-keychain
 unset HF_TOKEN
 ```
 
-Use `--language en`, `--language zh` or `--language ms` for other stations. **Offline-only stations:** omit the repo / token flags; shifts record locally and the HUD shows “Tersimpan di komputer ini”.
+Use `--language en`, `--language zh` or `--language ms` for other stations. **Offline-only stations:** pass `--dataset-repo ""` and omit `--hf-token-env`; shifts record locally and the HUD shows “Tersimpan di komputer ini”.
 
 ## 6. Where data lives — upgrades, recovery & uninstall
 
