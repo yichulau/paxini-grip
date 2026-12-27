@@ -20,7 +20,6 @@ import {
   getNavigatorSerial,
   gloveUnsupportedReasonKey,
   labelSignature,
-  looksLikeForeignToken,
   nextSpecimenIndex,
   normalizeLanguage,
   requestPaxiniPort,
@@ -169,7 +168,6 @@ export function useCollector() {
   const [demoRows, setDemoRows] = useState<PendingRow[]>([]);
   const [storageError, setStorageError] = useState(false);
   const [restoredCount, setRestoredCount] = useState(0);
-  const [accessSecret, setAccessSecret] = useState("");
   const [publicAck, setPublicAck] = useState(false);
   const [autoUpload, setAutoUpload] = useState(true);
   const [uploading, setUploading] = useState(false);
@@ -204,7 +202,7 @@ export function useCollector() {
   const uploadingRef = useRef(false);
   const retryOnOnlineRef = useRef(false);
   const autoUploadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const uploadParamsRef = useRef({ accessSecret, publicAck, autoUpload });
+  const uploadParamsRef = useRef({ publicAck, autoUpload });
   const pinchPhaseRef = useRef<PinchState>("idle");
 
   formRef.current = form;
@@ -212,7 +210,7 @@ export function useCollector() {
   connectionRef.current = connection;
   modeRef.current = mode;
   recordingRef.current = recording;
-  uploadParamsRef.current = { accessSecret, publicAck, autoUpload };
+  uploadParamsRef.current = { publicAck, autoUpload };
 
   const labelProblems = useMemo(() => validateLabelForm(form), [form]);
   const signature = useMemo(() => labelSignature(form), [form]);
@@ -744,18 +742,13 @@ export function useCollector() {
   }, [activeBuffer, lastSaved, refreshRows, setSpecimenIndex]);
 
   // ---------- upload ----------
-  const secretProblem: string | null = !accessSecret.trim()
-    ? "web_access_secret_required"
-    : looksLikeForeignToken(accessSecret)
-      ? "web_err_hf_token"
-      : null;
   const uploadableCount = realRows.length;
 
   const upload = useCallback(
     async (trigger: "manual" | "auto" | "online" = "manual") => {
       if (uploadingRef.current || modeRef.current === "demo") return;
-      const { accessSecret: secret, publicAck: ack } = uploadParamsRef.current;
-      if (!secret.trim() || looksLikeForeignToken(secret) || !ack) return;
+      const { publicAck: ack } = uploadParamsRef.current;
+      if (!ack) return;
       uploadingRef.current = true;
       setUploading(true);
       setUploadProgress(null);
@@ -763,7 +756,6 @@ export function useCollector() {
       try {
         const res = await flushBufferedShiftsToServer({
           buffer: realBufferRef.current,
-          accessSecret: secret,
           workerId: formRef.current.operatorId.trim() || "web_worker",
           onPartProgress: (p) => {
             if (p.status === "uploading") setUploadProgress({ part: p.partIndex, total: p.totalParts });
@@ -952,9 +944,6 @@ export function useCollector() {
     storageError,
     restoredCount,
     dismissRestored: () => setRestoredCount(0),
-    accessSecret,
-    setAccessSecret,
-    secretProblem,
     publicAck,
     setPublicAck,
     autoUpload,

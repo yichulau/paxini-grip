@@ -39,24 +39,26 @@ export async function handleUploadRequest(
           ok: false,
           code: "server_misconfigured",
           error:
-            "Upload service is not configured on the server. Set PAXINI_HF_WRITE_TOKEN and PAXINI_UPLOAD_ACCESS_SECRET in Vercel.",
+            "Upload service is not configured on the server. Set PAXINI_HF_WRITE_TOKEN in Vercel.",
         },
       };
     }
     throw err;
   }
 
-  // 2. Authenticate caller with timing-safe access secret check
-  const presented = extractPresentedSecret(request.headers);
-  if (!verifyAccessSecret(presented, config.uploadAccessSecret)) {
-    return {
-      status: 401,
-      body: {
-        ok: false,
-        code: "unauthorized",
-        error: "Invalid or missing upload access secret.",
-      },
-    };
+  // 2. Authenticate caller with timing-safe access secret check when configured
+  if (config.uploadAccessSecret !== null) {
+    const presented = extractPresentedSecret(request.headers);
+    if (!verifyAccessSecret(presented, config.uploadAccessSecret)) {
+      return {
+        status: 401,
+        body: {
+          ok: false,
+          code: "unauthorized",
+          error: "Invalid or missing upload access secret.",
+        },
+      };
+    }
   }
 
   // 3. Enforce Vercel-safe body size limit before reading unbounded payloads

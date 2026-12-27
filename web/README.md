@@ -27,7 +27,7 @@ Vercel-deployable browser collector for the **PaXini GEN4 tactile glove** over t
 | Variable | Required | Default | Purpose & Minimum Permissions |
 | :--- | :--- | :--- | :--- |
 | `PAXINI_HF_WRITE_TOKEN` | **Yes** | *(none — fails closed `503`)* | Server-side Hugging Face **fine-grained** token with **Repository → Write access** scoped **strictly** to the single dataset repo `YiChuLau/paxini-paper-bag-tactile-91hz` (no org admin, no model repo write, no user profile scopes). Never exposed to the browser. |
-| `PAXINI_UPLOAD_ACCESS_SECRET` | **Yes** | *(none — fails closed `503`)* | Shared access secret (`>= 12` chars; recommend 32+ random chars via `openssl rand -base64 32`) required in `Authorization: Bearer <secret>` (or `X-Paxini-Access-Secret`) so strangers cannot write to the public dataset. Verified with constant-time `crypto.timingSafeEqual`. |
+| `PAXINI_UPLOAD_ACCESS_SECRET` | Optional | *(unset — uploads accepted without a password)* | Optional shared access secret (`>= 12` chars; e.g. `openssl rand -base64 32`). When unset/empty, `POST /api/upload` accepts unauthenticated uploads (anyone with the URL can upload valid physical archives to the public dataset). When set, requests must present it in `Authorization: Bearer <secret>` (or `X-Paxini-Access-Secret`), verified with constant-time `crypto.timingSafeEqual`. |
 | `PAXINI_HF_DATASET_REPO` | Optional | `YiChuLau/paxini-paper-bag-tactile-91hz` | Target Hugging Face dataset repository ID. Must appear in `PAXINI_HF_DATASET_ALLOWLIST` or the server fails closed (`503`). |
 | `PAXINI_HF_DATASET_ALLOWLIST` | Optional | `YiChuLau/paxini-paper-bag-tactile-91hz` | Comma-separated allowlist of dataset repo IDs this server is permitted to write to. |
 
@@ -66,10 +66,9 @@ The page is a five-step flow. Each step shows a ✓ when it is done, and **Start
    - **Undo** (or **U**) marks the last recording as undone. It is still uploaded for audit with `excluded_from_training=true`, and its specimen number is reused. Undo only works until that recording is uploaded.
 5. **Upload**
    - Read the notice: **uploaded recordings are published to the public dataset [`YiChuLau/paxini-paper-bag-tactile-91hz`](https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz), which anyone can download**. Tick *"I understand that uploaded recordings are public"*.
-   - Enter the **Upload Access Secret** from your supervisor (the `PAXINI_UPLOAD_ACCESS_SECRET` value). This is **never** a Hugging Face token: values that look like `hf_…`, `sk-…` or similar tokens are refused in the browser. The secret is only kept in memory, so you re-enter it after a reload.
    - Click **Upload now**. By default the page also uploads automatically **20 seconds after the last accepted pinch**, which leaves time to Undo. Untick the option to upload only by hand.
    - The **Recordings on this computer** list shows every unsent recording with its specimen, labels and status ("Waiting", "Not sent yet (n tries): reason", "Undone").
-   - Recordings are deleted from the browser **only after** the server confirms the upload with HTTP 200 or a duplicate match. A wrong secret (401), an unconfigured server (503), no internet, or a rejected archive keeps everything on the computer and shows what to do. Lost connections are retried automatically when the browser comes back online.
+   - Recordings are deleted from the browser **only after** the server confirms the upload with HTTP 200 or a duplicate match. An unauthorized response (401, if the server enforces an optional `PAXINI_UPLOAD_ACCESS_SECRET`), an unconfigured server (503), no internet, or a rejected archive keeps everything on the computer and shows what to do. Lost connections are retried automatically when the browser comes back online.
    - Unsent recordings survive reloads and crashes. On the next visit a banner says how many were found. The page also asks before closing or reloading while a pinch, save or upload is in progress or unsent recordings exist.
    - **Download backup (.zip)** saves a complete `paxini_factory_shift_v2` archive of all unsent recordings to a file, without removing them from the queue. Use it if uploading is impossible.
 6. **Lightsail sync & candidate training** (automatic on Lightsail; no action required from the worker):
@@ -110,7 +109,7 @@ Click **Exit demo** to return to the real glove flow. Real unsent recordings are
 ```bash
 cd web
 npm ci
-cp .env.example .env.local   # fill PAXINI_HF_WRITE_TOKEN & PAXINI_UPLOAD_ACCESS_SECRET for local upload tests
+cp .env.example .env.local   # fill PAXINI_HF_WRITE_TOKEN for local upload tests (PAXINI_UPLOAD_ACCESS_SECRET is optional)
 
 npm run typecheck            # TypeScript strict check
 npm test                     # Vitest: protocol, capture, archive, upload client, collector logic, server, Python interop (mocks only; never writes to real HF)
@@ -168,4 +167,3 @@ All client-safe modules are re-exported from `@/lib` (`web/src/lib/index.ts`):
   - If an episode ever exceeds the part limit anyway, it is **held back on the computer** (shown as "Not sent yet") instead of being dropped or blocking other uploads, and **Download backup** exports it.
 - **Auto-upload and Undo**: Undo only works before a recording is uploaded. Auto-upload waits 20 s after the last pinch; untick it for manual-only uploads.
 - **Several archives per shift**: each upload of a shift creates its own archive. When content differs, the server stores it under a content-hash-suffixed path instead of overwriting. Lightsail deduplicates by zip SHA-256 and `raw_tactile_sha256`, so this is safe.
-- **Access secret is per tab**: it is kept in memory only and is never written to storage; re-enter it after a reload.

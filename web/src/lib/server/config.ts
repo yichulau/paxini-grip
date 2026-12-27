@@ -1,10 +1,12 @@
 /**
- * Fail-closed server configuration & timing-safe access-secret verification
+ * Fail-closed server configuration & optional timing-safe access-secret verification
  * for the Vercel upload backend.
  *
  * All secrets live strictly in server-side Vercel Environment Variables
- * (NEVER `NEXT_PUBLIC_*`). If required env vars are missing or placeholders,
- * every upload endpoint fails closed with HTTP 503.
+ * (NEVER `NEXT_PUBLIC_*`). If required env vars (`PAXINI_HF_WRITE_TOKEN`) are
+ * missing or placeholders, every upload endpoint fails closed with HTTP 503.
+ * `PAXINI_UPLOAD_ACCESS_SECRET` is optional: when unset/empty, uploads are
+ * accepted without a password; when set, every upload request must present it.
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -16,7 +18,7 @@ export const MAX_UPLOAD_BODY_BYTES = 4 * 1024 * 1024; // 4.0 MiB (< Vercel's ~4.
 
 export interface ServerUploadConfig {
   hfWriteToken: string;
-  uploadAccessSecret: string;
+  uploadAccessSecret: string | null;
   datasetRepo: string;
   datasetAllowlist: string[];
   hfHubBaseUrl: string;
@@ -57,12 +59,17 @@ export function loadServerUploadConfig(
     missing.push("PAXINI_HF_WRITE_TOKEN");
   }
 
-  const uploadAccessSecret = (env.PAXINI_UPLOAD_ACCESS_SECRET ?? "").trim();
-  if (
-    isPlaceholderOrEmpty(uploadAccessSecret) ||
-    uploadAccessSecret.length < 12
-  ) {
-    missing.push("PAXINI_UPLOAD_ACCESS_SECRET");
+  const rawUploadAccessSecret = (env.PAXINI_UPLOAD_ACCESS_SECRET ?? "").trim();
+  let uploadAccessSecret: string | null = null;
+  if (rawUploadAccessSecret.length > 0) {
+    if (
+      isPlaceholderOrEmpty(rawUploadAccessSecret) ||
+      rawUploadAccessSecret.length < 12
+    ) {
+      missing.push("PAXINI_UPLOAD_ACCESS_SECRET");
+    } else {
+      uploadAccessSecret = rawUploadAccessSecret;
+    }
   }
 
   if (missing.length > 0) {
