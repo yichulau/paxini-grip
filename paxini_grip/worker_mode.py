@@ -2447,6 +2447,23 @@ def sync_worker_pending_shifts(
             "pending_after": pending_before,
         }
     resolved_token = token if token is not None else load_worker_secret_token(paths, config=cfg)
+    if push_fn is None and not resolved_token:
+        return {
+            "ok": False,
+            "dataset_repo": resolved_repo,
+            "worker_id": worker_id,
+            "discovered_untracked_episodes": discovered_eps,
+            "pending_before": pending_before,
+            "pending_after": pending_before,
+            "status": "missing_token",
+            "reason": (
+                f"No HF write token configured for upload to {resolved_repo}. "
+                "Provision a fine-grained dataset write token with "
+                "`provision-worker --hf-token-env HF_TOKEN` (shifts remain safely saved locally)."
+            ),
+            "last_error": "",
+            "log": [],
+        }
     sync = SyncStatusTracker(enabled=True)
     if pending_before > 0:
         sync.mark_new_data(pending_before)
@@ -2679,7 +2696,14 @@ def run_worker_mode(
             token = load_worker_secret_token(paths, config=cfg)
         except Exception:
             token = None
-    sync = SyncStatusTracker(enabled=bool(dataset_repo) and not no_sync)
+    sync_enabled = bool(dataset_repo) and bool(token) and not no_sync
+    if dataset_repo and not no_sync and not token:
+        print(
+            f"[worker] Cloud upload disabled for {dataset_repo} (no HF write token provisioned); "
+            "shifts stay saved locally in state/sync_queue.json until provisioned with --hf-token-env HF_TOKEN.",
+            flush=True,
+        )
+    sync = SyncStatusTracker(enabled=sync_enabled)
     sync_queue = PendingSyncQueue(paths.state_dir / "sync_queue.json")
     sync_request = threading.Event()
     if sync.enabled:

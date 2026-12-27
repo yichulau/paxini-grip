@@ -1547,53 +1547,62 @@ def run_continuous_training(
             allowed_labels=effective_allowed_labels,
             reject_mixed_condition_labels=True,
         )
+        def _fallback_to_task_training(legacy_reason: str) -> Optional[Dict[str, Any]]:
+            if not run_task_training:
+                return None
+            task_stage = _execute_task_training_stage()
+            if int((task_stage.get("ingestion_summary") or {}).get("reconciled_samples", 0)) <= 0:
+                return None
+            evo_log_existing: List[Dict[str, Any]] = []
+            if Path(evolution_log_path).exists():
+                try:
+                    evo_log_existing = json.loads(Path(evolution_log_path).read_text(encoding="utf-8"))
+                except Exception:
+                    evo_log_existing = []
+            _write_factory_report(
+                report_md_path,
+                evolution_log=evo_log_existing,
+                latest_matrix_md="",
+                prod_model=prod_model,
+                task_report_md=str(task_stage.get("task_report_markdown") or ""),
+            )
+            any_trained = any(
+                v.get("artifact_path") for v in (task_stage.get("task_results") or {}).values()
+            )
+            return {
+                "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "skipped_duplicate": bool(task_stage.get("skipped_duplicate", False)),
+                "legacy_skipped_no_eligible": True,
+                "promoted": False,
+                "decision_code": (
+                    "SKIPPED_DUPLICATE"
+                    if task_stage.get("skipped_duplicate")
+                    else ("TASK_CANDIDATES_TRAINED" if any_trained else "INSUFFICIENT_DATA")
+                ),
+                "gate_reason": (
+                    f"{legacy_reason}; "
+                    + (
+                        "task-scoped candidate(s) trained and held."
+                        if any_trained
+                        else "task-scoped trainers reported INSUFFICIENT_DATA."
+                    )
+                ),
+                "pilot_collection_only": effective_pilot_collection_only,
+                "merge_summary": merge_summary,
+                "task_training": {k: v for k, v in task_stage.items() if k != "task_report_markdown"},
+                "task_results": task_stage.get("task_results", {}),
+                "task_models_root": str(resolved_task_models_root),
+                "task_report_md": str(resolved_task_report_md),
+                "task_summary_json": str(resolved_task_summary_json),
+                "report_md": str(report_md_path),
+            }
+
         if not items:
-            if run_task_training:
-                task_stage = _execute_task_training_stage()
-                if int((task_stage.get("ingestion_summary") or {}).get("reconciled_samples", 0)) > 0:
-                    evo_log_existing: List[Dict[str, Any]] = []
-                    if Path(evolution_log_path).exists():
-                        try:
-                            evo_log_existing = json.loads(Path(evolution_log_path).read_text(encoding="utf-8"))
-                        except Exception:
-                            evo_log_existing = []
-                    _write_factory_report(
-                        report_md_path,
-                        evolution_log=evo_log_existing,
-                        latest_matrix_md="",
-                        prod_model=prod_model,
-                        task_report_md=str(task_stage.get("task_report_markdown") or ""),
-                    )
-                    any_trained = any(
-                        v.get("artifact_path") for v in (task_stage.get("task_results") or {}).values()
-                    )
-                    return {
-                        "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                        "skipped_duplicate": bool(task_stage.get("skipped_duplicate", False)),
-                        "legacy_skipped_no_eligible": True,
-                        "promoted": False,
-                        "decision_code": (
-                            "SKIPPED_DUPLICATE"
-                            if task_stage.get("skipped_duplicate")
-                            else ("TASK_CANDIDATES_TRAINED" if any_trained else "INSUFFICIENT_DATA")
-                        ),
-                        "gate_reason": (
-                            "Legacy Gen-3 product path had 0 eligible episodes (worker condition/schema-v2 dataset); "
-                            + (
-                                "task-scoped candidate(s) trained and held."
-                                if any_trained
-                                else "task-scoped trainers reported INSUFFICIENT_DATA."
-                            )
-                        ),
-                        "pilot_collection_only": effective_pilot_collection_only,
-                        "merge_summary": merge_summary,
-                        "task_training": {k: v for k, v in task_stage.items() if k != "task_report_markdown"},
-                        "task_results": task_stage.get("task_results", {}),
-                        "task_models_root": str(resolved_task_models_root),
-                        "task_report_md": str(resolved_task_report_md),
-                        "task_summary_json": str(resolved_task_summary_json),
-                        "report_md": str(report_md_path),
-                    }
+            fb = _fallback_to_task_training(
+                "Legacy Gen-3 product path had 0 eligible episodes (worker condition/schema-v2 dataset)"
+            )
+            if fb is not None:
+                return fb
             raise RuntimeError(
                 "Merged dataset has 0 eligible episodes "
                 f"(skipped_non_physical={merge_summary.get('skipped_non_physical', 0)}, "
@@ -1742,6 +1751,11 @@ def run_continuous_training(
         val_items = splits["val"]
         bench_items = splits["benchmark"]
         if not train_items:
+            fb = _fallback_to_task_training(
+                "Legacy Gen-3 product path had 0 training episodes after strict group split"
+            )
+            if fb is not None:
+                return fb
             raise RuntimeError("Merged dataset has 0 training episodes after strict group split.")
 
         # Final zero-leakage assertion across train / val / benchmark (incl. physical_specimen_id,
@@ -1860,6 +1874,11 @@ def run_continuous_training(
 
         class_names = sorted({it["label"] for it in train_items})
         if len(class_names) < 2:
+            fb = _fallback_to_task_training(
+                f"Legacy Gen-3 product path had < 2 training classes ({class_names})"
+            )
+            if fb is not None:
+                return fb
             raise RuntimeError(f"Need at least 2 classes to train; found {class_names}")
 
         prev_reg_entry = registry.latest_promoted()
