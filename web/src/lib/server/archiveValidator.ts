@@ -441,6 +441,37 @@ export function validateShiftArchiveBytes(
     );
   }
 
+  // 2b. Validate any corrections.jsonl files (must be valid JSONL with real physical provenance)
+  const corrPaths = entryNames.filter(
+    (n) => n === "corrections.jsonl" || n.endsWith("/corrections.jsonl"),
+  );
+  for (const cPath of corrPaths) {
+    const lines = strFromU8(entries[cPath])
+      .split(/\r?\n/)
+      .map((ln) => ln.trim())
+      .filter(Boolean);
+    for (let li = 0; li < lines.length; li++) {
+      let rec: Record<string, unknown>;
+      try {
+        rec = JSON.parse(lines[li]) as Record<string, unknown>;
+      } catch {
+        throw new ArchiveValidationError(
+          `Corrupt JSONL record in ${cPath}:${li + 1}`,
+          400,
+          "corrupt_corrections",
+        );
+      }
+      if (!rec || typeof rec !== "object") {
+        throw new ArchiveValidationError(
+          `Malformed correction record in ${cPath}:${li + 1}`,
+          400,
+          "corrupt_corrections",
+        );
+      }
+      assertRealPhysicalProvenance(rec, `${cPath}:${li + 1}`);
+    }
+  }
+
   // 3. Resolve & validate target path under shifts/<YYYY-MM-DD>/<shift_id>.zip
   const rawShiftId = String(
     options?.shiftIdHeader?.trim() || shiftMeta.shift_id || "",

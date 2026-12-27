@@ -31,6 +31,7 @@ export interface StoredEpisodeRecord {
   isMock: boolean;
   sourceProvenance: "original_physical" | "synthetic_fixture";
   undone: boolean;
+  undoneAtUtc?: string | null;
   uploadAttempts: number;
   lastError: string | null;
 }
@@ -132,6 +133,7 @@ export class PersistentEpisodeBuffer {
       isMock: bundle.isMock,
       sourceProvenance: bundle.sourceProvenance,
       undone: bundle.undone,
+      undoneAtUtc: bundle.undoneAtUtc ?? null,
       uploadAttempts: 0,
       lastError: null,
     };
@@ -193,6 +195,7 @@ export class PersistentEpisodeBuffer {
       const updated: StoredEpisodeRecord = {
         ...normalizeStored(existing),
         undone: true,
+        undoneAtUtc: existing.undoneAtUtc ?? new Date().toISOString(),
       };
       await runTx(db, "readwrite", (store) => store.put(updated));
       return updated;

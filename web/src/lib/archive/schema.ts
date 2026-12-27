@@ -206,6 +206,7 @@ export interface BuiltEpisodeBundle {
   recordedAtUtc: string;
   shiftId: string;
   undone: boolean;
+  undoneAtUtc?: string | null;
 }
 
 export function validateCollectionSelection(

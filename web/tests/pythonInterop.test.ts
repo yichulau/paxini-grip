@@ -18,6 +18,7 @@ import {
   decodeAutoPushFrame,
   toHex,
 } from "@/lib/protocol";
+import { validateShiftArchiveBytes } from "@/lib/server";
 import { makeSyntheticCapturedPinch } from "./fixtures";
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -46,7 +47,7 @@ function findPythonWithPaxiniDeps(): string | null {
 
 const PYTHON_BIN = findPythonWithPaxiniDeps();
 
-describe("Cross-language interop with Python GEN4 protocol, Lightsail sync & task trainer", () => {
+describe("Cross-language interop with current master Python protocol, hf_sync, Lightsail sync & trainer", () => {
   it.skipIf(!PYTHON_BIN)(
     "matches Python paxini_grip.protocol byte-for-byte on calibration frame and 2x85 GEN4 auto-push packet",
     () => {
@@ -170,9 +171,10 @@ print(json.dumps(out))
   );
 
   it.skipIf(!PYTHON_BIN)(
-    "produces a web shift zip accepted end-to-end by Lightsail paxini_data_sync and task_training (freshness candidate)",
+    "matches paxini_grip/hf_sync.py hashes byte-for-byte (incl. undone corrections.jsonl) and runs end-to-end through Lightsail sync + scheduled trainer",
     async () => {
-      // Build 4 unique fresh specimens + 4 unique stale specimens (2 touches each = 16 episodes)
+      // Build 4 unique fresh specimens + 4 unique stale specimens (2 touches each = 16 active episodes)
+      // PLUS 1 undone episode (should emit `<finger_slug>/corrections.jsonl` and be cleanly excluded by sync & trainer!)
       const episodes: BuiltEpisodeBundle[] = [];
       let seq = 1;
       for (let i = 1; i <= 4; i++) {
@@ -224,12 +226,46 @@ print(json.dumps(out))
         }
       }
 
+      // Add 1 undone episode that must write corrections.jsonl and be excluded from training
+      const undoneEp = await buildEpisodeBundle({
+        pinch: makeSyntheticCapturedPinch({
+          stiff: true,
+          seed: 999,
+          isMock: false,
+        }),
+        selection: {
+          task: "freshness",
+          freshness: "verified_fresh",
+          productIdentity: "white_sandwich_bread",
+          batchId: "B20261227-WEB-UNDO",
+          specimenId: "WEB-UNDO-S001",
+          operatorId: "web_operator_01",
+          deviceId: "ADAPTER_FW02.40",
+        },
+        firmwareVersion: "ADAPTER_FW02.40",
+        shiftId: "20261227_web_e2e",
+        episodeSeq: seq++,
+        recordedAtUtc: "2026-12-27T12:02:00.000Z",
+      });
+      undoneEp.undone = true;
+      undoneEp.undoneAtUtc = "2026-12-27T12:02:05.000Z";
+      episodes.push(undoneEp);
+
       const packed = await packShiftArchive({
         episodes,
         shiftId: "20261227_web_e2e",
         workerId: "op_web_e2e",
         dateUtc: "2026-12-27",
+        packedAtUtc: "2026-12-27T12:03:00.000Z",
       });
+
+      // Server-side archive validator must accept this shift including corrections.jsonl
+      const serverValidated = validateShiftArchiveBytes(packed.zipBytes, {
+        dateUtcHeader: "2026-12-27",
+        shiftIdHeader: "20261227_web_e2e",
+        expectedZipSha256: packed.zipSha256,
+      });
+      expect(serverValidated.episodeCount).toBe(17);
 
       const tmpDir = mkdtempSync(path.join(tmpdir(), "paxini-web-interop-"));
       try {
@@ -237,33 +273,47 @@ print(json.dumps(out))
         writeFileSync(zipPath, packed.zipBytes);
 
         const pyScript = `
-import importlib.util, json, sys
+import hashlib, importlib.util, json, os, shutil, sys, zipfile
 from pathlib import Path
 import numpy as np
 from paxini_grip.episode_qc import (
     compute_raw_tactile_sha256_from_npz,
     compute_active_contact_tactile_sha256_from_npz,
 )
-from paxini_grip.hf_sync import unpack_shift_archives
-from paxini_grip.task_training import (
-    load_task_samples_from_dataset_dirs,
-    train_and_evaluate_task,
+from paxini_grip.hf_sync import (
+    DEFAULT_PUBLIC_DATASET_REPO,
+    LocalStagingHFBackend,
+    pack_shift_archive,
+    unpack_shift_archives,
 )
 from paxini_grip.worker_collection_schema import validate_worker_collection_record
 
 zip_path = Path(sys.argv[1])
 work_dir = Path(sys.argv[2])
+repo_root = Path.cwd()
 
-# 1. Inspect via Lightsail deploy/paxini_data_sync.py::_inspect_zip
-spec = importlib.util.spec_from_file_location("paxini_data_sync", Path("deploy/paxini_data_sync.py"))
-sync_mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sync_mod)
-inspected = sync_mod._inspect_zip(zip_path, is_baseline=False)
+# 1. Extract web shift zip into a clean directory (without shift_meta.json) and re-pack
+#    with Python paxini_grip.hf_sync.pack_shift_archive to assert BYTE-EXACT hash parity!
+web_extract = work_dir / "web_extract"
+with zipfile.ZipFile(zip_path, "r") as zf:
+    web_shift_meta = json.loads(zf.read("shift_meta.json"))
+    for name in zf.namelist():
+        if name == "shift_meta.json":
+            continue
+        dest = web_extract / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(zf.read(name))
 
-# 2. Unpack via paxini_grip.hf_sync.unpack_shift_archives
+py_repacked = pack_shift_archive(
+    web_extract,
+    work_dir / "py_repacked.zip",
+    worker_id=web_shift_meta["worker_id"],
+    shift_id=web_shift_meta["shift_id"],
+    mode=web_shift_meta["mode"],
+)
+
+# 2. Verify every .npz, tactile hashes, and canonical schema v2.0.0 validation
 dataset_dirs = unpack_shift_archives([zip_path], work_dir / "unpacked")
-
-# 3. Verify .npz loading + byte-exact SHA-256 parity + canonical v2.0.0 schema validation
 hash_matches = 0
 active_hash_matches = 0
 schema_errors = []
@@ -278,64 +328,151 @@ for d in dataset_dirs:
             assert z["resultant_wrench"].dtype == np.float32
             assert z["timestamps_s"].dtype == np.float64
             assert z["phase_labels"].dtype == np.int8
-        py_raw_sha = compute_raw_tactile_sha256_from_npz(npz_p)
-        py_act_sha = compute_active_contact_tactile_sha256_from_npz(npz_p)
-        if py_raw_sha == meta["raw_tactile_sha256"]:
+        if compute_raw_tactile_sha256_from_npz(npz_p) == meta["raw_tactile_sha256"]:
             hash_matches += 1
-        if py_act_sha == meta["active_contact_tactile_sha256"]:
+        if compute_active_contact_tactile_sha256_from_npz(npz_p) == meta["active_contact_tactile_sha256"]:
             active_hash_matches += 1
-        errs = validate_worker_collection_record(meta["worker_collection_record"])
-        schema_errors.extend(errs)
+        schema_errors.extend(validate_worker_collection_record(meta["worker_collection_record"]))
 
-# 4. Load & train freshness candidate in strict collection-only mode
-samples, load_meta = load_task_samples_from_dataset_dirs(dataset_dirs)
-train_res = train_and_evaluate_task(
-    "freshness",
-    samples,
-    models_root=work_dir / "models",
-    pilot_collection_only=True,
-    allow_auto_promote=False,
+# 3. Full Lightsail run_data_sync() (tokenless public pull via LocalStagingHFBackend)
+#    + run_scheduled_trainer() (collection-only pilot mode)!
+for k in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN", "PAXINI_HF_CENTRAL_TRAINING_TOKEN", "HF_CENTRAL_TRAINING_TOKEN"):
+    os.environ.pop(k, None)
+os.environ["PAXINI_PILOT_COLLECTION_ONLY"] = "1"
+os.environ["PAXINI_HF_PUSH_ENABLED"] = "false"
+
+staging = LocalStagingHFBackend(work_dir / "hf_staging")
+staging.create_repo(repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset", private=False)
+staging.upload_file(
+    path_or_fileobj=str(zip_path),
+    path_in_repo="shifts/2026-12-27/20261227_web_e2e.zip",
+    repo_id=DEFAULT_PUBLIC_DATASET_REPO,
+    repo_type="dataset",
+    commit_message="Upload web shift",
 )
 
-print(json.dumps({
-    "inspect_valid": inspected["valid"],
-    "inspect_episode_count": inspected["episode_count"],
-    "inspect_skipped_non_physical": inspected["skipped_non_physical"],
-    "inspect_unique_specimens": len(inspected["specimens"]),
+var_dir = work_dir / "var_lib_paxini"
+log_dir = work_dir / "var_log_paxini"
+prod_model = var_dir / "models" / "production" / "paper_bag_tacnet.npz"
+prod_model.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy2(repo_root / "models" / "paper_bag_tacnet.npz", prod_model)
+shutil.copy2(repo_root / "models" / "paper_bag_tacnet_meta.json", prod_model.with_name("paper_bag_tacnet_meta.json"))
+prod_sha_before = hashlib.sha256(prod_model.read_bytes()).hexdigest()
+
+sync_spec = importlib.util.spec_from_file_location("paxini_data_sync", repo_root / "deploy" / "paxini_data_sync.py")
+sync_mod = importlib.util.module_from_spec(sync_spec)
+sync_spec.loader.exec_module(sync_mod)
+
+trainer_spec = importlib.util.spec_from_file_location("paxini_trainer", repo_root / "deploy" / "paxini_trainer.py")
+trainer_mod = importlib.util.module_from_spec(trainer_spec)
+trainer_spec.loader.exec_module(trainer_mod)
+
+sync_state = sync_mod.run_data_sync(
+    var_dir=var_dir,
+    log_dir=log_dir,
+    dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+    specimen_trigger=100,
+    api_client=staging,
+)
+
+trainer_rc = trainer_mod.run_scheduled_trainer(
+    repo_dir=repo_root,
+    venv_python=Path(sys.executable),
+    var_dir=var_dir,
+    log_dir=log_dir,
+    specimen_trigger=100,
+    pilot_collection_only=True,
+    hf_push_enabled=False,
+)
+
+trainer_state = json.loads((var_dir / "state" / "trainer_state.json").read_text(encoding="utf-8"))
+task_summary = json.loads((var_dir / "reports" / "task_training_summary.json").read_text(encoding="utf-8"))
+prod_sha_after = hashlib.sha256(prod_model.read_bytes()).hexdigest()
+
+print("__RESULT_JSON__" + json.dumps({
+    "web_shift_content_sha256": web_shift_meta["shift_content_sha256"],
+    "py_shift_content_sha256": py_repacked["shift_content_sha256"],
+    "web_corrections_count": web_shift_meta["corrections_count"],
+    "py_corrections_count": py_repacked["corrections_count"],
+    "web_corrections_sha256": web_shift_meta["corrections_sha256"],
+    "py_corrections_sha256": py_repacked["corrections_sha256"],
+    "web_episode_state_hashes": web_shift_meta["episode_state_hashes"],
+    "py_episode_state_hashes": py_repacked["episode_state_hashes"],
+    "web_source_provenance_counts": web_shift_meta["source_provenance_counts"],
+    "py_source_provenance_counts": py_repacked["source_provenance_counts"],
     "hash_matches": hash_matches,
     "active_hash_matches": active_hash_matches,
     "schema_errors": schema_errors,
-    "loaded_samples": len(samples),
-    "train_status": train_res.status,
-    "train_promoted": train_res.promoted,
-    "train_accuracy": train_res.candidate_metrics["accuracy"] if train_res.candidate_metrics else None,
-    "artifact_exists": bool(train_res.artifact_path and Path(train_res.artifact_path).exists()),
+    "sync_mode": sync_state["sync_mode"],
+    "hf_status": sync_state["hf_status"],
+    "hf_token_present": sync_state["hf_token_present"],
+    "invalid_archive_count": sync_state["invalid_archive_count"],
+    "skipped_non_physical_episodes": sync_state["skipped_non_physical_episodes"],
+    "skipped_unverified_episodes": sync_state["skipped_unverified_episodes"],
+    "total_dedup_episodes": sync_state["total_dedup_episodes"],
+    "total_unique_specimens": sync_state["total_unique_specimens"],
+    "task_retrain_trigger_ready": sync_state["task_retrain_trigger_ready"],
+    "task_ready_tasks": sync_state["task_ready_tasks"],
+    "freshness_specimens_by_class": sync_state["task_data_gates"]["freshness"]["unique_specimens_by_class"],
+    "trainer_rc": trainer_rc,
+    "trainer_last_action": trainer_state["last_action"],
+    "freshness_train_status": task_summary["task_results"]["freshness"]["status"],
+    "freshness_promoted": task_summary["task_results"]["freshness"]["promoted"],
+    "freshness_accuracy": task_summary["task_results"]["freshness"]["candidate_metrics"]["accuracy"],
+    "prod_sha_unchanged": prod_sha_before == prod_sha_after,
 }))
 `;
 
-        const result = JSON.parse(
-          execFileSync(PYTHON_BIN!, ["-c", pyScript, zipPath, tmpDir], {
-            cwd: REPO_ROOT,
-            encoding: "utf-8",
-          }),
-        );
+        const stdout = execFileSync(PYTHON_BIN!, ["-c", pyScript, zipPath, tmpDir], {
+          cwd: REPO_ROOT,
+          encoding: "utf-8",
+        });
+        const markerLine = stdout
+          .split(/\r?\n/)
+          .find((ln) => ln.startsWith("__RESULT_JSON__"));
+        expect(markerLine).toBeTruthy();
+        const result = JSON.parse(markerLine!.slice("__RESULT_JSON__".length));
 
-        expect(result.inspect_valid).toBe(true);
-        expect(result.inspect_episode_count).toBe(16);
-        expect(result.inspect_skipped_non_physical).toBe(0);
-        expect(result.inspect_unique_specimens).toBe(8);
-        expect(result.hash_matches).toBe(16);
-        expect(result.active_hash_matches).toBe(16);
+        // Exact hash & metadata parity against paxini_grip/hf_sync.py::pack_shift_archive
+        expect(result.web_shift_content_sha256).toBe(result.py_shift_content_sha256);
+        expect(result.web_corrections_count).toBe(1);
+        expect(result.py_corrections_count).toBe(1);
+        expect(result.web_corrections_sha256).toBe(result.py_corrections_sha256);
+        expect(result.web_episode_state_hashes).toEqual(result.py_episode_state_hashes);
+        expect(result.web_source_provenance_counts).toEqual(result.py_source_provenance_counts);
+
+        // Exact tactile hashes & schema v2.0.0 validation on all 17 episodes (16 active + 1 undone)
+        expect(result.hash_matches).toBe(17);
+        expect(result.active_hash_matches).toBe(17);
         expect(result.schema_errors).toEqual([]);
-        expect(result.loaded_samples).toBe(16);
-        expect(result.train_status).toBe("HELD_COLLECTION_ONLY_MODE");
-        expect(result.train_promoted).toBe(false);
-        expect(result.train_accuracy).toBeGreaterThanOrEqual(0.85);
-        expect(result.artifact_exists).toBe(true);
+
+        // Full Lightsail run_data_sync() checks (undone episode cleanly excluded!)
+        expect(result.sync_mode).toBe("public_hf_synced");
+        expect(result.hf_status).toBe("ok");
+        expect(result.hf_token_present).toBe(false);
+        expect(result.invalid_archive_count).toBe(0);
+        expect(result.skipped_non_physical_episodes).toBe(0);
+        expect(result.skipped_unverified_episodes).toBe(1); // the undone episode
+        expect(result.total_dedup_episodes).toBe(16);
+        expect(result.total_unique_specimens).toBe(8);
+        expect(result.task_retrain_trigger_ready).toBe(true);
+        expect(result.task_ready_tasks).toContain("freshness");
+        expect(result.freshness_specimens_by_class).toEqual({
+          verified_fresh: 4,
+          verified_stale: 4,
+        });
+
+        // Full Lightsail run_scheduled_trainer() checks
+        expect(result.trainer_rc).toBe(0);
+        expect(result.trainer_last_action).toBe("trained_task_candidates");
+        expect(result.freshness_train_status).toBe("HELD_COLLECTION_ONLY_MODE");
+        expect(result.freshness_promoted).toBe(false);
+        expect(result.freshness_accuracy).toBeGreaterThanOrEqual(0.85);
+        expect(result.prod_sha_unchanged).toBe(true);
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });
       }
     },
-    30_000,
+    60_000,
   );
 });

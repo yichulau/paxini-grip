@@ -1,9 +1,11 @@
 /**
  * Shift archive `.zip` packager and Vercel-safe chunker (< 3.5 MiB per archive).
  *
- * Produces exact `paxini_factory_shift_v2` archives matching
- * `paxini_grip/hf_sync.py::pack_shift_archive`, accepted directly by
- * `deploy/paxini_data_sync.py` and `paxini_grip/task_training.py`.
+ * Produces byte-compatible `paxini_factory_shift_v2` archives matching
+ * `paxini_grip/hf_sync.py::pack_shift_archive` (including exact
+ * `episode_state_hashes`, `corrections.jsonl` + `corrections_sha256`, and
+ * `shift_content_sha256`), accepted directly by `deploy/paxini_data_sync.py`
+ * and `paxini_grip/task_training.py`.
  */
 
 import { strToU8, zipSync } from "fflate";
@@ -20,6 +22,8 @@ import { sha256Hex } from "./tactileHash";
  * JSON/multipart framing overhead and $0 extra storage services.
  */
 export const DEFAULT_MAX_SHIFT_ARCHIVE_BYTES = 3_500_000;
+
+export const CORRECTION_AUDIT_SCHEMA = "paxini_correction_audit_v1";
 
 export interface PackedShiftArchive {
   shiftId: string;
@@ -43,11 +47,142 @@ export function sanitizeShiftId(shiftId: string): string {
   if (
     !cleaned ||
     cleaned.toLowerCase() === "paper_bag_joint_391" ||
-    cleaned.toLowerCase() === "readme"
+    cleaned.toLowerCase() === "readme" ||
+    cleaned.toLowerCase() === "gitattributes"
   ) {
     return "web_shift";
   }
   return cleaned;
+}
+
+/**
+ * Deterministic JSON serializer matching Python's `json.dumps(obj, sort_keys=True)`
+ * (alphabetically sorted keys, `", "` and `": "` separators) so SHA-256 digests
+ * computed in JS match `paxini_grip/hf_sync.py::_episode_logical_state_sha256`
+ * byte-for-byte.
+ */
+export function pyJsonDumpsSorted(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean" || typeof value === "number") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => pyJsonDumpsSorted(item)).join(", ")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).sort();
+    const parts = keys.map(
+      (k) => `${JSON.stringify(k)}: ${pyJsonDumpsSorted(obj[k])}`,
+    );
+    return `{${parts.join(", ")}}`;
+  }
+  return JSON.stringify(String(value));
+}
+
+/**
+ * Compare POSIX archive paths identically to Python `sorted(Path.rglob("*"))`,
+ * which compares path component tuples `(part0, part1, ...)`.
+ */
+function comparePathParts(a: string, b: string): number {
+  const pa = a.split("/");
+  const pb = b.split("/");
+  const n = Math.min(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    if (pa[i] !== pb[i]) {
+      return pa[i] < pb[i] ? -1 : 1;
+    }
+  }
+  return pa.length - pb.length;
+}
+
+/**
+ * Compute `_episode_logical_state_sha256` byte-identical to
+ * `paxini_grip/hf_sync.py::_episode_logical_state_sha256`.
+ */
+export async function computeEpisodeLogicalStateSha256(
+  manifestEntry: Record<string, unknown>,
+  episodeMeta: Record<string, unknown>,
+): Promise<string> {
+  const merged: Record<string, unknown> = {
+    ...manifestEntry,
+    ...episodeMeta,
+  };
+  const qcObj = merged.data_quality_status;
+  const qcStatus =
+    qcObj && typeof qcObj === "object"
+      ? String((qcObj as Record<string, unknown>).status ?? "")
+      : String(qcObj ?? "");
+
+  const rawMeas =
+    merged.raw_tactile_measurements &&
+    typeof merged.raw_tactile_measurements === "object"
+      ? (merged.raw_tactile_measurements as Record<string, unknown>)
+      : {};
+
+  const tactileSha = String(
+    merged.raw_tactile_sha256 ||
+      merged.content_sha256 ||
+      rawMeas.raw_tactile_sha256 ||
+      rawMeas.content_sha256 ||
+      "",
+  );
+
+  const payload: Record<string, unknown> = {
+    episode_id: String(merged.episode_id ?? ""),
+    content_sha256: tactileSha,
+    raw_tactile_sha256: tactileSha,
+    source_provenance: String(merged.source_provenance ?? ""),
+    original_source_provenance: String(merged.original_source_provenance ?? ""),
+    source_specimen_id: String(merged.source_specimen_id ?? ""),
+    ground_truth_label: merged.ground_truth_label ?? null,
+    object_label: merged.object_label ?? null,
+    verified_condition: merged.verified_condition ?? null,
+    ground_truth_source: merged.ground_truth_source ?? null,
+    ground_truth_status: merged.ground_truth_status ?? null,
+    excluded_from_training: Boolean(merged.excluded_from_training ?? false),
+    was_correction: Boolean(merged.was_correction ?? false),
+    trust_tier: String(merged.trust_tier ?? "GOLD"),
+    data_quality_status: qcStatus,
+    corrected_at_utc: String(merged.corrected_at_utc ?? ""),
+    undone_at_utc: String(merged.undone_at_utc ?? ""),
+    invalidated_at_utc: String(merged.invalidated_at_utc ?? ""),
+  };
+
+  return sha256Hex(pyJsonDumpsSorted(payload));
+}
+
+function applyUndoneToCanonicalRecord(
+  canonical: Record<string, unknown>,
+  undoneAtUtc: string,
+): Record<string, unknown> {
+  const updated: Record<string, unknown> = {
+    ...canonical,
+    excluded_from_training: true,
+    ground_truth_status: "undone",
+    undone_at_utc: undoneAtUtc,
+  };
+  const elig = canonical.training_eligibility_by_task;
+  if (elig && typeof elig === "object") {
+    const newElig: Record<string, { eligible: boolean; reasons: string[] }> = {};
+    for (const [taskName, val] of Object.entries(
+      elig as Record<string, { eligible?: boolean; reasons?: string[] }>,
+    )) {
+      const reasons = Array.isArray(val?.reasons) ? [...val.reasons] : [];
+      if (!reasons.includes("excluded_from_training")) {
+        reasons.unshift("excluded_from_training");
+      }
+      if (!reasons.includes("ground_truth_status:undone")) {
+        reasons.push("ground_truth_status:undone");
+      }
+      newElig[taskName] = { eligible: false, reasons };
+    }
+    updated.training_eligibility_by_task = newElig;
+  }
+  return updated;
 }
 
 /**
@@ -85,6 +220,7 @@ export async function packShiftArchive(params: {
   const rawTactileHashes: string[] = [];
   const episodeStateHashes: string[] = [];
   const sourceProvenanceCounts: Record<string, number> = {};
+  const correctionFilesLines = new Map<string, string[]>();
 
   for (const tag of Array.from(groups.keys()).sort()) {
     const groupEps = groups.get(tag)!;
@@ -92,15 +228,62 @@ export async function packShiftArchive(params: {
     const qualityCounts: Record<string, number> = {};
     let totalFrames = 0;
     const manifestEpisodes: Record<string, unknown>[] = [];
+    const groupCorrectionLines: string[] = [];
 
     for (const ep of groupEps) {
       const metaCopy: Record<string, unknown> = { ...ep.metaJson };
       const entryCopy: Record<string, unknown> = { ...ep.manifestEntry };
       if (ep.undone) {
+        const undoneAtUtc = ep.undoneAtUtc || packedAtUtc;
         metaCopy.ground_truth_status = "undone";
         metaCopy.excluded_from_training = true;
+        metaCopy.undone_at_utc = undoneAtUtc;
         entryCopy.ground_truth_status = "undone";
         entryCopy.excluded_from_training = true;
+        entryCopy.undone_at_utc = undoneAtUtc;
+
+        if (
+          metaCopy.worker_collection_record &&
+          typeof metaCopy.worker_collection_record === "object"
+        ) {
+          const updatedCanon = applyUndoneToCanonicalRecord(
+            metaCopy.worker_collection_record as Record<string, unknown>,
+            undoneAtUtc,
+          );
+          metaCopy.worker_collection_record = updatedCanon;
+          metaCopy.training_eligibility_by_task =
+            updatedCanon.training_eligibility_by_task;
+        }
+
+        const corrIdDigest = await sha256Hex(
+          `undo:${ep.episodeId}:${ep.rawTactileSha256}:${undoneAtUtc}`,
+        );
+        const tsCompact = undoneAtUtc
+          .replace(/[-:]/g, "")
+          .replace(/\.\d+Z$/, "Z")
+          .slice(0, 15);
+        const oldLabel =
+          metaCopy.ground_truth_label ?? metaCopy.object_label ?? null;
+        const corrRecord: Record<string, unknown> = {
+          action: "undo",
+          actor: String(metaCopy.operator_pseudonym ?? workerId ?? "web_worker"),
+          content_sha256: ep.rawTactileSha256,
+          correction_id: `corr_${tsCompact}_${corrIdDigest.slice(0, 8)}`,
+          episode_id: ep.episodeId,
+          new_label: null,
+          old_label: oldLabel !== null ? String(oldLabel) : null,
+          original_source_provenance: ep.sourceProvenance,
+          physical_specimen_id: String(
+            metaCopy.physical_specimen_id ?? metaCopy.sample_id ?? ep.episodeId,
+          ),
+          raw_tactile_sha256: ep.rawTactileSha256,
+          reason: "worker_undo",
+          schema: CORRECTION_AUDIT_SCHEMA,
+          source_provenance: ep.sourceProvenance,
+          supervisor_id: "",
+          timestamp_utc: undoneAtUtc,
+        };
+        groupCorrectionLines.push(pyJsonDumpsSorted(corrRecord));
       }
 
       const npzArc = `${tag}/episodes/${ep.episodeId}.npz`;
@@ -120,18 +303,17 @@ export async function packShiftArchive(params: {
       const prov = ep.sourceProvenance;
       sourceProvenanceCounts[prov] = (sourceProvenanceCounts[prov] ?? 0) + 1;
 
-      const stateHash = await sha256Hex(
-        JSON.stringify({
-          episode_id: ep.episodeId,
-          raw_tactile_sha256: ep.rawTactileSha256,
-          source_provenance: prov,
-          ground_truth_label: metaCopy.ground_truth_label ?? null,
-          product_identity: metaCopy.product_identity ?? null,
-          freshness: metaCopy.freshness ?? null,
-          excluded_from_training: Boolean(metaCopy.excluded_from_training),
-        }),
+      const stateHash = await computeEpisodeLogicalStateSha256(
+        entryCopy,
+        metaCopy,
       );
       episodeStateHashes.push(stateHash);
+    }
+
+    if (groupCorrectionLines.length > 0) {
+      const corrArc = `${tag}/corrections.jsonl`;
+      files[corrArc] = strToU8(`${groupCorrectionLines.join("\n")}\n`);
+      correctionFilesLines.set(corrArc, groupCorrectionLines);
     }
 
     const manifestPayload = {
@@ -150,8 +332,26 @@ export async function packShiftArchive(params: {
     );
   }
 
+  // Deterministic corrections_sha256 matching `paxini_grip/hf_sync.py::pack_shift_archive`
+  let correctionsCount = 0;
+  let correctionsSha256 = "";
+  const sortedCorrPaths = Array.from(correctionFilesLines.keys()).sort(
+    comparePathParts,
+  );
+  if (sortedCorrPaths.length > 0) {
+    const corrParts: string[] = [];
+    for (const relC of sortedCorrPaths) {
+      const lines = correctionFilesLines.get(relC)!;
+      correctionsCount += lines.length;
+      corrParts.push(`${relC}\n${lines.join("\n")}\n`);
+    }
+    if (correctionsCount > 0) {
+      correctionsSha256 = await sha256Hex(corrParts.join(""));
+    }
+  }
+
   // Deterministic shift_content_sha256 over sorted non-shift_meta entries
-  const sortedNames = Object.keys(files).sort();
+  const sortedNames = Object.keys(files).sort(comparePathParts);
   const fpLines: string[] = [];
   for (const arc of sortedNames) {
     const fileSha = await sha256Hex(files[arc]);
@@ -177,8 +377,8 @@ export async function packShiftArchive(params: {
     raw_tactile_hashes: rawTactileHashes,
     source_provenance_counts: sortedProvCounts,
     episode_state_hashes: episodeStateHashes,
-    corrections_count: 0,
-    corrections_sha256: "",
+    corrections_count: correctionsCount,
+    corrections_sha256: correctionsSha256,
     shift_content_sha256: shiftContentSha256,
     file_count: sortedNames.length,
   };
