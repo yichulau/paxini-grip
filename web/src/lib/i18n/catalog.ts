@@ -4,6 +4,8 @@
  * with web-specific collector keys added at 100% parity.
  */
 
+import { WEB_UI_CATALOG } from "./webUiCatalog";
+
 export const DEFAULT_LANGUAGE = "en" as const;
 export const SUPPORTED_LANGUAGES = ["en", "zh", "ms", "id"] as const;
 export type LanguageCode = (typeof SUPPORTED_LANGUAGES)[number];
@@ -53,7 +55,7 @@ export const WORKER_LANGUAGE_CHOICES: readonly { code: LanguageCode; bcp47: stri
   { code: "ms", bcp47: "ms-MY", nativeLabel: "Bahasa Melayu" },
 ] as const;
 
-export const CATALOG = {
+const WORKER_CATALOG = {
   "en": {
     "connect_glove": "Please connect your glove.",
     "glove_connected": "Glove connected.",
@@ -180,10 +182,10 @@ export const CATALOG = {
     "web_disconnect_glove": "Disconnect",
     "web_start_demo": "Demo Mode (No Upload)",
     "web_demo_banner": "DEMO MODE — Synthetic test frames only. Uploads to the real dataset are strictly blocked.",
-    "web_tare_calibrate": "Tare / Calibrate (Hand Open)",
-    "web_upload_now": "Upload Pending Shifts",
+    "web_tare_calibrate": "Calibrate (hand open)",
+    "web_upload_now": "Upload now",
     "web_buffered_episodes": "{count} recording(s) safely buffered locally",
-    "web_browser_unsupported": "Web Serial is not supported in this browser. Open in desktop Chrome or Edge.",
+    "web_browser_unsupported": "This browser cannot use USB serial devices (Web Serial). Open this page in Google Chrome or Microsoft Edge on a laptop.",
     "web_access_secret": "Upload Access Secret",
     "web_task_label": "Collection Task",
     "web_freshness_label": "Verified Freshness",
@@ -322,7 +324,7 @@ export const CATALOG = {
     "web_start_demo": "演示模式（禁止上传）",
     "web_demo_banner": "演示模式——仅为模拟测试帧，严格禁止上传到真实数据集。",
     "web_tare_calibrate": "归零 / 校准（张开手）",
-    "web_upload_now": "上传待发送班次",
+    "web_upload_now": "立即上传",
     "web_buffered_episodes": "本地已安全缓存 {count} 条记录",
     "web_browser_unsupported": "当前浏览器不支持 Web Serial，请使用桌面版 Chrome 或 Edge。",
     "web_access_secret": "上传访问密钥",
@@ -463,7 +465,7 @@ export const CATALOG = {
     "web_start_demo": "Mod Demo (Tiada Muat Naik)",
     "web_demo_banner": "MOD DEMO — Bingkai ujian sintetik sahaja. Muat naik ke set data sebenar disekat sepenuhnya.",
     "web_tare_calibrate": "Sifar / Kalibrasi (Tangan Terbuka)",
-    "web_upload_now": "Muat Naik Syif Tertunda",
+    "web_upload_now": "Muat naik sekarang",
     "web_buffered_episodes": "{count} rakaman disimpan selamat secara tempatan",
     "web_browser_unsupported": "Web Serial tidak disokong dalam pelayar ini. Buka menggunakan Chrome atau Edge desktop.",
     "web_access_secret": "Rahsia Akses Muat Naik",
@@ -604,7 +606,7 @@ export const CATALOG = {
     "web_start_demo": "Mode Demo (Tanpa Unggah)",
     "web_demo_banner": "MODE DEMO — Hanya data uji simulasi. Pengiriman ke dataset asli diblokir sepenuhnya.",
     "web_tare_calibrate": "Nolkan / Kalibrasi (Tangan Terbuka)",
-    "web_upload_now": "Kirim Shift Tertunda",
+    "web_upload_now": "Kirim sekarang",
     "web_buffered_episodes": "{count} rekaman tersimpan aman di browser",
     "web_browser_unsupported": "Browser ini tidak mendukung Web Serial. Gunakan Chrome atau Edge di komputer.",
     "web_access_secret": "Kode Akses Unggah",
@@ -618,6 +620,13 @@ export const CATALOG = {
     "web_upload_dedup": "Sudah terkirim sebelumnya ({path})",
     "web_upload_blocked_mock": "Pengiriman diblokir: rekaman Demo/Simulasi tidak boleh dikirim ke dataset asli."
   }
+} as const;
+
+export const CATALOG = {
+  en: { ...WORKER_CATALOG.en, ...WEB_UI_CATALOG.en },
+  zh: { ...WORKER_CATALOG.zh, ...WEB_UI_CATALOG.zh },
+  ms: { ...WORKER_CATALOG.ms, ...WEB_UI_CATALOG.ms },
+  id: { ...WORKER_CATALOG.id, ...WEB_UI_CATALOG.id },
 } as const;
 
 export type TranslationKey = keyof typeof CATALOG.en;

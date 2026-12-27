@@ -12,3 +12,4 @@ export * from "./archive";
 export * from "./storage";
 export * from "./upload";
 export * from "./i18n";
+export * from "./collector";

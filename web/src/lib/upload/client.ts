@@ -11,8 +11,10 @@
 import {
   DEFAULT_MAX_SHIFT_ARCHIVE_BYTES,
   chunkEpisodesIntoShiftArchives,
+  packShiftArchive,
   type PackedShiftArchive,
 } from "../archive/shiftArchive";
+import { pseudonymizeIdentifier } from "../archive/schema";
 import type { PersistentEpisodeBuffer, StoredEpisodeRecord } from "../storage/episodeBuffer";
 
 export interface UploadPartResponse {
@@ -33,6 +35,74 @@ export interface ShiftUploadBatchResult {
   remainingPendingCount: number;
   blockedMockCount: number;
   errors: string[];
+  /** Structured failures (same order as `errors`) for actionable UI messages. */
+  failures: UploadFailure[];
+  /** Episodes too large for any single upload part; kept locally for backup export. */
+  oversizedEpisodeIds: string[];
+}
+
+export type UploadFailureKind =
+  | "auth"
+  | "server_not_configured"
+  | "too_large"
+  | "network"
+  | "rejected"
+  | "server_error";
+
+export interface UploadFailure {
+  shiftId: string;
+  kind: UploadFailureKind;
+  status: number | null;
+  code: string | null;
+  message: string;
+  episodeIds: string[];
+}
+
+/**
+ * Error raised for a non-2xx upload response, keeping the HTTP status and server
+ * error code so the UI can show an actionable message (wrong secret, not configured...).
+ */
+export class UploadHttpError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+  constructor(message: string, status: number, code: string | null) {
+    super(message);
+    this.name = "UploadHttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * Conservative per-episode archive overhead (meta JSON + manifest + shift_meta + zip
+ * headers). Episodes whose `.npz` plus this allowance exceed the part limit are packed
+ * alone and measured exactly; if that single-episode archive still exceeds the limit
+ * the episode can never be uploaded in one request and is held back locally (never
+ * silently dropped) for backup export.
+ */
+export const EPISODE_ARCHIVE_OVERHEAD_BYTES = 64 * 1024;
+
+export function classifyUploadError(err: unknown): {
+  kind: UploadFailureKind;
+  status: number | null;
+  code: string | null;
+  message: string;
+} {
+  const message = err instanceof Error ? err.message : String(err);
+  if (err instanceof UploadHttpError) {
+    const { status, code } = err;
+    let kind: UploadFailureKind = "server_error";
+    if (status === 401 || status === 403) kind = "auth";
+    else if (status === 503 || code === "server_misconfigured") kind = "server_not_configured";
+    else if (status === 413 || code === "payload_too_large") kind = "too_large";
+    else if (status >= 400 && status < 500) kind = "rejected";
+    return { kind, status, code, message };
+  }
+  // fetch() rejects with TypeError on DNS failure, offline, CORS or dropped connection
+  if (err instanceof TypeError || /network|failed to fetch|load failed/i.test(message)) {
+    return { kind: "network", status: null, code: null, message };
+  }
+  return { kind: "server_error", status: null, code: null, message };
 }
 
 export class MockUploadBlockedError extends Error {
@@ -75,10 +145,13 @@ export async function uploadArchivePart(params: {
 
   const json = (await response.json().catch(() => ({}))) as Partial<UploadPartResponse> & {
     error?: string;
+    code?: string;
   };
   if (!response.ok || !json.ok) {
-    throw new Error(
+    throw new UploadHttpError(
       json.error || `Upload failed with HTTP ${response.status}`,
+      response.ok ? 502 : response.status,
+      typeof json.code === "string" ? json.code : null,
     );
   }
   return json as UploadPartResponse;
@@ -107,7 +180,11 @@ export async function flushBufferedShiftsToServer(params: {
     error?: string;
   }) => void;
 }): Promise<ShiftUploadBatchResult> {
-  const { buffer, accessSecret, workerId } = params;
+  const { buffer, accessSecret } = params;
+  // shift_meta.worker_id is published in the PUBLIC dataset: always pseudonymize it
+  // (idempotent for values that are already `op_<hex>` pseudonyms).
+  const workerId = await pseudonymizeIdentifier(params.workerId || "web_worker", "op");
+  const maxArchiveBytes = params.maxArchiveBytes ?? DEFAULT_MAX_SHIFT_ARCHIVE_BYTES;
   const all = await buffer.listAll();
 
   const realEpisodes: StoredEpisodeRecord[] = [];
@@ -132,12 +209,56 @@ export async function flushBufferedShiftsToServer(params: {
       remainingPendingCount: 0,
       blockedMockCount,
       errors: [],
+      failures: [],
+      oversizedEpisodeIds: [],
     };
+  }
+
+  const errors: string[] = [];
+  const failures: UploadFailure[] = [];
+  const pushFailure = async (shiftId: string, err: unknown, episodeIds: string[]) => {
+    const c = classifyUploadError(err);
+    errors.push(`${shiftId}: ${c.message}`);
+    failures.push({ shiftId, ...c, episodeIds });
+    await buffer.recordUploadError(episodeIds, c.message);
+  };
+
+  // Hold back episodes that can never fit in one upload part (kept locally, never dropped)
+  const oversizedEpisodeIds: string[] = [];
+  const uploadable: StoredEpisodeRecord[] = [];
+  for (const ep of realEpisodes) {
+    if (ep.npzBytes.byteLength + EPISODE_ARCHIVE_OVERHEAD_BYTES <= maxArchiveBytes) {
+      uploadable.push(ep);
+      continue;
+    }
+    // Near the limit: measure the exact single-episode archive size
+    const probe = await packShiftArchive({
+      episodes: [ep],
+      shiftId: ep.shiftId,
+      workerId,
+      dateUtc: ep.recordedAtUtc.slice(0, 10),
+    });
+    if (probe.zipBytes.byteLength > maxArchiveBytes) {
+      oversizedEpisodeIds.push(ep.episodeId);
+    } else {
+      uploadable.push(ep);
+    }
+  }
+  if (oversizedEpisodeIds.length > 0) {
+    await pushFailure(
+      "oversized",
+      new UploadHttpError(
+        `${oversizedEpisodeIds.length} recording(s) exceed the ${maxArchiveBytes}-byte upload part limit; kept locally for backup export`,
+        413,
+        "episode_too_large",
+      ),
+      oversizedEpisodeIds,
+    );
   }
 
   // Group real episodes by shiftId
   const byShift = new Map<string, StoredEpisodeRecord[]>();
-  for (const ep of realEpisodes) {
+  for (const ep of uploadable) {
     const list = byShift.get(ep.shiftId) ?? [];
     list.push(ep);
     byShift.set(ep.shiftId, list);
@@ -145,17 +266,27 @@ export async function flushBufferedShiftsToServer(params: {
 
   const uploadedParts: UploadPartResponse[] = [];
   let deletedEpisodeCount = 0;
-  const errors: string[] = [];
 
   for (const [shiftId, eps] of byShift.entries()) {
     const dateUtc = eps[0].recordedAtUtc.slice(0, 10);
-    const parts = await chunkEpisodesIntoShiftArchives({
-      episodes: eps,
-      shiftId,
-      workerId,
-      dateUtc,
-      maxArchiveBytes: params.maxArchiveBytes ?? DEFAULT_MAX_SHIFT_ARCHIVE_BYTES,
-    });
+    let parts: PackedShiftArchive[];
+    try {
+      parts = await chunkEpisodesIntoShiftArchives({
+        episodes: eps,
+        shiftId,
+        workerId,
+        dateUtc,
+        maxArchiveBytes,
+      });
+    } catch (err) {
+      // Packing failure for one shift must not block other shifts
+      await pushFailure(
+        shiftId,
+        new UploadHttpError(err instanceof Error ? err.message : String(err), 413, "episode_too_large"),
+        eps.map((e) => e.episodeId),
+      );
+      continue;
+    }
 
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
@@ -190,16 +321,28 @@ export async function flushBufferedShiftsToServer(params: {
           status: "done",
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        errors.push(`${part.shiftId}: ${msg}`);
-        await buffer.recordUploadError(part.episodeIds, msg);
+        await pushFailure(part.shiftId, err, part.episodeIds);
         params.onPartProgress?.({
           shiftId: part.shiftId,
           partIndex: i + 1,
           totalParts: parts.length,
           status: "error",
-          error: msg,
+          error: err instanceof Error ? err.message : String(err),
         });
+        const kind = classifyUploadError(err).kind;
+        if (kind === "auth" || kind === "server_not_configured" || kind === "network") {
+          // Every remaining part would fail the same way: stop early, keep data locally.
+          const remaining = await buffer.listRealPending();
+          return {
+            uploadedParts,
+            deletedEpisodeCount,
+            remainingPendingCount: remaining.length,
+            blockedMockCount,
+            errors,
+            failures,
+            oversizedEpisodeIds,
+          };
+        }
       }
     }
   }
@@ -211,5 +354,39 @@ export async function flushBufferedShiftsToServer(params: {
     remainingPendingCount: remaining.length,
     blockedMockCount,
     errors,
+    failures,
+    oversizedEpisodeIds,
   };
+}
+
+/**
+ * Build local backup copies of every pending real recording: one complete,
+ * uncapped `paxini_factory_shift_v2` archive per shift. The worker can save these
+ * to disk so unsent (or oversized) recordings remain recoverable. Never uploads.
+ */
+export async function buildLocalBackupArchives(params: {
+  buffer: PersistentEpisodeBuffer;
+  workerId: string;
+}): Promise<PackedShiftArchive[]> {
+  const pending = await params.buffer.listRealPending();
+  if (pending.length === 0) return [];
+  const workerId = await pseudonymizeIdentifier(params.workerId || "web_worker", "op");
+  const byShift = new Map<string, StoredEpisodeRecord[]>();
+  for (const ep of pending) {
+    const list = byShift.get(ep.shiftId) ?? [];
+    list.push(ep);
+    byShift.set(ep.shiftId, list);
+  }
+  const out: PackedShiftArchive[] = [];
+  for (const [shiftId, eps] of byShift.entries()) {
+    out.push(
+      await packShiftArchive({
+        episodes: eps,
+        shiftId,
+        workerId,
+        dateUtc: eps[0].recordedAtUtc.slice(0, 10),
+      }),
+    );
+  }
+  return out;
 }

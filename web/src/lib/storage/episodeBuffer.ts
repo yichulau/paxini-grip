@@ -249,3 +249,28 @@ export class PersistentEpisodeBuffer {
     return this.deleteConfirmedEpisodes(mockIds);
   }
 }
+
+/** IndexedDB database holding REAL glove recordings (the only uploadable store). */
+export const REAL_EPISODE_DB_NAME = DEFAULT_DB_NAME;
+
+/**
+ * Separate IndexedDB database for demo-mode recordings, so synthetic frames can
+ * never be mixed into the real upload queue (they are also `isMock`-flagged and
+ * blocked by both the browser client and the server).
+ */
+export const DEMO_EPISODE_DB_NAME = "paxini_web_collector_demo_v1";
+
+/**
+ * Ask the browser to keep IndexedDB data even under storage pressure, so unsent
+ * recordings are not evicted. Best effort: returns false when unsupported/denied.
+ */
+export async function requestPersistentStorage(): Promise<boolean> {
+  try {
+    const storage = (globalThis.navigator as Navigator | undefined)?.storage;
+    if (!storage?.persist) return false;
+    if (storage.persisted && (await storage.persisted())) return true;
+    return await storage.persist();
+  } catch {
+    return false;
+  }
+}

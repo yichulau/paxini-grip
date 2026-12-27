@@ -2,110 +2,108 @@
 
 import React, { useEffect, useRef } from "react";
 import type { CalibratedFrameSample } from "@/lib/capture";
-import { computeContactMetrics } from "@/lib/capture";
 
 export interface LiveTactileCanvasProps {
   frame: CalibratedFrameSample | null;
   fingerNames: string[];
-  measuredHz: number;
+  /** Text drawn when no frames are arriving (already translated). */
+  waitingText: string;
+  /** Accessible description of the canvas (already translated). */
+  ariaLabel: string;
+}
+
+const COLS = 10;
+const FULL_SCALE_LSB = 25;
+
+function heatColor(norm: number): string {
+  // Dark blue -> cyan -> yellow -> red ramp (readable on the dark live background)
+  const n = Math.max(0, Math.min(1, norm));
+  const stops: Array<[number, [number, number, number]]> = [
+    [0, [30, 41, 59]],
+    [0.25, [14, 116, 189]],
+    [0.5, [34, 197, 194]],
+    [0.75, [250, 204, 21]],
+    [1, [239, 68, 68]],
+  ];
+  for (let i = 1; i < stops.length; i++) {
+    const [p1, c1] = stops[i];
+    const [p0, c0] = stops[i - 1];
+    if (n <= p1) {
+      const f = (n - p0) / (p1 - p0);
+      const c = c0.map((v, k) => Math.round(v + (c1[k] - v) * f));
+      return `rgb(${c[0]},${c[1]},${c[2]})`;
+    }
+  }
+  return "rgb(239,68,68)";
 }
 
 /**
- * Minimal live tactile 85-taxel heatmap & 3-axis force readout canvas.
+ * Live per-fingertip taxel pressure map (85 taxels per GEN4 fingertip).
  *
- * Note: Rerun's browser viewer (`@rerun-io/web-viewer`) expects streaming `.rrd`
- * chunks from a Rust/Python SDK or gRPC/WS bridge rather than direct zero-backend
- * browser JS pushes. This lightweight 2D canvas gives zero-latency 91 Hz visual
- * feedback on Vercel Hobby without any extra services, and exposes clean props for
- * Phase 2 UX styling.
+ * Rerun's web viewer needs an `.rrd` stream produced by the Rerun SDK or a gRPC
+ * bridge, which a zero-backend Vercel page cannot provide; this lightweight 2D
+ * canvas gives the worker immediate touch feedback instead. Desktop Worker Mode
+ * keeps the full Rerun viewer.
  */
-export function LiveTactileCanvas({
-  frame,
-  fingerNames,
-  measuredHz,
-}: LiveTactileCanvasProps) {
+export function LiveTactileCanvas({ frame, fingerNames, waitingText, ariaLabel }: LiveTactileCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const nFingers = Math.max(1, fingerNames.length);
+  const cssWidth = 640;
+  const cssHeight = 190;
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, 0, w, h);
+    const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+    if (canvas.width !== cssWidth * dpr) {
+      canvas.width = cssWidth * dpr;
+      canvas.height = cssHeight * dpr;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
 
     if (!frame || fingerNames.length === 0) {
       ctx.fillStyle = "#94a3b8";
-      ctx.font = "13px monospace";
-      ctx.fillText("Waiting for GEN4 tactile frames...", 16, h / 2);
+      ctx.font = "14px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(waitingText, cssWidth / 2, cssHeight / 2);
+      ctx.textAlign = "start";
       return;
     }
 
-    const colW = Math.floor(w / fingerNames.length);
-    for (let fIdx = 0; fIdx < fingerNames.length; fIdx++) {
-      const name = fingerNames[fIdx];
-      const f = frame.calibratedForcesN[name] ?? [0, 0, 0];
+    const colW = cssWidth / nFingers;
+    for (let fi = 0; fi < fingerNames.length; fi++) {
+      const name = fingerNames[fi];
       const pts = frame.calibratedTaxelsLsb[name] ?? [];
-      const [area, kpa, shear] = computeContactMetrics(f, pts);
+      const rows = Math.max(1, Math.ceil(Math.max(pts.length, 85) / COLS));
+      const gap = 2;
+      const cell = Math.floor(Math.min((colW - 24) / COLS, (cssHeight - 34) / rows) - gap);
+      const gridW = COLS * (cell + gap);
+      const x0 = fi * colW + (colW - gridW) / 2;
+      const y0 = 26;
 
-      const x0 = fIdx * colW;
-      ctx.strokeStyle = "#334155";
-      ctx.strokeRect(x0 + 4, 4, colW - 8, h - 8);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "600 12px system-ui, sans-serif";
+      ctx.fillText(name, x0, 16);
 
-      ctx.fillStyle = "#f8fafc";
-      ctx.font = "bold 12px monospace";
-      ctx.fillText(name, x0 + 12, 22);
-
-      ctx.fillStyle = "#cbd5e1";
-      ctx.font = "11px monospace";
-      ctx.fillText(
-        `Fz:${f[2].toFixed(1)}N  Fxy:${shear.toFixed(1)}N`,
-        x0 + 12,
-        38,
-      );
-      ctx.fillText(
-        `Area:${area.toFixed(0)}mm²  Peak:${kpa.toFixed(0)}kPa`,
-        x0 + 12,
-        52,
-      );
-
-      // Draw 85-taxel grid (10 cols x 9 rows)
-      const cols = 10;
-      const cell = Math.min(14, Math.floor((colW - 28) / cols));
-      const gx0 = x0 + 12;
-      const gy0 = 64;
-      for (let i = 0; i < pts.length; i++) {
-        const z = Math.max(0, pts[i][2]);
-        const norm = Math.min(1, z / 25);
-        const r = Math.round(30 + norm * 225);
-        const g = Math.round(41 + (1 - Math.abs(norm - 0.5) * 2) * 180);
-        const b = Math.round(59 + (1 - norm) * 140);
-        ctx.fillStyle = z > 0 ? `rgb(${r},${g},${b})` : "#1e293b";
-        const cx = gx0 + (i % cols) * (cell + 2);
-        const cy = gy0 + Math.floor(i / cols) * (cell + 2);
+      for (let i = 0; i < Math.max(pts.length, 85); i++) {
+        const z = pts[i] ? Math.max(0, pts[i][2]) : 0;
+        ctx.fillStyle = z > 0 ? heatColor(z / FULL_SCALE_LSB) : "#1e293b";
+        const cx = x0 + (i % COLS) * (cell + gap);
+        const cy = y0 + Math.floor(i / COLS) * (cell + gap);
         ctx.fillRect(cx, cy, cell, cell);
       }
     }
-
-    ctx.fillStyle = "#38bdf8";
-    ctx.font = "11px monospace";
-    ctx.fillText(`${measuredHz.toFixed(1)} Hz`, w - 70, 20);
-  }, [frame, fingerNames, measuredHz]);
+  }, [frame, fingerNames, nFingers, waitingText]);
 
   return (
     <canvas
       ref={canvasRef}
-      width={560}
-      height={220}
-      style={{
-        width: "100%",
-        maxWidth: 560,
-        borderRadius: 6,
-        border: "1px solid #334155",
-      }}
+      role="img"
+      aria-label={ariaLabel}
+      style={{ width: "100%", aspectRatio: `${cssWidth} / ${cssHeight}` }}
     />
   );
 }

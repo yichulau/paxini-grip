@@ -233,7 +233,20 @@ export interface PinchCaptureOptions {
   minPeakFzN?: number;
   maxPeakFzN?: number;
   minContactDurationS?: number;
+  /**
+   * Hard cap on buffered frames per pinch (independent of timestamps), so a stalled
+   * clock or a stuck contact can never grow one episode past the upload size limit.
+   * Pinches hitting the cap are force-finalized and rejected as `quality_too_long`.
+   */
+  maxCaptureFrames?: number;
 }
+
+/**
+ * Default hard frame cap per pinch: ~11 s at 91 Hz. A worst-case 4-finger x 85-taxel
+ * episode at this cap is ~2.1 MB uncompressed, safely below the 3.5 MB upload part
+ * limit even before compression (see `tests/collectorLogic.test.ts`).
+ */
+export const DEFAULT_MAX_CAPTURE_FRAMES = 1000;
 
 type BufferedCaptureFrame = {
   t: number;
@@ -257,6 +270,7 @@ export class SixPhasePinchCapture {
   private readonly minPeakFzN: number;
   private readonly maxPeakFzN: number;
   private readonly minContactDurationS: number;
+  private readonly maxCaptureFrames: number;
 
   private preRing: BufferedCaptureFrame[] = [];
   private wasActive: Record<string, boolean> = {};
@@ -283,6 +297,10 @@ export class SixPhasePinchCapture {
     this.minPeakFzN = options.minPeakFzN ?? 0.45;
     this.maxPeakFzN = options.maxPeakFzN ?? 22.0;
     this.minContactDurationS = options.minContactDurationS ?? 0.22;
+    this.maxCaptureFrames = Math.max(
+      this.preContactFrames + 10,
+      options.maxCaptureFrames ?? DEFAULT_MAX_CAPTURE_FRAMES,
+    );
     for (const f of this.fingerNames) {
       this.wasActive[f] = false;
     }
@@ -384,6 +402,15 @@ export class SixPhasePinchCapture {
     this.frames.push(row);
     for (const f of sample.raw.faultedFingers) this.faults.add(f);
     if (sample.raw.isMock) this.anyMock = true;
+
+    if (this.frames.length >= this.maxCaptureFrames) {
+      this.forcedTimeout = true;
+      return {
+        state: "idle",
+        inContact: false,
+        completedPinch: this.finalize(),
+      };
+    }
 
     if (this.state === "contact") {
       if (!anyContact) {
