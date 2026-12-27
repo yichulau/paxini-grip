@@ -812,3 +812,319 @@ def test_provisioning_defaults_and_windows_launcher_worker_sync_support(tmp_path
     prepared = launcher._prepare_cli_args(["worker-sync"], app_root=tmp_path, worker_home=tmp_path / "wh")
     assert prepared == ["worker-sync", "--worker-home", str(tmp_path / "wh")]
 
+
+def test_cross_archive_undo_tombstone_and_out_of_order_hash_correction_in_data_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression (Finding 1): post-upload undo tombstones earlier zip & out-of-order-hash correction wins."""
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_HUB_TOKEN", raising=False)
+    monkeypatch.setenv("PAXINI_PILOT_COLLECTION_ONLY", "1")
+    monkeypatch.setenv("PAXINI_HF_PUSH_ENABLED", "false")
+
+    var_dir = tmp_path / "var_cross_archive"
+    log_dir = tmp_path / "log_cross_archive"
+    inbox_shifts = var_dir / "data" / "inbox" / "shifts"
+    inbox_shifts.mkdir(parents=True, exist_ok=True)
+
+    shift_dir = tmp_path / "shift_live"
+    sink = WorkerDatasetSink(
+        shift_dir,
+        device_id="glove_win_01",
+        site_id="pabrik_roti_a",
+        session_id="20261227_glove_win_01",
+        run_qc=True,
+        pilot_collection=True,
+    )
+
+    fresh_refs_by_spec = {}
+    for i in range(5):
+        sid = f"CA-F-{i+1:02d}"
+        fresh_refs_by_spec[sid] = _record_worker_specimen(
+            sink,
+            product="white_sandwich_bread",
+            batch_id="B-CA-F",
+            condition=VerifiedCondition.FRESH,
+            specimen_id=sid,
+            stiff=False,
+            seed=1000 + i * 25,
+            touches=2,
+        )
+    for i in range(4):
+        _record_worker_specimen(
+            sink,
+            product="white_sandwich_bread",
+            batch_id="B-CA-S",
+            condition=VerifiedCondition.STALE,
+            specimen_id=f"CA-S-{i+1:02d}",
+            stiff=True,
+            seed=2000 + i * 25,
+            touches=2,
+        )
+
+    # First archive sorts AFTER the later update archive alphabetically (simulating hash suffix ordering)
+    zip1 = inbox_shifts / "20261227_glove_win_01_zzzzzzzzzzzz.zip"
+    pack_shift_archive(shift_dir, zip1, worker_id="glove_win_01", shift_id="20261227_glove_win_01")
+
+    staging = LocalStagingHFBackend(tmp_path / "hf_staging_ca")
+    staging.create_repo(repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset", private=False)
+    data_sync_mod = _load_module("deploy/paxini_data_sync.py", "deploy_paxini_data_sync_ca")
+
+    sync1 = data_sync_mod.run_data_sync(
+        var_dir=var_dir,
+        log_dir=log_dir,
+        dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+        specimen_trigger=100,
+        api_client=staging,
+    )
+    assert sync1["task_data_gates"]["freshness"]["passed"] is True
+    assert sync1["task_data_gates"]["freshness"]["unique_specimens_by_class"] == {
+        "verified_fresh": 5,
+        "verified_stale": 4,
+    }
+    assert "CA-F-05" in sync1["all_specimens"]
+
+    # Record trainer_state as already trained on sync1's task_dataset_hash
+    (var_dir / "state" / "trainer_state.json").write_text(
+        json.dumps(
+            {
+                "schema": "paxini_trainer_state_v1",
+                "last_trained_dataset_hash": sync1["dataset_hash"],
+                "last_task_trained_dataset_hash": sync1["task_dataset_hash"],
+                "last_trained_specimens": sync1["all_specimens"],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # Post-upload mutations: undo CA-F-05 AND supervisor-correct CA-F-04 (fresh -> stale)
+    from paxini_grip.batch_collection import EpisodeRecord
+
+    for idx_u, ref in enumerate(fresh_refs_by_spec["CA-F-05"], start=1):
+        sink.mark_undone(
+            EpisodeRecord(
+                episode_id=Path(ref).stem,
+                seq=idx_u,
+                recorded_at_utc="2026-12-27T01:00:00+00:00",
+                status="undone",
+                batch_id="B-CA-F",
+                task_id="",
+                product_identity="white_sandwich_bread",
+                product_name="White sandwich bread",
+                verified_condition="verified_fresh",
+                ground_truth_label="verified_fresh",
+                label_provenance="independent_batch_verification",
+                specimen_id="CA-F-05",
+                specimen_index=idx_u,
+                worker_id="glove_win_01",
+                data_ref=ref,
+            )
+        )
+    for ref in fresh_refs_by_spec["CA-F-04"]:
+        sink.correct_episode_label(
+            ref,
+            "verified_stale",
+            supervisor_id="sup_qa_02",
+            reason="Post-upload correction: day-old loaf",
+        )
+
+    # Second append-only archive sorts alphabetically BEFORE zip1!
+    zip2 = inbox_shifts / "20261227_glove_win_01_000000000001.zip"
+    pack_shift_archive(shift_dir, zip2, worker_id="glove_win_01", shift_id="20261227_glove_win_01")
+
+    sync2 = data_sync_mod.run_data_sync(
+        var_dir=var_dir,
+        log_dir=log_dir,
+        dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+        specimen_trigger=100,
+        api_client=staging,
+    )
+    # Undo tombstoned CA-F-05 across archives & out-of-order correction flipped CA-F-04 to stale!
+    assert "CA-F-05" not in sync2["all_specimens"]
+    assert sync2["task_dataset_hash"] != sync1["task_dataset_hash"]
+    assert sync2["task_dataset_changed"] is True
+    assert sync2["task_data_gates"]["freshness"]["unique_specimens_by_class"] == {
+        "verified_fresh": 3,
+        "verified_stale": 5,
+    }
+    assert sync2["task_data_gates"]["freshness"]["passed"] is False
+    assert sync2["task_retrain_trigger_ready"] is False
+
+    # Add 1 new fresh specimen -> freshness returns to 4 fresh + 5 stale and retriggers cleanly!
+    _record_worker_specimen(
+        sink,
+        product="white_sandwich_bread",
+        batch_id="B-CA-F",
+        condition=VerifiedCondition.FRESH,
+        specimen_id="CA-F-06",
+        stiff=False,
+        seed=1500,
+        touches=2,
+    )
+    zip3 = inbox_shifts / "20261227_glove_win_01_000000000002.zip"
+    pack_shift_archive(shift_dir, zip3, worker_id="glove_win_01", shift_id="20261227_glove_win_01")
+
+    sync3 = data_sync_mod.run_data_sync(
+        var_dir=var_dir,
+        log_dir=log_dir,
+        dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+        specimen_trigger=100,
+        api_client=staging,
+    )
+    assert sync3["task_data_gates"]["freshness"]["unique_specimens_by_class"] == {
+        "verified_fresh": 4,
+        "verified_stale": 5,
+    }
+    assert sync3["task_data_gates"]["freshness"]["passed"] is True
+    assert sync3["task_retrain_trigger_ready"] is True
+
+
+def test_continuous_train_falls_back_to_task_training_when_legacy_has_single_class(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression (Finding 2): 1 legacy-compatible class alongside worker schema-v2 shifts must not crash."""
+    monkeypatch.setenv("PAXINI_PILOT_COLLECTION_ONLY", "1")
+    monkeypatch.setenv("PAXINI_HF_PUSH_ENABLED", "false")
+
+    inbox_dir = tmp_path / "inbox_single_legacy"
+    worker_shift = tmp_path / "worker_shift"
+    sink = WorkerDatasetSink(
+        worker_shift,
+        device_id="glove_win_03",
+        site_id="pabrik_roti_a",
+        session_id="20261227_glove_win_03",
+        run_qc=True,
+        pilot_collection=True,
+    )
+    for i in range(4):
+        _record_worker_specimen(
+            sink,
+            product="white_sandwich_bread",
+            batch_id="B-F",
+            condition=VerifiedCondition.FRESH,
+            specimen_id=f"SL-F-{i+1:02d}",
+            stiff=False,
+            seed=3100 + i * 20,
+            touches=3,
+        )
+        _record_worker_specimen(
+            sink,
+            product="white_sandwich_bread",
+            batch_id="B-S",
+            condition=VerifiedCondition.STALE,
+            specimen_id=f"SL-S-{i+1:02d}",
+            stiff=True,
+            seed=3500 + i * 20,
+            touches=3,
+        )
+    pack_shift_archive(
+        worker_shift,
+        inbox_dir / "shifts" / "worker_shift.zip",
+        worker_id="glove_win_03",
+        shift_id="worker_shift",
+    )
+
+    # Add a single-class legacy-compatible shift (only fresh_soft_bun -> < 2 legacy classes!)
+    from tests.test_continuous_training import _write_shift_dataset
+
+    one_cls_dir = _write_shift_dataset(
+        tmp_path / "one_cls_legacy",
+        [
+            ("fresh_soft_bun", "solo_bun_1", False),
+            ("fresh_soft_bun", "solo_bun_2", False),
+            ("fresh_soft_bun", "solo_bun_3", False),
+        ],
+        seed_base=3900,
+    )
+    pack_shift_archive(
+        one_cls_dir,
+        inbox_dir / "shifts" / "one_cls_legacy.zip",
+        worker_id="legacy_w",
+        shift_id="one_cls_legacy",
+    )
+
+    models_dir = tmp_path / "models"
+    prod_model = models_dir / "production" / "paper_bag_tacnet.npz"
+    prod_model.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REAL_GEN3_MODEL, prod_model)
+    shutil.copy2(REAL_GEN3_META, prod_model.with_name("paper_bag_tacnet_meta.json"))
+    reports_dir = tmp_path / "reports"
+
+    res = run_continuous_training(
+        prod_model_path=prod_model,
+        state_dir=tmp_path / "state",
+        inbox_dir=inbox_dir,
+        archive_dir=tmp_path / "archive",
+        evolution_log_path=reports_dir / "evolution_log.json",
+        report_md_path=reports_dir / "FACTORY_REPORT.md",
+        prefer_torch=False,
+        pilot_collection_only=True,
+    )
+    assert res["promoted"] is False
+    assert res["legacy_skipped_no_eligible"] is True
+    assert res["decision_code"] == "TASK_CANDIDATES_TRAINED"
+    assert res["task_results"]["freshness"]["status"] == "HELD_COLLECTION_ONLY_MODE"
+    assert Path(res["task_results"]["freshness"]["artifact_path"]).exists()
+    assert res["task_results"]["product_identity"]["status"] == "HELD_COLLECTION_ONLY_MODE"
+    assert Path(res["task_results"]["product_identity"]["artifact_path"]).exists()
+    assert _sha256(prod_model) == EXPECTED_GEN3_SHA256
+
+
+def test_worker_sync_and_provisioning_handle_missing_token_gracefully(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression (Finding 3): default public dataset repo without HF token degrades gracefully to local-only."""
+    for env_k in (
+        "HF_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+        "PAXINI_HF_WORKER_UPLOAD_TOKEN",
+        "HF_WORKER_UPLOAD_TOKEN",
+    ):
+        monkeypatch.delenv(env_k, raising=False)
+
+    worker_home = tmp_path / "offline_default_repo_home"
+    paths = WorkerPaths.resolve(worker_home)
+    prov = provision_worker(
+        paths,
+        device_id="glove_id_01",
+        site_id="pabrik_roti_a",
+        default_language="id-ID",
+        hf_dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+        hf_token=None,
+    )
+    assert prov["provisioned"] is True
+    assert prov["hf_dataset_repo"] == DEFAULT_PUBLIC_DATASET_REPO
+    assert prov["token_stored"] is False
+    assert prov["sync_ready"] is False
+
+    shift_dir = paths.shifts_dir / "20261227_glove_id_01"
+    sink = WorkerDatasetSink(
+        shift_dir,
+        device_id="glove_id_01",
+        site_id="pabrik_roti_a",
+        session_id="20261227_glove_id_01",
+        run_qc=True,
+        pilot_collection=True,
+    )
+    _record_worker_specimen(
+        sink,
+        product="white_sandwich_bread",
+        batch_id="B-LOCAL",
+        condition=VerifiedCondition.FRESH,
+        specimen_id="LOC-01",
+        stiff=False,
+        seed=4200,
+        touches=2,
+    )
+
+    res = sync_worker_pending_shifts(worker_home=worker_home)
+    assert res["ok"] is False
+    assert res["status"] == "missing_token"
+    assert res["pending_after"] == 2
+    assert "--hf-token-env HF_TOKEN" in res["reason"]
+
+

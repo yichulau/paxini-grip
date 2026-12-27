@@ -5,9 +5,11 @@ Discovers completed shift uploads from the configured Hugging Face dataset repo
 (default: public ``YiChuLau/paxini-paper-bag-tactile-91hz`` — tokenless pull supported;
 private dataset repos continue to require a valid HF token). Validates & deduplicates
 archives (supporting both root and nested ``<fingers>/manifest.json`` written by Worker Mode),
-reconciles ``corrections.jsonl``, filters undone/unverified/non-physical episodes, tracks
-both legacy unique specimens and schema v2 per-task data gate readiness, computes
-deterministic dataset hashes, and writes ``sync_state.json`` + JSONL logs.
+reconciles episodes and ``corrections.jsonl`` **across all append-only archives** using
+canonical tactile SHA-256 grouping, mutation/tombstone occurrence ranking, and chronological
+corrections (so post-upload undos tombstone earlier zips and out-of-order-hash corrections
+always win), tracks both legacy unique specimens and schema v2 per-task data gate readiness,
+computes deterministic dataset hashes, and writes ``sync_state.json`` + JSONL logs.
 Never prints secrets.
 """
 from __future__ import annotations
@@ -17,7 +19,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import zipfile
 
 from paxini_grip.blind_classifier import _apply_authoritative_correction
@@ -116,10 +118,17 @@ def _resolve_episode_meta(
     return merged
 
 
-def _load_zip_corrections(zf: zipfile.ZipFile, names: Set[str]) -> List[Dict[str, Any]]:
+def _load_zip_corrections(
+    zf: zipfile.ZipFile,
+    names: Set[str],
+    *,
+    zpath_str: str,
+    is_baseline: bool,
+) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
     corr_files = sorted(n for n in names if n == "corrections.jsonl" or n.endswith("/corrections.jsonl"))
     for cf in corr_files:
+        corr_prefix = cf.rsplit("/", 1)[0] if "/" in cf else ""
         try:
             raw_text = zf.read(cf).decode("utf-8")
         except Exception:
@@ -133,19 +142,39 @@ def _load_zip_corrections(zf: zipfile.ZipFile, names: Set[str]) -> List[Dict[str
             except Exception:
                 continue
             if isinstance(obj, dict):
-                records.append(obj)
-    records.sort(key=lambda r: str(r.get("timestamp_utc") or ""))
+                rec = dict(obj)
+                rec["_zpath"] = zpath_str
+                rec["_prefix"] = corr_prefix
+                rec["_is_baseline"] = bool(is_baseline)
+                records.append(rec)
     return records
 
 
+def _read_zip_packed_at(zf: zipfile.ZipFile, names: Set[str]) -> str:
+    for cand in ("shift_meta.json",):
+        if cand in names:
+            try:
+                raw = json.loads(zf.read(cand))
+                if isinstance(raw, dict):
+                    return str(raw.get("packed_at_utc") or "")
+            except Exception:
+                pass
+    return ""
+
+
 def _inspect_zip(zpath: Path, *, is_baseline: bool = False) -> Dict[str, Any]:
-    """Validate zip structure (root or nested manifests), reconcile corrections, and extract schema-v2 records."""
+    """Validate zip structure (root or nested manifests) and extract raw occurrences & corrections.
+
+    Does NOT discard undone/invalidated/unverified occurrences here so cross-archive reconciliation
+    in ``run_data_sync()`` can properly tombstone earlier active copies across append-only shift zips.
+    """
     if not zipfile.is_zipfile(zpath):
         return {"valid": False, "error": "not_a_zip"}
+    zpath_str = str(zpath)
     try:
         with zipfile.ZipFile(zpath, "r") as zf:
             names = set(zf.namelist())
-            manifest_entries: List[tuple[str, str]] = []
+            manifest_entries: List[Tuple[str, str]] = []
             for root_cand in ("merged_manifest.json", "manifest.json"):
                 if root_cand in names:
                     manifest_entries.append(("", root_cand))
@@ -167,37 +196,18 @@ def _inspect_zip(zpath: Path, *, is_baseline: bool = False) -> Dict[str, Any]:
             if not manifest_entries:
                 return {"valid": False, "error": "missing_manifest"}
 
-            corr_records = _load_zip_corrections(zf, names)
-            corr_by_sha: Dict[str, Dict[str, Any]] = {}
-            corr_by_ep: Dict[str, Dict[str, Any]] = {}
-            for cr in corr_records:
-                c_src = normalize_source_provenance(cr.get("source_provenance"))
-                c_orig = normalize_source_provenance(cr.get("original_source_provenance"))
-                if c_src is not None or c_orig is not None:
-                    c_ok, _ = is_production_eligible_provenance(
-                        cr, trust_legacy_missing=is_baseline, allow_non_physical=False
-                    )
-                    if not c_ok:
-                        continue
-                for k in ("raw_tactile_sha256", "content_sha256"):
-                    v = str(cr.get(k) or "").strip().lower()
-                    if v:
-                        corr_by_sha[v] = cr
-                ceid = str(cr.get("episode_id") or "").strip()
-                if ceid:
-                    corr_by_ep[ceid] = cr
-
-            valid_eps = 0
-            skipped_unverified = 0
-            skipped_non_physical = 0
-            specimens: Set[str] = set()
-            ep_fingerprints: List[str] = []
-            canonical_records: List[Dict[str, Any]] = []
+            pack_ts = _read_zip_packed_at(zf, names)
+            corr_records = _load_zip_corrections(zf, names, zpath_str=zpath_str, is_baseline=is_baseline)
+            occurrences: List[Dict[str, Any]] = []
+            raw_ep_count = 0
 
             for prefix, manifest_name in manifest_entries:
                 manifest = json.loads(zf.read(manifest_name))
-                episodes = manifest.get("episodes", [])
+                man_ts = str(manifest.get("updated_at_utc") or "") if isinstance(manifest, dict) else ""
+                episodes = manifest.get("episodes", []) if isinstance(manifest, dict) else []
                 for idx, ep in enumerate(episodes, start=1):
+                    if not isinstance(ep, dict):
+                        continue
                     raw_npz_ref = str(ep.get("npz_file") or ep.get("file") or "")
                     npz_ref = _join_zip_rel(prefix, raw_npz_ref) if raw_npz_ref else ""
                     if npz_ref and npz_ref not in names:
@@ -206,95 +216,324 @@ def _inspect_zip(zpath: Path, *, is_baseline: bool = False) -> Dict[str, Any]:
                         else:
                             continue
                     ep_meta = _resolve_episode_meta(zf, names, ep, npz_ref, prefix)
+                    raw_ep_count += 1
 
                     raw_sha = str(
                         ep_meta.get("raw_tactile_sha256")
                         or ep_meta.get("content_sha256")
                         or (ep_meta.get("raw_tactile_measurements") or {}).get("raw_tactile_sha256")
+                        or (ep_meta.get("provenance") or {}).get("raw_tactile_sha256")
+                        or ""
+                    ).strip().lower()
+                    active_sha = str(
+                        ep_meta.get("active_contact_tactile_sha256")
+                        or (ep_meta.get("raw_tactile_measurements") or {}).get("active_contact_tactile_sha256")
+                        or (ep_meta.get("provenance") or {}).get("active_contact_tactile_sha256")
                         or ""
                     ).strip().lower()
                     ep_id = str(ep_meta.get("episode_id") or Path(npz_ref).stem or f"ep_{idx:04d}").strip()
+                    digest = raw_sha or f"{zpath.name}:{prefix}:{ep_id}"
 
-                    prov_ok_pre, _ = is_production_eligible_provenance(
-                        ep_meta, trust_legacy_missing=is_baseline, allow_non_physical=False
+                    occurrences.append(
+                        {
+                            "zpath": zpath_str,
+                            "zname": zpath.name,
+                            "zstem": zpath.stem,
+                            "prefix": prefix,
+                            "episode_id": ep_id,
+                            "meta": ep_meta,
+                            "digest": digest,
+                            "raw_sha": raw_sha,
+                            "active_sha": active_sha,
+                            "is_baseline": bool(is_baseline),
+                            "manifest_updated_at": man_ts,
+                            "archive_packed_at": pack_ts,
+                        }
                     )
-                    if prov_ok_pre:
-                        auth_corr = (corr_by_sha.get(raw_sha) if raw_sha else None) or corr_by_ep.get(ep_id)
-                        if auth_corr is not None:
-                            corr_ts = str(auth_corr.get("timestamp_utc") or "")
-                            meta_mut_ts = max(
-                                str(ep_meta.get("corrected_at_utc") or ""),
-                                str(ep_meta.get("undone_at_utc") or ""),
-                                str(ep_meta.get("invalidated_at_utc") or ""),
-                            )
-                            if not meta_mut_ts or not corr_ts or corr_ts >= meta_mut_ts:
-                                ep_meta = _apply_authoritative_correction(ep_meta, auth_corr)
-
-                    prov_ok, _ = is_production_eligible_provenance(
-                        ep_meta, trust_legacy_missing=is_baseline, allow_non_physical=False
-                    )
-                    if not prov_ok:
-                        skipped_non_physical += 1
-                        skipped_unverified += 1
-                        continue
-
-                    gt_status = str(ep_meta.get("ground_truth_status") or "").strip().lower()
-                    if bool(ep_meta.get("excluded_from_training", False)) or gt_status in ("undone", "invalidated"):
-                        skipped_unverified += 1
-                        continue
-
-                    qc_obj = ep_meta.get("data_quality_status")
-                    qc_status = (
-                        str(qc_obj.get("status", "")).strip().upper()
-                        if isinstance(qc_obj, dict)
-                        else str(qc_obj or "").strip().upper()
-                    )
-                    if qc_status and qc_status not in VALID_TRUST_TIERS:
-                        skipped_unverified += 1
-                        continue
-
-                    trust_tier = str(ep_meta.get("trust_tier", "GOLD")).strip().upper()
-                    if trust_tier == "UNVERIFIED" or trust_tier not in VALID_TRUST_TIERS:
-                        skipped_unverified += 1
-                        continue
-
-                    valid_eps += 1
-                    label = str(ep_meta.get("object_label") or ep_meta.get("ground_truth_label") or ep_meta.get("label") or "unknown").strip()
-                    raw_sid = str(ep_meta.get("physical_specimen_id") or ep_meta.get("sample_id") or "").strip()
-                    sid = raw_sid if raw_sid else f"{zpath.stem}:{label}:{ep_id}"
-                    specimens.add(sid)
-                    fp = raw_sha or f"{zpath.name}:{prefix}:{ep_id}"
-                    ep_fingerprints.append(fp)
-
-                    # Build schema v2 canonical record for per-task data gate evaluation
-                    ep_meta_for_v2 = dict(ep_meta)
-                    if not raw_sha:
-                        ep_meta_for_v2["raw_tactile_sha256"] = hashlib.sha256(fp.encode("utf-8")).hexdigest()
-                    try:
-                        canon = upgrade_legacy_record(ep_meta_for_v2, trust_legacy_provenance=is_baseline)
-                        canon["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
-                            canon,
-                            trust_legacy_missing=is_baseline,
-                            allow_non_physical=False,
-                        )
-                        canon["_is_baseline"] = bool(is_baseline)
-                        canonical_records.append(canon)
-                    except Exception:
-                        pass
 
             return {
                 "valid": True,
                 "zip_sha256": _sha256_file(zpath),
                 "size_bytes": zpath.stat().st_size,
-                "episode_count": valid_eps,
-                "skipped_unverified": skipped_unverified,
-                "skipped_non_physical": skipped_non_physical,
-                "specimens": sorted(specimens),
-                "episode_fingerprints": ep_fingerprints,
-                "canonical_records": canonical_records,
+                "raw_episode_count": raw_ep_count,
+                "occurrences": occurrences,
+                "corrections": corr_records,
             }
     except Exception as exc:
         return {"valid": False, "error": type(exc).__name__}
+
+
+def _reconcile_across_archives(
+    archive_infos: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Reconcile occurrences and corrections across ALL archives with tombstone & mutation-recency ranking.
+
+    Mirrors ``load_task_samples_from_dataset_dirs`` in ``paxini_grip/task_training.py``:
+      1. Groups all occurrences by canonical ``raw_tactile_sha256`` and ``active_contact_tactile_sha256``.
+      2. Collects & chronologically sorts ``corrections.jsonl`` across all archives, partitioned strictly
+         by physical provenance (replays can NEVER undo or alter physical recordings), with archive+prefix
+         scoping ``(zpath, prefix, episode_id)`` when a tactile hash is absent.
+      3. Picks the winning occurrence per digest group via ``_occurrence_rank`` (physical > non-physical,
+         mutated/undone/corrected > unmutated regardless of alphabetical zip filename order, latest
+         mutation timestamp wins).
+      4. Applies the latest authoritative ``corrections.jsonl`` record and THEN filters tombstoned
+         (undone/invalidated/excluded), non-physical, or unverified winners so earlier active copies
+         are cleanly removed from hashes, specimen sets, and per-task data gates.
+    """
+    by_digest: Dict[str, List[Dict[str, Any]]] = {}
+    active_to_primary: Dict[str, str] = {}
+    digest_order: List[str] = []
+    occ_by_scope_ep: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    all_corrections: List[Tuple[str, int, Dict[str, Any]]] = []
+    order_idx = 0
+    corr_seq = 0
+    seen_corr_ids: Set[str] = set()
+
+    for ainfo in archive_infos:
+        for occ in ainfo.get("occurrences", ()):
+            occ_copy = dict(occ)
+            occ_copy["order_idx"] = order_idx
+            order_idx += 1
+
+            raw_sha = str(occ_copy.get("raw_sha") or "")
+            active_sha = str(occ_copy.get("active_sha") or "")
+            digest = str(occ_copy["digest"])
+
+            if digest in by_digest:
+                group_key = digest
+            elif active_sha and active_sha in active_to_primary:
+                group_key = active_to_primary[active_sha]
+            else:
+                group_key = digest
+                by_digest[group_key] = []
+                digest_order.append(group_key)
+                if active_sha:
+                    active_to_primary[active_sha] = group_key
+                if raw_sha and raw_sha != group_key:
+                    active_to_primary[raw_sha] = group_key
+
+            by_digest[group_key].append(occ_copy)
+            occ_by_scope_ep[(occ_copy["zpath"], occ_copy["prefix"], occ_copy["episode_id"])] = occ_copy
+
+        for cr in ainfo.get("corrections", ()):
+            cid = str(cr.get("correction_id") or "")
+            dedup_key = cid or json.dumps(
+                {k: v for k, v in cr.items() if not str(k).startswith("_")},
+                sort_keys=True,
+                default=str,
+            )
+            if dedup_key in seen_corr_ids:
+                continue
+            seen_corr_ids.add(dedup_key)
+            all_corrections.append((str(cr.get("timestamp_utc") or ""), corr_seq, dict(cr)))
+            corr_seq += 1
+
+    all_corrections.sort(key=lambda item: (item[0], item[1]))
+    sorted_corrections = [item[2] for item in all_corrections]
+
+    latest_physical_corr_by_sha: Dict[str, Dict[str, Any]] = {}
+    latest_physical_corr_by_scope_ep: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    latest_non_physical_corr_by_scope_ep: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+    def _correction_is_physical(corr_rec: Dict[str, Any]) -> bool:
+        c_zpath = str(corr_rec.get("_zpath") or "")
+        c_prefix = str(corr_rec.get("_prefix") or "")
+        c_eid = str(corr_rec.get("episode_id") or "").strip()
+        is_base = bool(corr_rec.get("_is_baseline", False))
+        src_occ = occ_by_scope_ep.get((c_zpath, c_prefix, c_eid))
+        if src_occ is not None:
+            src_ok, _ = is_production_eligible_provenance(
+                src_occ["meta"],
+                trust_legacy_missing=bool(src_occ["is_baseline"]),
+                allow_non_physical=False,
+            )
+            if not src_ok:
+                return False
+        c_src = normalize_source_provenance(corr_rec.get("source_provenance"))
+        c_orig = normalize_source_provenance(corr_rec.get("original_source_provenance"))
+        if c_src is not None or c_orig is not None:
+            corr_ok, _ = is_production_eligible_provenance(
+                corr_rec,
+                trust_legacy_missing=is_base,
+                allow_non_physical=False,
+            )
+            return corr_ok
+        return src_occ is not None or is_base
+
+    for cr in sorted_corrections:
+        c_zpath = str(cr.get("_zpath") or "")
+        c_prefix = str(cr.get("_prefix") or "")
+        c_eid = str(cr.get("episode_id") or "").strip()
+        if _correction_is_physical(cr):
+            for sha_key in ("raw_tactile_sha256", "content_sha256"):
+                c_sha = str(cr.get(sha_key) or "").strip().lower()
+                if c_sha:
+                    latest_physical_corr_by_sha[c_sha] = cr
+            if c_zpath and c_eid:
+                latest_physical_corr_by_scope_ep[(c_zpath, c_prefix, c_eid)] = cr
+        else:
+            if c_zpath and c_eid:
+                latest_non_physical_corr_by_scope_ep[(c_zpath, c_prefix, c_eid)] = cr
+
+    def _occurrence_rank(occ: Dict[str, Any]) -> Tuple[int, int, str, int, int, int, str, int]:
+        m = occ["meta"]
+        prod_prov_ok, _ = is_production_eligible_provenance(
+            m,
+            trust_legacy_missing=bool(occ["is_baseline"]),
+            allow_non_physical=False,
+        )
+        mut_ts = max(
+            str(m.get("corrected_at_utc") or ""),
+            str(m.get("undone_at_utc") or ""),
+            str(m.get("invalidated_at_utc") or ""),
+        )
+        gt_st = str(m.get("ground_truth_status") or "").strip().lower()
+        is_explicit_excl = bool(m.get("excluded_from_training", False)) or gt_st in ("undone", "invalidated")
+        is_corrected = bool(m.get("was_correction", False)) or gt_st == "corrected"
+        is_mutated = bool(mut_ts or is_explicit_excl or is_corrected)
+        is_gold_silver = str(m.get("trust_tier", "GOLD")).strip().upper() in VALID_TRUST_TIERS
+        recency_ts = max(str(occ.get("manifest_updated_at") or ""), str(occ.get("archive_packed_at") or ""))
+        tie_order = int(occ["order_idx"]) if is_mutated else -int(occ["order_idx"])
+        return (
+            1 if prod_prov_ok else 0,
+            1 if is_mutated else 0,
+            mut_ts,
+            1 if is_explicit_excl else 0,
+            1 if is_corrected else 0,
+            1 if is_gold_silver else 0,
+            recency_ts if is_mutated else "",
+            tie_order,
+        )
+
+    all_specimens: Set[str] = set()
+    baseline_specimens: Set[str] = set()
+    all_ep_fps: Set[str] = set()
+    all_canonical: List[Dict[str, Any]] = []
+    worker_canonical: List[Dict[str, Any]] = []
+    skipped_unverified = 0
+    skipped_non_physical = 0
+    per_archive_valid: Dict[str, int] = {}
+    per_archive_specimens: Dict[str, Set[str]] = {}
+    per_archive_skipped_unverified: Dict[str, int] = {}
+    per_archive_skipped_non_physical: Dict[str, int] = {}
+
+    for group_key in digest_order:
+        occs = by_digest[group_key]
+        winner = max(occs, key=_occurrence_rank)
+        ep_meta = dict(winner["meta"])
+        raw_sha = str(winner.get("raw_sha") or "")
+        scope_key = (winner["zpath"], winner["prefix"], winner["episode_id"])
+        is_baseline_winner = bool(winner["is_baseline"])
+        has_worker_occ = any(not bool(o["is_baseline"]) for o in occs)
+        has_baseline_occ = any(bool(o["is_baseline"]) for o in occs)
+        win_zpath = winner["zpath"]
+
+        winner_is_physical, _ = is_production_eligible_provenance(
+            ep_meta,
+            trust_legacy_missing=is_baseline_winner,
+            allow_non_physical=False,
+        )
+        if winner_is_physical:
+            auth_corr = (
+                (latest_physical_corr_by_sha.get(raw_sha) if raw_sha else None)
+                or latest_physical_corr_by_scope_ep.get(scope_key)
+            )
+        else:
+            auth_corr = latest_non_physical_corr_by_scope_ep.get(scope_key)
+
+        if auth_corr is not None:
+            corr_ts = str(auth_corr.get("timestamp_utc") or "")
+            meta_mut_ts = max(
+                str(ep_meta.get("corrected_at_utc") or ""),
+                str(ep_meta.get("undone_at_utc") or ""),
+                str(ep_meta.get("invalidated_at_utc") or ""),
+            )
+            if not meta_mut_ts or not corr_ts or corr_ts >= meta_mut_ts:
+                ep_meta = _apply_authoritative_correction(ep_meta, auth_corr)
+
+        prov_ok, _ = is_production_eligible_provenance(
+            ep_meta,
+            trust_legacy_missing=is_baseline_winner,
+            allow_non_physical=False,
+        )
+        if not prov_ok:
+            skipped_non_physical += 1
+            skipped_unverified += 1
+            per_archive_skipped_non_physical[win_zpath] = per_archive_skipped_non_physical.get(win_zpath, 0) + 1
+            per_archive_skipped_unverified[win_zpath] = per_archive_skipped_unverified.get(win_zpath, 0) + 1
+            continue
+
+        gt_status = str(ep_meta.get("ground_truth_status") or "").strip().lower()
+        if bool(ep_meta.get("excluded_from_training", False)) or gt_status in ("undone", "invalidated"):
+            skipped_unverified += 1
+            per_archive_skipped_unverified[win_zpath] = per_archive_skipped_unverified.get(win_zpath, 0) + 1
+            continue
+
+        qc_obj = ep_meta.get("data_quality_status")
+        qc_status = (
+            str(qc_obj.get("status", "")).strip().upper()
+            if isinstance(qc_obj, dict)
+            else str(qc_obj or "").strip().upper()
+        )
+        if qc_status and qc_status not in VALID_TRUST_TIERS:
+            skipped_unverified += 1
+            per_archive_skipped_unverified[win_zpath] = per_archive_skipped_unverified.get(win_zpath, 0) + 1
+            continue
+
+        trust_tier = str(ep_meta.get("trust_tier", "GOLD")).strip().upper()
+        if trust_tier == "UNVERIFIED" or trust_tier not in VALID_TRUST_TIERS:
+            skipped_unverified += 1
+            per_archive_skipped_unverified[win_zpath] = per_archive_skipped_unverified.get(win_zpath, 0) + 1
+            continue
+
+        label = str(
+            ep_meta.get("ground_truth_label")
+            if bool(ep_meta.get("was_correction", False)) or gt_status == "corrected"
+            else (ep_meta.get("object_label") or ep_meta.get("ground_truth_label") or ep_meta.get("label") or "unknown")
+        ).strip()
+        raw_sid = str(ep_meta.get("physical_specimen_id") or ep_meta.get("sample_id") or "").strip()
+        sid = raw_sid if raw_sid else f"{winner['zstem']}:{label}:{winner['episode_id']}"
+        all_specimens.add(sid)
+        if has_baseline_occ and not has_worker_occ:
+            baseline_specimens.add(sid)
+        elif has_baseline_occ:
+            baseline_specimens.add(sid)
+
+        fp = raw_sha or winner["digest"]
+        all_ep_fps.add(fp)
+        per_archive_valid[win_zpath] = per_archive_valid.get(win_zpath, 0) + 1
+        per_archive_specimens.setdefault(win_zpath, set()).add(sid)
+
+        ep_meta_for_v2 = dict(ep_meta)
+        if not raw_sha:
+            ep_meta_for_v2["raw_tactile_sha256"] = hashlib.sha256(fp.encode("utf-8")).hexdigest()
+        try:
+            canon = upgrade_legacy_record(ep_meta_for_v2, trust_legacy_provenance=is_baseline_winner)
+            canon["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
+                canon,
+                trust_legacy_missing=is_baseline_winner,
+                allow_non_physical=False,
+            )
+            canon["_is_baseline"] = bool(is_baseline_winner and not has_worker_occ)
+            all_canonical.append(canon)
+            if has_worker_occ:
+                worker_canonical.append(canon)
+        except Exception:
+            pass
+
+    return {
+        "all_specimens": all_specimens,
+        "baseline_specimens": baseline_specimens,
+        "all_ep_fps": all_ep_fps,
+        "all_canonical": all_canonical,
+        "worker_canonical": worker_canonical,
+        "skipped_unverified": skipped_unverified,
+        "skipped_non_physical": skipped_non_physical,
+        "per_archive_valid": per_archive_valid,
+        "per_archive_specimens": per_archive_specimens,
+        "per_archive_skipped_unverified": per_archive_skipped_unverified,
+        "per_archive_skipped_non_physical": per_archive_skipped_non_physical,
+    }
 
 
 def run_data_sync(
@@ -306,7 +545,7 @@ def run_data_sync(
     api_client: Optional[Any] = None,
     token: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Execute one sync + inspection + trigger evaluation pass and persist ``sync_state.json``."""
+    """Execute one sync + inspection + cross-archive reconciliation + trigger evaluation pass."""
     vdir = Path(var_dir) if var_dir is not None else Path(os.environ.get("PAXINI_VAR_DIR", "/var/lib/paxini"))
     ldir = Path(log_dir) if log_dir is not None else Path(os.environ.get("PAXINI_LOG_DIR", "/var/log/paxini"))
     baseline_dir = vdir / "data" / "baseline"
@@ -373,18 +612,9 @@ def run_data_sync(
             candidate_zips.extend(sorted(folder.glob("*.zip")))
 
     seen_zip_sha: Set[str] = set()
-    all_specimens: Set[str] = set()
-    baseline_specimens: Set[str] = set()
-    all_ep_fps: Set[str] = set()
-    valid_archives: List[Dict[str, Any]] = []
+    inspected_valid: List[Tuple[Path, bool, Dict[str, Any]]] = []
     invalid_archives: List[Dict[str, Any]] = []
     duplicate_archives = 0
-    total_skipped_unverified = 0
-    total_skipped_non_physical = 0
-
-    # Deduplicated schema v2 records across archives (latest shift wins on same raw_tactile_sha256)
-    canonical_by_sha: Dict[str, Dict[str, Any]] = {}
-    worker_record_shas: Set[str] = set()
 
     for zp in candidate_zips:
         is_baseline = zp.parent == baseline_dir
@@ -397,36 +627,30 @@ def run_data_sync(
             duplicate_archives += 1
             continue
         seen_zip_sha.add(zsha)
-        total_skipped_unverified += int(info.get("skipped_unverified", 0))
-        total_skipped_non_physical += int(info.get("skipped_non_physical", 0))
-        for s in info["specimens"]:
-            all_specimens.add(s)
-            if is_baseline:
-                baseline_specimens.add(s)
-        for fp in info["episode_fingerprints"]:
-            all_ep_fps.add(fp)
-        for rec in info.get("canonical_records", []):
-            rsha = str(
-                (rec.get("provenance") or {}).get("raw_tactile_sha256")
-                or rec.get("raw_tactile_sha256")
-                or rec.get("original_recording_id")
-                or ""
-            ).strip().lower()
-            if not rsha:
-                continue
-            canonical_by_sha[rsha] = rec
-            if not is_baseline:
-                worker_record_shas.add(rsha)
+        inspected_valid.append((zp, is_baseline, info))
+
+    rec_res = _reconcile_across_archives([info for _, _, info in inspected_valid])
+    all_specimens: Set[str] = rec_res["all_specimens"]
+    baseline_specimens: Set[str] = rec_res["baseline_specimens"]
+    all_ep_fps: Set[str] = rec_res["all_ep_fps"]
+    all_canonical: List[Dict[str, Any]] = rec_res["all_canonical"]
+    worker_canonical: List[Dict[str, Any]] = rec_res["worker_canonical"]
+    total_skipped_unverified = int(rec_res["skipped_unverified"])
+    total_skipped_non_physical = int(rec_res["skipped_non_physical"])
+
+    valid_archives: List[Dict[str, Any]] = []
+    for zp, is_baseline, info in inspected_valid:
+        zstr = str(zp)
         valid_archives.append(
             {
-                "path": str(zp),
+                "path": zstr,
                 "role": "baseline" if is_baseline else ("seed" if zp.parent.name == "seed" else "shift"),
-                "zip_sha256": zsha,
+                "zip_sha256": info["zip_sha256"],
                 "size_bytes": info["size_bytes"],
-                "episode_count": info["episode_count"],
-                "skipped_unverified": int(info.get("skipped_unverified", 0)),
-                "skipped_non_physical": int(info.get("skipped_non_physical", 0)),
-                "unique_specimens": len(info["specimens"]),
+                "episode_count": int(rec_res["per_archive_valid"].get(zstr, 0)),
+                "skipped_unverified": int(rec_res["per_archive_skipped_unverified"].get(zstr, 0)),
+                "skipped_non_physical": int(rec_res["per_archive_skipped_non_physical"].get(zstr, 0)),
+                "unique_specimens": len(rec_res["per_archive_specimens"].get(zstr, set())),
             }
         )
 
@@ -437,8 +661,6 @@ def run_data_sync(
     dataset_hash = h.hexdigest()
 
     # Deterministic schema v2 task dataset fingerprint + per-task data gate evaluation
-    all_canonical = list(canonical_by_sha.values())
-    worker_canonical = [canonical_by_sha[k] for k in sorted(worker_record_shas) if k in canonical_by_sha]
     task_fp_rows = sorted(
         (
             str((r.get("provenance") or {}).get("raw_tactile_sha256") or r.get("raw_tactile_sha256") or ""),

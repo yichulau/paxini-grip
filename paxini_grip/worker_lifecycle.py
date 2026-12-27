@@ -456,7 +456,10 @@ def provision_worker(
         "site_id": cfg.site_id,
         "default_language": cfg.default_language,
         "product_count": len(cfg.product_catalog),
+        "hf_dataset_repo": cfg.hf_dataset_repo,
+        "hf_model_repo": cfg.hf_model_repo,
         "token_stored": token_stored,
+        "sync_ready": bool(cfg.hf_dataset_repo and (token_stored or load_worker_secret_token(paths, config=cfg))),
         "credential_backend": backend,
         "seeded_release": seeded_release,
     }

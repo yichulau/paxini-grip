@@ -1,22 +1,22 @@
-# Factory Continuous Training Guide (Private Hugging Face + AWS Nightly Cron)
+# Factory Continuous Training Guide (Public HF Dataset + Lightsail CPU Task Training)
 
-End-to-end setup for deploying **4-tip PaXini GEN4 gloves + MacBook + Webcam** to a factory worker (inheriting Winnie's **3D Bread-Scan Collection Guide** & **interactive Game Mode**), synced via **private Hugging Face repos** and retrained automatically every night on your **AWS server** through Jan 6.
+End-to-end setup for deploying **PaXini GEN4 gloves** on worker workstations (Windows or macOS) synced to the shared **public Hugging Face dataset** (`YiChuLau/paxini-paper-bag-tactile-91hz`) and trained automatically on **AWS Lightsail (CPU-only, collection-only pilot mode)**.
 
 ```
-[Worker MacBook (4-Tip Glove + Webcam)]
-   ├── Shift start : auto-pulls latest promoted Gen-N model (38 KB .npz) from private HF
-   ├── During shift: runs Winnie's 3D Collection Guide OR frozen Game Mode (--record-verified)
-   └── Shift end   : auto-zips & uploads shift to Private HF Dataset repo
+[Worker Workstation (PaXini GEN4 Glove)]
+   ├── During shift: records schema-v2 labelled bread pinches in Collection-Only Pilot Mode
+   └── Shift sync  : uploads collision-safe shifts/<YYYY-MM-DD>/<shift_id>.zip to
+                     YiChuLau/paxini-paper-bag-tactile-91hz (single dataset write token)
                           │
-                          ▼ (Nightly 11:00 PM Cron on AWS CPU)
-[AWS Server — scripts/continuous_train.py]
-   ├── Pulls all new shift zips + seed bundle (SHA-256 dedup, locked unseen-specimen split)
-   ├── Trains PyTorch TacNet-91Hz end-to-end (~60s on AWS CPU, <1e-5 NumPy parity check)
-   ├── Runs Winnie's Gen-4 A–E 2F vs 4F Validation Matrix
-   └── No-Regression Gate: promotes Gen-(N+1) ONLY if holdout Acc & Macro-F1 don't drop
-         ├── Archives Gen-N -> models/archive/gen_NNN_tacnet.npz
-         ├── Appends models/evolution_log.json + models/FACTORY_REPORT.md (Jan 6 chart!)
-         └── Publishes Gen-(N+1) -> Private HF Model repo (worker gets it next morning!)
+                          ▼ (Every 5m sync + Nightly 23:02 MYT on AWS Lightsail CPU)
+[Lightsail Server — deploy/paxini_data_sync.py + deploy/paxini_trainer.py]
+   ├── Pulls shifts/*.zip anonymously (no HF token required; baseline never double-ingested)
+   ├── Reconciles cross-archive undos & corrections.jsonl with tactile SHA-256 deduplication
+   ├── Trains CPU-only task-scoped TacNet-91Hz candidates (freshness, product_identity, ...)
+   └── Collection-Only Pilot Lock (PAXINI_PILOT_COLLECTION_ONLY=1, PAXINI_HF_PUSH_ENABLED=false):
+         ├── Saves candidates -> /var/lib/paxini/models/tasks/<task>/candidates/
+         ├── Writes reports   -> /var/lib/paxini/reports/TASK_CANDIDATES_REPORT.md + JSON
+         └── Keeps Gen-3 production model paper_bag_tacnet.npz untouched (no auto-promotion)
 ```
 
 ---
@@ -50,7 +50,7 @@ PAXINI_HF_PUSH_ENABLED=false
    python3 -m venv .venv
    .venv/bin/pip install -e ".[game,vision,factory]"
    ```
-2. Put `.env` in the repo root (same 4 lines from Step 1 — `HF_TOKEN`, `PAXINI_HF_MODEL_REPO`, `PAXINI_HF_DATASET_REPO`, `GEMINI_API_KEY`).
+2. Put `.env` in the repo root (dataset-only: `PAXINI_HF_DATASET_REPO=YiChuLau/paxini-paper-bag-tactile-91hz`, `PAXINI_HF_WORKER_UPLOAD_TOKEN` or `HF_TOKEN`, and optional `GEMINI_API_KEY`; no model repo required).
 3. **Worker daily commands (1 command per shift — auto-pulls latest model at start, auto-uploads shift at end!):**
    - **Multi-SKU 3D Bread-Scan Collection Shift** *(inherits Winnie's Gemini bread scan, 3D gold/green zones, Zero, and Next Sample handoff)*:
      ```bash
@@ -71,29 +71,34 @@ Versioned deployment wrappers live at `deploy/paxini_data_sync.py` and `deploy/p
 - `deploy/paxini_trainer.py` preserves `PAXINI_PILOT_COLLECTION_ONLY=1`, `PAXINI_HF_PUSH_ENABLED=false`, never passes `--force-promote`, keeps Gen-3 `paper_bag_tacnet.npz` untouched, and trains CPU-only task candidates under `/var/lib/paxini/models/tasks/<task>/candidates/` with reports at `/var/lib/paxini/reports/TASK_CANDIDATES_REPORT.md` and `/var/lib/paxini/reports/task_training_summary.json`.
 
 ### Replacing pre-existing untracked `deploy/` files on Lightsail during deployment
-Because `deploy/paxini_data_sync.py` and `deploy/paxini_trainer.py` previously existed as untracked local files on `aevo-lightsail`, back them up before `git pull` so git does not abort on untracked file collisions:
+Because `deploy/paxini_data_sync.py` and `deploy/paxini_trainer.py` previously existed as untracked local files on `aevo-lightsail`, back them up before `git pull` so git does not abort on untracked file collisions, and preserve ownership of `/opt/paxini-grip` (`paxini:paxini`) and permissions of `/etc/paxini/paxini.env` (`0640 root:paxini`):
 
 ```bash
 cd /opt/paxini-grip
-sudo mkdir -p /var/backups/paxini-deploy-$(date -u +%Y%m%dT%H%M%SZ)
-sudo mv deploy/paxini_data_sync.py deploy/paxini_trainer.py /var/backups/paxini-deploy-$(date -u +%Y%m%dT%H%M%SZ)/
+BACKUP_DIR="/var/backups/paxini-deploy-$(date -u +%Y%m%dT%H%M%SZ)"
+sudo mkdir -p "$BACKUP_DIR"
+sudo cp -a /etc/paxini/paxini.env "$BACKUP_DIR/paxini.env.bak"
+sudo mv deploy/paxini_data_sync.py deploy/paxini_trainer.py "$BACKUP_DIR/"
 sudo git pull --ff-only origin master
+sudo chown -R paxini:paxini /opt/paxini-grip
 sudo sed -i 's|^PAXINI_HF_DATASET_REPO=.*|PAXINI_HF_DATASET_REPO=YiChuLau/paxini-paper-bag-tactile-91hz|' /etc/paxini/paxini.env
+sudo chown root:paxini /etc/paxini/paxini.env
+sudo chmod 0640 /etc/paxini/paxini.env
 sudo systemctl start paxini-data-sync.service
 sudo systemctl start paxini-trainer.service
 ```
 
 Manual trigger (collection-only, no auto-promotion):
 ```bash
-sudo -u paxini /usr/local/bin/paxini-train --pull-hf
+sudo -u paxini /usr/local/bin/paxini-train --pull-hf --tasks-only
 ```
 
 ---
 
-## Step 4 — Daily Monitoring & Jan 6 Presentation Assets
+## Step 4 — Inspecting Candidate Models & Reports (Collection-Only Pilot)
 
-- Every morning, open your private HF model repo (`https://huggingface.co/YiChuLau/paxini-factory-model`) — its `README.md` is auto-updated with:
-  - **Daily Evolution Table (`Gen 3 → Gen 4 → ... → Jan 6`)**: train/test episode growth, holdout accuracy, Macro-F1, and `PROMOTED` vs `HELD (Gate)` decisions.
-  - **Latest Gen-4 A–E 2-Finger vs 4-Finger Validation Matrix** on strictly unseen specimens.
-- **Instant Rollback:** every superseded model is archived under `models/archive/gen_NNN_tacnet.npz` (both on AWS and in the private HF Model repo).
-- **Right before Jan 6:** optionally run `notebooks/train_paper_bag_joint_gen2.ipynb` once on Colab T4 using `data/factory_state/factory_merged_latest.zip` for the CUDA `TabPFN-v2` + `Chronos-T5-Tiny` benchmark slide.
+Model publication to Hugging Face stays disabled (`PAXINI_PILOT_COLLECTION_ONLY=1`, `PAXINI_HF_PUSH_ENABLED=false`) and Gen-3 `paper_bag_tacnet.npz` stays untouched. After each scheduled or manual run on Lightsail, inspect:
+
+- **Task candidate report:** `/var/lib/paxini/reports/TASK_CANDIDATES_REPORT.md` (and machine-readable `/var/lib/paxini/reports/task_training_summary.json`) — per-task status (`HELD_COLLECTION_ONLY_MODE` vs `INSUFFICIENT_DATA` with exact unique physical specimens needed), holdout accuracy, Macro-F1, FAR/FRR, ECE, and latency.
+- **Task candidate artifacts & registries:** `/var/lib/paxini/models/tasks/<task>/candidates/gen_NNN_<task>_tacnet.npz` and `/var/lib/paxini/models/tasks/<task>/registry.json` (`active/` remains empty in pilot mode).
+- **Combined factory report & run logs:** `/var/lib/paxini/reports/FACTORY_REPORT.md`, `/var/lib/paxini/state/sync_state.json`, `/var/lib/paxini/state/trainer_state.json`, and `/var/log/paxini/trainer.jsonl`.

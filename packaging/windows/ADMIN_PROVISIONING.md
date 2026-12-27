@@ -52,7 +52,7 @@ $PXG = "$env:LOCALAPPDATA\Programs\Paxini Grip\PaxiniGripCLI.exe"
 & $PXG provision-worker --device-id glove_id_01 --site-id pabrik_roti_a --language id-ID
 ```
 
-`set-default-language` preserves all Collection-Only Pilot locks in `%LOCALAPPDATA%\PaxiniGrip\pilot_config.env`. Add `--reset-worker-choice` to show the first-launch language screen again when reassigning a workstation.
+Omitting `--hf-token-env` keeps the station in safe local-only mode (shifts stay queued locally in `%LOCALAPPDATA%\PaxiniGrip\state\sync_queue.json` with no sync error until a fine-grained dataset write token is provisioned in Section 6; pass `--dataset-repo ""` to disable dataset sync permanently). `set-default-language` preserves all Collection-Only Pilot locks in `%LOCALAPPDATA%\PaxiniGrip\pilot_config.env`. Add `--reset-worker-choice` to show the first-launch language screen again when reassigning a workstation.
 
 ### Offline spoken guidance on Windows (no internet, no paid services)
 
@@ -133,5 +133,6 @@ Offline-only stations: pass `--dataset-repo ""` and omit `--hf-token-env`; shift
 ```
 
 - **Clean upgrade:** run the newer `Paxini-Grip-Setup-*.exe`. Worker recordings, `pilot_config.env`, and language preferences in `%LOCALAPPDATA%\PaxiniGrip\` stay untouched.
+- **Upgrading from `0.1.0-209ee3b` (re-provisioning required for public dataset sync):** because `%LOCALAPPDATA%\PaxiniGrip\config\worker_config.json` is preserved across upgrades, stations previously provisioned on `0.1.0-209ee3b` may still retain `hf_dataset_repo="YiChuLau/paxini-factory-shifts"` or `hf_model_repo="YiChuLau/paxini-factory-model"`. After installing the new build, re-run Section 6's `provision-worker` command (with `--dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz`, no `--model-repo`, and the single fine-grained write token via `--hf-token-env HF_TOKEN`), then run `& $PXG worker-sync` (or open `PaxiniGrip.exe`) to switch repos and upload any shifts recorded earlier.
 - **Model rollback:** `& $PXG worker-rollback`.
 - **Clean uninstall:** use **Settings → Apps → Paxini Grip → Uninstall** (or `%LOCALAPPDATA%\Programs\Paxini Grip\unins000.exe /VERYSILENT`). Removes program files cleanly while preserving recorded shifts in `%LOCALAPPDATA%\PaxiniGrip\`.
