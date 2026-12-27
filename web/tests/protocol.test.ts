@@ -312,4 +312,166 @@ describe("GEN4 High-Speed protocol codec", () => {
     expect(parseHsResponse(makeHsResponse(HS_FC_READ, 0x0016, new Uint8Array([3]))).data[0]).toBe(3);
     expect(parseAutoPush(makeAutoPushFrame(samplePayload, 0)).errorCode).toBe(0);
   });
+
+  it("handles stopStreaming -> hardwareCalibrate -> startStreaming (and calibrate while streaming) without poisoning streamClosed", async () => {
+    const bitmap = new Uint8Array([0x04 | 0x40, 0x00, 0x00, 0x00]);
+    const counts = new Uint8Array(56);
+    counts[2 * 2] = 85;
+    counts[6 * 2] = 85;
+    const versionBytes = new TextEncoder().encode("ADAPTER_FW02.40");
+    const samplePayload = buildGen4Payload([
+      {
+        fx: 2,
+        fy: 1,
+        fz: 15,
+        taxels: Array.from({ length: 85 }, () => [0, 0, 4] as [number, number, number]),
+      },
+      {
+        fx: -1,
+        fy: 2,
+        fz: 18,
+        taxels: Array.from({ length: 85 }, () => [0, 0, 5] as [number, number, number]),
+      },
+    ]);
+
+    // Real Web Serial ports expose a fresh ReadableStream after reader.cancel()!
+    let rxController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const makeReadable = () =>
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          rxController = ctrl;
+        },
+        cancel() {
+          // Next access to port.readable returns a fresh stream, just like Chromium Web Serial
+          currentReadable = makeReadable();
+        },
+      });
+    let currentReadable = makeReadable();
+
+    let calCount = 0;
+    const writable = new WritableStream<Uint8Array>({
+      write(chunk) {
+        if (chunk.length >= 8 && chunk[0] === 0x55 && chunk[1] === 0xaa) {
+          const fc = chunk[3];
+          const reg = chunk[4] | (chunk[5] << 8);
+          if (fc === HS_FC_READ && reg === REG_VERSION) {
+            rxController?.enqueue(makeHsResponse(HS_FC_READ, REG_VERSION, versionBytes));
+          } else if (fc === HS_FC_READ && reg === REG_ACTIVE_BITMAP) {
+            rxController?.enqueue(makeHsResponse(HS_FC_READ, REG_ACTIVE_BITMAP, bitmap));
+          } else if (fc === HS_FC_READ && reg === REG_DATA_TYPE) {
+            rxController?.enqueue(makeHsResponse(HS_FC_READ, REG_DATA_TYPE, new Uint8Array([0x03])));
+          } else if (fc === HS_FC_READ && reg === REG_POINT_COUNTS) {
+            rxController?.enqueue(makeHsResponse(HS_FC_READ, REG_POINT_COUNTS, counts));
+          } else if (fc === HS_FC_CALIBRATE) {
+            calCount++;
+            rxController?.enqueue(makeHsResponse(HS_FC_CALIBRATE, 0x0002, new Uint8Array([0x00])));
+          } else if (fc === HS_FC_WRITE && reg === REG_AUTO_PUSH && chunk[8] === 0x01) {
+            setTimeout(() => {
+              rxController?.enqueue(makeAutoPushFrame(samplePayload, 0x00));
+            }, 5);
+          }
+        }
+      },
+    });
+
+    const fakePort: SerialPortLike = {
+      get readable() {
+        return currentReadable;
+      },
+      writable,
+      async open() {},
+      async close() {},
+    };
+
+    const board = new HighSpeedWebSerialBoard(fakePort, { responseTimeoutMs: 500 });
+    await board.open();
+    await board.initialize();
+
+    let disconnectEvents = 0;
+    const streamOneFrame = () =>
+      new Promise<number>(async (resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out waiting for stream frame")), 800);
+        await board.startStreaming({
+          onDisconnect() {
+            disconnectEvents++;
+          },
+          onFrame(sample) {
+            clearTimeout(timer);
+            resolve(sample.forcesN["Thumb-Tip"][2]);
+          },
+        });
+      });
+
+    // Cycle 1: startStreaming -> stopStreaming -> hardwareCalibrate -> startStreaming
+    expect(await streamOneFrame()).toBe(1.5);
+    await board.stopStreaming();
+    await board.hardwareCalibrate();
+    expect(await streamOneFrame()).toBe(1.5);
+
+    // Cycle 2: calibrate directly WHILE streaming -> startStreaming again
+    await board.hardwareCalibrate();
+    expect(await streamOneFrame()).toBe(1.5);
+
+    await board.close();
+    expect(calCount).toBe(2);
+    expect(disconnectEvents).toBe(0);
+  });
+
+  it("skips 0x10 disable on a silent board and skips stray 0x10 write-ACKs packed in the same chunk as a read response", async () => {
+    const bitmap = new Uint8Array([0x04 | 0x40, 0x00, 0x00, 0x00]);
+    const counts = new Uint8Array(56);
+    counts[2 * 2] = 85;
+    counts[6 * 2] = 85;
+    const versionBytes = new TextEncoder().encode("ADAPTER_FW02.40");
+    const strayWriteAck = makeHsResponse(HS_FC_WRITE, REG_AUTO_PUSH, new Uint8Array([0x00]));
+
+    let rxController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const readable = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        rxController = ctrl;
+      },
+    });
+
+    const txFuncCodes: number[] = [];
+    const writable = new WritableStream<Uint8Array>({
+      write(chunk) {
+        if (chunk.length >= 8 && chunk[0] === 0x55 && chunk[1] === 0xaa) {
+          const fc = chunk[3];
+          const reg = chunk[4] | (chunk[5] << 8);
+          txFuncCodes.push(fc);
+          if (fc === HS_FC_READ && reg === REG_VERSION) {
+            // Pack a stale 0x10 write-ACK AND the 0x03 version response into the EXACT SAME USB chunk!
+            const verResp = makeHsResponse(HS_FC_READ, REG_VERSION, versionBytes);
+            const combined = new Uint8Array(strayWriteAck.length + verResp.length);
+            combined.set(strayWriteAck, 0);
+            combined.set(verResp, strayWriteAck.length);
+            rxController?.enqueue(combined);
+          } else if (fc === HS_FC_READ && reg === REG_ACTIVE_BITMAP) {
+            rxController?.enqueue(makeHsResponse(HS_FC_READ, REG_ACTIVE_BITMAP, bitmap));
+          } else if (fc === HS_FC_READ && reg === REG_DATA_TYPE) {
+            rxController?.enqueue(makeHsResponse(HS_FC_READ, REG_DATA_TYPE, new Uint8Array([0x03])));
+          } else if (fc === HS_FC_READ && reg === REG_POINT_COUNTS) {
+            rxController?.enqueue(makeHsResponse(HS_FC_READ, REG_POINT_COUNTS, counts));
+          }
+        }
+      },
+    });
+
+    const fakePort: SerialPortLike = {
+      readable,
+      writable,
+      async open() {},
+      async close() {},
+    };
+
+    const board = new HighSpeedWebSerialBoard(fakePort, { responseTimeoutMs: 500 });
+    await board.open();
+    const info = await board.initialize();
+
+    expect(info.firmware).toBe("ADAPTER_FW02.40");
+    expect(info.fingerNames).toEqual(["Thumb-Tip", "Index-Tip"]);
+    // Silent board must NOT receive any 0x10 write during initialize()
+    expect(txFuncCodes).not.toContain(HS_FC_WRITE);
+    await board.close();
+  });
 });

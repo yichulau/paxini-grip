@@ -3,17 +3,25 @@
  *
  * Concurrency & overwrite-prevention guarantees:
  *   1. Reads current branch HEAD OID via `/api/datasets/{repo}/revision/main`.
- *   2. Reads existing files under `shifts/<date>` via `/api/datasets/{repo}/tree/main/shifts/<date>`.
+ *   2. Reads existing files under `shifts/<date>` pinned to THAT exact commit
+ *      via `/api/datasets/{repo}/tree/<headOid>/shifts/<date>` (following RFC 5988
+ *      `Link: rel="next"` pagination), so a concurrent commit landing between the
+ *      revision read and tree read can never hide an existing file under the same
+ *      `parentCommit`.
  *   3. If the base path already exists:
- *        - Identical SHA-256 -> returns `{ uploaded: false, deduplicated: true }` (no commit).
- *        - Different SHA-256 -> NEVER overwrites! Disambiguates with content-hash suffix
- *          `shifts/<date>/<shift_id>_<contentTag12>.zip` (and falls back to `_<zipSha16>.zip`).
+ *        - Identical LFS SHA-256 (or Git blob SHA-1 for regular non-LFS blobs)
+ *          -> returns `{ uploaded: false, deduplicated: true }` (no commit).
+ *        - Different content -> NEVER overwrites! Disambiguates with content-hash
+ *          suffix `shifts/<date>/<shift_id>_<contentTag12>.zip` (and falls back
+ *          to `_<zipSha16>.zip`).
  *   4. Commits via `/api/datasets/{repo}/commit/main` with `parentCommit: headOid`.
- *      If two workers race concurrently, HF Hub returns `412 Precondition Failed` on the
- *      loser; this client refreshes `headOid` + tree, disambiguates cleanly, and retries
- *      without ever overwriting the winner's commit or any baseline file.
+ *      If two workers race concurrently, HF Hub returns `412 Precondition Failed`
+ *      on the loser; this client refreshes `headOid` + pinned tree, disambiguates
+ *      cleanly, and retries without ever overwriting the winner's commit or any
+ *      baseline file.
  */
 
+import { createHash } from "node:crypto";
 import {
   ArchiveValidationError,
   validateShiftRemotePath,
@@ -44,6 +52,7 @@ export interface HfHubClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   maxConcurrencyRetries?: number;
+  maxTreePages?: number;
 }
 
 class PreconditionFailedError extends Error {
@@ -75,12 +84,74 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
+/**
+ * Compute standard Git blob SHA-1 (`sha1("blob <size>\0<bytes>")`) so regular
+ * (non-LFS) files on Hugging Face Hub deduplicate cleanly against `entry.oid`.
+ */
+export function computeGitBlobSha1(bytes: Uint8Array): string {
+  return createHash("sha1")
+    .update(`blob ${bytes.byteLength}\0`, "utf8")
+    .update(bytes)
+    .digest("hex");
+}
+
+/**
+ * Parse RFC 5988 `Link` header for `rel="next"` and restrict to same-origin URLs
+ * so the HF write token is never sent to an unexpected host.
+ */
+export function parseNextLink(
+  linkHeader: string | null,
+  baseUrl: string,
+): string | null {
+  if (!linkHeader) return null;
+  const expectedOrigin = new URL(baseUrl).origin;
+  const parts = linkHeader.split(",");
+  for (const part of parts) {
+    const match = part.match(/<([^>]+)>([\s\S]*)$/);
+    if (!match) continue;
+    const rawUrl = match[1].trim();
+    const params = match[2];
+    if (!/;\s*rel\s*=\s*(?:"next"|next)(?:\s*;|\s*$)/i.test(params)) {
+      continue;
+    }
+    try {
+      const resolved = new URL(rawUrl, baseUrl);
+      if (resolved.origin !== expectedOrigin) {
+        throw new HfHubError(
+          `Refusing cross-origin pagination link: ${resolved.origin}`,
+          502,
+        );
+      }
+      return resolved.toString();
+    } catch (err) {
+      if (err instanceof HfHubError) throw err;
+      return null;
+    }
+  }
+  return null;
+}
+
+function isMatchingExistingFile(
+  existing: ExistingRemoteFile,
+  zipSha256: string,
+  gitBlobSha1: string,
+): boolean {
+  if (existing.lfsSha256 !== null) {
+    return existing.lfsSha256.toLowerCase() === zipSha256.toLowerCase();
+  }
+  if (existing.oid !== null) {
+    return existing.oid.toLowerCase() === gitBlobSha1.toLowerCase();
+  }
+  return false;
+}
+
 export class HfDatasetHubClient {
   private readonly token: string;
   private readonly repoId: string;
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly maxConcurrencyRetries: number;
+  private readonly maxTreePages: number;
 
   constructor(options: HfHubClientOptions) {
     this.token = options.token;
@@ -91,6 +162,7 @@ export class HfDatasetHubClient {
     );
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.maxConcurrencyRetries = options.maxConcurrencyRetries ?? 5;
+    this.maxTreePages = options.maxTreePages ?? 50;
   }
 
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -122,40 +194,63 @@ export class HfDatasetHubClient {
     return json.sha;
   }
 
+  /**
+   * List all existing files under `shifts/<dateUtc>` at a specific commit revision
+   * (pinned to `headOid` during atomic uploads), following RFC 5988 `Link: rel="next"`
+   * pagination up to `maxTreePages`.
+   */
   async listShiftDateFiles(
     dateUtc: string,
+    revision = "main",
   ): Promise<Map<string, ExistingRemoteFile>> {
-    const url = `${this.baseUrl}/api/datasets/${encodeRepoId(this.repoId)}/tree/main/shifts/${encodeURIComponent(dateUtc)}`;
-    const res = await this.fetchImpl(url, {
-      method: "GET",
-      headers: this.authHeaders({ Accept: "application/json" }),
-    });
-    if (res.status === 404) {
-      return new Map();
-    }
-    if (!res.ok) {
-      throw new HfHubError(
-        `Failed to list shifts/${dateUtc} (HTTP ${res.status})`,
-        res.status,
-      );
-    }
-    const entries = (await res.json()) as Array<{
-      path?: string;
-      type?: string;
-      oid?: string;
-      lfs?: { oid?: string };
-    }>;
     const map = new Map<string, ExistingRemoteFile>();
-    if (Array.isArray(entries)) {
-      for (const e of entries) {
-        if (!e.path) continue;
-        map.set(e.path, {
-          path: e.path,
-          lfsSha256: e.lfs?.oid ? e.lfs.oid.toLowerCase() : null,
-          oid: e.oid ?? null,
-        });
+    let nextUrl: string | null =
+      `${this.baseUrl}/api/datasets/${encodeRepoId(this.repoId)}/tree/${encodeURIComponent(revision)}/shifts/${encodeURIComponent(dateUtc)}`;
+
+    for (let page = 1; page <= this.maxTreePages && nextUrl; page++) {
+      const res = await this.fetchImpl(nextUrl, {
+        method: "GET",
+        headers: this.authHeaders({ Accept: "application/json" }),
+      });
+      if (res.status === 404 && page === 1) {
+        return map;
       }
+      if (!res.ok) {
+        throw new HfHubError(
+          `Failed to list shifts/${dateUtc} at ${revision} (HTTP ${res.status})`,
+          res.status,
+        );
+      }
+      const entries = (await res.json()) as Array<{
+        path?: string;
+        type?: string;
+        oid?: string;
+        lfs?: { oid?: string };
+      }>;
+      if (Array.isArray(entries)) {
+        for (const e of entries) {
+          if (!e.path) continue;
+          map.set(e.path, {
+            path: e.path,
+            lfsSha256: e.lfs?.oid ? e.lfs.oid.toLowerCase() : null,
+            oid: e.oid ? e.oid.toLowerCase() : null,
+          });
+        }
+      }
+
+      const candidateNext = parseNextLink(
+        res.headers.get("link"),
+        this.baseUrl,
+      );
+      if (candidateNext && page === this.maxTreePages) {
+        throw new HfHubError(
+          `Exceeded HF tree pagination cap (${this.maxTreePages} pages) for shifts/${dateUtc}`,
+          502,
+        );
+      }
+      nextUrl = candidateNext;
     }
+
     return map;
   }
 
@@ -341,19 +436,21 @@ export class HfDatasetHubClient {
   }
 
   /**
-   * Resolve a collision-free shift path or detect an exact SHA-256 remote duplicate.
+   * Resolve a collision-free shift path or detect an exact remote duplicate
+   * (matching either LFS SHA-256 or regular Git blob SHA-1).
    * NEVER returns a path that already exists with different content.
    */
   resolveTargetPath(
     archive: ValidatedShiftArchive,
     existingFiles: Map<string, ExistingRemoteFile>,
   ): { path: string; deduplicated: boolean } {
+    const gitBlobSha1 = computeGitBlobSha1(archive.zipBytes);
     const basePath = validateShiftRemotePath(archive.baseRemotePath);
     const existingBase = existingFiles.get(basePath);
     if (!existingBase) {
       return { path: basePath, deduplicated: false };
     }
-    if (existingBase.lfsSha256 === archive.zipSha256) {
+    if (isMatchingExistingFile(existingBase, archive.zipSha256, gitBlobSha1)) {
       return { path: basePath, deduplicated: true };
     }
 
@@ -366,7 +463,7 @@ export class HfDatasetHubClient {
     if (!existing1) {
       return { path: cand1, deduplicated: false };
     }
-    if (existing1.lfsSha256 === archive.zipSha256) {
+    if (isMatchingExistingFile(existing1, archive.zipSha256, gitBlobSha1)) {
       return { path: cand1, deduplicated: true };
     }
 
@@ -379,7 +476,7 @@ export class HfDatasetHubClient {
     if (!existing2) {
       return { path: cand2, deduplicated: false };
     }
-    if (existing2.lfsSha256 === archive.zipSha256) {
+    if (isMatchingExistingFile(existing2, archive.zipSha256, gitBlobSha1)) {
       return { path: cand2, deduplicated: true };
     }
 
@@ -391,7 +488,8 @@ export class HfDatasetHubClient {
   }
 
   /**
-   * Atomically upload a validated shift archive with parentCommit concurrency retry.
+   * Atomically upload a validated shift archive with pinned-revision tree reads
+   * and `parentCommit` concurrency retry.
    */
   async uploadShiftZipAtomic(
     archive: ValidatedShiftArchive,
@@ -399,10 +497,14 @@ export class HfDatasetHubClient {
     let lfsBlobUploaded = false;
 
     for (let attempt = 1; attempt <= this.maxConcurrencyRetries; attempt++) {
-      const [headOid, existingFiles] = await Promise.all([
-        this.getMainHeadOid(),
-        this.listShiftDateFiles(archive.dateUtc),
-      ]);
+      // Strictly sequential: read HEAD commit first, then list the tree pinned to
+      // that exact immutable commit OID so no concurrent commit can slip between
+      // the tree check and parentCommit.
+      const headOid = await this.getMainHeadOid();
+      const existingFiles = await this.listShiftDateFiles(
+        archive.dateUtc,
+        headOid,
+      );
 
       const { path: remotePath, deduplicated } = this.resolveTargetPath(
         archive,

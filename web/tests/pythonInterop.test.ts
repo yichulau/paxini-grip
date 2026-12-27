@@ -24,12 +24,13 @@ import { makeSyntheticCapturedPinch } from "./fixtures";
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
 function findPythonWithPaxiniDeps(): string | null {
-  const candidates = [
-    path.join(REPO_ROOT, ".venv", "bin", "python"),
-    path.resolve(REPO_ROOT, "..", "fix-paxini-worker-e2e-t-8ab2f3c58a23a948", ".venv", "bin", "python"),
-    path.resolve(REPO_ROOT, "..", "..", "..", "Desktop", "paxini-grip", ".venv", "bin", "python"),
-    "python3",
-  ];
+  const candidates: string[] = [];
+  if (process.env.PAXINI_PYTHON?.trim()) {
+    candidates.push(process.env.PAXINI_PYTHON.trim());
+  }
+  candidates.push(path.join(REPO_ROOT, ".venv", "bin", "python"));
+  candidates.push("python3");
+
   for (const py of candidates) {
     if (py !== "python3" && !existsSync(py)) continue;
     try {
@@ -46,11 +47,26 @@ function findPythonWithPaxiniDeps(): string | null {
 }
 
 const PYTHON_BIN = findPythonWithPaxiniDeps();
+const REQUIRE_PYTHON_INTEROP =
+  Boolean(process.env.CI) || process.env.PAXINI_REQUIRE_PYTHON_INTEROP === "1";
+
+function requirePythonBin(): string {
+  if (!PYTHON_BIN) {
+    throw new Error(
+      "Python interop test required (CI or PAXINI_REQUIRE_PYTHON_INTEROP=1), " +
+        "but no Python with numpy/scipy/paxini_grip was found via PAXINI_PYTHON, <repo>/.venv/bin/python, or python3.",
+    );
+  }
+  return PYTHON_BIN;
+}
+
+const interopIt = !PYTHON_BIN && !REQUIRE_PYTHON_INTEROP ? it.skip : it;
 
 describe("Cross-language interop with current master Python protocol, hf_sync, Lightsail sync & trainer", () => {
-  it.skipIf(!PYTHON_BIN)(
+  interopIt(
     "matches Python paxini_grip.protocol byte-for-byte on calibration frame and 2x85 GEN4 auto-push packet",
     () => {
+      const pythonBin = requirePythonBin();
       // Active: Ring-Tip (14), Little-Tip (18), 85 taxels each
       const bitmap = new Uint8Array([0x00, 1 << 6, 1 << 2, 0x00]);
       const counts = new Uint8Array(56);
@@ -137,7 +153,7 @@ print(json.dumps(out))
 
       const pyOut = JSON.parse(
         execFileSync(
-          PYTHON_BIN!,
+          pythonBin,
           ["-c", pyScript, toHex(rawFrame), toHex(bitmap)],
           { cwd: REPO_ROOT, encoding: "utf-8" },
         ),
@@ -170,9 +186,10 @@ print(json.dumps(out))
     },
   );
 
-  it.skipIf(!PYTHON_BIN)(
+  interopIt(
     "matches paxini_grip/hf_sync.py hashes byte-for-byte (incl. undone corrections.jsonl) and runs end-to-end through Lightsail sync + scheduled trainer",
     async () => {
+      const pythonBin = requirePythonBin();
       // Build 4 unique fresh specimens + 4 unique stale specimens (2 touches each = 16 active episodes)
       // PLUS 1 undone episode (should emit `<finger_slug>/corrections.jsonl` and be cleanly excluded by sync & trainer!)
       const episodes: BuiltEpisodeBundle[] = [];
@@ -423,7 +440,7 @@ print("__RESULT_JSON__" + json.dumps({
 }))
 `;
 
-        const stdout = execFileSync(PYTHON_BIN!, ["-c", pyScript, zipPath, tmpDir], {
+        const stdout = execFileSync(pythonBin, ["-c", pyScript, zipPath, tmpDir], {
           cwd: REPO_ROOT,
           encoding: "utf-8",
         });

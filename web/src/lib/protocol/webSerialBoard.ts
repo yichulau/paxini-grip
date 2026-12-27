@@ -14,6 +14,7 @@ import {
   ForceTriple,
   HighSpeedFrameFramer,
   HighSpeedResponse,
+  ParsedStreamItem,
   TaxelLsbTriple,
   buildAutoPushConfig,
   buildHsCalibrateFrame,
@@ -130,22 +131,16 @@ export class HighSpeedWebSerialBoard {
   private readonly responseTimeoutMs: number;
   private readonly framer = new HighSpeedFrameFramer();
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private readerGen = 0;
   private inFlightRead: Promise<ReadableStreamReadResult<Uint8Array>> | null =
     null;
   private rxQueue: Uint8Array[] = [];
+  private parsedQueue: ParsedStreamItem[] = [];
   private streamClosed = false;
   private isOpen = false;
   private streaming = false;
   private stopRequested = false;
   private readLoopPromise: Promise<void> | null = null;
-  private pendingHsResolvers: Array<{
-    resolve: (resp: HighSpeedResponse) => void;
-    reject: (err: Error) => void;
-  }> = [];
-  private pendingAutoPushResolvers: Array<{
-    resolve: (pkt: AutoPushPacket) => void;
-    reject: (err: Error) => void;
-  }> = [];
   private boardInfo: BoardInfo | null = null;
 
   constructor(
@@ -176,7 +171,14 @@ export class HighSpeedWebSerialBoard {
       bufferSize: 65536,
     });
     this.isOpen = true;
+    this.streamClosed = false;
+    this.clearRxBuffers();
+  }
+
+  private clearRxBuffers(): void {
     this.framer.clear();
+    this.rxQueue = [];
+    this.parsedQueue = [];
   }
 
   private async writeBytes(data: Uint8Array): Promise<void> {
@@ -196,47 +198,72 @@ export class HighSpeedWebSerialBoard {
       if (!this.port.readable) {
         throw new Error("Serial port is not readable");
       }
+      this.readerGen++;
+      this.streamClosed = false;
       this.reader = this.port.readable.getReader();
     }
     return this.reader;
   }
 
   private async releaseReader(): Promise<void> {
+    // Bump generation BEFORE cancelling so any cancelled in-flight read resolving
+    // with `{ done: true }` is ignored and cannot poison `streamClosed`.
+    this.readerGen++;
+    const reader = this.reader;
+    this.reader = null;
     this.inFlightRead = null;
-    this.rxQueue = [];
-    this.streamClosed = false;
-    if (this.reader) {
+
+    if (reader) {
       try {
-        await this.reader.cancel();
+        await reader.cancel();
       } catch {
         // Ignore cancel errors on already-closed ports
       }
       try {
-        this.reader.releaseLock();
+        reader.releaseLock();
       } catch {
         // Ignore lock release errors
       }
-      this.reader = null;
     }
+
+    // Reset stream state AFTER cancel settles so subsequent readUntil()/startStreaming()
+    // starts completely clean.
+    this.inFlightRead = null;
+    this.streamClosed = false;
+    this.clearRxBuffers();
   }
 
   /**
    * Ensure a single `reader.read()` is in flight and buffer its resolved chunk
    * into `rxQueue` so bytes arriving between `drainBriefly()` and `readUntil()`
-   * are NEVER dropped.
+   * are NEVER dropped. Guarded by `readerGen` so cancelled readers cannot mutate state.
    */
   private ensureInFlightRead(): Promise<void> {
     if (!this.inFlightRead) {
       const reader = this.ensureReader();
-      this.inFlightRead = reader.read().then((res) => {
-        this.inFlightRead = null;
-        if (res.done) {
-          this.streamClosed = true;
-        } else if (res.value && res.value.length > 0) {
-          this.rxQueue.push(res.value);
-        }
-        return res;
-      });
+      const gen = this.readerGen;
+      const promise = reader.read().then(
+        (res) => {
+          if (gen !== this.readerGen) {
+            return res;
+          }
+          this.inFlightRead = null;
+          if (res.done) {
+            this.streamClosed = true;
+          } else if (res.value && res.value.length > 0) {
+            this.rxQueue.push(res.value);
+          }
+          return res;
+        },
+        (err) => {
+          if (gen !== this.readerGen) {
+            return { value: undefined, done: true } as ReadableStreamReadResult<Uint8Array>;
+          }
+          this.inFlightRead = null;
+          throw err;
+        },
+      );
+      this.inFlightRead = promise;
     }
     return this.inFlightRead.then(() => undefined);
   }
@@ -264,14 +291,72 @@ export class HighSpeedWebSerialBoard {
   }
 
   /**
-   * Read from the serial stream until a matching item arrives or timeout elapses.
-   * Only used during non-streaming command/response handshake.
+   * Drain bytes for `ms` and report how many bytes were observed.
    */
-  private async readUntil<T>(
+  private async drainBriefly(ms: number): Promise<number> {
+    if (!this.port.readable) return 0;
+    let drained = 0;
+    while (this.rxQueue.length > 0) {
+      drained += this.rxQueue.shift()!.byteLength;
+    }
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      const remaining = Math.max(5, deadline - Date.now());
+      const res = await this.readChunkWithTimeout(remaining);
+      if ("timeout" in res || res.done) break;
+      if (res.value) drained += res.value.byteLength;
+    }
+    return drained;
+  }
+
+  /**
+   * Read from the serial stream until a frame matching `kind` (and optional `predicate`)
+   * arrives or timeout elapses. Preserves any trailing frames parsed from the same chunk
+   * in `parsedQueue` so multi-frame USB chunks never drop follow-up responses.
+   */
+  private async readUntil(
+    kind: "hs_response",
+    timeoutMs?: number,
+    predicate?: (frame: HighSpeedResponse) => boolean,
+  ): Promise<HighSpeedResponse>;
+  private async readUntil(
+    kind: "auto_push",
+    timeoutMs?: number,
+    predicate?: (packet: AutoPushPacket) => boolean,
+  ): Promise<AutoPushPacket>;
+  private async readUntil(
     kind: "hs_response" | "auto_push",
     timeoutMs = this.responseTimeoutMs,
-  ): Promise<T> {
+    predicate?:
+      | ((frame: HighSpeedResponse) => boolean)
+      | ((packet: AutoPushPacket) => boolean),
+  ): Promise<HighSpeedResponse | AutoPushPacket> {
     const deadline = Date.now() + timeoutMs;
+
+    const tryPopMatching = (): HighSpeedResponse | AutoPushPacket | null => {
+      while (this.parsedQueue.length > 0) {
+        const item = this.parsedQueue.shift()!;
+        if (kind === "hs_response" && item.kind === "hs_response") {
+          const pred = predicate as
+            | ((frame: HighSpeedResponse) => boolean)
+            | undefined;
+          if (!pred || pred(item.frame)) {
+            return item.frame;
+          }
+        } else if (kind === "auto_push" && item.kind === "auto_push") {
+          const pred = predicate as
+            | ((packet: AutoPushPacket) => boolean)
+            | undefined;
+          if (!pred || pred(item.packet)) {
+            return item.packet;
+          }
+        }
+      }
+      return null;
+    };
+
+    const alreadyBuffered = tryPopMatching();
+    if (alreadyBuffered) return alreadyBuffered;
 
     while (Date.now() < deadline) {
       const remaining = Math.max(10, deadline - Date.now());
@@ -286,13 +371,10 @@ export class HighSpeedWebSerialBoard {
       if (!readResult.value || readResult.value.length === 0) continue;
 
       const items = this.framer.push(readResult.value);
-      for (const item of items) {
-        if (kind === "hs_response" && item.kind === "hs_response") {
-          return item.frame as T;
-        }
-        if (kind === "auto_push" && item.kind === "auto_push") {
-          return item.packet as T;
-        }
+      if (items.length > 0) {
+        this.parsedQueue.push(...items);
+        const match = tryPopMatching();
+        if (match) return match;
       }
     }
     throw new Error(
@@ -301,47 +383,60 @@ export class HighSpeedWebSerialBoard {
   }
 
   /**
-   * Quiesce lingering auto-push traffic (mirrors `quiesce_high_speed_board`).
+   * Quiesce lingering auto-push traffic (mirrors `paxini_grip/sensor.py::quiesce_high_speed_board`).
+   *
+   * Checks whether the serial bus is already silent before sending `0x10` disable,
+   * avoiding stray `0x10` write-ACK frames on a freshly plugged board.
    */
-  async quiesce(attempts = 3): Promise<void> {
+  async quiesce(
+    attempts = 3,
+    options?: { forceDisable?: boolean; quietMs?: number },
+  ): Promise<boolean> {
+    const forceDisable = options?.forceDisable ?? false;
+    const quietMs = options?.quietMs ?? 35;
+
+    if (!forceDisable) {
+      this.clearRxBuffers();
+      const observed = await this.drainBriefly(quietMs);
+      this.clearRxBuffers();
+      if (observed === 0) {
+        return true;
+      }
+    }
+
     const disableReq = buildHsRequest(HS_FC_WRITE, REG_AUTO_PUSH, {
       data: new Uint8Array([0x00]),
     });
-    for (let i = 0; i < attempts; i++) {
+    for (let i = 0; i < Math.max(1, attempts); i++) {
       try {
         await this.writeBytes(disableReq);
       } catch {
         // Best-effort disable
       }
       await sleep(45);
-      await this.drainBriefly(35);
-      this.framer.clear();
+      await this.drainBriefly(quietMs);
+      this.clearRxBuffers();
+      const stillBusy = await this.drainBriefly(quietMs);
+      this.clearRxBuffers();
+      if (stillBusy === 0) {
+        return true;
+      }
     }
-  }
-
-  private async drainBriefly(ms: number): Promise<void> {
-    if (!this.port.readable) return;
-    const deadline = Date.now() + ms;
-    while (Date.now() < deadline) {
-      const remaining = Math.max(5, deadline - Date.now());
-      const res = await this.readChunkWithTimeout(remaining);
-      if ("timeout" in res || res.done) break;
-    }
+    return false;
   }
 
   async readRegister(regAddr: number, length: number): Promise<Uint8Array> {
     if (this.streaming) {
       throw new Error("Cannot read register while auto-push stream is active");
     }
-    this.framer.clear();
+    this.clearRxBuffers();
     const req = buildHsRequest(HS_FC_READ, regAddr, { dataLen: length });
     await this.writeBytes(req);
-    const resp = await this.readUntil<HighSpeedResponse>("hs_response");
-    if (resp.funcCode !== HS_FC_READ) {
-      throw new Error(
-        `Unexpected response func code 0x${resp.funcCode.toString(16)} (expected 0x03)`,
-      );
-    }
+    const resp = await this.readUntil(
+      "hs_response",
+      this.responseTimeoutMs,
+      (frame) => frame.funcCode === HS_FC_READ && frame.regAddr === regAddr,
+    );
     if (resp.data.length < length) {
       throw new Error(
         `Short register read at 0x${regAddr.toString(16)}: wanted ${length}, got ${resp.data.length}`,
@@ -366,7 +461,7 @@ export class HighSpeedWebSerialBoard {
   }
 
   /**
-   * Initialize board: quiesce, read firmware version and active fingertip layout.
+   * Initialize board: quiesce if active, read firmware version and active fingertip layout.
    * Mirrors `paxini_grip.sensor.read_high_speed_board_info`.
    */
   async initialize(options?: { retries?: number }): Promise<BoardInfo> {
@@ -374,11 +469,10 @@ export class HighSpeedWebSerialBoard {
     let lastErr: Error | null = null;
     for (let attempt = 0; attempt < retries; attempt++) {
       try {
-        if (attempt > 0) {
-          await this.quiesce(2);
+        if (attempt === 0) {
+          await this.quiesce(3, { forceDisable: false });
         } else {
-          // Send one quiet disable first in case previous tab left stream running
-          await this.quiesce(1);
+          await this.quiesce(2, { forceDisable: true });
         }
         const firmware = await this.readVersion();
         const config = await this.readAutoPushConfig();
@@ -427,11 +521,15 @@ export class HighSpeedWebSerialBoard {
     if (wasStreaming) {
       await this.stopStreaming();
     }
-    this.framer.clear();
+    this.clearRxBuffers();
     await this.writeBytes(buildHsCalibrateFrame());
     try {
-      const resp = await this.readUntil<HighSpeedResponse>("hs_response", 600);
-      if (resp.funcCode === HS_FC_CALIBRATE && resp.data.length > 0 && resp.data[0] !== 0) {
+      const resp = await this.readUntil(
+        "hs_response",
+        600,
+        (frame) => frame.funcCode === HS_FC_CALIBRATE,
+      );
+      if (resp.data.length > 0 && resp.data[0] !== 0) {
         throw new DeviceError(
           `Hardware calibration failed with status 0x${resp.data[0].toString(16)}`,
           resp.data[0],
@@ -443,7 +541,7 @@ export class HighSpeedWebSerialBoard {
     }
     await sleep(180);
     await this.drainBriefly(40);
-    this.framer.clear();
+    this.clearRxBuffers();
   }
 
   /**
@@ -462,7 +560,8 @@ export class HighSpeedWebSerialBoard {
 
     this.streaming = true;
     this.stopRequested = false;
-    this.framer.clear();
+    this.streamClosed = false;
+    this.clearRxBuffers();
 
     const enableReq = buildHsRequest(HS_FC_WRITE, REG_AUTO_PUSH, {
       data: new Uint8Array([0x01]),
@@ -575,8 +674,6 @@ export class HighSpeedWebSerialBoard {
       this.readLoopPromise = null;
     }
     this.streaming = false;
-    this.pendingHsResolvers = [];
-    this.pendingAutoPushResolvers = [];
   }
 
   async close(): Promise<void> {

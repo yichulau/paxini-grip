@@ -159,7 +159,7 @@ All client-safe modules are re-exported from `@/lib` (`web/src/lib/index.ts`):
 ## 5. Known Limitations
 
 - **Browser support**: Web Serial API requires **desktop Chromium** (Chrome, Edge, Opera, Brave) over HTTPS or `localhost`. Safari, Firefox, and iOS/Android mobile browsers do not expose Web Serial.
-- **Multi-board gloves (2 USB cables = 4 fingers)**: Web Serial `requestPort()` authorizes one serial port per user click; connecting two separate High-Speed boards requires clicking connect once per board (a single board with 2–4 fingers connects in one click).
+- **Single-board only (2–4 fingers)**: the web collector connects **one High-Speed Communication Board (2–4 fingers)** at a time. Dual-USB-board gloves (two separate USB cables) require desktop Worker Mode.
 - **Live visualization**: Rerun's `@rerun-io/web-viewer` expects `.rrd` binary stream chunks from a Rust/Python SDK or gRPC/WebSocket bridge rather than zero-backend browser pushes. This collector uses a lightweight 91 Hz 2D Canvas (`LiveTactileCanvas`) so Vercel Hobby requires zero extra servers; The worker UI keeps this canvas (live per-taxel pressure map plus per-finger Fz, Fxy, contact area and peak kPa); desktop Worker Mode keeps the full Rerun viewer.
 - **Episode size is bounded, so a normal recording always fits one upload**: Vercel Hobby limits request bodies to about 4.5 MB.
   - Multi-episode shifts are automatically split into valid archives of at most 3.5 MB each (`_part01.zip`, `_part02.zip`, ...).

@@ -135,8 +135,31 @@ export async function handleUploadRequest(
       };
     }
     if (err instanceof HfHubError) {
+      // Never forward upstream HF 401/403/404 as client auth/not-found errors —
+      // map them to 502 with a safe, non-secret server-configuration message.
+      if (
+        err.statusCode === 401 ||
+        err.statusCode === 403 ||
+        err.statusCode === 404
+      ) {
+        return {
+          status: 502,
+          body: {
+            ok: false,
+            code: "hf_hub_error",
+            error:
+              "Upstream dataset storage rejected server credentials or repository access. Ask your supervisor to check the server configuration.",
+          },
+        };
+      }
+      const mappedStatus =
+        err.statusCode === 409
+          ? 409
+          : err.statusCode >= 500 && err.statusCode < 600
+            ? err.statusCode
+            : 502;
       return {
-        status: err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 502,
+        status: mappedStatus,
         body: { ok: false, code: "hf_hub_error", error: err.message },
       };
     }

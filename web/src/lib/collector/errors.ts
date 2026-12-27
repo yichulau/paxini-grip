@@ -39,6 +39,8 @@ export function uploadFailureKey(kind: UploadFailureKind): string {
       return "web_upload_err_auth";
     case "server_not_configured":
       return "web_upload_err_server";
+    case "hf_upstream":
+      return "web_upload_err_hf_upstream";
     case "too_large":
       return "web_upload_err_too_large";
     case "network":

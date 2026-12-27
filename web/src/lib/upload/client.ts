@@ -44,6 +44,7 @@ export interface ShiftUploadBatchResult {
 export type UploadFailureKind =
   | "auth"
   | "server_not_configured"
+  | "hf_upstream"
   | "too_large"
   | "network"
   | "rejected"
@@ -92,8 +93,9 @@ export function classifyUploadError(err: unknown): {
   if (err instanceof UploadHttpError) {
     const { status, code } = err;
     let kind: UploadFailureKind = "server_error";
-    if (status === 401 || status === 403) kind = "auth";
+    if (status === 401 && code === "unauthorized") kind = "auth";
     else if (status === 503 || code === "server_misconfigured") kind = "server_not_configured";
+    else if (code === "hf_hub_error" || status === 401 || status === 403) kind = "hf_upstream";
     else if (status === 413 || code === "payload_too_large") kind = "too_large";
     else if (status >= 400 && status < 500) kind = "rejected";
     return { kind, status, code, message };
@@ -330,7 +332,12 @@ export async function flushBufferedShiftsToServer(params: {
           error: err instanceof Error ? err.message : String(err),
         });
         const kind = classifyUploadError(err).kind;
-        if (kind === "auth" || kind === "server_not_configured" || kind === "network") {
+        if (
+          kind === "auth" ||
+          kind === "server_not_configured" ||
+          kind === "hf_upstream" ||
+          kind === "network"
+        ) {
           // Every remaining part would fail the same way: stop early, keep data locally.
           const remaining = await buffer.listRealPending();
           return {

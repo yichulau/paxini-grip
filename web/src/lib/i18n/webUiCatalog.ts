@@ -118,6 +118,8 @@ export const WEB_UI_CATALOG = {
       "The upload access secret was rejected. Check it with your supervisor. Recordings are kept on this computer.",
     web_upload_err_server:
       "The upload service is not set up yet. Recordings are kept on this computer. Tell your supervisor.",
+    web_upload_err_hf_upstream:
+      "The upload server could not write to the dataset (server or Hugging Face configuration issue). Recordings are kept on this computer. Tell your supervisor.",
     web_upload_err_too_large:
       "A recording is too large to upload. It is kept on this computer: use Download backup and give the file to your supervisor.",
     web_upload_err_offline:
@@ -241,6 +243,7 @@ export const WEB_UI_CATALOG = {
     web_upload_partial: "已上传 {done} 条记录；还有 {left} 条等待上传。请按“立即上传”重试。",
     web_upload_err_auth: "上传访问密钥被拒绝。请与主管核对。记录仍保存在本电脑上。",
     web_upload_err_server: "上传服务尚未配置。记录仍保存在本电脑上。请告知主管。",
+    web_upload_err_hf_upstream: "上传服务器无法写入数据集（服务器或 Hugging Face 配置问题）。记录仍保存在本电脑上。请告知主管。",
     web_upload_err_too_large: "有一条记录太大，无法上传。它仍保存在本电脑上：请使用“下载备份”并把文件交给主管。",
     web_upload_err_offline: "没有网络连接。记录仍保存在本电脑上，网络恢复后会自动发送。",
     web_upload_err_rejected: "服务器拒绝了上传：{message}。记录仍保存在本电脑上。请告知主管。",
@@ -386,6 +389,8 @@ export const WEB_UI_CATALOG = {
       "Rahsia akses muat naik ditolak. Semak dengan penyelia anda. Rakaman disimpan di komputer ini.",
     web_upload_err_server:
       "Perkhidmatan muat naik belum disediakan. Rakaman disimpan di komputer ini. Beritahu penyelia anda.",
+    web_upload_err_hf_upstream:
+      "Pelayan muat naik tidak dapat menulis ke set data (masalah konfigurasi pelayan atau Hugging Face). Rakaman disimpan di komputer ini. Beritahu penyelia anda.",
     web_upload_err_too_large:
       "Satu rakaman terlalu besar untuk dimuat naik. Ia disimpan di komputer ini: gunakan Muat turun sandaran dan berikan fail itu kepada penyelia anda.",
     web_upload_err_offline:
@@ -535,6 +540,8 @@ export const WEB_UI_CATALOG = {
       "Kode akses unggah ditolak. Periksa dengan supervisor Anda. Rekaman tetap tersimpan di komputer ini.",
     web_upload_err_server:
       "Layanan unggah belum disiapkan. Rekaman tetap tersimpan di komputer ini. Beri tahu supervisor Anda.",
+    web_upload_err_hf_upstream:
+      "Server pengiriman tidak bisa menulis ke dataset (masalah pengaturan server atau Hugging Face). Rekaman tetap tersimpan di komputer ini. Beri tahu supervisor Anda.",
     web_upload_err_too_large:
       "Ada rekaman yang terlalu besar untuk dikirim. Rekaman tetap tersimpan di komputer ini: gunakan Unduh cadangan dan serahkan file-nya ke supervisor Anda.",
     web_upload_err_offline:

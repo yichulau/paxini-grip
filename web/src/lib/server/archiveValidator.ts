@@ -316,9 +316,13 @@ export function validateShiftArchiveBytes(
     }
   }
 
-  // 2. Discover and validate manifests + every episode
+  // 2. Discover and validate manifests (both manifest.json and merged_manifest.json) + every episode
   const manifestPaths = entryNames.filter(
-    (n) => n === "manifest.json" || n.endsWith("/manifest.json"),
+    (n) =>
+      n === "manifest.json" ||
+      n.endsWith("/manifest.json") ||
+      n === "merged_manifest.json" ||
+      n.endsWith("/merged_manifest.json"),
   );
   if (manifestPaths.length === 0) {
     throw new ArchiveValidationError(

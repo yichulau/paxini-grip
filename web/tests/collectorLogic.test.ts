@@ -241,8 +241,13 @@ describe("Upload client: privacy and actionable failures", () => {
     expect(calls[0].headers.Authorization).toBe(`Bearer ${SECRET}`);
   });
 
-  it("classifies wrong secret / not configured / offline and stops early without losing data", async () => {
+  it("classifies wrong secret / not configured / HF upstream / offline and stops early without losing data", async () => {
     expect(classifyUploadError(new UploadHttpError("bad", 401, "unauthorized")).kind).toBe("auth");
+    // Only 401 + code "unauthorized" counts as a wrong worker access secret!
+    expect(classifyUploadError(new UploadHttpError("hf rejected", 502, "hf_hub_error")).kind).toBe("hf_upstream");
+    expect(classifyUploadError(new UploadHttpError("hf 401", 401, "hf_hub_error")).kind).toBe("hf_upstream");
+    expect(classifyUploadError(new UploadHttpError("hf 403", 403, "hf_hub_error")).kind).toBe("hf_upstream");
+    expect(uploadFailureKey("hf_upstream")).toBe("web_upload_err_hf_upstream");
     expect(classifyUploadError(new UploadHttpError("cfg", 503, "server_misconfigured")).kind).toBe(
       "server_not_configured",
     );
