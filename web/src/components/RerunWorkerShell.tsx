@@ -168,6 +168,26 @@ function buildHudSnapshot(c: Collector): WorkerHudSnapshot {
   };
 }
 
+/**
+ * Rerun's renderer (wgpu) needs WebGPU or WebGL 2. Probe once before mounting so a
+ * worker on a locked-down / GPU-disabled browser gets an actionable message instead
+ * of a blank stage.
+ */
+function hasRerunGraphicsSupport(): boolean {
+  if (typeof navigator !== "undefined" && "gpu" in navigator && navigator.gpu) return true;
+  try {
+    const probe = document.createElement("canvas");
+    const gl = probe.getContext("webgl2");
+    if (!gl) return false;
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const NO_GPU_ERROR = "no_webgpu_or_webgl2";
+
 function buildControlState(c: Collector): ControlTilesState {
   return {
     lang: c.lang,
@@ -212,6 +232,7 @@ export function RerunWorkerShell() {
 
     void (async () => {
       try {
+        if (!hasRerunGraphicsSupport()) throw new Error(NO_GPU_ERROR);
         await ensureRrdEncoderReady();
         if (cancelled) return;
 
@@ -306,28 +327,38 @@ export function RerunWorkerShell() {
   const canUpload = !demo && pending > 0 && !c.uploading;
   const lockedInputs = c.pinchPhase !== "idle";
 
-  const alertMessage =
-    rerunError
-      ? `Rerun WebViewer failed to start: ${rerunError}`
-      : c.connectError
-        ? tr(c.connectError.key, c.connectError.params)
-        : c.gloveBlockedKey && !demo
-          ? tr(c.gloveBlockedKey)
-          : c.uploadNotice
-            ? tr(c.uploadNotice.msg.key, c.uploadNotice.msg.params)
-            : c.restoredCount > 0 && !demo
-              ? tr("web_restored_pending", { count: c.restoredCount })
-              : null;
+  // Rerun start-up failures are shown as a full-stage overlay (below), not in the alert bar.
+  // Real-mode upload notices are hidden in Demo Mode so they never read as demo results.
+  const showUploadNotice = Boolean(c.uploadNotice) && !demo;
+  const alertMessage = c.connectError
+    ? tr(c.connectError.key, c.connectError.params)
+    : c.gloveBlockedKey && !demo
+      ? tr(c.gloveBlockedKey)
+      : showUploadNotice && c.uploadNotice
+        ? tr(c.uploadNotice.msg.key, c.uploadNotice.msg.params)
+        : c.restoredCount > 0 && !demo
+          ? tr("web_restored_pending", { count: c.restoredCount })
+          : null;
 
   const alertTone =
-    rerunError || c.connectError || c.gloveBlockedKey
+    c.connectError || (c.gloveBlockedKey && !demo)
       ? "err"
-      : c.uploadNotice
+      : showUploadNotice && c.uploadNotice
         ? c.uploadNotice.tone
         : "info";
 
   return (
-    <div className="rerun-app" data-rerun-status={rerunStatus}>
+    <div
+      className="rerun-app"
+      data-rerun-status={rerunStatus}
+      // Read-only state mirrors for e2e checks of in-Rerun tile clicks (canvas is opaque to the DOM)
+      data-mode={c.mode}
+      data-calibration={deriveCalStatus(c)}
+      data-recording={c.recording}
+      data-labels-ok={c.labelProblems.length === 0 ? "1" : "0"}
+      data-accepted={c.counts.accepted}
+      data-rejected={c.counts.rejected}
+    >
       {/* Minimal chrome bar: ONLY browser-required controls Rerun cannot provide */}
       <header className="rerun-topbar" aria-label={tr("app_title")}>
         <div className="topbar-group">
@@ -461,7 +492,7 @@ export function RerunWorkerShell() {
           role={alertTone === "err" || alertTone === "error" ? "alert" : "status"}
         >
           <span>{alertMessage}</span>
-          {c.restoredCount > 0 && !c.connectError && !rerunError && !c.uploadNotice && (
+          {c.restoredCount > 0 && !c.connectError && !showUploadNotice && (
             <button
               type="button"
               className="alert-close"
@@ -481,6 +512,32 @@ export function RerunWorkerShell() {
           className="rerun-canvas-host"
           data-testid="rerun-viewer-host"
         />
+        {rerunStatus === "loading" && (
+          <div className="rerun-overlay" role="status" aria-live="polite">
+            <span className="rerun-spinner" aria-hidden="true" />
+            <span>{tr("web_rerun_loading")}</span>
+          </div>
+        )}
+        {rerunStatus === "error" && (
+          <div className="rerun-overlay rerun-overlay-error" role="alert">
+            <strong>{tr("web_rerun_error_title")}</strong>
+            {rerunError === NO_GPU_ERROR ? (
+              <span>{tr("web_rerun_error_gpu")}</span>
+            ) : (
+              <>
+                <span>{tr("web_rerun_error_gpu")}</span>
+                <code>{tr("web_rerun_error_detail", { message: rerunError ?? "" })}</code>
+              </>
+            )}
+            <button
+              type="button"
+              className="tbtn tbtn-primary"
+              onClick={() => window.location.reload()}
+            >
+              {tr("web_rerun_reload")}
+            </button>
+          </div>
+        )}
       </main>
     </div>
   );

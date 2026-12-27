@@ -42,6 +42,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 12px;
   background: var(--ink-2);
   color: var(--mint);
   font-size: 15px;
@@ -231,4 +232,76 @@ body {
   inset: 0;
   width: 100%;
   height: 100%;
+}
+
+.rerun-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  background: var(--ink-2);
+  color: var(--mint);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.rerun-overlay-error {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.rerun-overlay-error strong {
+  color: var(--err-text);
+  font-size: 18px;
+}
+
+.rerun-overlay-error span {
+  max-width: 640px;
+  line-height: 1.45;
+}
+
+.rerun-overlay-error code {
+  max-width: 640px;
+  color: var(--muted);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.rerun-spinner {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 3px solid var(--border);
+  border-top-color: var(--mint);
+  animation: rerun-spin 0.9s linear infinite;
+}
+
+@keyframes rerun-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rerun-spinner {
+    animation: none;
+  }
+}
+
+.tfield input::placeholder {
+  color: var(--muted);
+  opacity: 0.55;
+  font-style: italic;
+}
+
+.tbtn:focus-visible,
+.alert-close:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
 }

@@ -357,12 +357,12 @@ function getCanvas2d(
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (ctx) return ctx;
   }
   if (typeof OffscreenCanvas !== "undefined") {
     const oc = new OffscreenCanvas(width, height);
-    const ctx = oc.getContext("2d");
+    const ctx = oc.getContext("2d", { willReadFrequently: true });
     if (ctx) return ctx;
   }
   return null;
@@ -473,35 +473,58 @@ export function renderWorkerBannerRgba(
 
   const fontStack =
     '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif';
+  const textMaxW = width - 80;
+  // Vertical budget inside the rounded rect (8 px inset + 14 px breathing room).
+  const budgetH = height - 16 - 28;
+
+  // Fit headline (<= 2 lines) + sub-line (<= 2 lines) entirely inside the banner,
+  // shrinking the headline first and then the sub-line so text never overflows.
   let size = 58;
+  let subSize = 26;
   let lines: string[] = [headline];
-  while (size >= 34) {
+  let subLines: string[] = [];
+  const measure = () => {
     ctx.font = `700 ${size}px ${fontStack}`;
-    lines = wrapCanvasText(ctx, headline, width - 80);
-    if (lines.length <= 2) break;
-    size -= 4;
+    lines = wrapCanvasText(ctx, headline, textMaxW);
+    subLines = [];
+    if (sub) {
+      ctx.font = `500 ${subSize}px ${fontStack}`;
+      subLines = wrapCanvasText(ctx, sub, textMaxW);
+    }
+    const headH = Math.min(lines.length, 2) * Math.round(size * 1.16);
+    const subH = sub ? 6 + Math.min(subLines.length, 2) * Math.round(subSize * 1.25) : 0;
+    return lines.length <= 2 && subLines.length <= 2 && headH + subH <= budgetH;
+  };
+  while (!measure()) {
+    if (size > 32) size -= 2;
+    else if (subSize > 18) subSize -= 1;
+    else break;
   }
   lines = lines.slice(0, 2);
+  if (subLines.length > 2) {
+    subLines = subLines.slice(0, 2);
+    subLines[1] = `${subLines[1].replace(/\s*\S{0,3}$/, "")}…`;
+  }
 
-  ctx.fillStyle = "#ffffff";
+  const lineStep = Math.round(size * 1.16);
+  const subStep = Math.round(subSize * 1.25);
+  const blockH = lines.length * lineStep + (subLines.length ? 6 + subLines.length * subStep : 0);
+  let y = Math.max(8 + 10, Math.round((height - blockH) / 2));
+
   ctx.textBaseline = "top";
-  const lineStep = Math.round(size * 1.18);
-  let y = sub ? 24 : Math.max(18, Math.round((height - lineStep * lines.length) / 2));
+  ctx.fillStyle = "#ffffff";
+  ctx.font = `700 ${size}px ${fontStack}`;
   for (const line of lines) {
     ctx.fillText(line, 40, y);
     y += lineStep;
   }
-
-  if (sub) {
-    ctx.font = `500 26px ${fontStack}`;
+  if (subLines.length) {
+    y += 6;
+    ctx.font = `500 ${subSize}px ${fontStack}`;
     ctx.fillStyle = "#f0f6f4";
-    const subLines = wrapCanvasText(ctx, sub, width - 80).slice(
-      0,
-      Math.max(1, 3 - lines.length),
-    );
     for (const line of subLines) {
-      ctx.fillText(line, 40, y + 4);
-      y += 34;
+      ctx.fillText(line, 40, y);
+      y += subStep;
     }
   }
 

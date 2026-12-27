@@ -75,6 +75,10 @@ export interface WorkerStreamOptions {
   nowMs?: () => number;
 }
 
+function tileSignature(label: string, accent: string, subtitle?: string): string {
+  return `${accent}\u0000${label}\u0000${subtitle ?? ""}`;
+}
+
 export class RerunWorkerStreamController {
   private readonly viewer: WebViewerLike;
   private readonly sessionFactory: (appId: string, recordingId: string) => RrdEncoderSession;
@@ -97,6 +101,7 @@ export class RerunWorkerStreamController {
   private lastHudTextSig = "";
   private lastBannerSig = "";
   private lastControlSpecsSig = "";
+  private tileSigs = new Map<string, string>();
   private activeTilePaths = new Map<string, string>();
   private tileToken = 0;
   private lastMode: "real" | "demo" = "real";
@@ -153,6 +158,7 @@ export class RerunWorkerStreamController {
     this.lastHudTextSig = "";
     this.lastBannerSig = "";
     this.lastControlSpecsSig = "";
+    this.tileSigs.clear();
     this.activeTilePaths.clear();
 
     this.sendBytes(this.session.encodeSessionInit());
@@ -342,12 +348,17 @@ export class RerunWorkerStreamController {
       );
     }
 
-    // 3. Clickable control & language tiles (deduplicated)
+    // 3. Clickable control & language tiles (deduplicated per tile, so a click
+    //    that only changes one or two tiles re-encodes just those RGBA images)
     const specs = buildControlTileSpecs(controlState);
     const ctrlSig = JSON.stringify(specs);
     if (ctrlSig !== this.lastControlSpecsSig) {
       this.lastControlSpecsSig = ctrlSig;
       for (const spec of specs) {
+        const tileSig = tileSignature(spec.label, spec.accent, spec.subtitle);
+        if (this.tileSigs.get(spec.key) === tileSig && this.activeTilePaths.has(spec.key)) {
+          continue;
+        }
         this.paintTile(spec.key, spec.label, spec.accent, spec.subtitle);
       }
     }
@@ -371,6 +382,7 @@ export class RerunWorkerStreamController {
       this.session.encodeImageStatic(nextPath, img.width, img.height, img.rgba),
     );
     this.activeTilePaths.set(key, nextPath);
+    this.tileSigs.set(key, tileSignature(label, accent, subtitle));
   }
 
   /**

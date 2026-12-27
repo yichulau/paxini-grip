@@ -299,6 +299,34 @@ describe("RerunWorkerStreamController: selection_change, deduplication, throttli
     expect(mock.channels[0].closed).toBe(true);
   });
 
+  it("repaints only the control tiles whose label/accent changed (fast selection feedback)", () => {
+    const mock = makeMockViewer();
+    const ctrl = new RerunWorkerStreamController({ viewer: mock.viewer, nowMs: () => 0 });
+    ctrl.openFreshSession();
+    const snap = makeSnapshot();
+    ctrl.syncHudAndControls(snap, makeControlState({ canUndo: false }));
+    const before = new Map(ctrl.activeTilePathMap);
+    const packetsBefore = mock.channels[0].packets.length;
+
+    // Only the Undo tile changes (disabled -> red): exactly one Clear + one Image packet.
+    ctrl.syncHudAndControls(snap, makeControlState({ canUndo: true }));
+    const after = new Map(ctrl.activeTilePathMap);
+    for (const [key, path] of before) {
+      if (key === "undo") expect(after.get(key)).not.toBe(path);
+      else expect(after.get(key)).toBe(path);
+    }
+    expect(mock.channels[0].packets.length - packetsBefore).toBe(2);
+
+    // A language switch repaints every tile (labels change) and stays clickable.
+    ctrl.syncHudAndControls({ ...snap, lang: "zh" }, makeControlState({ canUndo: true, lang: "zh" }));
+    for (const [key, path] of after) {
+      if (!key.startsWith("lang_")) expect(ctrl.activeTilePathMap.get(key)).not.toBe(path);
+    }
+    const langMs = ctrl.activeTilePathMap.get("lang_ms")!;
+    expect(ctrl.handleSelectionChange([{ type: "entity", entityPath: `/${langMs}` }])).toBe("lang_ms");
+    ctrl.dispose();
+  });
+
   it("throttles 91 Hz tactile frames to 20 Hz and recycles the recording channel at maxVisualFramesPerSession", () => {
     const mock = makeMockViewer();
     let clockMs = 0;

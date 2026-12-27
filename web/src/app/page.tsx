@@ -8,7 +8,8 @@ const RerunWorkerShell = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="rerun-boot">
+      <div className="rerun-boot" role="status" aria-live="polite">
+        <span className="rerun-spinner" aria-hidden="true" />
         <span>Loading Rerun Worker Mode…</span>
       </div>
     ),

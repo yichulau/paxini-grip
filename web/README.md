@@ -65,6 +65,15 @@ npm run build                # Production Next.js build (no rustc required)
 npm run dev                  # Local dev server at http://localhost:3000
 ```
 
+### Real-browser smoke test (production build, never uploads)
+
+`e2e/smoke.cjs` drives headless Chromium (WebGL 2 via SwiftShader, so Rerun really renders) against `next start`, with a fake GEN4 board on `navigator.serial` (`e2e/fakeSerial.cjs`), `/api/*` fulfilled in the browser, and every non-localhost request aborted. It checks that both WASM assets return 200, that the Rerun `<canvas>` renders non-blank pixels, the 91 Hz indicator, calibration / labels / recording / simulated pinch through real in-Rerun tile clicks (`selection_change`), a mocked upload with no secret header, Demo Mode isolation, and EN / id-ID / ZH / BM switching, with zero console or page errors. Playwright is used from a global install (`npm i -g playwright && npx playwright install chromium`).
+
+```bash
+npm run build
+npm run e2e:smoke   # spawns `next start` on a free port; screenshots -> /tmp/paxini-rerun-web-screenshots
+```
+
 To rebuild the Rust WASM RRD encoder from source (requires Rust `wasm32-unknown-unknown` target + `wasm-bindgen` 0.2.131):
 
 ```bash
