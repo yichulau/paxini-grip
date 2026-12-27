@@ -10,11 +10,15 @@ import {
 } from "@/lib/server";
 import { makeSyntheticCapturedPinch } from "./fixtures";
 
-const TEST_ENV: Record<string, string> = {
+const TEST_ENV_NO_SECRET: Record<string, string> = {
   PAXINI_HF_WRITE_TOKEN: "test_mock_write_token_value_1234567890",
-  PAXINI_UPLOAD_ACCESS_SECRET: "paxini-test-access-secret-2026",
   PAXINI_HF_DATASET_REPO: DEFAULT_PUBLIC_DATASET_REPO,
   PAXINI_HF_DATASET_ALLOWLIST: DEFAULT_PUBLIC_DATASET_REPO,
+};
+
+const TEST_ENV: Record<string, string> = {
+  ...TEST_ENV_NO_SECRET,
+  PAXINI_UPLOAD_ACCESS_SECRET: "paxini-test-access-secret-2026",
 };
 
 interface StoredMockFile {
@@ -356,9 +360,73 @@ describe("Vercel upload backend: fail-closed env, auth, mock blocking, overwrite
     const healthOk = handleHealthRequest(TEST_ENV);
     expect(healthOk.status).toBe(200);
     expect(healthOk.body.configured).toBe(true);
+
+    // PAXINI_UPLOAD_ACCESS_SECRET is optional: configured is true when unset or blank
+    const healthNoSecret = handleHealthRequest(TEST_ENV_NO_SECRET);
+    expect(healthNoSecret.status).toBe(200);
+    expect(healthNoSecret.body.configured).toBe(true);
+
+    const healthBlankSecret = handleHealthRequest({
+      ...TEST_ENV_NO_SECRET,
+      PAXINI_UPLOAD_ACCESS_SECRET: "   ",
+    });
+    expect(healthBlankSecret.status).toBe(200);
+    expect(healthBlankSecret.body.configured).toBe(true);
+
+    // If someone sets a short/placeholder secret explicitly, fail closed with 503
+    const healthBadSecret = handleHealthRequest({
+      ...TEST_ENV_NO_SECRET,
+      PAXINI_UPLOAD_ACCESS_SECRET: "short",
+    });
+    expect(healthBadSecret.status).toBe(503);
+    expect(healthBadSecret.body.configured).toBe(false);
   });
 
-  it("rejects missing or wrong access secret with 401", async () => {
+  it("allows unauthenticated uploads and returns 400 empty_body (not 401) when PAXINI_UPLOAD_ACCESS_SECRET is unset", async () => {
+    // Empty unauthenticated POST must return 400 empty_body, never 401
+    const emptyReq = new Request("https://collector.example.vercel.app/api/upload", {
+      method: "POST",
+    });
+    const emptyRes = await handleUploadRequest(emptyReq, { env: TEST_ENV_NO_SECRET });
+    expect(emptyRes.status).toBe(400);
+    expect(emptyRes.body.code).toBe("empty_body");
+
+    // Valid physical archive succeeds without Authorization header
+    const state = makeFreshState("lfs");
+    const mockFetch = createMockHfFetch(state);
+    const shift = await makePackedShift({ seed: 77, shiftId: "shift_no_secret" });
+    const uploadReq = new Request("https://collector.example.vercel.app/api/upload", {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body: new Uint8Array(shift.zipBytes).buffer,
+    });
+    const res = await handleUploadRequest(uploadReq, {
+      env: TEST_ENV_NO_SECRET,
+      fetchImpl: mockFetch,
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.uploaded).toBe(true);
+    expect(res.body.remotePath).toBe("shifts/2026-12-27/shift_no_secret.zip");
+
+    // Mock archive is still blocked even without an upload secret
+    const mockShift = await makePackedShift({
+      seed: 78,
+      shiftId: "shift_no_secret_mock",
+      isMock: true,
+    });
+    const mockRes = await handleUploadRequest(
+      new Request("https://collector.example.vercel.app/api/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: new Uint8Array(mockShift.zipBytes).buffer,
+      }),
+      { env: TEST_ENV_NO_SECRET, fetchImpl: mockFetch },
+    );
+    expect(mockRes.status).toBe(400);
+    expect(mockRes.body.code).toBe("mock_upload_blocked");
+  });
+
+  it("rejects missing or wrong access secret with 401 when PAXINI_UPLOAD_ACCESS_SECRET is set", async () => {
     const archive = await makePackedShift({ seed: 2, shiftId: "shift_auth_test" });
 
     const noAuth = await handleUploadRequest(

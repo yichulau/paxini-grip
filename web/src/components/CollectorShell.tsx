@@ -552,10 +552,8 @@ function PendingTable({ rows, tr, lang }: { rows: PendingRow[]; tr: Tr; lang: st
 }
 
 function UploadStep({ c, tr }: { c: Collector; tr: Tr }) {
-  const ids = { secret: useId() };
   const pending = c.realRows.length;
-  const canUpload =
-    pending > 0 && !c.secretProblem && c.publicAck && !c.uploading && c.mode === "real";
+  const canUpload = pending > 0 && c.publicAck && !c.uploading && c.mode === "real";
   const datasetUrl = `https://huggingface.co/datasets/${c.datasetRepo}`;
 
   if (c.mode === "demo") {
@@ -604,28 +602,7 @@ function UploadStep({ c, tr }: { c: Collector; tr: Tr }) {
         <span>{tr("web_public_ack")}</span>
       </label>
 
-      <div className="field" style={{ marginTop: 8 }}>
-        <label htmlFor={ids.secret}>{tr("web_access_secret")}</label>
-        <input
-          id={ids.secret}
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          value={c.accessSecret}
-          aria-invalid={c.secretProblem === "web_err_hf_token"}
-          aria-describedby={`${ids.secret}-help`}
-          onChange={(e) => c.setAccessSecret(e.target.value)}
-        />
-        <span id={`${ids.secret}-help`} className="help">
-          {c.secretProblem === "web_err_hf_token" ? (
-            <span style={{ color: "var(--err)", fontWeight: 600 }}>{tr("web_err_hf_token")}</span>
-          ) : (
-            tr("web_access_secret_hint")
-          )}
-        </span>
-      </div>
-
-      <label className="check">
+      <label className="check" style={{ marginTop: 8 }}>
         <input type="checkbox" checked={c.autoUpload} onChange={(e) => c.setAutoUpload(e.target.checked)} />
         <span>{tr("web_auto_upload")}</span>
       </label>
@@ -646,9 +623,9 @@ function UploadStep({ c, tr }: { c: Collector; tr: Tr }) {
           {tr("web_download_backup")}
         </button>
       </div>
-      {pending > 0 && !canUpload && !c.uploading && (
+      {pending > 0 && !canUpload && !c.uploading && !c.publicAck && (
         <p className="hint" style={{ marginTop: 6 }}>
-          {!c.publicAck ? tr("web_upload_need_ack") : c.secretProblem ? tr(c.secretProblem) : null}
+          {tr("web_upload_need_ack")}
         </p>
       )}
       <p className="hint" style={{ marginTop: 6 }}>{tr("web_backup_hint")}</p>

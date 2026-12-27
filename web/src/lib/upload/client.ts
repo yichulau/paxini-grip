@@ -116,7 +116,7 @@ export class MockUploadBlockedError extends Error {
 
 export async function uploadArchivePart(params: {
   archive: PackedShiftArchive;
-  accessSecret: string;
+  accessSecret?: string;
   endpointUrl?: string;
   fetchImpl?: typeof fetch;
 }): Promise<UploadPartResponse> {
@@ -124,24 +124,25 @@ export async function uploadArchivePart(params: {
   const endpoint = params.endpointUrl ?? "/api/upload";
   const doFetch = params.fetchImpl ?? globalThis.fetch.bind(globalThis);
 
-  if (!accessSecret.trim()) {
-    throw new Error("Upload access secret is required");
-  }
-
   // Copy to standalone ArrayBuffer for BodyInit compatibility
   const bodyCopy = new Uint8Array(archive.zipBytes.byteLength);
   bodyCopy.set(archive.zipBytes);
 
+  const headers: Record<string, string> = {
+    "Content-Type": "application/zip",
+    "X-Paxini-Shift-Id": archive.shiftId,
+    "X-Paxini-Date-Utc": archive.dateUtc,
+    "X-Paxini-Zip-Sha256": archive.zipSha256,
+    "X-Paxini-Content-Sha256": archive.shiftContentSha256,
+  };
+  const trimmedSecret = accessSecret?.trim();
+  if (trimmedSecret) {
+    headers.Authorization = `Bearer ${trimmedSecret}`;
+  }
+
   const response = await doFetch(endpoint, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessSecret.trim()}`,
-      "Content-Type": "application/zip",
-      "X-Paxini-Shift-Id": archive.shiftId,
-      "X-Paxini-Date-Utc": archive.dateUtc,
-      "X-Paxini-Zip-Sha256": archive.zipSha256,
-      "X-Paxini-Content-Sha256": archive.shiftContentSha256,
-    },
+    headers,
     body: bodyCopy.buffer,
   });
 
@@ -168,7 +169,7 @@ export async function uploadArchivePart(params: {
  */
 export async function flushBufferedShiftsToServer(params: {
   buffer: PersistentEpisodeBuffer;
-  accessSecret: string;
+  accessSecret?: string;
   workerId: string;
   endpointUrl?: string;
   maxArchiveBytes?: number;

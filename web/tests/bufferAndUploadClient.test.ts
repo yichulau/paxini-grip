@@ -150,13 +150,46 @@ describe("IndexedDB persistence, shift chunking, and browser upload client", () 
 
     const finalRes = await flushBufferedShiftsToServer({
       buffer: buf3,
-      accessSecret: "super-secret-access-token-1234",
       workerId: "op_test",
       fetchImpl: recoveryFetch,
     });
     expect(finalRes.errors).toEqual([]);
     expect(finalRes.remainingPendingCount).toBe(0);
     expect((await buf3.getStats()).realPendingCount).toBe(0);
+  });
+
+  it("uploads without an Authorization header when no accessSecret is provided", async () => {
+    const dbName = `paxini_test_no_secret_${Date.now()}`;
+    const buf = new PersistentEpisodeBuffer({ dbName });
+    await buf.saveEpisode(await makeBundle(42));
+
+    const seenHeaders: Array<Record<string, string>> = [];
+    const spyFetch: typeof fetch = async (_url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenHeaders.push(headers);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          uploaded: true,
+          deduplicated: false,
+          repoId: "YiChuLau/paxini-paper-bag-tactile-91hz",
+          remotePath: `shifts/2026-12-27/${headers["X-Paxini-Shift-Id"]}.zip`,
+          zipSha256: headers["X-Paxini-Zip-Sha256"],
+          episodeCount: 1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const res = await flushBufferedShiftsToServer({
+      buffer: buf,
+      workerId: "op_test",
+      fetchImpl: spyFetch,
+    });
+    expect(res.errors).toEqual([]);
+    expect(res.uploadedParts.length).toBe(1);
+    expect(seenHeaders[0].Authorization).toBeUndefined();
+    expect(res.remainingPendingCount).toBe(0);
   });
 
   it("blocks mock/demo recordings client-side with zero network calls", async () => {

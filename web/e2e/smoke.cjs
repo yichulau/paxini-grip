@@ -186,10 +186,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await page.getByText("3 unsent recording(s) from an earlier session").waitFor({ timeout: 8000 });
   check("unsent recordings restored after reload", true);
 
-  // Upload: HF token guard, public ack, 401, then success
-  await page.getByLabel("Upload Access Secret").fill("hf_abcdefghijklmnopqrstuv");
-  check("HF token rejected in secret field", await page.getByText("This looks like a Hugging Face").first().isVisible());
-  await page.getByLabel("Upload Access Secret").fill("wrong-secret-0000");
+  // Upload: no password prompt, public ack required, 401 keeps data, then unauthenticated upload succeeds
+  check("no upload password prompt shown", (await page.locator('input[type="password"]').count()) === 0);
   check("upload blocked until public ack", await page.getByRole("button", { name: "Upload now" }).isDisabled());
   await page.getByLabel("I understand that uploaded recordings are public.").check();
   uploadMode = "unauthorized";
@@ -199,7 +197,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("401 keeps all recordings locally", rows2 === 3, String(rows2));
   await page.screenshot({ path: path.join(SHOTS, "05_upload_rejected_secret.png"), fullPage: true });
   uploadMode = "ok";
-  await page.getByLabel("Upload Access Secret").fill("correct-secret-1234");
   await page.getByRole("button", { name: "Upload now" }).click();
   await page.getByText("No recordings waiting.").waitFor({ timeout: 8000 });
   check("successful upload clears local queue", true);
@@ -207,7 +204,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check("exactly one mocked upload request", okUploads.length === 1, String(okUploads.length));
   if (okUploads[0]) {
     const u = okUploads[0];
-    check("upload uses Bearer access secret (not HF token)", u.headers.authorization === "Bearer correct-secret-1234");
+    check("upload sends no Authorization header when passwordless", u.headers.authorization === undefined);
     const files = unzipSync(new Uint8Array(u.body));
     const meta = JSON.parse(strFromU8(files["shift_meta.json"]));
     check("shift_meta worker_id pseudonymized", /^op_[0-9a-f]{16}$/.test(meta.worker_id), meta.worker_id);
