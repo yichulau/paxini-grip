@@ -95,23 +95,30 @@ Confirm:
 - Paxini Grip automatically discovers and prioritizes confirmed PaXini `COM*` ports — workers never select a COM port manually.
 - Verify detected ports via `& $PXG --dry-run` (see `hardware_detection.candidate_ports`).
 
-## 6. Private Hugging Face provisioning (optional)
+## 6. Hugging Face dataset sync provisioning (dataset-only, no model repo needed)
 
-Workers never enter API keys. For stations syncing shifts to private Hugging Face repos:
+Workers never enter API keys. Only **one** fine-grained write token scoped exclusively to the public dataset `YiChuLau/paxini-paper-bag-tactile-91hz` is needed on the Windows workstation. Worker shifts upload under `shifts/<YYYY-MM-DD>/<shift_id>.zip` (with collision protection so baseline `paper_bag_joint_391.zip`, `data/`, `README.md`, and earlier shift archives are never overwritten):
 
 ```powershell
-$env:HF_TOKEN = "<fine-grained-private-hf-token>"
+$env:HF_TOKEN = "<fine-grained-write-token-for-paxini-paper-bag-tactile-91hz>"
 & $PXG provision-worker `
   --device-id glove_win_01 `
   --site-id pabrik_roti_a `
   --language id-ID `
-  --model-repo YiChuLau/paxini-factory-model `
-  --dataset-repo YiChuLau/paxini-factory-shifts `
+  --dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz `
   --hf-token-env HF_TOKEN
 Remove-Item Env:HF_TOKEN
 ```
 
-Offline-only stations: omit the repo/token flags; shifts stay safely on disk in `%LOCALAPPDATA%\PaxiniGrip\data\shifts\`.
+(`--dataset-repo` defaults to `YiChuLau/paxini-paper-bag-tactile-91hz`; `--model-repo` is not required.)
+
+To immediately discover and upload any shifts recorded offline or before provisioning:
+
+```powershell
+& $PXG worker-sync
+```
+
+Offline-only stations: pass `--dataset-repo ""` and omit `--hf-token-env`; shifts stay safely on disk in `%LOCALAPPDATA%\PaxiniGrip\data\shifts\`.
 
 ## 7. Where data lives — upgrades, recovery & uninstall
 

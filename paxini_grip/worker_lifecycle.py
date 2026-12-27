@@ -499,7 +499,12 @@ def load_worker_secret_token(
                 return tok
         except Exception:
             pass
-    for env_key in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+    for env_key in (
+        "PAXINI_HF_WORKER_UPLOAD_TOKEN",
+        "HF_WORKER_UPLOAD_TOKEN",
+        "HF_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+    ):
         val = os.environ.get(env_key, "").strip()
         if val:
             return val

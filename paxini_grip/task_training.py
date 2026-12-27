@@ -24,10 +24,12 @@ strictly to ONE classification task at a time:
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -43,9 +45,23 @@ from .blind_classifier import (
     PHYS_FEATURE_DIM,
     EpisodeTensors,
     TacNet91Hz,
+    _apply_authoritative_correction,
+    _collect_correction_audit_records,
     _conv1d_numpy,
     _default_display_name,
     _default_spoken_template,
+    _discover_dataset_episodes,
+    _is_shift_dataset_dir,
+    _LEGACY_V1_ARCHIVE_SCHEMAS,
+    _read_dir_manifest_schema,
+    _read_dir_timestamps,
+    extract_episode_tensors,
+)
+from .episode_qc import (
+    compute_active_contact_tactile_sha256_from_npz,
+    compute_raw_tactile_sha256_from_npz,
+    is_production_eligible_provenance,
+    normalize_source_provenance,
 )
 from .model_registry import get_git_commit_sha
 from .task_classifiers import (
@@ -53,6 +69,7 @@ from .task_classifiers import (
     TaskScopedClassifier,
 )
 from .task_schema import (
+    CANONICAL_TASK_NAMES,
     DEFAULT_TASK_REGISTRY,
     TASK_SCHEMA_VERSION,
     TaskDataGateConfig,
@@ -314,10 +331,19 @@ def train_and_evaluate_task(
     force_promote: bool = False,
     manual_override_nonprod: bool = False,
     override_reason: str = "",
+    pilot_collection_only: bool = False,
+    allow_auto_promote: bool = True,
+    candidate_is_experimental: bool = False,
 ) -> TaskTrainingResult:
     """Run the complete isolated per-task eligibility -> data gate -> split -> train -> eval -> promote flow."""
     tdef = registry.get(task_name)
     store = TaskModelStore(models_root, tdef.name, registry=registry)
+
+    env_pilot_only = os.environ.get("PAXINI_PILOT_COLLECTION_ONLY", "").strip().lower() in ("1", "true", "yes")
+    env_disallow_promote = os.environ.get("PAXINI_ALLOW_AUTO_PROMOTE", "").strip().lower() in ("0", "false", "no")
+    effective_pilot_collection_only = bool(pilot_collection_only) or env_pilot_only
+    effective_allow_auto_promote = bool(allow_auto_promote) and (not effective_pilot_collection_only) and (not env_disallow_promote)
+    effective_experimental = bool(candidate_is_experimental) or bool(allow_non_physical)
 
     # 1. Per-task eligibility filtering + raw/active tactile SHA-256 deduplication
     eligible_pairs: List[Tuple[Dict[str, Any], EpisodeTensors, float]] = []
@@ -431,7 +457,10 @@ def train_and_evaluate_task(
         seed=seed,
         enforce_dimensions=enforce_split_dimensions,
     )
-    assert_zero_group_leakage(splits, dimensions=enforce_split_dimensions)
+    leakage_dims = tuple(
+        dict.fromkeys([*enforce_split_dimensions, "raw_tactile_sha256", "active_contact_tactile_sha256"])
+    )
+    assert_zero_group_leakage(splits, dimensions=leakage_dims)
 
     train_items = splits["train"]
     val_items = splits["val"]
@@ -501,8 +530,13 @@ def train_and_evaluate_task(
             parent_model_id = str(active_prod_entry.get("model_id") or "")
             prod_specimens_total = int(active_prod_entry.get("unique_physical_specimen_count", 0))
 
-    # 6. Independent per-task fail-closed promotion gate (preserves full Section 17 defaults)
-    gate_cfg = promotion_gate_config or NoRegressionGateConfig(production_mode=True)
+    # 6. Independent per-task fail-closed promotion gate (preserves full Section 17 defaults
+    #    and strictly disables auto-promotion / activation in collection-only pilot mode).
+    base_gate_cfg = promotion_gate_config or NoRegressionGateConfig(production_mode=True)
+    gate_cfg = replace(
+        base_gate_cfg,
+        allow_auto_promote=bool(base_gate_cfg.allow_auto_promote) and effective_allow_auto_promote,
+    )
     decision = evaluate_promotion_gate(
         cand_metrics,
         prod_metrics,
@@ -515,6 +549,8 @@ def train_and_evaluate_task(
         force_promote=force_promote,
         manual_override_nonprod=manual_override_nonprod,
         override_reason=override_reason,
+        pilot_collection_only=effective_pilot_collection_only,
+        candidate_is_experimental=effective_experimental,
     )
 
     # Lock/verify this task's protected benchmark split
@@ -549,6 +585,9 @@ def train_and_evaluate_task(
             "seed": int(seed),
             "enforce_split_dimensions": list(enforce_split_dimensions),
             "data_gate": gate_res.gate_config.to_dict(),
+            "pilot_collection_only": effective_pilot_collection_only,
+            "allow_auto_promote": effective_allow_auto_promote,
+            "candidate_is_experimental": effective_experimental,
         },
         unique_episode_count=len(items),
         unique_physical_specimen_count=gate_res.unique_specimens_total,
@@ -572,3 +611,529 @@ def train_and_evaluate_task(
         artifact_path=str(store.layout.active_model_path if decision.promoted else cand_npz),
         registry_entry=entry,
     )
+
+
+# ---------------------------------------------------------------------------
+# Reconciled Multi-Shift Dataset Loader & Task Candidate Reporting
+# ---------------------------------------------------------------------------
+
+
+def compute_task_data_gate_counts_needed(data_gate: Mapping[str, Any]) -> Dict[str, Any]:
+    """Compute human-readable counts needed to satisfy a task's unique physical specimen gate."""
+    cfg = dict(data_gate.get("gate_config") or {})
+    min_total = int(cfg.get("min_unique_specimens_total", 8))
+    min_per_class = int(cfg.get("min_unique_specimens_per_class", 4))
+    min_classes = int(cfg.get("min_classes_meeting_threshold", 2))
+    total_have = int(data_gate.get("unique_specimens_total", 0))
+    by_class = {str(k): int(v) for k, v in dict(data_gate.get("unique_specimens_by_class") or {}).items()}
+    elig_classes = list(data_gate.get("eligible_classes") or [])
+
+    total_needed = max(0, min_total - total_have)
+    classes_needed = max(0, min_classes - len(elig_classes))
+    per_class_needed: Dict[str, int] = {
+        cls_name: max(0, min_per_class - cnt)
+        for cls_name, cnt in sorted(by_class.items())
+    }
+
+    if bool(data_gate.get("passed", False)):
+        summary = (
+            f"READY ({total_have}/{min_total} specimens; "
+            f"{len(elig_classes)}/{min_classes} classes >= {min_per_class}: {by_class})"
+        )
+    else:
+        parts = [f"have {total_have}/{min_total} total specimens"]
+        if total_needed > 0:
+            parts.append(f"need +{total_needed} total")
+        if classes_needed > 0:
+            parts.append(
+                f"have {len(elig_classes)}/{min_classes} classes with >= {min_per_class} specimens "
+                f"(by_class={by_class or {}})"
+            )
+        summary = "INSUFFICIENT_DATA: " + "; ".join(parts)
+
+    return {
+        "passed": bool(data_gate.get("passed", False)),
+        "unique_specimens_total": total_have,
+        "min_unique_specimens_total": min_total,
+        "additional_specimens_needed_total": total_needed,
+        "eligible_classes_count": len(elig_classes),
+        "min_classes_meeting_threshold": min_classes,
+        "additional_classes_needed": classes_needed,
+        "min_unique_specimens_per_class": min_per_class,
+        "unique_specimens_by_class": by_class,
+        "additional_specimens_needed_by_class": per_class_needed,
+        "summary": summary,
+    }
+
+
+def load_task_samples_from_dataset_dirs(
+    dataset_dirs: Sequence[Union[Path, str]],
+    *,
+    trusted_legacy_base_dirs: Optional[Sequence[Union[Path, str]]] = None,
+    allow_non_physical_provenance: bool = False,
+    registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+) -> Tuple[List[TaskLabeledSample], Dict[str, Any]]:
+    """Load, deduplicate, reconcile corrections/undos, and upgrade all episodes into schema v2 samples.
+
+    Preserves every PR #11 / Section 4 / Section 5 invariant:
+      - Physical-original provenance enforcement (replays, synthetic, augmented, derived blocked).
+      - Canonical ``raw_tactile_sha256`` and ``active_contact_tactile_sha256`` deduplication.
+      - Chronological ``corrections.jsonl`` reconciliation partitioned strictly by physical
+        provenance so latest worker undos and supervisor label corrections ALWAYS win and
+        replays can NEVER undo or alter physical recordings.
+      - Schema v2 orthogonal field preservation (``freshness``, ``product_identity``,
+        ``proofing_condition``, ``texture_firmness``) without ever guessing missing fields.
+    """
+    dirs = [Path(d) for d in dataset_dirs if Path(d).exists()]
+    trusted_resolved: Optional[Set[Path]] = (
+        {Path(p).resolve() for p in trusted_legacy_base_dirs}
+        if trusted_legacy_base_dirs is not None
+        else None
+    )
+
+    def _dir_trusts_legacy_missing(d: Path) -> bool:
+        if trusted_resolved is not None:
+            return d.resolve() in trusted_resolved
+        if _is_shift_dataset_dir(d):
+            return False
+        return _read_dir_manifest_schema(d) in _LEGACY_V1_ARCHIVE_SCHEMAS
+
+    # Pass 1: discover all occurrences and group by canonical raw/active tactile SHA-256
+    by_digest: Dict[str, List[Dict[str, Any]]] = {}
+    active_to_primary: Dict[str, str] = {}
+    digest_order: List[str] = []
+    occ_by_dir_ep: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    dir_trust_legacy_map: Dict[str, bool] = {}
+    order_idx = 0
+    raw_discovered = 0
+
+    for d in dirs:
+        man_ts, pack_ts = _read_dir_timestamps(d)
+        trust_legacy = _dir_trusts_legacy_missing(d)
+        dir_trust_legacy_map[str(d)] = trust_legacy
+        for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
+            raw_discovered += 1
+            raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
+            active_sha = compute_active_contact_tactile_sha256_from_npz(npz_path)
+            if raw_sha in by_digest:
+                group_key = raw_sha
+            elif active_sha and active_sha in active_to_primary:
+                group_key = active_to_primary[active_sha]
+            else:
+                group_key = raw_sha
+                by_digest[group_key] = []
+                digest_order.append(group_key)
+                if active_sha:
+                    active_to_primary[active_sha] = group_key
+
+            occ_obj = {
+                "npz_path": npz_path,
+                "source_dir": d,
+                "meta": dict(meta),
+                "digest": raw_sha,
+                "active_contact_sha": active_sha,
+                "trust_legacy_missing": trust_legacy,
+                "manifest_updated_at": man_ts,
+                "archive_packed_at": pack_ts,
+                "order_idx": order_idx,
+            }
+            by_digest[group_key].append(occ_obj)
+            ep_key_id = str(meta.get("episode_id") or npz_path.stem).strip()
+            if ep_key_id:
+                occ_by_dir_ep[(str(d), ep_key_id)] = occ_obj
+            order_idx += 1
+
+    # Pass 2: collect chronological corrections.jsonl partitioned strictly by physical provenance
+    all_corrections = _collect_correction_audit_records(dirs)
+    latest_physical_corr_by_sha: Dict[str, Dict[str, Any]] = {}
+    latest_physical_corr_by_dir_ep: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    latest_non_physical_corr_by_dir_ep: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def _correction_is_physical(corr_rec: Dict[str, Any]) -> bool:
+        c_dir = str(corr_rec.get("_source_dir") or "")
+        c_eid = str(corr_rec.get("episode_id") or "").strip()
+        src_occ = occ_by_dir_ep.get((c_dir, c_eid))
+        trust_leg = dir_trust_legacy_map.get(c_dir, False)
+        if src_occ is not None:
+            src_ok, _ = is_production_eligible_provenance(
+                src_occ["meta"],
+                trust_legacy_missing=bool(src_occ["trust_legacy_missing"]),
+                allow_non_physical=False,
+            )
+            if not src_ok:
+                return False
+        c_src = normalize_source_provenance(corr_rec.get("source_provenance"))
+        c_orig = normalize_source_provenance(corr_rec.get("original_source_provenance"))
+        if c_src is not None or c_orig is not None:
+            corr_ok, _ = is_production_eligible_provenance(
+                corr_rec,
+                trust_legacy_missing=trust_leg,
+                allow_non_physical=False,
+            )
+            return corr_ok
+        return src_occ is not None or trust_leg
+
+    for corr in all_corrections:
+        c_eid = str(corr.get("episode_id") or "").strip()
+        c_dir = str(corr.get("_source_dir") or "")
+        if _correction_is_physical(corr):
+            for sha_key in ("raw_tactile_sha256", "content_sha256"):
+                c_sha = str(corr.get(sha_key) or "").strip().lower()
+                if c_sha:
+                    latest_physical_corr_by_sha[c_sha] = corr
+            if c_dir and c_eid:
+                latest_physical_corr_by_dir_ep[(c_dir, c_eid)] = corr
+        else:
+            if c_dir and c_eid:
+                latest_non_physical_corr_by_dir_ep[(c_dir, c_eid)] = corr
+
+    def _occurrence_rank(occ: Dict[str, Any]) -> Tuple[int, int, str, int, int, int, int]:
+        m = occ["meta"]
+        prod_prov_ok, _ = is_production_eligible_provenance(
+            m,
+            trust_legacy_missing=bool(occ["trust_legacy_missing"]),
+            allow_non_physical=False,
+        )
+        mut_ts = max(
+            str(m.get("corrected_at_utc") or ""),
+            str(m.get("undone_at_utc") or ""),
+            str(m.get("invalidated_at_utc") or ""),
+        )
+        gt_st = str(m.get("ground_truth_status", "")).strip().lower()
+        is_explicit_excl = bool(m.get("excluded_from_training", False)) or gt_st in ("undone", "invalidated")
+        is_corrected = bool(m.get("was_correction", False)) or gt_st == "corrected"
+        is_mutated = bool(mut_ts or is_explicit_excl or is_corrected)
+        is_gold_silver = str(m.get("trust_tier", "GOLD")).strip().upper() in ("GOLD", "SILVER")
+        tie_order = int(occ["order_idx"]) if is_mutated else -int(occ["order_idx"])
+        return (
+            1 if prod_prov_ok else 0,
+            1 if is_mutated else 0,
+            mut_ts,
+            1 if is_explicit_excl else 0,
+            1 if is_corrected else 0,
+            1 if is_gold_silver else 0,
+            tie_order,
+        )
+
+    samples: List[TaskLabeledSample] = []
+    skipped_duplicates = 0
+    skipped_empty_signal = 0
+    skipped_invalid_record = 0
+    fp_rows: List[Tuple[Any, ...]] = []
+
+    for group_key in digest_order:
+        occs = by_digest[group_key]
+        if len(occs) > 1:
+            skipped_duplicates += len(occs) - 1
+        winner = max(occs, key=_occurrence_rank)
+        npz_path = Path(winner["npz_path"])
+        d = Path(winner["source_dir"])
+        meta = dict(winner["meta"])
+        digest = str(winner["digest"])
+        active_sha = str(winner.get("active_contact_sha") or "")
+        src_ep_id = str(meta.get("episode_id") or npz_path.stem)
+
+        winner_is_physical, _ = is_production_eligible_provenance(
+            meta,
+            trust_legacy_missing=bool(winner["trust_legacy_missing"]),
+            allow_non_physical=False,
+        )
+        if winner_is_physical:
+            auth_corr = (
+                latest_physical_corr_by_sha.get(digest.lower())
+                or latest_physical_corr_by_sha.get(str(meta.get("content_sha256") or "").strip().lower())
+                or latest_physical_corr_by_dir_ep.get((str(d), src_ep_id))
+            )
+        else:
+            auth_corr = latest_non_physical_corr_by_dir_ep.get((str(d), src_ep_id))
+        if auth_corr is not None:
+            corr_ts = str(auth_corr.get("timestamp_utc") or "")
+            meta_mut_ts = max(
+                str(meta.get("corrected_at_utc") or ""),
+                str(meta.get("undone_at_utc") or ""),
+                str(meta.get("invalidated_at_utc") or ""),
+            )
+            if not meta_mut_ts or not corr_ts or corr_ts >= meta_mut_ts:
+                meta = _apply_authoritative_correction(meta, auth_corr)
+
+        # Ensure canonical hashes computed from the actual .npz are always stamped onto meta
+        meta["raw_tactile_sha256"] = digest
+        meta["content_sha256"] = digest
+        if active_sha:
+            meta["active_contact_tactile_sha256"] = active_sha
+        if isinstance(meta.get("worker_collection_record"), dict):
+            wcr = dict(meta["worker_collection_record"])
+            wcr["raw_tactile_sha256"] = digest
+            if active_sha:
+                wcr["active_contact_tactile_sha256"] = active_sha
+            if isinstance(wcr.get("provenance"), dict):
+                wcr_p = dict(wcr["provenance"])
+                wcr_p["raw_tactile_sha256"] = digest
+                if active_sha:
+                    wcr_p["active_contact_tactile_sha256"] = active_sha
+                wcr["provenance"] = wcr_p
+            meta["worker_collection_record"] = wcr
+
+        try:
+            canonical = upgrade_legacy_record(
+                meta,
+                trust_legacy_provenance=bool(winner["trust_legacy_missing"]),
+                registry=registry,
+            )
+            canonical["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
+                canonical,
+                registry=registry,
+                trust_legacy_missing=bool(winner["trust_legacy_missing"]),
+                allow_non_physical=bool(allow_non_physical_provenance),
+            )
+        except Exception:
+            skipped_invalid_record += 1
+            continue
+
+        try:
+            with np.load(npz_path, allow_pickle=False) as arrs:
+                ep = extract_episode_tensors(
+                    arrs["timestamps_s"],
+                    arrs["tactile_taxels"],
+                    arrs["resultant_wrench"],
+                    arrs["contact_metrics"],
+                    finger_names=meta.get("finger_names") or None,
+                )
+        except Exception:
+            skipped_empty_signal += 1
+            continue
+
+        if ep.n_frames < 5 or ep.peak_fz_n < 0.15:
+            skipped_empty_signal += 1
+            continue
+
+        was_correction = bool(meta.get("was_correction", False)) or bool(canonical.get("label_corrections"))
+        trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
+        sample_weight = 2.0 if was_correction else (1.0 if trust_tier == "GOLD" else 0.7)
+
+        samples.append(TaskLabeledSample(record=canonical, tensors=ep, sample_weight=sample_weight))
+        fp_rows.append(
+            (
+                digest,
+                str(canonical.get("physical_specimen_id") or ""),
+                canonical.get("product_identity"),
+                canonical.get("freshness"),
+                canonical.get("proofing_condition"),
+                canonical.get("texture_firmness"),
+                bool(canonical.get("excluded_from_training", False)),
+                str(canonical.get("ground_truth_status") or ""),
+                str(canonical.get("source_provenance") or ""),
+                str(canonical.get("label_source") or ""),
+                round(float(sample_weight), 4),
+            )
+        )
+
+    fp_rows.sort()
+    task_fp = hashlib.sha256(json.dumps(fp_rows, default=str).encode("utf-8")).hexdigest()
+
+    per_task_gates: Dict[str, Dict[str, Any]] = {}
+    for tname in registry.list_tasks():
+        g = evaluate_task_data_gate(
+            tname,
+            [s.record for s in samples],
+            registry=registry,
+        )
+        g_dict = g.to_dict()
+        g_dict["counts_needed"] = compute_task_data_gate_counts_needed(g_dict)
+        per_task_gates[tname] = g_dict
+
+    summary = {
+        "source_dirs": [str(d) for d in dirs],
+        "raw_episodes_discovered": raw_discovered,
+        "reconciled_samples": len(samples),
+        "skipped_duplicates": skipped_duplicates,
+        "skipped_empty_signal": skipped_empty_signal,
+        "skipped_invalid_record": skipped_invalid_record,
+        "correction_audit_count": len(all_corrections),
+        "task_dataset_fingerprint": task_fp,
+        "task_data_gates": per_task_gates,
+    }
+    return samples, summary
+
+
+def run_task_scoped_training_suite(
+    samples: Sequence[TaskLabeledSample],
+    *,
+    models_root: Union[Path, str],
+    tasks: Sequence[Union[str, TaskName]] = CANONICAL_TASK_NAMES,
+    registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    enforce_split_dimensions: Sequence[str] = ("physical_specimen_id",),
+    val_fraction: float = 0.15,
+    test_fraction: float = 0.25,
+    seed: int = 42,
+    l2_reg: float = 0.10,
+    allow_non_physical: bool = False,
+    pilot_collection_only: bool = False,
+    allow_auto_promote: bool = True,
+    candidate_is_experimental: bool = False,
+    force_promote: bool = False,
+    manual_override_nonprod: bool = False,
+    override_reason: str = "",
+    code_commit: Optional[str] = None,
+) -> Dict[str, TaskTrainingResult]:
+    """Run isolated task-scoped training across all requested tasks without touching Gen-3."""
+    results: Dict[str, TaskTrainingResult] = {}
+    for task in tasks:
+        tdef = registry.get(task)
+        res = train_and_evaluate_task(
+            tdef.name,
+            samples,
+            models_root=models_root,
+            registry=registry,
+            enforce_split_dimensions=enforce_split_dimensions,
+            val_fraction=val_fraction,
+            test_fraction=test_fraction,
+            seed=seed,
+            l2_reg=l2_reg,
+            allow_non_physical=allow_non_physical,
+            trust_legacy_provenance=False,
+            pilot_collection_only=pilot_collection_only,
+            allow_auto_promote=allow_auto_promote,
+            candidate_is_experimental=candidate_is_experimental,
+            force_promote=force_promote,
+            manual_override_nonprod=manual_override_nonprod,
+            override_reason=override_reason,
+            code_commit=code_commit,
+        )
+        results[tdef.name] = res
+    return results
+
+
+def format_task_candidates_report_markdown(
+    task_results: Mapping[str, Union[TaskTrainingResult, Mapping[str, Any]]],
+    *,
+    ingestion_summary: Optional[Mapping[str, Any]] = None,
+    pilot_collection_only: bool = True,
+    models_root: Optional[Union[Path, str]] = None,
+    dataset_fingerprint: str = "",
+) -> str:
+    """Render a readable Markdown inspection report for all task-scoped candidate models."""
+    now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    lines: List[str] = [
+        "# PaXini Task-Scoped Candidate Training Report",
+        "",
+        f"- **Updated (UTC):** `{now_utc}`",
+        f"- **Collection-Only Pilot Mode:** `{'ENABLED (no automatic promotion; Gen-3 unchanged)' if pilot_collection_only else 'DISABLED'}`",
+    ]
+    if models_root is not None:
+        lines.append(f"- **Task Models Root:** `{Path(models_root) / 'tasks'}`")
+    if dataset_fingerprint:
+        lines.append(f"- **Task Dataset Fingerprint:** `{dataset_fingerprint[:16]}`")
+    if ingestion_summary:
+        lines.append(
+            f"- **Ingested Reconciled Samples:** `{ingestion_summary.get('reconciled_samples', 0)}` "
+            f"(raw discovered: `{ingestion_summary.get('raw_episodes_discovered', 0)}`, "
+            f"dedup skipped: `{ingestion_summary.get('skipped_duplicates', 0)}`, "
+            f"corrections reconciled: `{ingestion_summary.get('correction_audit_count', 0)}`)"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Task Overview",
+            "",
+            "| Task | Status | Eligible Eps | Unique Specimens | Data Gate | Split (tr/val/bench) | Holdout Acc | Macro-F1 | Candidate Artifact |",
+            "| :--- | :--- | ---: | ---: | :--- | :---: | ---: | ---: | :--- |",
+        ]
+    )
+
+    normalized_results: List[Tuple[str, Dict[str, Any]]] = []
+    for tname, raw in task_results.items():
+        d = raw.to_dict() if isinstance(raw, TaskTrainingResult) else dict(raw)
+        normalized_results.append((str(tname), d))
+
+    for tname, d in normalized_results:
+        elig = dict(d.get("eligibility_summary") or {})
+        gate = dict(d.get("data_gate") or {})
+        needed = compute_task_data_gate_counts_needed(gate)
+        splits = dict(d.get("split_counts") or {})
+        cm = d.get("candidate_metrics") or {}
+        split_str = (
+            f"`{splits.get('train', 0)}` / `{splits.get('val', 0)}` / `{splits.get('benchmark', 0)}`"
+            if splits
+            else "—"
+        )
+        acc_str = f"**{float(cm['accuracy']) * 100:.1f}%**" if cm else "—"
+        f1_str = f"{float(cm['macro_f1']) * 100:.1f}%" if cm else "—"
+        art = f"`{d['artifact_path']}`" if d.get("artifact_path") else "—"
+        gate_cell = "READY" if needed["passed"] else needed["summary"]
+        lines.append(
+            f"| `{tname}` | `{d.get('status', 'UNKNOWN')}` | `{elig.get('eligible_samples', 0)}` | "
+            f"`{needed['unique_specimens_total']}` | {gate_cell} | {split_str} | "
+            f"{acc_str} | {f1_str} | {art} |"
+        )
+
+    for tname, d in normalized_results:
+        gate = dict(d.get("data_gate") or {})
+        needed = compute_task_data_gate_counts_needed(gate)
+        elig = dict(d.get("eligibility_summary") or {})
+        lines.extend(["", f"### Task: `{tname}`", ""])
+        lines.append(f"- **Status:** `{d.get('status', 'UNKNOWN')}` (`promoted={bool(d.get('promoted', False))}`)")
+        lines.append(
+            f"- **Eligibility:** `{elig.get('eligible_samples', 0)}` / `{elig.get('total_input_samples', 0)}` "
+            f"reconciled samples eligible (dedup skipped: `{elig.get('dedup_skipped', 0)}`)"
+        )
+        if elig.get("ineligible_reason_counts"):
+            lines.append(f"- **Ineligible Reason Counts:** `{json.dumps(elig['ineligible_reason_counts'], sort_keys=True)}`")
+
+        if not needed["passed"] or d.get("status") == "INSUFFICIENT_DATA":
+            lines.append(
+                f"- **Data Gate (`INSUFFICIENT_DATA`):** Have `{needed['unique_specimens_total']}` unique physical specimen(s) "
+                f"(minimum total required: `{needed['min_unique_specimens_total']}`, "
+                f"additional total needed: `{needed['additional_specimens_needed_total']}`)."
+            )
+            lines.append(
+                f"- **Per-Class Specimens:** `{needed['unique_specimens_by_class']}` "
+                f"(need >= `{needed['min_classes_meeting_threshold']}` classes with >= `{needed['min_unique_specimens_per_class']}` "
+                f"unique physical specimens each; additional per-class needed: `{needed['additional_specimens_needed_by_class']}`)."
+            )
+            for reason in gate.get("reasons") or ():
+                lines.append(f"  - {reason}")
+            continue
+
+        cm = dict(d.get("candidate_metrics") or {})
+        pd_dec = dict(d.get("promotion_decision") or {})
+        reg_entry = dict(d.get("registry_entry") or {})
+        lines.append(f"- **Candidate Generation:** `Gen {d.get('generation')}` (`{reg_entry.get('model_id', '')}`)")
+        lines.append(f"- **Candidate Artifact:** `{d.get('artifact_path')}`")
+        if models_root is not None:
+            lines.append(f"- **Task Registry:** `{Path(models_root) / 'tasks' / tname / 'registry.json'}`")
+        lines.append(f"- **Unique Physical Specimens by Class:** `{needed['unique_specimens_by_class']}`")
+        if cm:
+            cal = dict(cm.get("calibration") or {})
+            lat = dict(cm.get("inference_latency_ms") or {})
+            ood = dict(cm.get("unknown_object_detection") or {})
+            lines.append(
+                f"- **Holdout Metrics (locked unseen-specimen benchmark, n={cm.get('n', 0)}, specimens={cm.get('unique_specimens', 0)}):** "
+                f"Accuracy = **{float(cm.get('accuracy', 0.0)) * 100:.1f}%**, "
+                f"Macro-F1 = **{float(cm.get('macro_f1', 0.0)) * 100:.1f}%**, "
+                f"FAR = `{float(cm.get('false_acceptance_rate', 0.0)) * 100:.1f}%`, "
+                f"FRR = `{float(cm.get('false_rejection_rate', 0.0)) * 100:.1f}%`, "
+                f"ECE = `{cal.get('ece', 0.0)}`, Brier = `{cal.get('brier_score', 0.0)}`, "
+                f"OOD False Alarm = `{float(ood.get('false_ood_alarm_rate', 0.0)) * 100:.1f}%`, "
+                f"Latency p50/p95 = `{lat.get('p50', 0.0):.2f}` / `{lat.get('p95', 0.0):.2f}` ms"
+            )
+            per_cls = dict(cm.get("per_class") or {})
+            if per_cls:
+                lines.extend(
+                    [
+                        "",
+                        "| Class | Precision | Recall | F1 | Support |",
+                        "| :--- | ---: | ---: | ---: | ---: |",
+                    ]
+                )
+                for cls_name, stats in sorted(per_cls.items()):
+                    lines.append(
+                        f"| `{cls_name}` | {float(stats.get('precision', 0.0)) * 100:.1f}% | "
+                        f"{float(stats.get('recall', 0.0)) * 100:.1f}% | "
+                        f"{float(stats.get('f1', 0.0)) * 100:.1f}% | {int(stats.get('support', 0))} |"
+                    )
+        if pd_dec.get("reasons"):
+            lines.append(f"- **Promotion Gate Verdict:** `{pd_dec.get('decision_code', '')}` — {'; '.join(pd_dec['reasons'])}")
+
+    return "\n".join(lines) + "\n"

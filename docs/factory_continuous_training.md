@@ -21,34 +21,23 @@ End-to-end setup for deploying **4-tip PaXini GEN4 gloves + MacBook + Webcam** t
 
 ---
 
-## Step 1 — Create Least-Privilege Role-Scoped Private Hugging Face Tokens (2 Minutes)
+## Step 1 — Hugging Face Dataset Sync Configuration (Dataset-Only, Public Dataset)
 
-Never share a single admin/master token between worker laptops and the central training server. Create **Fine-grained** tokens at **https://huggingface.co/settings/tokens** per role:
+For the Collection-First Pilot deployment, worker shifts upload to the existing **public** Hugging Face dataset `YiChuLau/paxini-paper-bag-tactile-91hz` under `shifts/<YYYY-MM-DD>/<shift_id>.zip` (collision-safe; never touches `paper_bag_joint_391.zip`, `data/`, or `README.md`).
 
-- **`admin` (`PAXINI_HF_ADMIN_TOKEN`)** — one-time repo bootstrap ONLY (strictly rejected in worker contexts).
-- **`worker_upload` (`PAXINI_HF_WORKER_UPLOAD_TOKEN`)** — Write access ONLY to `YiChuLau/paxini-factory-shifts` (cannot overwrite central models).
-- **`worker_model_download` (`PAXINI_HF_WORKER_DOWNLOAD_TOKEN`)** — Read-only access to `YiChuLau/paxini-factory-model`.
-- **`central_training` (`PAXINI_HF_CENTRAL_TRAINING_TOKEN`)** — Read access to shifts & models on the AWS trainer.
-- **`model_publication` (`PAXINI_HF_MODEL_PUBLISH_TOKEN`)** — Write access ONLY to `YiChuLau/paxini-factory-model` for gated Gen-N promotions.
+- **Worker workstation (`worker_upload`)** — requires only **one** fine-grained write token scoped exclusively to `YiChuLau/paxini-paper-bag-tactile-91hz` (no model repo needed).
+- **Central Lightsail server (`central_training`)** — pulls `YiChuLau/paxini-paper-bag-tactile-91hz` **anonymously with no HF token required** (`paxini-data-sync.service` / `deploy/paxini_data_sync.py`).
+- **Model publication (`model_publication`)** — stays strictly **disabled** in pilot collection-only mode (`PAXINI_PILOT_COLLECTION_ONLY=1`, `PAXINI_HF_PUSH_ENABLED=false`) and continues to require a private model repo if ever enabled later.
 
-Before every factory upload, `paxini_grip/hf_sync.py` verifies `private == True` (fail-closed) and uses an atomic on-disk pending queue (`IncrementalSyncManager`) with SHA-256 verification, exponential backoff, duplicate suppression, and crash recovery.
+Before every upload or pull, `paxini_grip/hf_sync.py` verifies repo reachability, enforces private-only on all model repos and non-allowlisted dataset repos, validates `shifts/<date>/<shift_id>.zip` protected-path rules, and verifies SHA-256 checksums.
 
 ```env
-PAXINI_HF_MODEL_REPO=YiChuLau/paxini-factory-model
-PAXINI_HF_DATASET_REPO=YiChuLau/paxini-factory-shifts
-# Put ONLY worker tokens on worker laptops:
-PAXINI_HF_WORKER_UPLOAD_TOKEN=your_worker_upload_token
-PAXINI_HF_WORKER_DOWNLOAD_TOKEN=your_worker_download_token
+PAXINI_HF_DATASET_REPO=YiChuLau/paxini-paper-bag-tactile-91hz
+PAXINI_PILOT_COLLECTION_ONLY=1
+PAXINI_HF_PUSH_ENABLED=false
+# Only needed on worker workstations (not needed on Lightsail for public dataset pull):
+# PAXINI_HF_WORKER_UPLOAD_TOKEN=your_fine_grained_dataset_write_token
 ```
-
-Create both **private** repos and seed them with your current baseline model + 391-ep dataset (using `PAXINI_HF_ADMIN_TOKEN`):
-```bash
-.venv/bin/pip install -e ".[game,vision,factory]"
-.venv/bin/paxini-grip factory-setup \
-  --model-repo YiChuLau/paxini-factory-model \
-  --dataset-repo YiChuLau/paxini-factory-shifts
-```
-Verify on Hugging Face that both repos show the **Private** lock icon.
 
 ---
 
@@ -75,27 +64,29 @@ Verify on Hugging Face that both repos show the **Private** lock icon.
 
 ---
 
-## Step 3 — Set Up Nightly Continuous Retraining on Your AWS Server (5 Minutes)
+## Step 3 — Lightsail Scheduled Sync & Task-Scoped Candidate Training (`/opt/paxini-grip/deploy/`)
 
-A small **CPU-only AWS instance** (e.g. `t3.medium` or `c6i.large`, Ubuntu 22.04/24.04) trains full PyTorch `TacNet-91Hz` (`~8.5k` params) in **~60 seconds** — no GPU instance needed!
+Versioned deployment wrappers live at `deploy/paxini_data_sync.py` and `deploy/paxini_trainer.py`:
+- `deploy/paxini_data_sync.py` pulls `shifts/*.zip` anonymously (no HF token needed) from `YiChuLau/paxini-paper-bag-tactile-91hz`, inspects both root and nested `<fingers>/manifest.json` shift zips, reconciles `corrections.jsonl`, and evaluates both legacy (`PAXINI_NEW_SPECIMEN_TRIGGER=100`) and schema-v2 per-task data gates (`freshness`, `product_identity`, `proofing_condition`, `texture_firmness`).
+- `deploy/paxini_trainer.py` preserves `PAXINI_PILOT_COLLECTION_ONLY=1`, `PAXINI_HF_PUSH_ENABLED=false`, never passes `--force-promote`, keeps Gen-3 `paper_bag_tacnet.npz` untouched, and trains CPU-only task candidates under `/var/lib/paxini/models/tasks/<task>/candidates/` with reports at `/var/lib/paxini/reports/TASK_CANDIDATES_REPORT.md` and `/var/lib/paxini/reports/task_training_summary.json`.
 
-1. SSH into AWS and install the headless training environment (CPU PyTorch wheel):
-   ```bash
-   git clone https://github.com/yichulau/paxini-grip.git
-   cd paxini-grip
-   python3 -m venv .venv
-   .venv/bin/pip install -e ".[factory]"
-   .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
-   ```
-2. Add the same `.env` file on AWS (`HF_TOKEN`, `PAXINI_HF_MODEL_REPO`, `PAXINI_HF_DATASET_REPO`).
-3. Run a manual dry test once to verify everything connects:
-   ```bash
-   .venv/bin/python scripts/continuous_train.py --pull-hf --push-hf
-   ```
-4. Schedule the **nightly 11:00 PM cron job** (`crontab -e`):
-   ```cron
-   0 23 * * * cd /home/ubuntu/paxini-grip && .venv/bin/python scripts/continuous_train.py --pull-hf --push-hf >> /home/ubuntu/paxini-grip/data/factory_cron.log 2>&1
-   ```
+### Replacing pre-existing untracked `deploy/` files on Lightsail during deployment
+Because `deploy/paxini_data_sync.py` and `deploy/paxini_trainer.py` previously existed as untracked local files on `aevo-lightsail`, back them up before `git pull` so git does not abort on untracked file collisions:
+
+```bash
+cd /opt/paxini-grip
+sudo mkdir -p /var/backups/paxini-deploy-$(date -u +%Y%m%dT%H%M%SZ)
+sudo mv deploy/paxini_data_sync.py deploy/paxini_trainer.py /var/backups/paxini-deploy-$(date -u +%Y%m%dT%H%M%SZ)/
+sudo git pull --ff-only origin master
+sudo sed -i 's|^PAXINI_HF_DATASET_REPO=.*|PAXINI_HF_DATASET_REPO=YiChuLau/paxini-paper-bag-tactile-91hz|' /etc/paxini/paxini.env
+sudo systemctl start paxini-data-sync.service
+sudo systemctl start paxini-trainer.service
+```
+
+Manual trigger (collection-only, no auto-promotion):
+```bash
+sudo -u paxini /usr/local/bin/paxini-train --pull-hf
+```
 
 ---
 

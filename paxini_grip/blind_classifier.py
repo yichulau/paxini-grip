@@ -3249,6 +3249,23 @@ def _apply_authoritative_correction(meta: Dict[str, Any], corr: Dict[str, Any]) 
                 out["corrected_at_utc"] = corr_ts
             out["corrected_by"] = str(corr.get("supervisor_id") or corr.get("actor") or "")
             out["correction_reason"] = str(corr.get("reason") or "")
+            # Propagate into correction_history so schema v2 upgrade_legacy_record updates
+            # embedded worker_collection_record orthogonal fields accurately.
+            hist = list(out.get("correction_history") or [])
+            cid = str(corr.get("correction_id") or "")
+            if not any(isinstance(h, dict) and cid and str(h.get("correction_id") or "") == cid for h in hist):
+                hist.append(
+                    {
+                        "correction_id": cid or f"corr_audit_{len(hist) + 1}",
+                        "timestamp_utc": corr_ts,
+                        "old_label": corr.get("old_label"),
+                        "new_label": new_lbl,
+                        "supervisor_id": str(corr.get("supervisor_id") or corr.get("actor") or ""),
+                        "actor": str(corr.get("actor") or corr.get("supervisor_id") or ""),
+                        "reason": str(corr.get("reason") or "supervisor_correction"),
+                    }
+                )
+                out["correction_history"] = hist
             qc_obj = out.get("data_quality_status")
             if isinstance(qc_obj, dict) and str(qc_obj.get("status", "")).upper() in ("UNLABELLED", "SILVER"):
                 qc_copy = dict(qc_obj)

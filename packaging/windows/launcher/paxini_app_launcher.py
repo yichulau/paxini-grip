@@ -51,6 +51,7 @@ MODEL_INJECT = {
 WORKER_HOME_INJECT = {
     "worker",
     "worker-status",
+    "worker-sync",
     "worker-rollback",
     "provision-worker",
     "set-default-language",
