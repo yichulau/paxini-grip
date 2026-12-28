@@ -120,6 +120,63 @@ def _ensure_worker_dirs(worker_home: Path) -> None:
             pass
 
 
+def _seed_bundled_config(app_root: Path, worker_home: Path) -> None:
+    """Seed optional private-build config/credentials/tasks from resources/seed_config/.
+
+    Public GitHub CI builds do not ship a seed_config directory (no-op). Local/private
+    one-click pilot installers may bundle pre-provisioned config/tasks/credentials so a
+    worker only double-clicks a single .exe with zero separate scripts.
+    """
+    seed_dir = app_root / "resources" / "seed_config"
+    if not seed_dir.is_dir():
+        return
+
+    src_cfg = seed_dir / "worker_config.json"
+    dst_cfg = worker_home / "config" / "worker_config.json"
+    if src_cfg.is_file():
+        need_cfg = not dst_cfg.is_file()
+        if not need_cfg:
+            try:
+                existing = json.loads(dst_cfg.read_text(encoding="utf-8"))
+                if not isinstance(existing, dict) or not str(existing.get("hf_dataset_repo", "")).strip():
+                    need_cfg = True
+            except Exception:
+                need_cfg = True
+        if need_cfg:
+            try:
+                cfg_data = json.loads(src_cfg.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict):
+                    raw_dev = str(cfg_data.get("device_id", "")).strip()
+                    if raw_dev in ("", "__AUTO_COMPUTERNAME__"):
+                        host = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "01"
+                        safe_host = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in host).strip("_-")
+                        cfg_data["device_id"] = f"glove_win_{safe_host or '01'}"
+                    dst_cfg.parent.mkdir(parents=True, exist_ok=True)
+                    dst_cfg.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+
+    src_cred = seed_dir / "credentials.json"
+    dst_cred = worker_home / "secrets" / "credentials.json"
+    if src_cred.is_file():
+        need_cred = (not dst_cred.is_file()) or (dst_cred.stat().st_size == 0)
+        if need_cred:
+            try:
+                dst_cred.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_cred, dst_cred)
+            except Exception:
+                pass
+
+    src_tasks = seed_dir / "batch_tasks.json"
+    dst_tasks = worker_home / "config" / "batch_tasks.json"
+    if src_tasks.is_file() and not dst_tasks.is_file():
+        try:
+            dst_tasks.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_tasks, dst_tasks)
+        except Exception:
+            pass
+
+
 def _enforce_pilot_policy(app_root: Path, worker_home: Path) -> Dict[str, str]:
     """Seed/repair pilot_config.env and enforce collection-only locks against hostile env overrides."""
     template = app_root / "resources" / "pilot_config.env"
@@ -445,6 +502,7 @@ def main(
     root = resolve_app_root(app_root)
     home = resolve_worker_home(worker_home)
     _ensure_worker_dirs(home)
+    _seed_bundled_config(root, home)
     pilot_vals = _enforce_pilot_policy(root, home)
 
     args = list(sys.argv[1:] if argv is None else argv)

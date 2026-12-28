@@ -86,3 +86,37 @@ Filename: "{app}\PaxiniGrip.exe"; Description: "{cm:LaunchProgram,{#StringChange
 ; Clean up any transient bytecode or runtime files inside {app}, never touching {localappdata}\PaxiniGrip.
 Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\resources"
+
+[Code]
+function GetUninstallString(): String;
+var
+  sUnInstPath: String;
+  sUnInstallString: String;
+begin
+  sUnInstPath := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8C9E5E3D-4D39-4E3D-9B7A-6D8E4A0B19C4}_is1';
+  sUnInstallString := '';
+  if not RegQueryStringValue(HKCU, sUnInstPath, 'UninstallString', sUnInstallString) then
+    RegQueryStringValue(HKLM, sUnInstPath, 'UninstallString', sUnInstallString);
+  if sUnInstallString = '' then
+  begin
+    if FileExists(ExpandConstant('{localappdata}\Programs\Paxini Grip\unins000.exe')) then
+      sUnInstallString := ExpandConstant('{localappdata}\Programs\Paxini Grip\unins000.exe');
+  end;
+  Result := sUnInstallString;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  sUnInstallString: String;
+  iResultCode: Integer;
+begin
+  Result := '';
+  { Stop any running Paxini Grip background processes before uninstalling/upgrading }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM pythonw.exe /IM rerun.exe', '', SW_HIDE, ewWaitUntilTerminated, iResultCode);
+  { Force clean uninstall of any previous Paxini Grip version (preserves %LOCALAPPDATA%\PaxiniGrip worker data) }
+  sUnInstallString := RemoveQuotes(GetUninstallString());
+  if (sUnInstallString <> '') and FileExists(sUnInstallString) then
+  begin
+    Exec(sUnInstallString, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, iResultCode);
+  end;
+end;

@@ -622,3 +622,33 @@ def test_no_readonly_fsync_calls_in_repo():
                         offenders.append(f"{rel}:{sub.lineno}")
     assert offenders == [], f"Found Windows-incompatible os.fsync() on read-only handle(s): {offenders}"
 
+
+def test_windows_installer_auto_uninstall_and_seed_config(tmp_path: Path, monkeypatch):
+    """Inno Setup script auto-uninstalls prior versions cleanly and launcher seeds optional private seed_config."""
+    iss = (REPO_ROOT / "packaging" / "windows" / "paxini_grip.iss").read_text(encoding="utf-8")
+    for needle in ("PrepareToInstall", "GetUninstallString", "taskkill.exe", "/VERYSILENT /NORESTART /SUPPRESSMSGBOXES"):
+        assert needle in iss, needle
+
+    launcher = _load_module("packaging/windows/launcher/paxini_app_launcher.py", "win_launcher_seed_test")
+    app_root = tmp_path / "app"
+    seed = app_root / "resources" / "seed_config"
+    seed.mkdir(parents=True)
+    worker_home = tmp_path / "worker_home"
+
+    (seed / "worker_config.json").write_text(
+        json.dumps({"device_id": "__AUTO_COMPUTERNAME__", "site_id": "bakery_line_a", "hf_dataset_repo": "org/ds"}),
+        encoding="utf-8",
+    )
+    (seed / "credentials.json").write_text(json.dumps({"hf_token": "tok_dummy_123"}), encoding="utf-8")
+    (seed / "batch_tasks.json").write_text(json.dumps({"tasks": []}), encoding="utf-8")
+
+    monkeypatch.setenv("COMPUTERNAME", "OPS-LAPTOP-02")
+    launcher._ensure_worker_dirs(worker_home)
+    launcher._seed_bundled_config(app_root, worker_home)
+
+    cfg = json.loads((worker_home / "config" / "worker_config.json").read_text(encoding="utf-8"))
+    assert cfg["device_id"] == "glove_win_OPS-LAPTOP-02"
+    assert cfg["hf_dataset_repo"] == "org/ds"
+    assert json.loads((worker_home / "secrets" / "credentials.json").read_text(encoding="utf-8"))["hf_token"] == "tok_dummy_123"
+    assert (worker_home / "config" / "batch_tasks.json").is_file()
+
