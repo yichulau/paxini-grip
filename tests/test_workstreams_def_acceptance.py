@@ -386,6 +386,18 @@ class TestEpisodeCollectionAndAutomatedQC:
         assert QC_REASON_EXCESSIVE_MOVEMENT_ARTEFACTS in r.reason_codes and r.status == QC_STATUS_REVIEW
         triggered.add(QC_REASON_EXCESSIVE_MOVEMENT_ARTEFACTS)
 
+        # 7b. Windows USB burst timestamps (1 ms apart) with normal 0.3 N step MUST NOT false-trigger movement artefacts
+        ts_burst = ts.copy()
+        wr_burst = wr.copy()
+        ts_burst[36] = ts_burst[35] + 0.001
+        wr_burst[36, :, 2] = wr_burst[35, :, 2] + 0.3
+        r_burst = evaluate_episode_qc(
+            timestamps_s=ts_burst, taxels_seq=tax, wrench_seq=wr_burst, metrics_seq=met,
+            ground_truth_label="fresh_soft_bun", ground_truth_source="human_confirmed",
+        )
+        assert QC_REASON_EXCESSIVE_MOVEMENT_ARTEFACTS not in r_burst.reason_codes
+        assert r_burst.status == QC_STATUS_GOLD and r_burst.training_eligible is True
+
         # 8. duplicate_recordings
         r = evaluate_episode_qc(
             timestamps_s=ts, taxels_seq=tax, wrench_seq=wr, metrics_seq=met,

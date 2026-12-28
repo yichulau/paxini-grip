@@ -1278,6 +1278,8 @@ class WorkerModeController:
             return "quality_too_long" if pinch.duration_s > cfg.max_pinch_s else "quality_too_short"
         if "excessive_sensor_saturation" in reasons:
             return "quality_too_hard"
+        if "excessive_movement_artefacts" in reasons:
+            return "hand_moved_retry"
         return "quality_sensor_fault"
 
     @staticmethod

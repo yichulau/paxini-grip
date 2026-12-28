@@ -1064,7 +1064,11 @@ def evaluate_episode_qc(
     spike_ratio = 0.0
     if c_end - c_start >= 5:
         t_c = ts_clean[c_start:c_end]
-        dt_c = np.maximum(np.diff(t_c), 1e-3)
+        # Floor dt to the nominal hardware sampling period (~11 ms at 91 Hz) so Windows/macOS
+        # USB CDC-ACM burst-delivered packets (1-3 ms apart on host monotonic clock) do not
+        # artificially inflate a normal 0.2 N (2-LSB) bread pinch step into a >180 N/s spike.
+        nominal_dt = 1.0 / max(1.0, float(cfg.expected_hz))
+        dt_c = np.maximum(np.diff(t_c), nominal_dt)
         dfz_dt = np.abs(np.diff(fz_per_frame[c_start:c_end])) / dt_c
         max_jerk = float(np.max(dfz_dt)) if dfz_dt.size else 0.0
         spike_ratio = float(np.mean(dfz_dt > cfg.max_movement_jerk_n_per_s)) if dfz_dt.size else 0.0
