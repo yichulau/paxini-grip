@@ -121,3 +121,11 @@ jobs:
             dist/windows-standalone/BUILD_INFO.json
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload secret-free staged runtime directory (for local/private Inno Setup repacks)
+        uses: actions/upload-artifact@v4
+        with:
+          name: paxini-grip-windows-x64-stage
+          path: dist/windows-standalone/work/stage
+          if-no-files-found: error
+          retention-days: 7
