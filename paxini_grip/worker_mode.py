@@ -809,6 +809,7 @@ class WorkerModeController:
         language_selection: bool = False,
         language_selection_timeout_s: float = 45.0,
         on_language_change: Optional[Callable[[str, str], None]] = None,
+        on_hardware_rezero: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.session = session
         self.lang = normalize_language(lang)
@@ -836,6 +837,7 @@ class WorkerModeController:
         self.on_batch_complete = on_batch_complete
         self.on_undo = on_undo
         self.validate_undo = validate_undo
+        self.on_hardware_rezero = on_hardware_rezero
         self.admin_diagnostics = bool(admin_diagnostics)
         self.replay_mode = bool(replay_mode)
         self.allow_replay_online_learning = bool(allow_replay_online_learning)
@@ -870,6 +872,7 @@ class WorkerModeController:
         self._feedback_until = 0.0
         self._cal_retry_after = 0.0
         self._last_frame: Optional[HardwareFrameSample] = None
+        self._recent_fz_history: Deque[Dict[str, float]] = deque(maxlen=15)
         self._last_t = 0.0
         self._resume_phase = WorkerPhase.READY
         self._drift = False
@@ -1061,6 +1064,7 @@ class WorkerModeController:
         was_connected = self.glove_status == "connected"
         self.calibration.on_disconnected()
         self._pinch = None
+        self._recent_fz_history.clear()
         self.glove_status = "reconnecting" if reconnecting else "disconnected"
         self.phase = WorkerPhase.DISCONNECTED
         self._set_instruction("reconnecting_glove" if reconnecting else "connect_glove", "error")
@@ -1077,6 +1081,7 @@ class WorkerModeController:
         if self.phase == WorkerPhase.DISCONNECTED or self.language_selection_pending:
             return None  # calibration waits until the worker has chosen a language
         self._last_frame = frame
+        self._recent_fz_history.append({n: float(v[2]) for n, v in frame.forces_n.items()})
 
         missing = [n for n in self.fingers if n not in frame.forces_n]
         if missing:
@@ -1626,8 +1631,37 @@ class WorkerModeController:
         else:
             self._show_feedback("success", "confirm_saved", t_now)
 
+    def _can_hardware_rezero_drift(
+        self,
+        frame: HardwareFrameSample,
+        *,
+        max_drift_n: float = 2.5,
+        max_ptp_n: float = 0.25,
+    ) -> bool:
+        """Return True when resting force looks like stationary elastomer/clip drift (not an active squeeze)."""
+        from .worker_hardware import evaluate_frame_sensor_health
+
+        if not frame.forces_n:
+            return False
+        health = evaluate_frame_sensor_health(
+            frame,
+            expected_fingers=self.calibration.expected_fingers or None,
+            saturation_threshold_n=self.calibration.saturation_threshold_n,
+        )
+        if any(not h.ok for h in health.values()):
+            return False
+        peak_raw = max(abs(float(v[2])) for v in frame.forces_n.values())
+        if peak_raw > max_drift_n:
+            return False
+        if len(self._recent_fz_history) >= 5:
+            for name in frame.forces_n:
+                vals = [h[name] for h in self._recent_fz_history if name in h]
+                if len(vals) >= 5 and (max(vals) - min(vals)) > max_ptp_n:
+                    return False
+        return True
+
     def request_recalibration(self, now: Optional[float] = None) -> bool:
-        """Explicit recalibration (key R). Refused under load; the prior calibration is preserved."""
+        """Explicit recalibration (key R). Refused under active load; allows stationary drift hardware re-zero."""
         t_now = self._last_t if now is None else float(now)
         if self.glove_status != "connected":
             return False
@@ -1640,25 +1674,57 @@ class WorkerModeController:
             allowed, reason, guidance_key = self.calibration.can_recalibrate(frame)
         else:
             allowed = True
+
+        hw_rezeroed = False
         if not allowed:
-            if guidance_key == "pressure_detected_release":
-                self.alerts.add("alert_recalibration_refused_under_load")
-            else:
-                self.alerts.discard("alert_recalibration_refused_under_load")
-            self._set_guidance(guidance_key)
-            self.audio.play("error")
-            self._event(f"recalibration refused: {reason}")
-            return False
+            can_hw = (
+                self.on_hardware_rezero is not None
+                and guidance_key == "pressure_detected_release"
+                and frame is not None
+                and self._can_hardware_rezero_drift(frame)
+            )
+            if can_hw:
+                try:
+                    hw_rezeroed = bool(self.on_hardware_rezero())
+                except Exception as exc:
+                    self._event(f"hardware zero-tare failed: {exc}")
+                    hw_rezeroed = False
+                if hw_rezeroed:
+                    allowed = True
+            if not allowed:
+                if guidance_key == "pressure_detected_release":
+                    self.alerts.add("alert_recalibration_refused_under_load")
+                else:
+                    self.alerts.discard("alert_recalibration_refused_under_load")
+                self._set_guidance(guidance_key)
+                self.audio.play("error")
+                self._event(f"recalibration refused: {reason}")
+                return False
+        elif self.on_hardware_rezero is not None:
+            try:
+                hw_rezeroed = bool(self.on_hardware_rezero())
+            except Exception as exc:
+                self._event(f"hardware zero-tare skipped: {exc}")
+
         self.alerts.discard("alert_recalibration_refused_under_load")
+        self.alerts.discard("alert_baseline_drift")
+        self._drift = False
+        self._contact = {n: False for n in self.fingers}
         self._pinch = None
+        self._release_t = None
         self.phase = WorkerPhase.CALIBRATING
         self.calibration.state = CalibrationState.CONNECTED
         self._cal_retry_after = t_now
         self._set_feedback("", None)
         self._set_instruction("hold_hand_open", "action")
-        if frame is not None:
-            self._step_calibration(frame, t_now)
-        self._event("recalibration started")
+        if hw_rezeroed:
+            self._last_frame = None
+            self._recent_fz_history.clear()
+            self._event("recalibration started (hardware zero-tare applied)")
+        else:
+            if frame is not None:
+                self._step_calibration(frame, t_now)
+            self._event("recalibration started")
         return True
 
     def toggle_pause(self, now: Optional[float] = None) -> bool:
@@ -2834,6 +2900,18 @@ def run_worker_mode(
             except Exception:
                 pass
         workers.clear()
+
+    def _rezero_live_boards() -> bool:
+        if not workers:
+            return False
+        ok_all = True
+        for w in workers:
+            if not hasattr(w, "rezero_hardware") or not w.rezero_hardware():
+                ok_all = False
+        last_seqs[:] = [0] * len(workers)
+        return ok_all
+
+    controller.on_hardware_rezero = _rezero_live_boards
 
     t0 = time.monotonic()
     print(

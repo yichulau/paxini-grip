@@ -1376,3 +1376,57 @@ def test_undo_after_shift_synced_requeues_shift_so_undo_flags_propagate(tmp_path
     _handle_shift_undo(ep1, sink=sink, sync_queue=sync_queue2, sync=sync2)
     assert sync_queue2.total() == 3
     assert (sync2.status, sync2.pending) == ("queued_offline", 3)
+
+
+def test_recalibration_triggers_hardware_rezero_for_stationary_drift_only(tmp_path: Path):
+    """Explicit Recalibrate clears stationary mid-shift drift via hardware zero-tare, but still refuses active/heavy load."""
+    rig = Rig(tmp_path, target=5)
+
+    rezero_calls = []
+    rig.c.on_hardware_rezero = lambda: (rezero_calls.append(rig.t) or True)
+
+    # 1. Heavy active press (3.5 N) -> MUST refuse and MUST NOT call hardware re-zero
+    for _ in range(10):
+        rig.step({n: 3.5 for n in FINGERS}, z=12)
+    assert rig.c.request_recalibration(now=rig.t) is False
+    assert rezero_calls == []
+    assert "alert_recalibration_refused_under_load" in rig.c.alerts
+
+    # Release back to zero and finish feedback timer
+    rig.idle(2.0)
+
+    # 2. Moving hand (ramp 0.4 -> 1.3 N, ptp > 0.25 N) -> MUST refuse and MUST NOT call hardware re-zero
+    for i in range(10):
+        val = 0.4 + 0.1 * i
+        rig.step({n: val for n in FINGERS}, z=4)
+    assert rig.c.request_recalibration(now=rig.t) is False
+    assert rezero_calls == []
+
+    # 3. Stationary elastomer drift (0.55 N flat across 16 frames, even stuck in PINCHING) -> MUST invoke hardware re-zero
+    for _ in range(16):
+        rig.step({n: 0.55 for n in FINGERS}, z=3)
+    assert rig.c.phase == WorkerPhase.PINCHING
+    assert rig.c.request_recalibration(now=rig.t) is True
+    assert len(rezero_calls) == 1
+    assert rig.c.phase == WorkerPhase.CALIBRATING
+    assert "alert_recalibration_refused_under_load" not in rig.c.alerts
+    assert "alert_baseline_drift" not in rig.c.alerts
+
+    # Fresh post-zero frames at 0.0 N complete calibration cleanly back to READY
+    rig.idle(3.0)
+    assert rig.c.calibration_status == "ready"
+    assert rig.c.phase in (WorkerPhase.READY, WorkerPhase.FEEDBACK)
+
+    # 4. Saturated/faulted finger (25.5 N) -> MUST refuse and MUST NOT call hardware re-zero
+    for _ in range(10):
+        rig.t += DT
+        rig.c.process_frame(
+            HardwareFrameSample(
+                timestamp_s=rig.t,
+                forces_n={"Index-Tip": (0.0, 0.0, 25.5), "Middle-Tip": (0.0, 0.0, 0.0)},
+                distributed_lsb={"Index-Tip": [(0, 0, 255)] * 85, "Middle-Tip": [(0, 0, 0)] * 85},
+            ),
+            rig.t,
+        )
+    assert rig.c.request_recalibration(now=rig.t) is False
+    assert len(rezero_calls) == 1

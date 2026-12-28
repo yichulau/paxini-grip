@@ -282,6 +282,36 @@ class _BoardWorker:
         with self._lock:
             return self._masked_fingers
 
+    def rezero_hardware(self) -> bool:
+        """Pause streaming, run GEN4 firmware zero-tare (0x05), and resume streaming.
+
+        Clears mid-shift silicone elastomer hysteresis / clip resting drift cleanly
+        without requiring the worker to close and reopen the app.
+        """
+        from .sensor import calibrate_high_speed_board
+
+        if self.board is None:
+            return False
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        try:
+            calibrate_high_speed_board(self.board, retries=3)
+        except Exception as exc:
+            self.error = exc
+            return False
+        with self._lock:
+            self._latest_forces = {}
+            self._latest_dist = {}
+            self._masked_fingers = ()
+            self._frame_seq = 0
+        self.error = None
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return True
+
     def close(self) -> None:
         from .sensor import quiesce_high_speed_board
 
