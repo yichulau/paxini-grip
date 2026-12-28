@@ -297,7 +297,7 @@ class _BoardWorker:
             self._thread.join(timeout=2.0)
             self._thread = None
         try:
-            calibrate_high_speed_board(self.board, retries=3)
+            calibrate_high_speed_board(self.board, retries=3, quiesce=True)
         except Exception as exc:
             self.error = exc
             return False

@@ -247,9 +247,10 @@ def board_call_with_retry(
     raise last_exc  # pragma: no cover
 
 
-def calibrate_high_speed_board(board, *, retries: int = 3) -> None:
-    """Stop any active auto-push stream, run GEN4 firmware zero-tare (0x05), and flush RX."""
-    quiesce_high_speed_board(board, attempts=4, quiet_s=0.06, force_disable=True)
+def calibrate_high_speed_board(board, *, retries: int = 3, quiesce: bool = False) -> None:
+    """Run GEN4 firmware zero-tare (0x05) and flush RX (optionally quiescing active auto-push first)."""
+    if quiesce:
+        quiesce_high_speed_board(board, attempts=4, quiet_s=0.06, force_disable=True)
     board_call_with_retry(board, board.calibrate, retries=retries)
     # GEN4 4-finger calibration can emit a trailing 0x17 response / busy window;
     # settle briefly and flush RX so enable_auto_push() never reads stale 0x17 bytes.
