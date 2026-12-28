@@ -2861,7 +2861,9 @@ def run_worker_mode(
                     candidates = list(ports) if ports else detect_paxini_ports()
                     if candidates:
                         try:
-                            new_workers, finger_specs, finger_binding, new_n_pts = _open_boards(candidates, baud, False)
+                            # Run PaXini GEN4 hardware zero-tare on connect so clip/elastomer resting
+                            # bias (~0.4-1.8 N in free air) does not deadlock SafeCalibrationManager.
+                            new_workers, finger_specs, finger_binding, new_n_pts = _open_boards(candidates, baud, True)
                             n_pts_by_name.clear()
                             n_pts_by_name.update(new_n_pts)
                             workers.extend(new_workers)
