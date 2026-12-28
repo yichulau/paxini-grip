@@ -184,7 +184,7 @@ def verify_installer(dist_dir: Path, *, repo_root: Path = REPO_ROOT) -> Dict[str
     sums = verify_sha256sums(dist_root)
     print(f"  Verified {len(sums)} checksum(s): OK", flush=True)
 
-    with tempfile.TemporaryDirectory(prefix="paxini_win_verify_") as td:
+    with tempfile.TemporaryDirectory(prefix="paxini_win_verify_", ignore_cleanup_errors=True) as td:
         root_tmp = Path(td)
         local_appdata = root_tmp / "localappdata"
         install_dir = root_tmp / "install" / "Paxini Grip"
