@@ -183,8 +183,11 @@ def _seed_bundled_config(app_root: Path, worker_home: Path) -> None:
                 need_tasks = True
         if need_tasks:
             try:
+                host = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "W1"
+                dev_tag = "".join(ch for ch in host.upper() if ch.isalnum())[:8] or "W1"
+                raw_tasks = src_tasks.read_text(encoding="utf-8").replace("__DEV__", dev_tag)
                 dst_tasks.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_tasks, dst_tasks)
+                dst_tasks.write_text(raw_tasks, encoding="utf-8")
             except Exception:
                 pass
 

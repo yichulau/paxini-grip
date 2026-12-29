@@ -653,11 +653,13 @@ def test_windows_installer_auto_uninstall_and_seed_config(tmp_path: Path, monkey
     assert (worker_home / "config" / "batch_tasks.json").is_file()
 
     # Newer schedule_version in bundled seed_config upgrades stale batch_tasks.json automatically
+    # and substitutes __DEV__ so two workers on different laptops never collide on batch/specimen IDs.
     (seed / "batch_tasks.json").write_text(
-        json.dumps({"schedule_version": 2, "date": "2026-12-29", "tasks": [{"task_id": "T201"}]}),
+        json.dumps({"schedule_version": 2, "date": "2026-12-29", "tasks": [{"task_id": "T201", "batch_id": "B20261229-__DEV__-CROIS-1"}]}),
         encoding="utf-8",
     )
     launcher._seed_bundled_config(app_root, worker_home)
     upgraded = json.loads((worker_home / "config" / "batch_tasks.json").read_text(encoding="utf-8"))
     assert upgraded["schedule_version"] == 2 and upgraded["tasks"][0]["task_id"] == "T201"
+    assert upgraded["tasks"][0]["batch_id"] == "B20261229-OPSLAPTO-CROIS-1"
 
