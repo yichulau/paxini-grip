@@ -2643,6 +2643,7 @@ def run_worker_mode(
         _import_rerun,
         compute_contact_metrics,
         compute_dome_normals,
+        detect_low_ram_windows,
         log_finger_frame,
         resolve_surface_coords,
     )
@@ -2875,12 +2876,25 @@ def run_worker_mode(
         threading.Thread(target=_sync_loop, daemon=True).start()
 
     rr, _ = _import_rerun()
+    lite_2d = detect_low_ram_windows()
+    viz_hz = 12.0 if (sys.platform == "win32" or lite_2d) else 45.0
     _connect_or_spawn_rerun(rr, "paxini_worker_mode", spawn=spawn, no_viewer=False)
-    hud = WorkerRerunHud(rr, lang=controller.lang, admin_diagnostics=admin_diagnostics, controls=controls)
+    hud = WorkerRerunHud(
+        rr,
+        lang=controller.lang,
+        admin_diagnostics=admin_diagnostics,
+        controls=controls,
+        lite_2d=lite_2d,
+    )
     hud.listen()
     hud.set_fingers([])
     keybuf = ScannerKeyBuffer()
     controller.announce()  # first spoken prompt (language selector or "connect your glove")
+    if lite_2d:
+        print(
+            f"[worker] Low-RAM 2D-lite Rerun UI active (<=9 GiB Windows host; viz={viz_hz:.0f} Hz, 91 Hz recording unaffected)",
+            flush=True,
+        )
 
     workers: List[Any] = []
     finger_specs: List[Tuple[str, str]] = []
@@ -2988,13 +3002,29 @@ def run_worker_mode(
                             frames_seen += 1
                             frame = _frame_from_workers(snaps, finger_binding, now, faults_by_worker=faults_by_worker)
                             reading = controller.process_frame(frame, now)
-                            if reading is not None and now - last_viz_t >= 1.0 / 45.0:
+                            if reading is not None and now - last_viz_t >= 1.0 / viz_hz:
                                 last_viz_t = now
                                 for name, slug in finger_specs:
                                     force = reading.calibrated_forces_n.get(name, (0.0, 0.0, 0.0))
-                                    pts = reading.calibrated_distributed_lsb.get(name, [])
-                                    m = compute_contact_metrics(coords_by_name[name], force[0], force[1], force[2], pts, n_pts_by_name[name])
-                                    log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, pts)
+                                    if lite_2d:
+                                        rr.log(f"signals/fz/{slug}", rr.Scalars(float(force[2])))
+                                        if admin_diagnostics:
+                                            pts = reading.calibrated_distributed_lsb.get(name, [])
+                                            m = compute_contact_metrics(coords_by_name[name], force[0], force[1], force[2], pts, n_pts_by_name[name])
+                                            rr.log(f"signals/shear/{slug}", rr.Scalars(m["shear_n"]))
+                                            rr.log(f"signals/area/{slug}", rr.Scalars(m["area_mm2"]))
+                                    else:
+                                        pts = reading.calibrated_distributed_lsb.get(name, [])
+                                        m = compute_contact_metrics(coords_by_name[name], force[0], force[1], force[2], pts, n_pts_by_name[name])
+                                        log_finger_frame(
+                                            rr,
+                                            slug,
+                                            coords_by_name[name],
+                                            normals_by_name[name],
+                                            m,
+                                            pts,
+                                            show_arrows=(sys.platform != "win32"),
+                                        )
                             if now - rate_t0 >= 2.0:
                                 controller.diagnostics["frame_rate_hz"] = round(frames_seen / (now - rate_t0), 1)
                                 frames_seen, rate_t0 = 0, now

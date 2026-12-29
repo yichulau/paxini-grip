@@ -458,6 +458,47 @@ def ensure_rerun_on_path(
     return prepended
 
 
+def detect_low_ram_windows(*, threshold_gib: float = 9.0) -> bool:
+    """Return True on Windows hosts with <= threshold_gib total RAM (or PAXINI_LITE_UI=1).
+
+    8 GB integrated-GPU laptops (e.g. Intel UHD 620 with 2021 DX12 drivers) can leak
+    tens of MB/s inside DX12 command lists when rendering 4 live 3D dome viewports.
+    Returning True switches Worker Mode to a 100% Rerun-native 2D-lite layout (live Fz
+    curves + banner + status + controls) while keeping 91 Hz tactile recording untouched.
+    """
+    override = os.environ.get("PAXINI_LITE_UI", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            total_gib = float(stat.ullTotalPhys) / float(1024 ** 3)
+            return total_gib <= float(threshold_gib)
+    except Exception:
+        return False
+    return False
+
+
 def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) -> None:
     """Attach to an already-running Rerun viewer on 127.0.0.1:9876, else spawn one."""
     import socket
@@ -480,9 +521,11 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
     else:
         ensure_rerun_on_path()
         rr.init(app_id, spawn=False)
+        mem_limit = "256MiB" if sys.platform == "win32" else "512MiB"
+        srv_limit = "64MiB" if sys.platform == "win32" else "128MiB"
         try:
-            # Cap Rerun RAM so 10-hour continuous 45 Hz factory shifts never OOM-crash rerun.exe.
-            rr.spawn(memory_limit="512MiB", server_memory_limit="128MiB")
+            # Cap Rerun RAM so 10-hour continuous factory shifts never OOM-crash rerun.exe.
+            rr.spawn(memory_limit=mem_limit, server_memory_limit=srv_limit)
         except TypeError:
             rr.spawn()
 
@@ -1608,6 +1651,7 @@ def build_worker_mode_blueprint(
     show_diagnostics: bool = False,
     banner: bool = True,
     control_keys: Sequence[str] = (),
+    lite_2d: bool = False,
 ):
     """Simplified Worker Mode blueprint; diagnostics tab ONLY with ``--admin-diagnostics``."""
     from .i18n import t
@@ -1628,7 +1672,7 @@ def build_worker_mode_blueprint(
     else:
         instruction_view = rrb.TextDocumentView(origin=prim["instruction"], name=t("hud_instruction", lang))
     status_view = rrb.TextDocumentView(origin=prim["status"], name=t("app_title", lang))
-    if prim["domes"]:
+    if prim["domes"] and not lite_2d:
         domes = rrb.Horizontal(
             *[
                 rrb.Spatial3DView(
@@ -1646,6 +1690,9 @@ def build_worker_mode_blueprint(
             row_shares=[0.74, 0.26],
             name=t("view_tactile", lang),
         )
+    elif prim["domes"]:
+        # 2D-lite mode for 8 GB / integrated-GPU laptops: full-height live Fz curves, zero 3D viewports.
+        tactile = rrb.TimeSeriesView(origin=prim["force_trace"], name="Fz (N)")
     else:
         tactile = rrb.TextDocumentView(origin="worker/instruction", name=t("view_tactile", lang))
     body = rrb.Horizontal(status_view, tactile, column_shares=[0.38, 0.62])
@@ -1841,13 +1888,14 @@ class WorkerRerunHud:
     """Owns the Worker Mode blueprint, HUD logging, and optional clickable Rerun control tiles."""
 
     def __init__(self, rr, *, lang: str = "en", admin_diagnostics: bool = False,
-                 controls: bool = True, banner: bool = True) -> None:
+                 controls: bool = True, banner: bool = True, lite_2d: bool = False) -> None:
         import threading
         from queue import SimpleQueue
 
         self.rr = rr
         self.lang = lang
         self.admin = bool(admin_diagnostics)
+        self.lite_2d = bool(lite_2d)
         self.show_diagnostics = False
         self.banner = bool(banner) and _pil_available()
         self.controls_enabled = bool(controls) and self.banner and hasattr(rr, "Viewer")
@@ -1893,6 +1941,7 @@ class WorkerRerunHud:
                 show_diagnostics=self.show_diagnostics,
                 banner=self.banner,
                 control_keys=self.control_keys(),
+                lite_2d=self.lite_2d,
             ),
             make_active=True,
             make_default=True,
@@ -1909,7 +1958,7 @@ class WorkerRerunHud:
             if self.admin:
                 rr.log(f"signals/shear/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.6), static=True)
                 rr.log(f"signals/area/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.6), static=True)
-            if coords_by_name and name in coords_by_name:
+            if (not self.lite_2d) and coords_by_name and name in coords_by_name:
                 coords = coords_by_name[name]
                 rr.log(
                     f"sensor/{slug}/surface/shell",

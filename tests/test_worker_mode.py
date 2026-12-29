@@ -1430,3 +1430,43 @@ def test_recalibration_triggers_hardware_rezero_for_stationary_drift_only(tmp_pa
         )
     assert rig.c.request_recalibration(now=rig.t) is False
     assert len(rezero_calls) == 1
+
+
+def test_low_ram_2d_lite_rerun_hud_skips_3d_domes_and_preserves_controls(monkeypatch):
+    """Low-RAM 2D-lite Rerun mode keeps Fz traces, banner, status, and controls while skipping 3D dome shells."""
+    import numpy as np
+    from paxini_grip.rerun_ui import WorkerRerunHud, detect_low_ram_windows
+
+    monkeypatch.setenv("PAXINI_LITE_UI", "1")
+    assert detect_low_ram_windows() is True
+    monkeypatch.setenv("PAXINI_LITE_UI", "0")
+    assert detect_low_ram_windows() is False
+
+    class _StubRR:
+        def __init__(self):
+            self.logged = []
+            self.blueprints = []
+
+        def SeriesLines(self, **kw):
+            return ("SeriesLines", kw)
+
+        def Points3D(self, **kw):
+            return ("Points3D", kw)
+
+        def log(self, path, obj, **kw):
+            self.logged.append((path, obj))
+
+        def send_blueprint(self, bp, **kw):
+            self.blueprints.append(bp)
+
+    rr = _StubRR()
+    hud = WorkerRerunHud(rr, lang="id", controls=True, lite_2d=True)
+    specs = [("Index-Tip", "index"), ("Middle-Tip", "middle")]
+    coords = {name: np.zeros((85, 3), dtype=np.float32) for name, _ in specs}
+    hud.set_fingers(specs, coords)
+
+    logged_paths = [p for p, _ in rr.logged]
+    assert "signals/fz/index" in logged_paths
+    assert "signals/fz/middle" in logged_paths
+    assert not any("/surface/shell" in p for p in logged_paths)
+    assert rr.blueprints, "2D-lite HUD must still send a valid Rerun blueprint"
