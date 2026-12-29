@@ -479,7 +479,12 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
         rr.connect_grpc()
     else:
         ensure_rerun_on_path()
-        rr.init(app_id, spawn=True)
+        rr.init(app_id, spawn=False)
+        try:
+            # Cap Rerun RAM so 10-hour continuous 45 Hz factory shifts never OOM-crash rerun.exe.
+            rr.spawn(memory_limit="512MiB", server_memory_limit="128MiB")
+        except TypeError:
+            rr.spawn()
 
 
 def _init_rerun_session(
@@ -1989,6 +1994,7 @@ class WorkerRerunHud:
 
         if not self.controls_enabled:
             return False
+        self._viewer_url = url
         try:
             self._viewer = self.rr.Viewer.connect(url)
         except Exception:
@@ -2000,17 +2006,31 @@ class WorkerRerunHud:
     def _listen(self) -> None:
         previous = ""
         misses = 0
+        url = getattr(self, "_viewer_url", "")
         while not self._closing.wait(0.1):
             try:
                 items = self._viewer.get_selection().items
                 misses = 0
             except Exception:
+                # Try reconnecting before treating a transient Windows RPC stall as a closed viewer.
+                if url and hasattr(self.rr, "Viewer") and hasattr(self.rr.Viewer, "connect"):
+                    try:
+                        self._viewer = self.rr.Viewer.connect(url)
+                        items = self._viewer.get_selection().items
+                        misses = 0
+                        path = getattr(items[0], "entity_path", "").strip("/") if len(items) == 1 else ""
+                        if path != previous and path in self._buttons.values():
+                            self._events.put(path.split("/")[2])
+                        previous = path
+                        continue
+                    except Exception:
+                        pass
                 misses += 1
                 if misses >= 4:
                     if not self._closing.is_set():
                         self._events.put("quit")
                     return
-                if self._closing.wait(1.0):
+                if self._closing.wait(2.0 if url else 1.0):
                     return
                 continue
             path = getattr(items[0], "entity_path", "").strip("/") if len(items) == 1 else ""
