@@ -169,12 +169,24 @@ def _seed_bundled_config(app_root: Path, worker_home: Path) -> None:
 
     src_tasks = seed_dir / "batch_tasks.json"
     dst_tasks = worker_home / "config" / "batch_tasks.json"
-    if src_tasks.is_file() and not dst_tasks.is_file():
-        try:
-            dst_tasks.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_tasks, dst_tasks)
-        except Exception:
-            pass
+    if src_tasks.is_file():
+        need_tasks = not dst_tasks.is_file()
+        if not need_tasks:
+            try:
+                src_j = json.loads(src_tasks.read_text(encoding="utf-8"))
+                dst_j = json.loads(dst_tasks.read_text(encoding="utf-8"))
+                src_ver = (int(src_j.get("schedule_version", 0)), str(src_j.get("date", "")))
+                dst_ver = (int(dst_j.get("schedule_version", 0)), str(dst_j.get("date", "")))
+                if src_ver > dst_ver:
+                    need_tasks = True
+            except Exception:
+                need_tasks = True
+        if need_tasks:
+            try:
+                dst_tasks.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_tasks, dst_tasks)
+            except Exception:
+                pass
 
 
 def _enforce_pilot_policy(app_root: Path, worker_home: Path) -> Dict[str, str]:
