@@ -1128,3 +1128,45 @@ def test_worker_sync_and_provisioning_handle_missing_token_gracefully(
     assert "--hf-token-env HF_TOKEN" in res["reason"]
 
 
+def test_sync_and_dataset_discovery_strip_calibrated_wrench_n_bloat(tmp_path: Path):
+    """Regression: scanning cumulative shift zips drops bulk `calibrated_wrench_n` arrays to prevent OOM."""
+    import zipfile
+    from paxini_grip.blind_classifier import _discover_dataset_episodes
+
+    ds_dir = tmp_path / "ds"
+    (ds_dir / "episodes").mkdir(parents=True)
+    npz_p = ds_dir / "episodes" / "ep_0001.npz"
+    npz_p.write_bytes(b"dummy")
+    meta_p = ds_dir / "episodes" / "ep_0001_meta.json"
+    meta_payload = {
+        "episode_id": "ep_0001",
+        "object_label": "white_sandwich_bread",
+        "raw_tactile_sha256": "a" * 64,
+        "calibrated_wrench_n": [[[0.1, 0.2, 0.3]] * 4 for _ in range(400)],
+    }
+    meta_p.write_text(json.dumps(meta_payload), encoding="utf-8")
+    (ds_dir / "manifest.json").write_text(
+        json.dumps({"episodes": [{"episode_id": "ep_0001", "npz_file": "episodes/ep_0001.npz", "meta_file": "episodes/ep_0001_meta.json"}]}),
+        encoding="utf-8",
+    )
+
+    discovered = _discover_dataset_episodes(ds_dir)
+    assert len(discovered) == 1
+    assert "calibrated_wrench_n" not in discovered[0][2]
+    assert discovered[0][2]["object_label"] == "white_sandwich_bread"
+
+    zp = tmp_path / "shift.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.write(ds_dir / "manifest.json", "manifest.json")
+        zf.write(npz_p, "episodes/ep_0001.npz")
+        zf.write(meta_p, "episodes/ep_0001_meta.json")
+
+    data_sync_mod = _load_module("deploy/paxini_data_sync.py", "deploy_paxini_data_sync_strip_wrench")
+    info = data_sync_mod._inspect_zip(zp)
+    assert info["valid"] is True
+    assert len(info["occurrences"]) == 1
+    assert "calibrated_wrench_n" not in info["occurrences"][0]["meta"]
+    assert info["occurrences"][0]["meta"]["object_label"] == "white_sandwich_bread"
+
+
+

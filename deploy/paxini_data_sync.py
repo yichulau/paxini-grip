@@ -91,6 +91,9 @@ def _join_zip_rel(prefix: str, rel: str) -> str:
     return f"{prefix}/{rel_clean}"
 
 
+_HEAVY_UNUSED_META_KEYS = ("calibrated_wrench_n",)
+
+
 def _resolve_episode_meta(
     zf: zipfile.ZipFile,
     names: Set[str],
@@ -98,8 +101,13 @@ def _resolve_episode_meta(
     npz_ref: str,
     prefix: str,
 ) -> Dict[str, Any]:
-    """Merge per-episode *_meta.json (if present in zip) with manifest row."""
-    merged = dict(ep)
+    """Merge per-episode *_meta.json (if present in zip) with manifest row.
+
+    Drops bulk per-frame diagnostic arrays (e.g. ``calibrated_wrench_n``) that are never
+    used by reconciliation or gating so scanning hundreds of cumulative shift zips stays
+    within a small constant memory footprint.
+    """
+    merged = {k: v for k, v in ep.items() if k not in _HEAVY_UNUSED_META_KEYS}
     candidates: List[str] = []
     if ep.get("meta_file"):
         candidates.append(_join_zip_rel(prefix, str(ep["meta_file"])))
@@ -111,6 +119,8 @@ def _resolve_episode_meta(
             try:
                 per_ep = json.loads(zf.read(cand))
                 if isinstance(per_ep, dict):
+                    for hk in _HEAVY_UNUSED_META_KEYS:
+                        per_ep.pop(hk, None)
                     merged.update(per_ep)
             except Exception:
                 pass

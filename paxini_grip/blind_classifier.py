@@ -3080,6 +3080,7 @@ def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path
                 try:
                     loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     if isinstance(loaded_meta, dict):
+                        loaded_meta.pop("calibrated_wrench_n", None)
                         meta.update(loaded_meta)
                     else:
                         meta["excluded_from_training"] = True
@@ -3109,6 +3110,7 @@ def _discover_dataset_episodes(root_dir: Path) -> List[Tuple[Path, Optional[Path
                 try:
                     loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     if isinstance(loaded_meta, dict):
+                        loaded_meta.pop("calibrated_wrench_n", None)
                         meta = loaded_meta
                     else:
                         meta = {
