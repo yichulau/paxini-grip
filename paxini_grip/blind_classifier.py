@@ -379,7 +379,7 @@ def _conv1d_numpy(x: np.ndarray, w: np.ndarray, b: np.ndarray, padding: int) -> 
 
 @dataclass
 class EpisodeTensors:
-    """Deterministic physical feature vector + normalized 6x64 temporal tensor for one grasp."""
+    """Deterministic physical feature vector + normalized 6x64 temporal tensor + optional 10x85 spatial map."""
 
     x_phys: np.ndarray              # (28,) float32
     x_seq: np.ndarray               # (6, 64) float32
@@ -389,6 +389,8 @@ class EpisodeTensors:
     duration_s: float
     peak_fz_n: float
     active_taxels_peak: int
+    x_spatial: Optional[np.ndarray] = None      # (10, 85) float32 contact-weighted dome fingerprint
+    x_extra_phys: Optional[np.ndarray] = None   # (12,) float32 spatial & multi-finger descriptors
 
 
 def _fallback_metrics_from_raw(
@@ -513,6 +515,8 @@ def _empty_episode_tensors(finger_names: Tuple[str, ...]) -> EpisodeTensors:
         duration_s=0.0,
         peak_fz_n=0.0,
         active_taxels_peak=0,
+        x_spatial=np.zeros((10, 85), dtype=np.float32),
+        x_extra_phys=np.zeros((12,), dtype=np.float32),
     )
 
 
@@ -924,6 +928,13 @@ def extract_episode_tensors(
         "finger_shear_cv": round(finger_shear_cv, 3),
     }
 
+    from .tacnet_v2 import extract_spatial_from_taxels
+
+    x_spatial, x_extra_phys = extract_spatial_from_taxels(
+        tax_raw[:t_len, :n_f],
+        wr_raw[:t_len, :n_f],
+    )
+
     return EpisodeTensors(
         x_phys=x_phys,
         x_seq=x_seq,
@@ -933,6 +944,8 @@ def extract_episode_tensors(
         duration_s=duration_s,
         peak_fz_n=peak_fz_max_finger,
         active_taxels_peak=active_taxels_peak,
+        x_spatial=x_spatial,
+        x_extra_phys=x_extra_phys,
     )
 
 
@@ -1228,6 +1241,12 @@ class TacNet91Hz:
         ood_dist = self.mahalanobis_distance(z)
         is_ood = ood_dist > float(self.ood_threshold[0])
         return logits, probs, z, ood_dist, is_ood
+
+    def forward_episode(
+        self,
+        ep: EpisodeTensors,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, bool]:
+        return self.forward(ep.x_phys, ep.x_seq)
 
     def mahalanobis_distance(self, z: np.ndarray, centroids: Optional[np.ndarray] = None) -> float:
         """Compute ``sqrt(min_c (z - mu_c)^T inv_cov (z - mu_c))``."""
@@ -1986,10 +2005,19 @@ class OnlineRecursiveAdapter:
             )
         return op_pred, online_pred
 
+    def _forward_backbone(
+        self,
+        ep: EpisodeTensors,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, bool]:
+        fn = getattr(self.backbone, "forward_episode", None)
+        if callable(fn):
+            return fn(ep)
+        return self.backbone.forward(ep.x_phys, ep.x_seq)
+
     def predict(self, ep: EpisodeTensors) -> BlindPrediction:
-        """Predict class using frozen `TacNet91Hz` blended with Tier-1 online head."""
+        """Predict class using frozen backbone (`TacNet91Hz` or `TacNetV2`) blended with Tier-1 online head."""
         with self._lock:
-            _, p_base, z, ood_dist_base, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+            _, p_base, z, ood_dist_base, _ = self._forward_backbone(ep)
 
             # No online updates yet -> pure backbone output
             if not self._samples:
@@ -2143,7 +2171,7 @@ class OnlineRecursiveAdapter:
             # Always record pre-update prediction BEFORE mutating online state
             pre_pred = pre_update_prediction if pre_update_prediction is not None else self.predict(ep)
             frozen_pred = self.predict_frozen(ep)
-            _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+            _, _, z, _, _ = self._forward_backbone(ep)
             phi = self._joint_feature(z, ep.x_phys)
 
             self._push_undo_snapshot()
@@ -2225,7 +2253,7 @@ class OnlineRecursiveAdapter:
                         "was_correction": bool(was_correction),
                     }
                 )
-                _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+                _, _, z, _, _ = self._forward_backbone(ep)
                 phi = self._joint_feature(z, ep.x_phys)
                 new_samples.append(
                     _OnlineSample(
@@ -2292,7 +2320,7 @@ class OnlineRecursiveAdapter:
             # Precompute embeddings before mutating state
             new_samples: List[_OnlineSample] = []
             for ep in episodes:
-                _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+                _, _, z, _, _ = self._forward_backbone(ep)
                 phi = self._joint_feature(z, ep.x_phys)
                 new_samples.append(
                     _OnlineSample(

@@ -2101,8 +2101,13 @@ def run_paper_bag_challenge(
     live_dir = Path(live_dataset_dir)
 
     if model_p.exists():
-        backbone = TacNet91Hz.load(model_p)
-        print(f"Loaded TacNet91Hz Gen {backbone.model_generation} from {model_p} ({len(backbone.class_names)} classes)")
+        from .tacnet_v2 import load_tactile_model
+
+        backbone = load_tactile_model(model_p)
+        print(
+            f"Loaded {type(backbone).__name__} Gen {backbone.model_generation} from {model_p} "
+            f"({len(backbone.class_names)} classes)"
+        )
     else:
         if game_mode:
             raise FileNotFoundError(model_p)

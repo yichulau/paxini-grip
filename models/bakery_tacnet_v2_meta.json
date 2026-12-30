@@ -1,0 +1,60 @@
+{
+  "schema": "paxini_tacnet_v2",
+  "architecture": "tacnet_v2_spatial",
+  "model_generation": 4,
+  "class_names": [
+    "croissant|verified_fresh",
+    "croissant|verified_stale",
+    "soft_bun|verified_fresh",
+    "soft_bun|verified_stale",
+    "white_sandwich_bread|verified_fresh",
+    "white_sandwich_bread|verified_stale"
+  ],
+  "display_names": {
+    "croissant|verified_fresh": "Fresh Croissant",
+    "croissant|verified_stale": "Stale Croissant",
+    "soft_bun|verified_fresh": "Fresh Soft Bun",
+    "soft_bun|verified_stale": "Stale Soft Bun",
+    "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread",
+    "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread"
+  },
+  "qa_status_map": {
+    "croissant|verified_fresh": "PASS",
+    "croissant|verified_stale": "REJECT",
+    "soft_bun|verified_fresh": "PASS",
+    "soft_bun|verified_stale": "REJECT",
+    "white_sandwich_bread|verified_fresh": "PASS",
+    "white_sandwich_bread|verified_stale": "REJECT"
+  },
+  "spoken_templates": {
+    "croissant|verified_fresh": "Fresh Croissant! {confidence_pct:.0f} percent sure \u2014 crisp flaky crust, pass.",
+    "croissant|verified_stale": "Stale Croissant! {confidence_pct:.0f} percent sure \u2014 reject.",
+    "soft_bun|verified_fresh": "Fresh Soft Bun! {confidence_pct:.0f} percent sure \u2014 springy crumb, pass.",
+    "soft_bun|verified_stale": "Stale Soft Bun! {confidence_pct:.0f} percent sure \u2014 hardened crumb, reject.",
+    "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 soft rebound, pass.",
+    "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 firm stale crumb, reject."
+  },
+  "total_episodes": 2039,
+  "holdout_accuracy": 0.7474,
+  "accuracy_history": [],
+  "ablation": {
+    "temporal_only_6class_acc": 0.65,
+    "spatial_85taxel_6class_acc": 0.7474,
+    "spatial_gain_pp": 9.7
+  },
+  "metrics": {
+    "cv_folds": 5,
+    "joint_6class_acc": 0.7474,
+    "joint_6class_macro_f1": 0.7398,
+    "marginal_3sku_acc": 0.8073,
+    "marginal_blind_freshness_acc": 0.844,
+    "sku_conditioned_freshness_acc": 0.8931,
+    "per_sku_freshness_acc": {
+      "croissant": 0.9137,
+      "soft_bun": 0.8932,
+      "white_sandwich_bread": 0.8702
+    },
+    "temperature": 1.0633,
+    "ood_threshold": 8.0359
+  }
+}
