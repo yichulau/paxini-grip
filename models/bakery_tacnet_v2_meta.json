@@ -1,7 +1,7 @@
 {
   "schema": "paxini_tacnet_v2",
   "architecture": "tacnet_v2_spatial",
-  "model_generation": 4,
+  "model_generation": 5,
   "class_names": [
     "croissant|verified_fresh",
     "croissant|verified_stale",
@@ -35,26 +35,41 @@
     "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 firm stale crumb, reject."
   },
   "total_episodes": 2039,
-  "holdout_accuracy": 0.7474,
+  "holdout_accuracy": 0.7415,
   "accuracy_history": [],
   "ablation": {
     "temporal_only_6class_acc": 0.65,
-    "spatial_85taxel_6class_acc": 0.7474,
-    "spatial_gain_pp": 9.7
+    "v2_gen4_4f_only_6class_acc": 0.747,
+    "v2_gen5_multiview_swa_4f_6class_acc": 0.7415,
+    "v2_gen5_multiview_swa_2f_6class_acc": 0.692
   },
   "metrics": {
-    "cv_folds": 5,
-    "joint_6class_acc": 0.7474,
-    "joint_6class_macro_f1": 0.7398,
-    "marginal_3sku_acc": 0.8073,
-    "marginal_blind_freshness_acc": 0.844,
-    "sku_conditioned_freshness_acc": 0.8931,
+    "joint_6class_acc": 0.7415,
+    "joint_6class_macro_f1": 0.7342,
+    "marginal_3sku_acc": 0.8024,
+    "marginal_blind_freshness_acc": 0.8372,
+    "sku_conditioned_freshness_acc": 0.8906,
     "per_sku_freshness_acc": {
-      "croissant": 0.9137,
-      "soft_bun": 0.8932,
-      "white_sandwich_bread": 0.8702
+      "croissant": 0.905,
+      "soft_bun": 0.8951,
+      "white_sandwich_bread": 0.8715
     },
-    "temperature": 1.0633,
-    "ood_threshold": 8.0359
+    "unseen_4f_ood_false_alarm_pct": 3.19,
+    "unseen_2f_metrics": {
+      "joint_6class_acc": 0.692,
+      "joint_6class_macro_f1": 0.6837,
+      "marginal_3sku_acc": 0.7719,
+      "marginal_blind_freshness_acc": 0.8077,
+      "sku_conditioned_freshness_acc": 0.8563,
+      "per_sku_freshness_acc": {
+        "croissant": 0.8838,
+        "soft_bun": 0.8796,
+        "white_sandwich_bread": 0.8094
+      }
+    },
+    "unseen_2f_ood_false_alarm_pct": 0.98,
+    "temperature": 1.1995,
+    "ood_threshold": 21.3335,
+    "ood_unseen_to_train_ratio": 2.7985
   }
 }
