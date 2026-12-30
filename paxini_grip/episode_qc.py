@@ -507,20 +507,49 @@ def compute_active_contact_tactile_sha256(
     return h.hexdigest()
 
 
+_NPZ_TACTILE_HASH_CACHE_MAX = 16384
+_NPZ_TACTILE_HASH_CACHE: Dict[str, Tuple[str, str]] = {}
+
+
+def _compute_both_tactile_sha256_from_npz(npz_source: Path | str | io.BytesIO) -> Tuple[str, str]:
+    """Compute `(raw_tactile_sha256, active_contact_tactile_sha256)` in one `.npz` open.
+
+    Memoizes results by full cryptographic SHA-256 of the raw `.npz` bytes so scanning
+    cumulative shift archives with thousands of byte-identical duplicate `.npz` files
+    decompresses each unique recording once instead of hundreds of times.
+    """
+    cache_key: Optional[str] = None
+    load_target: Path | str | io.BytesIO = npz_source
+    if isinstance(npz_source, (str, Path)):
+        raw_bytes = Path(npz_source).read_bytes()
+        cache_key = hashlib.sha256(raw_bytes).hexdigest()
+        cached = _NPZ_TACTILE_HASH_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        load_target = io.BytesIO(raw_bytes)
+    with np.load(load_target) as data:
+        has_tax = "tactile_taxels" in data.files
+        has_wr = "resultant_wrench" in data.files
+        tax = data["tactile_taxels"] if has_tax else np.zeros((0,), dtype=np.float32)
+        wr = data["resultant_wrench"] if has_wr else np.zeros((0,), dtype=np.float32)
+        raw_sha = compute_raw_tactile_sha256(tax, wr)
+        active_sha = compute_active_contact_tactile_sha256(tax, wr) if (has_tax and has_wr) else ""
+    pair = (raw_sha, active_sha)
+    if cache_key is not None:
+        if len(_NPZ_TACTILE_HASH_CACHE) >= _NPZ_TACTILE_HASH_CACHE_MAX:
+            _NPZ_TACTILE_HASH_CACHE.clear()
+        _NPZ_TACTILE_HASH_CACHE[cache_key] = pair
+    return pair
+
+
 def compute_raw_tactile_sha256_from_npz(npz_source: Path | str | io.BytesIO) -> str:
     """Compute canonical ``raw_tactile_sha256`` directly from an `.npz` file path or BytesIO."""
-    with np.load(npz_source) as data:
-        tax = data["tactile_taxels"] if "tactile_taxels" in data.files else np.zeros((0,), dtype=np.float32)
-        wr = data["resultant_wrench"] if "resultant_wrench" in data.files else np.zeros((0,), dtype=np.float32)
-        return compute_raw_tactile_sha256(tax, wr)
+    return _compute_both_tactile_sha256_from_npz(npz_source)[0]
 
 
 def compute_active_contact_tactile_sha256_from_npz(npz_source: Path | str | io.BytesIO) -> str:
     """Compute canonical active-contact core SHA-256 directly from an `.npz` path or BytesIO."""
-    with np.load(npz_source) as data:
-        if "tactile_taxels" not in data.files or "resultant_wrench" not in data.files:
-            return ""
-        return compute_active_contact_tactile_sha256(data["tactile_taxels"], data["resultant_wrench"])
+    return _compute_both_tactile_sha256_from_npz(npz_source)[1]
 
 
 def generate_episode_id(prefix: str = "ep", seq_num: Optional[int] = None) -> str:
