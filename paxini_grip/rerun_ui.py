@@ -418,6 +418,13 @@ def log_finger_frame(
             )
 
 
+def _rerun_executable_names() -> Tuple[str, ...]:
+    """Return platform-appropriate Rerun executable filenames in search priority order."""
+    if sys.platform == "win32":
+        return ("rerun.exe", "rerun.cmd", "rerun.bat", "rerun")
+    return ("rerun",)
+
+
 def _is_executable_file(path: Path) -> bool:
     if not path.is_file():
         return False
@@ -547,7 +554,7 @@ def resolve_rerun_executable(
         if _is_executable_file(ov_path):
             return ov_path
 
-    exe_names = ("rerun.exe", "rerun") if sys.platform == "win32" else ("rerun",)
+    exe_names = _rerun_executable_names()
     for d in _rerun_candidate_dirs(executable=executable, env=target_env, include_rerun_cli=False):
         for name in exe_names:
             cand = d / name
@@ -570,7 +577,7 @@ def resolve_rerun_executable(
                         ]
                     )
                 elif sys.platform == "win32":
-                    bundled_candidates.extend([cli_dir / "rerun.exe", cli_dir / "rerun"])
+                    bundled_candidates.extend(cli_dir / name for name in exe_names)
                 else:
                     bundled_candidates.append(cli_dir / "rerun")
                 for cand in bundled_candidates:
