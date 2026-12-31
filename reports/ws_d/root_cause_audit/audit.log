@@ -1,0 +1,51 @@
+=== PAXINI-CES-ML-001 (WS-D) QUANTITATIVE ROOT-CAUSE AUDIT ===
+Start UTC: 2026-12-31T11:22:35.489659+00:00 | Device: cuda
+GPU: NVIDIA L4 | VRAM: 23.66 GB
+HARD GUARD: Locked out 440 FROZEN untouched_final_holdout SHAs.
+Locating .npz paths for 1,365 active non-holdout episodes ...
+Extracting supplementary physical stats & raw/single-finger views (8 workers) ...
+Supplementary extraction complete in 85.7s (0 holdout eps touched).
+
+=== SECTION 1: COLLECTION BATCH SHORTCUTS (ACTIVE-CONTACT BATCH-ID PROBE) ===
+  [croissant|verified_fresh] (StratifiedGroupKFold(5, by=physical_specimen_id)): RAW comb LogReg=0.9356 (AUC 0.9821), HGBDT=0.9254 | DEF comb LogReg=0.9390 (AUC 0.9858), HGBDT=0.9458
+  [croissant|verified_stale] (StratifiedGroupKFold(5, by=physical_specimen_id)): RAW comb LogReg=0.8881 (AUC 0.9593), HGBDT=0.8949 | DEF comb LogReg=0.8983 (AUC 0.9551), HGBDT=0.8983
+  [soft_bun|verified_fresh] (StratifiedGroupKFold(5, by=physical_specimen_id)): RAW comb LogReg=0.9274 (AUC 0.9764), HGBDT=0.9148 | DEF comb LogReg=0.9022 (AUC 0.9560), HGBDT=0.9022
+  [white_sandwich_bread|verified_stale] (StratifiedGroupKFold(5, by=physical_specimen_id)): RAW comb LogReg=0.8647 (AUC 0.9383), HGBDT=0.9235 | DEF comb LogReg=0.8765 (AUC 0.9323), HGBDT=0.9294
+
+=== SECTION 2: SENSOR CALIBRATION DRIFT & DIAGNOSTIC ABLATIONS ===
+  [2a] Training A_prime WITHOUT shortcut defences (raw 4F+top2+alt2, exact Gen 5 recipe) ...
+  [2a] A_prime RAW 4F=0.2484 / I+M=0.1895 vs DEFENDED 4F=0.1600 / I+M=0.1600 (delta 4F=-8.84 pp)
+  [2b] Running modality ablation (classical + TacNetV2 GPU) ...
+  [2b] TacNetV2 [physics_only]: 4F=0.1768 (3-SKU=0.3011, Fr=0.4821) | I+M=0.1979
+  [2b] TacNetV2 [seq_only]: 4F=0.1663 (3-SKU=0.2905, Fr=0.5284) | I+M=0.1811
+  [2b] TacNetV2 [spatial_only]: 4F=0.2000 (3-SKU=0.2947, Fr=0.4884) | I+M=0.2126
+  [2c] Running per-batch / per-calibration / split-level / oracle drift-removal diagnostics ...
+  [2c-classical] baseline_train_znorm: LogReg 6cls_4F=0.1474 (Strict4=0.1861) | HGBDT 6cls_4F=0.1747 (Strict4=0.1836)
+  [2c-classical] unsupervised_split_znorm: LogReg 6cls_4F=0.1474 (Strict4=0.2084) | HGBDT 6cls_4F=0.2084 (Strict4=0.2208)
+  [2c-classical] per_calibration_znorm: LogReg 6cls_4F=0.1158 (Strict4=0.2506) | HGBDT 6cls_4F=0.2189 (Strict4=0.1216)
+  [2c-classical] per_batch_znorm: LogReg 6cls_4F=0.0884 (Strict4=0.2357) | HGBDT 6cls_4F=0.1537 (Strict4=0.0124)
+  [2c-classical] oracle_global_r2_drift_removal: LogReg 6cls_4F=0.1789 (Strict4=0.2258) | HGBDT 6cls_4F=0.2063 (Strict4=0.2457)
+  [2c-classical] oracle_loco_r2_drift_removal: LogReg 6cls_4F=0.1411 (Strict4=0.1414) | HGBDT 6cls_4F=0.1811 (Strict4=0.1514)
+  [2c-TacNetV2] unsupervised_split_znorm: 6cls_4F=0.1958 | I+M=0.2063 | Strict4=0.2357
+  [2c-TacNetV2] per_calibration_znorm: 6cls_4F=0.1663 | I+M=0.1137 | Strict4=0.0769
+  [2c-TacNetV2] oracle_global_r2_drift_removal: 6cls_4F=0.1537 | I+M=0.1789 | Strict4=0.1960
+
+=== SECTION 3: SENSOR MAPPING, GLOVE & PER-FINGER AUDIT ===
+
+=== SECTIONS 3D, 4 & 5: EVALUATING ALL 7 MODELS ON INDEPENDENT_VAL (475) ===
+  [Frozen_Gen5_RAW] 4F=0.8105 (3SKU=0.8211, Fr=0.9074, KnFr=0.9305) | I+M=0.6926 | pre358_4F=1.0000 | unseen117_4F=0.2308 top_pred=[('croissant|verified_fresh', 31), ('soft_bun|verified_fresh', 27)]
+  [Frozen_Gen5_DEFENDED] 4F=0.6779 (3SKU=0.7116, Fr=0.8126, KnFr=0.9053) | I+M=0.5747 | pre358_4F=0.8017 | unseen117_4F=0.2991 top_pred=[('soft_bun|verified_fresh', 35), ('white_sandwich_bread|verified_stale', 29)]
+  [A_prime] 4F=0.1600 (3SKU=0.2421, Fr=0.4084, KnFr=0.5537) | I+M=0.1600 | pre358_4F=0.1453 | unseen117_4F=0.2051 top_pred=[('white_sandwich_bread|verified_stale', 43), ('soft_bun|verified_fresh', 24)]
+  [B_prime_scratch] 4F=0.1853 (3SKU=0.2400, Fr=0.4779, KnFr=0.6084) | I+M=0.1747 | pre358_4F=0.1816 | unseen117_4F=0.1966 top_pred=[('white_sandwich_bread|verified_stale', 49), ('soft_bun|verified_fresh', 23)]
+  [C_prime_scratch] 4F=0.1326 (3SKU=0.2337, Fr=0.4105, KnFr=0.5684) | I+M=0.1768 | pre358_4F=0.1089 | unseen117_4F=0.2051 top_pred=[('croissant|verified_fresh', 36), ('white_sandwich_bread|verified_stale', 31)]
+  [B_prime_finetune] 4F=0.6400 (3SKU=0.6653, Fr=0.7832, KnFr=0.8737) | I+M=0.5347 | pre358_4F=0.7570 | unseen117_4F=0.2821 top_pred=[('white_sandwich_bread|verified_stale', 35), ('soft_bun|verified_fresh', 33)]
+  [C_prime_finetune] 4F=0.6063 (3SKU=0.6358, Fr=0.7726, KnFr=0.8505) | I+M=0.4842 | pre358_4F=0.7765 | unseen117_4F=0.0855 top_pred=[('white_sandwich_bread|verified_stale', 34), ('croissant|verified_fresh', 32)]
+  [E_prime_finetune] 4F=0.6000 (3SKU=0.6316, Fr=0.7453, KnFr=0.8442) | I+M=0.4884 | pre358_4F=0.7682 | unseen117_4F=0.0855 top_pred=[('white_sandwich_bread|verified_stale', 38), ('croissant|verified_stale', 28)]
+
+=== SECTION 4B: FRESHNESS-INDICATOR INVERSION CHECK (R1 vs R2) ===
+
+=== SECTION 5B: WHY SOFT-FRESH-R2 (117 UNSEEN) IS MISCLASSIFIED ===
+
+=== AUDIT COMPLETE in 647.1s ===
+JSON: /content/paxini_ces_ws_d/root_cause_audit/root_cause_audit_f5e872b4.json
+MD:   /content/paxini_ces_ws_d/root_cause_audit/root_cause_audit_f5e872b4.md

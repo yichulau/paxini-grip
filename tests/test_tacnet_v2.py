@@ -236,7 +236,7 @@ def test_ws_d_round2_candidate_checkpoints_have_valid_banner_sha_and_fingerprint
     if not cand_dir.exists():
         pytest.skip("models/candidates/ws_d_round2 not present")
     npzs = sorted(cand_dir.glob("*.npz"))
-    assert len(npzs) == 5
+    assert len(npzs) >= 6
     for npz in npzs:
         m = load_tactile_model(npz)
         assert isinstance(m, TacNetV2)
