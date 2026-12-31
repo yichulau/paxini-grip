@@ -2228,7 +2228,7 @@ def run_paper_bag_challenge(
             print(f"  - {name}: {n_pts_by_name[name]} pts -> {part_lbl}")
 
         all_names = [n for n, _ in finger_specs]
-        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare)
+        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare, tare_during_contact=False)
         live_recorder = VisuoTactileDatasetRecorder(
             live_dir,
             task="paper_bag_live",
@@ -2421,6 +2421,7 @@ def run_paper_bag_challenge(
         ep_kf_peak: Optional[np.ndarray] = None
         ep_kf_peak_fz = 0.0
         in_contact = False
+        hold_aborted = False
         contact_start_t = 0.0
         release_start_t: Optional[float] = None
         prev_fz_peak_running = 0.0
@@ -2757,7 +2758,7 @@ def run_paper_bag_challenge(
                         game.quiet_since = None
                         game.message = result
                         if result == "OK":
-                            tare_tracker = AutoTareTracker(all_names, enabled=auto_tare)
+                            tare_tracker = AutoTareTracker(all_names, enabled=auto_tare, tare_during_contact=False)
                             game.message = "Zero complete."
                             game_view.last_readings = None
                         print("[GAME] Zero:", result, flush=True)
@@ -2776,7 +2777,14 @@ def run_paper_bag_challenge(
                     pts = dist.get(raw_mod, [])
                     if game:
                         (rfx, rfy, rfz), pts = game.zero.apply(name, (rfx, rfy, rfz), pts)
-                    fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
+                    fx, fy, fz = tare_tracker.apply(
+                        name,
+                        rfx,
+                        rfy,
+                        rfz,
+                        t_now,
+                        in_contact=(in_contact or hold_aborted or was_active[name]),
+                    )
                     frame_forces[name] = (fx, fy, fz)
                     frame_pts[name] = pts
                     # Match strict collect-bag contact gating (relaxed=False) for squeezes,
@@ -2834,25 +2842,46 @@ def run_paper_bag_challenge(
                         game_view.render(explorer, latest_pred, faults)
                         if not allow:
                             in_contact = False
+                            hold_aborted = False
                             release_start_t = None
                             continue
                         if in_contact and t_now-contact_start_t >= 5.5:
-                            game.message = "Contact too long. Release fully and retry."
+                            game.message = "Contact too long (>= 5.5 s). Open hand and release all fingers before retrying."
                             game.arm()
                             in_contact = False
+                            hold_aborted = False
                             release_start_t = None
+                            ep_ts = []
+                            ep_taxels = []
+                            ep_wrench = []
+                            ep_metrics = []
                             continue
 
-                # Strap-deadlock guard (5.5 s continuous contact)
-                force_release = False
+                # Sustained-hold timeout guard (>= 5.5 s continuous contact):
+                # Never zero-tare a loaded fingertip (latching bread force as zero).
+                # Abort the touch and prompt the operator to open their hand and fully release
+                # all fingers before rearming.
                 if in_contact and currently_active and (t_now - contact_start_t) >= 5.5:
-                    for stuck_name in list(currently_active):
-                        w_s, raw_m_s = finger_binding[stuck_name]
-                        _, f_s, _ = snaps[w_s.board_idx]
-                        rfx_s, rfy_s, rfz_s = f_s.get(raw_m_s, (0.0, 0.0, 0.0))
-                        tare_tracker.force_tare(stuck_name, rfx_s, rfy_s, rfz_s)
-                    force_release = True
-                    currently_active = []
+                    if not hold_aborted:
+                        hold_aborted = True
+                        ep_ts = []
+                        ep_taxels = []
+                        ep_wrench = []
+                        ep_metrics = []
+                        ep_kf_start = None
+                        ep_kf_peak = None
+                        ep_kf_peak_fz = 0.0
+                        status_banner = (
+                            "✋ Contact held too long (>= 5.5 s) — touch aborted. "
+                            "Open hand and fully release all fingers before retrying."
+                        )
+                        print(
+                            "\n  [ABORT] Contact held >= 5.5 s — touch aborted. "
+                            "Open hand and fully release all fingers before retrying.",
+                            flush=True,
+                        )
+                        announcer.chime("reject")
+                        _refresh_rerun_cards(t_now)
 
                 if cam_worker is not None:
                     cam_worker.set_touch_active(bool(currently_active))
@@ -2873,22 +2902,24 @@ def run_paper_bag_challenge(
                         prev_fz_peak_running = 0.0
                         prev_fz_val = mean_fz
                         in_contact = True
+                        hold_aborted = False
                         contact_start_t = t_now
 
                     # Loading-phase micro-fracture visual spike indicator (strictly while rising near running peak)
                     crackle_spike = 0.0
-                    if mean_fz >= prev_fz_peak_running:
-                        prev_fz_peak_running = mean_fz
-                    elif prev_fz_val > mean_fz and (prev_fz_val - mean_fz) >= 0.08 and mean_fz >= 0.65 * prev_fz_peak_running:
-                        crackle_spike = float(prev_fz_val - mean_fz) * 4.0
-                    prev_fz_val = mean_fz
+                    if not hold_aborted:
+                        if mean_fz >= prev_fz_peak_running:
+                            prev_fz_peak_running = mean_fz
+                        elif prev_fz_val > mean_fz and (prev_fz_val - mean_fz) >= 0.08 and mean_fz >= 0.65 * prev_fz_peak_running:
+                            crackle_spike = float(prev_fz_val - mean_fz) * 4.0
+                        prev_fz_val = mean_fz
 
                     if rr is not None:
                         rr.log("challenge/signals/fz", rr.Scalars(mean_fz))
                         rr.log("challenge/signals/fxy", rr.Scalars(mean_fxy))
                         rr.log("challenge/signals/crackle", rr.Scalars(crackle_spike))
 
-                    if (t_now - contact_start_t) <= 4.5:
+                    if (not hold_aborted) and (t_now - contact_start_t) <= 4.5:
                         row_tax: List[List[Tuple[int, int, int]]] = []
                         row_wr: List[Tuple[float, float, float]] = []
                         row_met: List[Tuple[float, float, float]] = []
@@ -2911,14 +2942,20 @@ def run_paper_bag_challenge(
                             ep_kf_peak = latest_cam_bgr.copy()
 
                 elif in_contact:
-                    if not force_release:
-                        if release_start_t is None:
-                            release_start_t = t_now
-                            continue
-                        if (t_now - release_start_t) < 0.12:
-                            continue
+                    if release_start_t is None:
+                        release_start_t = t_now
+                        continue
+                    if (t_now - release_start_t) < 0.12:
+                        continue
                     in_contact = False
                     release_start_t = None
+
+                    if hold_aborted:
+                        hold_aborted = False
+                        status_banner = "🖐️ Hand released — ready for next squeeze."
+                        print("  [READY] Hand released — ready for next squeeze.", flush=True)
+                        _refresh_rerun_cards(t_now)
+                        continue
 
                     if len(ep_ts) < 5:
                         if game and not game.dev:

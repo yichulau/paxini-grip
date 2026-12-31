@@ -1,0 +1,102 @@
+{
+  "dataset_repo": "YiChuLau/paxini-paper-bag-tactile-91hz",
+  "dataset_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "fixtures": [
+    {
+      "file": "croissant_fresh_4f.npz",
+      "ground_truth_class": "croissant|verified_fresh",
+      "finger_names": [
+        "Index-Tip",
+        "Middle-Tip",
+        "Ring-Tip",
+        "Little-Tip"
+      ],
+      "top2_indices": [
+        1,
+        2
+      ],
+      "n_frames": 225,
+      "peak_fz_per_finger_n": [
+        3.1,
+        6.2,
+        3.7,
+        2.0
+      ],
+      "sha256": "fe3cab7c9b80ee9ec32990368555970e365b165890a2d8a69535cb3535501029",
+      "source_archive": "shifts/2026-12-29/20261229_glove_win_02_01b621ef2b57.zip",
+      "source_episode": "indextip_middletip_ringtip_littletip/episodes/ep_0307.npz"
+    },
+    {
+      "file": "croissant_stale_4f.npz",
+      "ground_truth_class": "croissant|verified_stale",
+      "finger_names": [
+        "Index-Tip",
+        "Middle-Tip",
+        "Ring-Tip",
+        "Little-Tip"
+      ],
+      "top2_indices": [
+        1,
+        2
+      ],
+      "n_frames": 203,
+      "peak_fz_per_finger_n": [
+        1.2,
+        3.0,
+        1.2,
+        1.1
+      ],
+      "sha256": "9d88da3a1ba35a404d2a349d84d6ddc3f9cb74b0cf72557c397409b0f76da11d",
+      "source_archive": "shifts/2026-12-29/20261229_glove_win_02_01b621ef2b57.zip",
+      "source_episode": "indextip_middletip_ringtip_littletip/episodes/ep_0578.npz"
+    },
+    {
+      "file": "soft_bun_fresh_4f.npz",
+      "ground_truth_class": "soft_bun|verified_fresh",
+      "finger_names": [
+        "Thumb-Tip",
+        "Index-Tip",
+        "Middle-Tip",
+        "Ring-Tip"
+      ],
+      "top2_indices": [
+        2,
+        3
+      ],
+      "n_frames": 235,
+      "peak_fz_per_finger_n": [
+        1.9,
+        1.8,
+        4.4,
+        2.6
+      ],
+      "sha256": "fd082d254ee90fb4b12471319abd63c337ce6e0a64a711bb80c0d09b2cf9ca54",
+      "source_archive": "shifts/2026-12-28/20261228_glove_win_01_08543006a537.zip",
+      "source_episode": "thumbtip_indextip_middletip_ringtip/episodes/ep_0098.npz"
+    },
+    {
+      "file": "white_bread_stale_4f.npz",
+      "ground_truth_class": "white_sandwich_bread|verified_stale",
+      "finger_names": [
+        "Thumb-Tip",
+        "Index-Tip",
+        "Middle-Tip",
+        "Ring-Tip"
+      ],
+      "top2_indices": [
+        2,
+        3
+      ],
+      "n_frames": 160,
+      "peak_fz_per_finger_n": [
+        0.0,
+        0.7,
+        1.7,
+        2.6
+      ],
+      "sha256": "402d3b5643d397f141a38a865079fdac95e65c62310e4f64bfb3295058093a5d",
+      "source_archive": "shifts/2026-12-28/20261228_glove_win_01_08543006a537.zip",
+      "source_episode": "thumbtip_indextip_middletip_ringtip/episodes/ep_0115.npz"
+    }
+  ]
+}
