@@ -36,10 +36,13 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar
+
+import numpy as np
 
 from .specimen_eval import (
     DEFAULT_P6_SPLIT_PATH,
@@ -65,9 +68,30 @@ CANONICAL_WS_B_SPLIT_PATH: Path = REPO_ROOT / DEFAULT_P6_SPLIT_PATH
 CANONICAL_PROSPECTIVE_RULE_PATH: Path = REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH
 CANONICAL_EXPECTED_WS_B_SHA256: str = EXPECTED_P6_SHA256
 MAX_PROSPECTIVE_CUTOFF_UTC: str = DEFAULT_PROSPECTIVE_CUTOFF_UTC
+FEATURE_CACHE_PROTECTION_SCHEMA: str = "paxini_protected_feature_cache_v1"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 T = TypeVar("T")
+
+
+def compute_feature_cache_content_sha256(cache_arrays: Mapping[str, Any]) -> str:
+    """Deterministic SHA-256 digest over all arrays in a feature cache (.npz) for tamper detection."""
+    h = hashlib.sha256()
+    for key in sorted(cache_arrays.keys()):
+        arr = np.asarray(cache_arrays[key])
+        h.update(str(key).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(arr.shape).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(arr.dtype).encode("utf-8"))
+        h.update(b"\x00")
+        if arr.dtype == object or arr.dtype.kind in ("U", "S"):
+            payload = json.dumps([str(x) for x in arr.reshape(-1).tolist()], separators=(",", ":")).encode("utf-8")
+            h.update(payload)
+        else:
+            h.update(np.ascontiguousarray(arr).tobytes())
+        h.update(b"\n")
+    return h.hexdigest()
 
 
 class TrainingProtectionError(RuntimeError):
@@ -460,7 +484,7 @@ class TrainingProtectionPolicy:
             holdout_reasons.append("derivative_of_untouched_final_holdout")
         if not raw_cands and scoped_ep_key and scoped_ep_key in self.holdout_episode_ids:
             holdout_reasons.append("episode_id_in_untouched_final_holdout")
-        if scoped_parent_key and scoped_parent_key in self.holdout_episode_ids:
+        if not parent_set and scoped_parent_key and scoped_parent_key in self.holdout_episode_ids:
             holdout_reasons.append("parent_episode_id_in_untouched_final_holdout")
         if holdout_reasons:
             return RecordProtectionDecision(False, "untouched_final_holdout", tuple(holdout_reasons))
@@ -506,7 +530,7 @@ class TrainingProtectionPolicy:
             prosp_reasons.append("derivative_of_reserved_prospective_parent")
         if not raw_cands and scoped_ep_key and scoped_ep_key in self.reserved_episode_ids:
             prosp_reasons.append("episode_id_in_prospective_reservation_rule")
-        if scoped_parent_key and scoped_parent_key in self.reserved_episode_ids:
+        if not parent_set and scoped_parent_key and scoped_parent_key in self.reserved_episode_ids:
             prosp_reasons.append("parent_episode_id_in_prospective_reservation_rule")
 
         # Strict self-content-hash check: parent_set NEVER grants training eligibility!
@@ -585,7 +609,7 @@ class TrainingProtectionPolicy:
                     if ps in blocked_shas:
                         parent_cat = blocked_shas[ps]
                         break
-                if parent_cat is None and scoped_p and scoped_p in blocked_eids:
+                if parent_cat is None and not p_shas and scoped_p and scoped_p in blocked_eids:
                     parent_cat = blocked_eids[scoped_p]
                 if parent_cat is not None:
                     decisions[idx] = RecordProtectionDecision(
@@ -705,11 +729,310 @@ class TrainingProtectionPolicy:
             )
         return allowed, audit
 
+    def assert_eval_not_holdout(
+        self,
+        records: Sequence[Mapping[str, Any]],
+        *,
+        context: str = "eval_cache",
+    ) -> Dict[str, Any]:
+        """Verify that NO evaluation record belongs to ``untouched_final_holdout``."""
+        violations: List[str] = []
+        for idx, rec in enumerate(records):
+            primary_raw, raw_cands, _, act_cands, parent_shas = self._extract_record_shas(rec)
+            parent_set = set(parent_shas)
+            ep_id = str(rec.get("episode_id") or f"eval_{idx}").strip()
+            batch_id = str(rec.get("batch_id") or "").strip()
+            parent_ep_id = extract_parent_episode_id(rec)
+            scoped_ep_key = f"{batch_id}::{ep_id}" if (batch_id and ep_id) else ""
+            scoped_parent_key = f"{batch_id}::{parent_ep_id}" if (batch_id and parent_ep_id) else ""
+            reasons: List[str] = []
+            if raw_cands & self.holdout_raw_shas:
+                reasons.append("raw_tactile_sha256_in_untouched_final_holdout")
+            if act_cands & self.holdout_active_shas:
+                reasons.append("active_contact_sha256_in_untouched_final_holdout")
+            if parent_set & (self.holdout_raw_shas | self.holdout_active_shas):
+                reasons.append("derivative_of_untouched_final_holdout")
+            if not raw_cands and scoped_ep_key and scoped_ep_key in self.holdout_episode_ids:
+                reasons.append("episode_id_in_untouched_final_holdout")
+            if not parent_set and scoped_parent_key and scoped_parent_key in self.holdout_episode_ids:
+                reasons.append("parent_episode_id_in_untouched_final_holdout")
+            if reasons:
+                violations.append(f"{ep_id}(sha={primary_raw[:12]}, reasons={reasons})")
+        if violations:
+            raise HoldoutLockoutViolationError(
+                f"HOLDOUT LOCKOUT VIOLATION ({context}): {len(violations)} evaluation episode(s) "
+                f"in untouched_final_holdout | sample={violations[:5]}"
+            )
+        return {"eval_checked": len(records), "holdout_violations": 0}
+
+    def build_feature_cache_attestation(
+        self,
+        cache_arrays: Mapping[str, Any],
+        *,
+        records: Sequence[Mapping[str, Any]],
+        episode_roles: Optional[Sequence[str]] = None,
+        context: str = "build_feature_cache",
+    ) -> Dict[str, Any]:
+        """Build tamper-evident protection attestation for a feature cache built from verified `.npz` files."""
+        n = len(records)
+        if n <= 0:
+            raise TrainingProtectionError(f"Cannot attest empty feature cache ({context}).")
+        roles = [str(r).strip().lower() for r in (episode_roles if episode_roles is not None else ["train"] * n)]
+        if len(roles) != n:
+            raise TrainingProtectionError(
+                f"episode_roles length {len(roles)} != records length {n} ({context})."
+            )
+        train_recs: List[Mapping[str, Any]] = []
+        eval_recs: List[Mapping[str, Any]] = []
+        ep_shas: List[str] = []
+        for idx, (rec, role) in enumerate(zip(records, roles)):
+            sha = normalize_sha(rec.get("raw_tactile_sha256"))
+            if not sha:
+                raise TrainingProtectionError(f"Cache record #{idx} missing raw_tactile_sha256 ({context}).")
+            ep_shas.append(sha)
+            if role == "train":
+                train_recs.append(rec)
+            elif role == "eval":
+                eval_recs.append(rec)
+            else:
+                raise TrainingProtectionError(f"Invalid cache episode role {role!r} at index {idx} ({context}).")
+
+        if train_recs:
+            self.assert_training_allowed(train_recs, context=f"{context}.train", require_non_empty=True)
+        if eval_recs:
+            self.assert_eval_not_holdout(eval_recs, context=f"{context}.eval")
+
+        ep_shas_sha256 = hashlib.sha256(",".join(sorted(ep_shas)).encode("utf-8")).hexdigest()
+        content_sha256 = compute_feature_cache_content_sha256(cache_arrays)
+        return {
+            "schema": FEATURE_CACHE_PROTECTION_SCHEMA,
+            "verified_from_raw_npz": True,
+            "ws_b_split_sha256": self.ws_b_split_sha256,
+            "cutoff_utc": self.cutoff_utc,
+            "episode_count": int(n),
+            "train_episode_count": int(len(train_recs)),
+            "eval_episode_count": int(len(eval_recs)),
+            "ep_shas_sha256": ep_shas_sha256,
+            "cache_content_sha256": content_sha256,
+        }
+
+    def verify_feature_cache(
+        self,
+        cache_arrays: Mapping[str, Any],
+        manifest: Mapping[str, Any],
+        *,
+        context: str = "feature_cache",
+        required_array_keys: Sequence[str] = (),
+        eval_ep_shas: Optional[Sequence[str]] = None,
+        allow_eval_episodes: bool = False,
+    ) -> Dict[str, Any]:
+        """Fail-closed verification of a Drive/disk feature cache before reuse.
+
+        Checks:
+          1. Immediate holdout check across ALL cached episodes (train + eval + ``eval_ep_shas``),
+             even for legacy/old caches -> raises :class:`HoldoutLockoutViolationError`.
+          2. Immediate protected-bucket / prospective check on training SHAs -> raises
+             :class:`ProtectedBucketViolationError` / :class:`ProspectiveReservationViolationError`.
+          3. Mandatory protection attestation (``training_protection`` schema, ``verified_from_raw_npz``,
+             matching ``ws_b_split_sha256``, ``cutoff_utc <= policy.cutoff_dt``, provenance arrays,
+             and full array integrity digest ``cache_content_sha256``). Old/unproven or tampered
+             caches NEVER silently pass -> raises :class:`TrainingProtectionError`.
+          4. Full per-episode policy re-verification via :meth:`assert_training_allowed` for every
+             training episode and :meth:`assert_eval_not_holdout` for every evaluation episode.
+        """
+        if not isinstance(cache_arrays, Mapping) or not isinstance(manifest, Mapping):
+            raise TrainingProtectionError(f"Corrupt feature cache or manifest ({context}).")
+
+        if "ep_shas" not in cache_arrays or "y" not in cache_arrays:
+            raise TrainingProtectionError(
+                f"Feature cache missing required 'ep_shas'/'y' arrays ({context}); cannot prove contents are safe."
+            )
+
+        raw_shas = [normalize_sha(x) for x in np.asarray(cache_arrays["ep_shas"]).reshape(-1).tolist()]
+        n = len(raw_shas)
+        if n == 0:
+            raise TrainingProtectionError(f"Feature cache is empty ({context}).")
+
+        active_shas = (
+            [normalize_sha(x) for x in np.asarray(cache_arrays["active_contact_shas"]).reshape(-1).tolist()]
+            if "active_contact_shas" in cache_arrays
+            else [""] * n
+        )
+        batch_ids = (
+            [str(x).strip() for x in np.asarray(cache_arrays["batch_ids"]).reshape(-1).tolist()]
+            if "batch_ids" in cache_arrays
+            else [""] * n
+        )
+        episode_ids = (
+            [str(x).strip() for x in np.asarray(cache_arrays["episode_ids"]).reshape(-1).tolist()]
+            if "episode_ids" in cache_arrays
+            else [f"cached_ep_{i}" for i in range(n)]
+        )
+        raw_roles = (
+            [str(x).strip().lower() for x in np.asarray(cache_arrays["episode_roles"]).reshape(-1).tolist()]
+            if "episode_roles" in cache_arrays
+            else ["train"] * n
+        )
+
+        # 1. Holdout pre-check across ALL cached episodes (training AND evaluation, even for legacy caches!)
+        all_precheck_recs = [
+            {
+                "episode_id": episode_ids[i] if i < len(episode_ids) else f"cached_ep_{i}",
+                "raw_tactile_sha256": raw_shas[i],
+                "active_contact_tactile_sha256": active_shas[i] if i < len(active_shas) else "",
+                "batch_id": batch_ids[i] if i < len(batch_ids) else "",
+            }
+            for i in range(n)
+        ]
+        if eval_ep_shas:
+            for j, esha in enumerate(eval_ep_shas):
+                all_precheck_recs.append({
+                    "episode_id": f"eval_arg_{j}",
+                    "raw_tactile_sha256": normalize_sha(esha),
+                })
+        self.assert_eval_not_holdout(all_precheck_recs, context=f"{context}.holdout_precheck")
+
+        # 2. Protected-bucket & prospective SHA pre-check on training-role episodes (even on legacy caches!)
+        bad_bucket: List[str] = []
+        bad_prosp: List[str] = []
+        for i, sha in enumerate(raw_shas):
+            role = raw_roles[i] if i < len(raw_roles) else "train"
+            if role == "eval":
+                continue
+            asha = active_shas[i] if i < len(active_shas) else ""
+            if (
+                sha in self.independent_val_raw_shas
+                or sha in self.embargo_raw_shas
+                or sha in self.quarantined_raw_shas
+                or (asha and (asha in self.independent_val_active_shas or asha in self.embargo_active_shas or asha in self.quarantined_active_shas))
+            ):
+                bad_bucket.append(sha[:12] or f"idx_{i}")
+            elif (
+                not sha
+                or sha in self.reserved_raw_shas
+                or (asha and asha in self.reserved_active_shas)
+                or sha not in self.allowed_train_raw_shas
+            ):
+                bad_prosp.append(sha[:12] or f"idx_{i}")
+        if bad_bucket:
+            raise ProtectedBucketViolationError(
+                f"FEATURE CACHE VIOLATION ({context}): {len(bad_bucket)} cached training episode(s) "
+                f"belong to non-train WS-B protected buckets (independent_val/embargo/quarantined) "
+                f"| sample={bad_bucket[:5]}"
+            )
+        if bad_prosp:
+            raise ProspectiveReservationViolationError(
+                f"FEATURE CACHE VIOLATION ({context}): {len(bad_prosp)} cached training episode(s) "
+                f"are reserved or absent from the locked WS-B historical train split | sample={bad_prosp[:5]}"
+            )
+
+        # 3. Require valid, tamper-evident protection attestation (rejects old/unproven/tampered caches)
+        tp_meta = manifest.get("training_protection")
+        if not isinstance(tp_meta, Mapping):
+            raise TrainingProtectionError(
+                f"UNVERIFIED/OLD FEATURE CACHE ABORT ({context}): manifest lacks 'training_protection' "
+                f"attestation and cannot prove its cached features came from verified raw .npz files. "
+                f"Delete the stale cache or rerun with PAXINI_FORCE_RERUN=1 to rebuild through the verified loader."
+            )
+        if tp_meta.get("schema") != FEATURE_CACHE_PROTECTION_SCHEMA or tp_meta.get("verified_from_raw_npz") is not True:
+            raise TrainingProtectionError(
+                f"UNVERIFIED/OLD FEATURE CACHE ABORT ({context}): invalid training_protection schema "
+                f"({tp_meta.get('schema')!r}) or verified_from_raw_npz flag ({tp_meta.get('verified_from_raw_npz')!r})."
+            )
+        if normalize_sha(tp_meta.get("ws_b_split_sha256")) != self.ws_b_split_sha256:
+            raise TrainingProtectionError(
+                f"STALE FEATURE CACHE ABORT ({context}): cache ws_b_split_sha256="
+                f"{tp_meta.get('ws_b_split_sha256')!r} != active policy {self.ws_b_split_sha256!r}."
+            )
+        cache_cutoff_dt = parse_utc_timestamp(tp_meta.get("cutoff_utc"))
+        if cache_cutoff_dt is None or cache_cutoff_dt > self.cutoff_dt:
+            raise TrainingProtectionError(
+                f"STALE FEATURE CACHE ABORT ({context}): cache cutoff_utc={tp_meta.get('cutoff_utc')!r} "
+                f"is missing/invalid or looser than active policy cutoff {self.cutoff_utc!r}."
+            )
+
+        required_prov_keys = ("ep_shas", "active_contact_shas", "batch_ids", "recorded_utcs", "episode_ids", "episode_roles", "y")
+        for req_k in tuple(required_prov_keys) + tuple(required_array_keys):
+            if req_k not in cache_arrays:
+                raise TrainingProtectionError(
+                    f"INCOMPLETE/OLD FEATURE CACHE ABORT ({context}): missing required array {req_k!r}."
+                )
+            arr_len = int(np.asarray(cache_arrays[req_k]).shape[0])
+            if arr_len != n:
+                raise TrainingProtectionError(
+                    f"CORRUPT FEATURE CACHE ABORT ({context}): array {req_k!r} length {arr_len} != {n}."
+                )
+
+        if int(tp_meta.get("episode_count", -1)) != n:
+            raise TrainingProtectionError(
+                f"TAMPERED/CORRUPT FEATURE CACHE ABORT ({context}): manifest episode_count="
+                f"{tp_meta.get('episode_count')!r} != cached array length {n}."
+            )
+        actual_shas_fp = hashlib.sha256(",".join(sorted(raw_shas)).encode("utf-8")).hexdigest()
+        if normalize_sha(tp_meta.get("ep_shas_sha256")) != actual_shas_fp:
+            raise TrainingProtectionError(
+                f"TAMPERED/CORRUPT FEATURE CACHE ABORT ({context}): ep_shas_sha256 mismatch."
+            )
+        expected_content_sha = normalize_sha(tp_meta.get("cache_content_sha256"))
+        actual_content_sha = compute_feature_cache_content_sha256(cache_arrays)
+        if not expected_content_sha or actual_content_sha != expected_content_sha:
+            raise TrainingProtectionError(
+                f"TAMPERED/CORRUPT FEATURE CACHE ABORT ({context}): cache_content_sha256 mismatch "
+                f"(cached arrays do not match attested digest)."
+            )
+
+        # 4. Full per-episode policy re-verification (enforces updated prospective rules / tighter cutoffs)
+        recorded_utcs = [str(x).strip() for x in np.asarray(cache_arrays["recorded_utcs"]).reshape(-1).tolist()]
+        train_recs: List[Dict[str, Any]] = []
+        eval_recs: List[Dict[str, Any]] = []
+        for i in range(n):
+            role = raw_roles[i]
+            rec = {
+                "episode_id": episode_ids[i],
+                "raw_tactile_sha256": raw_shas[i],
+                "active_contact_tactile_sha256": active_shas[i],
+                "batch_id": batch_ids[i],
+                "recorded_utc": recorded_utcs[i],
+            }
+            if role == "train":
+                train_recs.append(rec)
+            elif role == "eval":
+                eval_recs.append(rec)
+            else:
+                raise TrainingProtectionError(
+                    f"CORRUPT FEATURE CACHE ABORT ({context}): invalid episode_roles[{i}]={role!r}."
+                )
+
+        if eval_recs and not allow_eval_episodes:
+            raise TrainingProtectionError(
+                f"FEATURE CACHE VIOLATION ({context}): cache contains {len(eval_recs)} non-train eval "
+                f"episode(s), which is forbidden for a training-only feature cache."
+            )
+
+        train_audit = self.assert_training_allowed(
+            train_recs,
+            context=f"{context}.train_episodes",
+            require_non_empty=True,
+        )
+        eval_audit = self.assert_eval_not_holdout(eval_recs, context=f"{context}.eval_episodes")
+        return {
+            "verified": True,
+            "context": context,
+            "ws_b_split_sha256": self.ws_b_split_sha256,
+            "cutoff_utc": self.cutoff_utc,
+            "train_episode_count": len(train_recs),
+            "eval_episode_count": len(eval_recs),
+            "cache_content_sha256": actual_content_sha,
+            "train_audit": train_audit,
+            "eval_audit": eval_audit,
+        }
+
 
 __all__ = [
     "CANONICAL_EXPECTED_WS_B_SHA256",
     "CANONICAL_PROSPECTIVE_RULE_PATH",
     "CANONICAL_WS_B_SPLIT_PATH",
+    "FEATURE_CACHE_PROTECTION_SCHEMA",
     "HoldoutLockoutViolationError",
     "MAX_PROSPECTIVE_CUTOFF_UTC",
     "ProtectedBucketViolationError",
@@ -718,4 +1041,5 @@ __all__ = [
     "RecordProtectionDecision",
     "TrainingProtectionError",
     "TrainingProtectionPolicy",
+    "compute_feature_cache_content_sha256",
 ]

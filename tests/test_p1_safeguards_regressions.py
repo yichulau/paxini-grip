@@ -1852,3 +1852,532 @@ def test_p1_1_sticky_shaless_reservation_scoped_by_batch(tmp_path: Path):
     assert hist_asgns[0]["assigned_split"] == "historical_locked"
 
 
+# ---------------------------------------------------------------------------
+# Second Repair-Cycle Regression Tests:
+#   - run_colab_ablation_ae manifest-claim spoof & post-decode re-hashing
+#   - Safe, unsafe, tampered, eval-holdout, and old/unproven Drive feature caches
+#   - Missing / corrupt / hash-mismatched protection files on cache-hit path
+#   - Forged parent pointing at historical episode reason label accuracy
+# ---------------------------------------------------------------------------
+
+
+def _build_6class_allowed_shift(root: Path, *, name: str = "a_allowed", seed_start: int = 10) -> Path:
+    entries = []
+    seed = seed_start
+    for cls_name in DEFAULT_BAKERY_JOINT_CLASSES:
+        prod, fresh = cls_name.split("|", 1)
+        for j in range(2):
+            entries.append((prod, fresh, f"HIST-{prod[:4]}-{fresh[-5:]}-{j}", "B_HIST_TR", seed))
+            seed += 1
+    return _write_schema_v2_bakery_shift(root / name, entries)
+
+
+def test_p1_2_colab_ablation_ae_blocks_manifest_claim_spoof_and_rehashes_arrays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Exact ablation spoof regression: a new recording whose padded manifest.json claims a valid
+    historical training SHA MUST NOT supply features under that SHA, and direct extraction on a
+    forged or holdout .npz MUST abort via assert_training_allowed BEFORE building features.
+    """
+    import concurrent.futures as cf
+    import scripts.run_colab_ablation_ae as ae
+    from tests._training_protection_helpers import _scan_sources_for_records
+
+    shifts = tmp_path / "unpacked"
+    allowed = _build_6class_allowed_shift(shifts, name="a_allowed", seed_start=10)
+    ho_dir = _write_schema_v2_bakery_shift(
+        tmp_path / "synth_ho",
+        [("croissant", "verified_fresh", "FAKE_HO_AE", "B_HIST_TR", 88888)],
+    )
+    allowed_rows = _scan_sources_for_records([allowed])
+    ho_rows = _scan_sources_for_records([ho_dir])
+    victim_sha = allowed_rows[0]["raw_tactile_sha256"]
+
+    prot = build_test_protection_kwargs(
+        tmp_path / "prot_ae_spoof",
+        [allowed],
+        holdout_rows=ho_rows,
+        cutoff_utc="2027-01-01T00:00:00Z",
+        name_prefix="ae_spoof",
+    )
+
+    # Forged shift: NEW content claiming victim_sha, with a huge padded manifest so size-sort puts it first
+    forged = _write_schema_v2_bakery_shift(
+        shifts / "z_forged",
+        [("croissant", "verified_fresh", "JAN2_SPOOF", "B_HIST_TR", 99999)],
+    )
+    man = json.loads((forged / "manifest.json").read_text(encoding="utf-8"))
+    for ep in man["episodes"]:
+        ep["raw_tactile_sha256"] = victim_sha
+    man["_pad"] = "x" * 200000
+    (forged / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    forged_npz = forged / man["episodes"][0]["npz_file"]
+    with np.load(forged_npz) as d:
+        assert compute_raw_tactile_sha256(d["tactile_taxels"], d["resultant_wrench"]) != victim_sha
+
+    # Avoid spawn overhead in unit test while keeping identical ProcessPoolExecutor mapping logic
+    monkeypatch.setattr(ae, "ProcessPoolExecutor", cf.ThreadPoolExecutor)
+    seen: list[tuple[str, str]] = []
+    orig_extract = ae._extract_single_episode_views
+
+    def _spy(args):
+        seen.append((args[0], args[1]))
+        return orig_extract(args)
+
+    monkeypatch.setattr(ae, "_extract_single_episode_views", _spy)
+
+    out_root = tmp_path / "ae_out"
+    data, manifest = ae.build_or_load_byname_cache(
+        out_root=out_root,
+        drive_root=tmp_path / "drive",
+        unpacked_shifts_dir=shifts,
+        force_rerun=False,
+        workers=1,
+        **prot,
+    )
+    assert len(data["y"]) == 12
+    assert manifest["training_protection"]["verified_from_raw_npz"] is True
+    victim_paths = [p for s, p in seen if s == victim_sha]
+    assert len(victim_paths) == 1
+    assert "a_allowed" in victim_paths[0]
+    assert "z_forged" not in victim_paths[0]
+
+    # Direct extractor guard: passing forged .npz claiming victim_sha MUST abort BEFORE building features
+    policy = TrainingProtectionPolicy.load(**prot)
+    fake_rec = {
+        "episode_id": "ep_0001",
+        "raw_tactile_sha256": victim_sha,
+        "batch_id": "B_HIST_TR",
+        "recorded_utc": "2026-12-29T08:00:00Z",
+    }
+    with pytest.raises(ProspectiveReservationViolationError):
+        orig_extract((victim_sha, str(forged_npz), FINGERS_4, 42, fake_rec, policy))
+
+    # Direct extractor guard: passing holdout .npz claiming victim_sha MUST abort with HoldoutLockoutViolationError
+    ho_man = json.loads((ho_dir / "manifest.json").read_text(encoding="utf-8"))
+    ho_npz = ho_dir / ho_man["episodes"][0]["npz_file"]
+    with pytest.raises(HoldoutLockoutViolationError):
+        orig_extract((victim_sha, str(ho_npz), FINGERS_4, 42, fake_rec, policy))
+
+
+def test_p1_2_colab_caches_safe_unsafe_old_tampered_and_missing_corrupt_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression suite for BOTH run_colab_ablation_ae.py and run_colab_gen6_pipeline.py caches:
+      - Safe attested cache reloads cleanly (even after raw shifts are removed).
+      - Missing, corrupt, wrong-schema, or hash-mismatched protection files ABORT even on cache hits.
+      - Unsafe caches (holdout, independent_val, embargo, quarantined, prospective, newly reserved,
+        eval-holdout, or tampered feature arrays) ABORT fail-closed.
+      - Old/unproven caches (legacy v1 without training_protection attestation, orphaned .npz,
+        stale ws_b_split_sha256, or looser cutoff) ABORT fail-closed and are NEVER silently used,
+        while force_rerun=True rebuilds cleanly through the verified loader.
+      - Direct verify_feature_cache verifies cached evaluation episodes are never holdout.
+    """
+    import concurrent.futures as cf
+    import shutil
+    import scripts.run_colab_ablation_ae as ae
+    import scripts.run_colab_gen6_pipeline as gen6
+    from paxini_grip.training_protection import (
+        TrainingProtectionError,
+        compute_feature_cache_content_sha256,
+    )
+    from tests._training_protection_helpers import _scan_sources_for_records
+
+    # Ensure neither Colab script exposes any protection-disable switch
+    for script_p in (REPO_ROOT / "scripts" / "run_colab_ablation_ae.py", REPO_ROOT / "scripts" / "run_colab_gen6_pipeline.py"):
+        src = script_p.read_text(encoding="utf-8")
+        for forbidden in ("DISABLE_PROTECTION", "SKIP_PROTECTION", "--disable-protection", "--no-guard"):
+            assert forbidden not in src
+
+    # Ensure unused select_protected_tacnet_v2_metadata was removed from train_tacnet_v2.py
+    import scripts.train_tacnet_v2 as tv2
+    assert not hasattr(tv2, "select_protected_tacnet_v2_metadata")
+
+    shifts = tmp_path / "unpacked"
+    allowed = _build_6class_allowed_shift(shifts, name="a_allowed", seed_start=10)
+    ho_dir = _write_schema_v2_bakery_shift(
+        tmp_path / "synth_ho", [("croissant", "verified_fresh", "HO_1", "B_HIST_TR", 6001)]
+    )
+    val_dir = _write_schema_v2_bakery_shift(
+        tmp_path / "synth_val", [("croissant", "verified_fresh", "VAL_1", "B_HIST_TR", 6002)]
+    )
+    emb_dir = _write_schema_v2_bakery_shift(
+        tmp_path / "synth_emb", [("croissant", "verified_fresh", "EMB_1", "B_HIST_TR", 6003)]
+    )
+    quar_dir = _write_schema_v2_bakery_shift(
+        tmp_path / "synth_quar", [("croissant", "verified_fresh", "QUAR_1", "B_HIST_TR", 6004)]
+    )
+
+    ho_rows = _scan_sources_for_records([ho_dir])
+    val_rows = _scan_sources_for_records([val_dir])
+    emb_rows = _scan_sources_for_records([emb_dir])
+    quar_rows = _scan_sources_for_records([quar_dir])
+    allowed_rows = _scan_sources_for_records([allowed])
+
+    prot = build_test_protection_kwargs(
+        tmp_path / "prot_cache",
+        [allowed],
+        holdout_rows=ho_rows,
+        val_rows=val_rows,
+        embargo_rows=emb_rows,
+        quarantined_rows=quar_rows,
+        cutoff_utc="2027-01-01T00:00:00Z",
+        name_prefix="cache",
+    )
+
+    # Pack allowed shift zip for gen6 snapshot override
+    gen6_snap = tmp_path / "gen6_snap"
+    pack_shift_archive(allowed, gen6_snap / "shifts" / "allowed.zip", worker_id="w1", shift_id="s1")
+
+    monkeypatch.setattr(ae, "ProcessPoolExecutor", cf.ThreadPoolExecutor)
+
+    # 1. Build SAFE attested caches for BOTH ablation_ae and gen6_pipeline
+    ae_out = tmp_path / "ae_out"
+    ae_data_built, ae_man_built = ae.build_or_load_byname_cache(
+        out_root=ae_out,
+        drive_root=tmp_path / "ae_drive",
+        unpacked_shifts_dir=shifts,
+        force_rerun=False,
+        workers=1,
+        **prot,
+    )
+    assert len(ae_data_built["y"]) == 12
+    assert ae_man_built["training_protection"]["verified_from_raw_npz"] is True
+
+    gen6_drive = tmp_path / "gen6_drive"
+    g6_data_built, g6_man_built, _, g6_rev, _ = gen6.load_or_build_gen6_feature_cache(
+        drive_root=gen6_drive,
+        hf_snapshot_override=gen6_snap,
+        force_rerun=False,
+        **prot,
+    )
+    assert len(g6_data_built["y"]) == 12
+    assert g6_man_built["training_protection"]["verified_from_raw_npz"] is True
+
+    ae_cache_npz = ae_out / f"features_byname_{ae.REV_SHORT}_v1.npz"
+    ae_man_json = ae_out / f"manifest_byname_{ae.REV_SHORT}_v1.json"
+    g6_cache_npz = gen6_drive / "feature_cache" / f"features_{g6_rev}_v1.npz"
+    g6_man_json = gen6_drive / "manifests" / f"manifest_{g6_rev}_v1.json"
+
+    # 2. Safe caches reload cleanly WITHOUT needing raw shifts (proves safe shortcut works!)
+    ae_data_cached, _ = ae.build_or_load_byname_cache(
+        out_root=ae_out,
+        drive_root=tmp_path / "empty_drive",
+        unpacked_shifts_dir=tmp_path / "missing_shifts",
+        force_rerun=False,
+        workers=1,
+        **prot,
+    )
+    assert len(ae_data_cached["y"]) == 12
+
+    g6_data_cached, _, _, _, _ = gen6.load_or_build_gen6_feature_cache(
+        drive_root=gen6_drive,
+        hf_snapshot_override=tmp_path / "missing_snap",
+        force_rerun=False,
+        **prot,
+    )
+    assert len(g6_data_cached["y"]) == 12
+
+    # 3. Missing / corrupt / wrong-schema / tampered protection files ABORT even when SAFE cache exists!
+    tampered_split = tmp_path / "tampered_split.json"
+    tampered_split.write_text(prot["ws_b_split_path"].read_text(encoding="utf-8") + " ", encoding="utf-8")
+    corrupt_rule = tmp_path / "corrupt_rule.json"
+    corrupt_rule.write_text("{bad json", encoding="utf-8")
+    wrong_rule = tmp_path / "wrong_rule.json"
+    wrong_rule.write_text(json.dumps({"schema": "wrong_v99"}), encoding="utf-8")
+
+    for sp_p, rl_p in (
+        (tmp_path / "missing_split.json", prot["prospective_rule_path"]),
+        (prot["ws_b_split_path"], tmp_path / "missing_rule.json"),
+        (tampered_split, prot["prospective_rule_path"]),
+        (prot["ws_b_split_path"], corrupt_rule),
+        (prot["ws_b_split_path"], wrong_rule),
+    ):
+        with pytest.raises(ProtectionConfigError):
+            ae.build_or_load_byname_cache(
+                out_root=ae_out,
+                drive_root=tmp_path / "empty_drive",
+                unpacked_shifts_dir=tmp_path / "missing_shifts",
+                force_rerun=False,
+                workers=1,
+                ws_b_split_path=sp_p,
+                prospective_rule_path=rl_p,
+            )
+        with pytest.raises(ProtectionConfigError):
+            gen6.load_or_build_gen6_feature_cache(
+                drive_root=gen6_drive,
+                hf_snapshot_override=tmp_path / "missing_snap",
+                force_rerun=False,
+                ws_b_split_path=sp_p,
+                prospective_rule_path=rl_p,
+            )
+
+    # Helper to clone a safe cache into an isolated dir and mutate arrays / manifest
+    def _clone_and_mutate(
+        tag: str,
+        *,
+        mutate_arrays=None,
+        mutate_manifest=None,
+        recompute_digest: bool = False,
+        drop_manifest: bool = False,
+    ):
+        ae_d = tmp_path / f"ae_{tag}"
+        ae_d.mkdir(parents=True, exist_ok=True)
+        g6_d = tmp_path / f"g6_{tag}"
+        (g6_d / "feature_cache").mkdir(parents=True, exist_ok=True)
+        (g6_d / "manifests").mkdir(parents=True, exist_ok=True)
+
+        for src_npz, src_man, dst_npz, dst_man in (
+            (ae_cache_npz, ae_man_json, ae_d / ae_cache_npz.name, ae_d / ae_man_json.name),
+            (g6_cache_npz, g6_man_json, g6_d / "feature_cache" / g6_cache_npz.name, g6_d / "manifests" / g6_man_json.name),
+        ):
+            with np.load(src_npz, allow_pickle=True) as cd:
+                arrs = {k: cd[k].copy() for k in cd.files}
+            man = json.loads(src_man.read_text(encoding="utf-8"))
+            if mutate_arrays is not None:
+                mutate_arrays(arrs)
+            if recompute_digest and isinstance(man.get("training_protection"), dict):
+                shas_l = [str(x).strip().lower() for x in arrs["ep_shas"].tolist()]
+                man["training_protection"]["ep_shas_sha256"] = hashlib.sha256(",".join(sorted(shas_l)).encode("utf-8")).hexdigest()
+                man["training_protection"]["cache_content_sha256"] = compute_feature_cache_content_sha256(arrs)
+            if mutate_manifest is not None:
+                mutate_manifest(man)
+            np.savez_compressed(dst_npz, **arrs)
+            if not drop_manifest:
+                dst_man.write_text(json.dumps(man, indent=2), encoding="utf-8")
+        return ae_d, g6_d
+
+    def _assert_both_abort(ae_d: Path, g6_d: Path, exc_cls, *, custom_prot=None):
+        p_kw = custom_prot or prot
+        with pytest.raises(exc_cls):
+            ae.build_or_load_byname_cache(
+                out_root=ae_d,
+                drive_root=tmp_path / "empty_drive",
+                unpacked_shifts_dir=tmp_path / "missing_shifts",
+                force_rerun=False,
+                workers=1,
+                **p_kw,
+            )
+        with pytest.raises(exc_cls):
+            gen6.load_or_build_gen6_feature_cache(
+                drive_root=g6_d,
+                hf_snapshot_override=tmp_path / "missing_snap",
+                force_rerun=False,
+                **p_kw,
+            )
+
+    # 4. UNSAFE caches: holdout (train & eval), active-contact holdout, val, embargo, quarantined,
+    #    prospective/unknown SHA, post-cutoff timestamp, newly reserved SHA, tampered feature array
+    # 4a. Holdout SHA in cached training episodes
+    def _inject_ho(a):
+        a["ep_shas"][0] = ho_rows[0]["raw_tactile_sha256"]
+    _assert_both_abort(*_clone_and_mutate("ho_train", mutate_arrays=_inject_ho, recompute_digest=True), HoldoutLockoutViolationError)
+
+    # 4b. Holdout SHA marked as role="eval" (cached evaluation episode is holdout!)
+    def _inject_ho_eval(a):
+        a["ep_shas"][0] = ho_rows[0]["raw_tactile_sha256"]
+        a["episode_roles"][0] = "eval"
+    _assert_both_abort(*_clone_and_mutate("ho_eval", mutate_arrays=_inject_ho_eval, recompute_digest=True), HoldoutLockoutViolationError)
+
+    # 4c. Holdout match via active_contact_shas even with a train raw SHA
+    def _inject_ho_active(a):
+        a["active_contact_shas"][0] = ho_rows[0]["active_contact_tactile_sha256"]
+    _assert_both_abort(*_clone_and_mutate("ho_active", mutate_arrays=_inject_ho_active, recompute_digest=True), HoldoutLockoutViolationError)
+
+    # 4d. Protected WS-B non-train buckets (independent_val, embargo_buffer, quarantined)
+    for btag, brow in (("val", val_rows[0]), ("emb", emb_rows[0]), ("quar", quar_rows[0])):
+        def _inj_bucket(a, sha=brow["raw_tactile_sha256"]):
+            a["ep_shas"][0] = sha
+        _assert_both_abort(*_clone_and_mutate(f"bucket_{btag}", mutate_arrays=_inj_bucket, recompute_digest=True), ProtectedBucketViolationError)
+
+    # 4e. Unknown / prospective SHA
+    def _inject_prosp_sha(a):
+        a["ep_shas"][0] = hashlib.sha256(b"brand_new_jan2_cached").hexdigest()
+    _assert_both_abort(*_clone_and_mutate("prosp_sha", mutate_arrays=_inject_prosp_sha, recompute_digest=True), ProspectiveReservationViolationError)
+
+    # 4f. Post-cutoff recorded_utc in cached training episode
+    def _inject_post_cutoff(a):
+        a["recorded_utcs"][0] = "2027-01-02T09:00:00Z"
+    _assert_both_abort(*_clone_and_mutate("post_cutoff", mutate_arrays=_inject_post_cutoff, recompute_digest=True), ProspectiveReservationViolationError)
+
+    # 4g. Tampered feature array (valid SHAs, valid manifest, but Xp_4f modified after attestation!)
+    def _tamper_features(a):
+        a["Xp_4f"][0, 0] += 123.45
+    _assert_both_abort(*_clone_and_mutate("tampered_xp", mutate_arrays=_tamper_features, recompute_digest=False), TrainingProtectionError)
+
+    # 4h. Non-holdout eval episode inside a training-only cache -> ABORT
+    def _inject_eval_val(a):
+        a["ep_shas"][0] = val_rows[0]["raw_tactile_sha256"]
+        a["active_contact_shas"][0] = val_rows[0]["active_contact_tactile_sha256"]
+        a["episode_roles"][0] = "eval"
+    _assert_both_abort(*_clone_and_mutate("eval_in_train_only", mutate_arrays=_inject_eval_val, recompute_digest=True), TrainingProtectionError)
+
+    # 4i. Safe cache becomes UNSAFE when a previously allowed episode is newly added to an additive prospective rule!
+    import paxini_grip.training_protection as tp
+    tighter_rule = tmp_path / "tighter_prosp_rule.json"
+    tighter_rule.write_text(
+        json.dumps({
+            "schema": PROSPECTIVE_RULE_SCHEMA,
+            "prospective_split_name": PROSPECTIVE_SPLIT_NAME,
+            "train_eligible_prospective_count": 0,
+            "cutoff_utc": "2027-01-01T00:00:00Z",
+            "historical_manifest_p6_sha256": tp.CANONICAL_EXPECTED_WS_B_SHA256,
+            "reserved_raw_tactile_shas": [allowed_rows[0]["raw_tactile_sha256"]],
+            "prospective_groups": {},
+            "assignments": [],
+        }),
+        encoding="utf-8",
+    )
+    _assert_both_abort(
+        ae_out,
+        gen6_drive,
+        ProspectiveReservationViolationError,
+        custom_prot={"ws_b_split_path": prot["ws_b_split_path"], "prospective_rule_path": tighter_rule},
+    )
+
+    # 5. OLD / UNPROVEN caches (contain ONLY allowed train SHAs, but cannot prove safety -> MUST ABORT!)
+    # 5a. Legacy v1 cache (no training_protection block, no provenance arrays)
+    def _strip_to_legacy_arrays(a):
+        for k in ("active_contact_shas", "batch_ids", "recorded_utcs", "episode_ids", "episode_roles"):
+            a.pop(k, None)
+
+    def _strip_to_legacy_manifest(m):
+        m.pop("training_protection", None)
+
+    old_ae_d, old_g6_d = _clone_and_mutate(
+        "old_legacy_v1",
+        mutate_arrays=_strip_to_legacy_arrays,
+        mutate_manifest=_strip_to_legacy_manifest,
+    )
+    _assert_both_abort(old_ae_d, old_g6_d, TrainingProtectionError)
+
+    # 5b. Orphaned cache .npz without manifest JSON
+    _assert_both_abort(*_clone_and_mutate("orphan_no_manifest", drop_manifest=True), TrainingProtectionError)
+
+    # 5c. Stale ws_b_split_sha256 in manifest
+    def _stale_split_sha(m):
+        m["training_protection"]["ws_b_split_sha256"] = "0" * 64
+    _assert_both_abort(*_clone_and_mutate("stale_split_sha", mutate_manifest=_stale_split_sha), TrainingProtectionError)
+
+    # 5d. Looser cutoff_utc in manifest than active policy
+    def _looser_cutoff(m):
+        m["training_protection"]["cutoff_utc"] = "2027-01-05T00:00:00Z"
+    _assert_both_abort(*_clone_and_mutate("looser_cutoff", mutate_manifest=_looser_cutoff), TrainingProtectionError)
+
+    # 5e. Rebuilding an old cache with force_rerun=True replaces it with a verified safe cache!
+    rebuilt_ae, rebuilt_ae_man = ae.build_or_load_byname_cache(
+        out_root=old_ae_d,
+        drive_root=tmp_path / "ae_drive",
+        unpacked_shifts_dir=shifts,
+        force_rerun=True,
+        workers=1,
+        **prot,
+    )
+    assert len(rebuilt_ae["y"]) == 12
+    assert rebuilt_ae_man["training_protection"]["verified_from_raw_npz"] is True
+
+    rebuilt_g6, rebuilt_g6_man, _, _, _ = gen6.load_or_build_gen6_feature_cache(
+        drive_root=old_g6_d,
+        hf_snapshot_override=gen6_snap,
+        force_rerun=True,
+        **prot,
+    )
+    assert len(rebuilt_g6["y"]) == 12
+    assert rebuilt_g6_man["training_protection"]["verified_from_raw_npz"] is True
+
+    # 6. Direct verify_feature_cache with allow_eval_episodes=True:
+    #    - Non-holdout eval episode (independent_val) PASSES
+    #    - Holdout eval episode ABORTS with HoldoutLockoutViolationError
+    policy = TrainingProtectionPolicy.load(**prot)
+    eval_ok_ae, _ = _clone_and_mutate("eval_ok", mutate_arrays=_inject_eval_val, recompute_digest=True)
+    with np.load(eval_ok_ae / ae_cache_npz.name, allow_pickle=True) as cd:
+        eval_ok_arrs = {k: cd[k] for k in cd.files}
+    eval_ok_man = json.loads((eval_ok_ae / ae_man_json.name).read_text(encoding="utf-8"))
+    v_ok = policy.verify_feature_cache(eval_ok_arrs, eval_ok_man, context="test.eval_ok", allow_eval_episodes=True)
+    assert v_ok["train_episode_count"] == 11
+    assert v_ok["eval_episode_count"] == 1
+
+    # Passing a holdout SHA via eval_ep_shas also aborts with HoldoutLockoutViolationError
+    with pytest.raises(HoldoutLockoutViolationError):
+        policy.verify_feature_cache(
+            eval_ok_arrs,
+            eval_ok_man,
+            context="test.eval_arg_ho",
+            eval_ep_shas=[ho_rows[0]["raw_tactile_sha256"]],
+            allow_eval_episodes=True,
+        )
+
+    # Clean up raw shifts and verify the rebuilt caches STILL reload cleanly!
+    shutil.rmtree(shifts)
+    shutil.rmtree(gen6_snap)
+    reloaded_ae, _ = ae.build_or_load_byname_cache(
+        out_root=old_ae_d,
+        drive_root=tmp_path / "empty_drive",
+        unpacked_shifts_dir=shifts,
+        force_rerun=False,
+        workers=1,
+        **prot,
+    )
+    assert len(reloaded_ae["y"]) == 12
+    reloaded_g6, _, _, _, _ = gen6.load_or_build_gen6_feature_cache(
+        drive_root=old_g6_d,
+        hf_snapshot_override=gen6_snap,
+        force_rerun=False,
+        **prot,
+    )
+    assert len(reloaded_g6["y"]) == 12
+
+
+def test_p1_1_forged_parent_pointing_at_historical_episode_not_mislabeled_reserved_parent(tmp_path: Path):
+    """A forged new episode whose parent_raw_tactile_sha256 points at a non-reserved historical
+    episode MUST be reserved as sha_absent_from_historical_manifest WITHOUT falsely receiving
+    derivative_of_reserved_parent, even if its parent_episode_id collides with a reserved
+    episode's episode_id in the same batch.
+    """
+    hist_sha = hashlib.sha256(b"hist_parent_for_label_test").hexdigest()
+    forged_sha = hashlib.sha256(b"forged_child_claiming_hist_parent").hexdigest()
+    hist_batch = "B_HIST_LABEL"
+
+    hist_ep = {
+        "episode_id": "ep_0001",
+        "raw_tactile_sha256": hist_sha,
+        "batch_id": hist_batch,
+        "recorded_utc": "2026-12-29T08:00:00Z",
+    }
+    forged_child = {
+        "episode_id": "ep_0001",
+        "raw_tactile_sha256": forged_sha,
+        "parent_raw_tactile_sha256": hist_sha,
+        "parent_episode_id": "ep_0001",
+        "batch_id": hist_batch,
+        "recorded_utc": "2026-12-29T08:00:00Z",
+    }
+    rp = tmp_path / "rule_label.json"
+    r1 = reserve_prospective_batches(
+        [hist_ep, forged_child],
+        historical_manifest_shas={hist_sha},
+        cutoff_utc="2027-01-01T00:00:00Z",
+        historical_batch_ids={hist_batch},
+    )
+    write_prospective_reservation_rule(r1, rp)
+    by_sha1 = {a["raw_tactile_sha256"]: a for a in r1["assignments"]}
+    assert by_sha1[hist_sha]["assigned_split"] == "historical_locked"
+    assert by_sha1[forged_sha]["assigned_split"] == PROSPECTIVE_SPLIT_NAME
+    assert "sha_absent_from_historical_manifest" in by_sha1[forged_sha]["reasons"]
+    assert "derivative_of_reserved_parent" not in by_sha1[forged_sha]["reasons"]
+
+    # Sticky rerun also must NOT falsely tag forged_child with derivative_of_reserved_parent
+    r2 = reserve_prospective_batches(
+        [hist_ep, forged_child],
+        historical_manifest_shas={hist_sha},
+        cutoff_utc="2027-01-01T00:00:00Z",
+        historical_batch_ids={hist_batch},
+        existing_rule_path=rp,
+    )
+    by_sha2 = {a["raw_tactile_sha256"]: a for a in r2["assignments"]}
+    assert by_sha2[hist_sha]["assigned_split"] == "historical_locked"
+    assert by_sha2[forged_sha]["assigned_split"] == PROSPECTIVE_SPLIT_NAME
+    assert "derivative_of_reserved_parent" not in by_sha2[forged_sha]["reasons"]
+
+
+

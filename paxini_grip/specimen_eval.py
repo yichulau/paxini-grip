@@ -1311,7 +1311,7 @@ def reserve_prospective_batches(
             reasons.append("sticky_previously_reserved")
         if (
             (parent_shas and any(p in sticky_all_shas for p in parent_shas))
-            or (scoped_parent_key and scoped_parent_key in sticky_ep_ids)
+            or (not parent_shas and scoped_parent_key and scoped_parent_key in sticky_ep_ids)
         ):
             reasons.append("derivative_of_reserved_parent")
 
@@ -1362,7 +1362,7 @@ def reserve_prospective_batches(
             scoped_p_eid = f"{rec['batch_id']}::{p_eid}" if (rec["batch_id"] and p_eid) else ""
             parent_reserved = (
                 any(p in reserved_shas_live for p in p_shas)
-                or (bool(scoped_p_eid) and scoped_p_eid in reserved_ids_live)
+                or (not p_shas and bool(scoped_p_eid) and scoped_p_eid in reserved_ids_live)
             )
             if parent_reserved:
                 if "derivative_of_reserved_parent" not in rec["reasons"]:

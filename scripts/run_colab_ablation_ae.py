@@ -32,11 +32,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-import torch
-import torch.nn.functional as F
 from scipy.optimize import minimize_scalar
 from sklearn.metrics import accuracy_score, f1_score
 from sklearn.model_selection import StratifiedGroupKFold
+
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover - CPU-only test environments without PyTorch
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
 
 # ---- Config ----
 REPO_DIR = Path(os.environ.get("PAXINI_REPO_DIR", "/content/paxini-grip"))
@@ -57,6 +62,11 @@ if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
 from paxini_grip.blind_classifier import extract_episode_tensors
+from paxini_grip.episode_qc import (
+    compute_active_contact_tactile_sha256,
+    compute_raw_tactile_sha256,
+)
+from paxini_grip.specimen_eval import extract_episode_utc_raw
 from paxini_grip.tacnet_v2 import (
     DEFAULT_BAKERY_DISPLAY_NAMES,
     DEFAULT_BAKERY_JOINT_CLASSES,
@@ -73,12 +83,22 @@ from paxini_grip.task_training import load_task_samples_from_dataset_dirs
 from paxini_grip.training_protection import TrainingProtectionError, TrainingProtectionPolicy
 
 CLASSES = list(DEFAULT_BAKERY_JOINT_CLASSES)
-torch.backends.cuda.matmul.allow_tf32 = False
-torch.backends.cudnn.allow_tf32 = False
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if torch is not None:
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+else:
+    DEVICE = None
 
-for sub in ["artifacts", "checkpoints", "results"]:
-    (OUT_ROOT / sub).mkdir(parents=True, exist_ok=True)
+_BYNAME_CACHE_REQUIRED_KEYS: Tuple[str, ...] = (
+    "Xp_4f", "Xs_4f", "Xsp_4f",
+    "Xp_top", "Xs_top", "Xsp_top",
+    "Xp_im", "Xs_im", "Xsp_im",
+    "Xp_n01", "Xs_n01", "Xsp_n01",
+    "Xp_rand", "Xs_rand", "Xsp_rand",
+    "y", "n_fingers_raw", "im_is_01", "top2_eq_im",
+    "layouts", "specimen_ids", "device_ids", "session_ids",
+)
 
 
 def resolve_index_middle_by_name(
@@ -103,9 +123,15 @@ def resolve_index_middle_by_name(
     return (idx_matches[0], mid_matches[0])
 
 
-def _extract_single_episode_views(args: Tuple[str, str, Tuple[str, ...], int]) -> Dict[str, Any]:
-    """Worker: extract 4F, top-2F, strict by-name Index+Middle, naive [0,1], and random 2F/3F views."""
-    sha, npz_path_s, fnames_tuple, ep_seed = args
+def _extract_single_episode_views(
+    args: Tuple[str, str, Tuple[str, ...], int, Dict[str, Any], TrainingProtectionPolicy],
+) -> Dict[str, Any]:
+    """Worker: re-hash decoded arrays against policy, then extract 4F, top-2F, strict by-name I+M, naive [0,1], and random 2F/3F views."""
+    sha, npz_path_s, fnames_tuple, ep_seed, rec_template, policy = args
+    if not isinstance(policy, TrainingProtectionPolicy):
+        raise TrainingProtectionError(
+            "run_colab_ablation_ae ABORT: missing TrainingProtectionPolicy in feature extractor."
+        )
     with np.load(npz_path_s) as d:
         ts = np.array(d["timestamps_s"])
         tax = np.array(d["tactile_taxels"])
@@ -114,9 +140,24 @@ def _extract_single_episode_views(args: Tuple[str, str, Tuple[str, ...], int]) -
     if tax.ndim != 4 or tax.shape[1] < 2:
         raise ValueError(f"Invalid tactile_taxels shape {tax.shape} for {sha} ({npz_path_s})")
 
+    # Re-verify true array SHA-256 hashes directly against policy BEFORE building any features
+    computed_raw_sha = compute_raw_tactile_sha256(tax, wr)
+    rec_verify = dict(rec_template)
+    if sha and computed_raw_sha != sha:
+        rec_verify["claimed_raw_tactile_sha256"] = sha
+        rec_verify["_raw_sha_mismatch"] = True
+    rec_verify["raw_tactile_sha256"] = computed_raw_sha
+    act_sha = compute_active_contact_tactile_sha256(tax, wr)
+    if act_sha:
+        rec_verify["active_contact_tactile_sha256"] = act_sha
+    policy.assert_training_allowed(
+        [rec_verify],
+        context=f"run_colab_ablation_ae.npz:{Path(npz_path_s).name}",
+    )
+
     n_f = int(tax.shape[1])
     fnames = list(fnames_tuple)
-    im_pair = resolve_index_middle_by_name(fnames, n_f, context=f"sha={sha[:12]} path={npz_path_s}")
+    im_pair = resolve_index_middle_by_name(fnames, n_f, context=f"sha={computed_raw_sha[:12]} path={npz_path_s}")
 
     def _view(idxs: Sequence[int], names: Sequence[str]):
         idx_l = list(idxs)
@@ -173,7 +214,8 @@ def _extract_single_episode_views(args: Tuple[str, str, Tuple[str, ...], int]) -
         rand_xsp.append(rxsp)
 
     return {
-        "sha": sha,
+        "sha": computed_raw_sha,
+        "verified_record": rec_verify,
         "n_f": n_f,
         "layout": "|".join(fnames),
         "im_pair": im_pair,
@@ -186,27 +228,89 @@ def _extract_single_episode_views(args: Tuple[str, str, Tuple[str, ...], int]) -
     }
 
 
-def build_or_load_byname_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    cache_npz = OUT_ROOT / f"features_byname_{REV_SHORT}_v1.npz"
-    manifest_json = OUT_ROOT / f"manifest_byname_{REV_SHORT}_v1.json"
-    if cache_npz.exists() and manifest_json.exists() and not FORCE_RERUN:
-        print(f"Loading audited strictly-by-name feature cache from {cache_npz} ...")
-        d = np.load(cache_npz, allow_pickle=True)
-        man = json.loads(manifest_json.read_text(encoding="utf-8"))
-        data = {k: d[k] for k in d.files}
+def _resolve_finger_names_for_verified_npz(
+    npz_path: Path,
+    sample: Any,
+    record: Dict[str, Any],
+    manifest_finger_cache: Dict[Path, Tuple[str, ...]],
+) -> Tuple[str, ...]:
+    """Resolve finger_names strictly from the verified sample or its OWN shift manifest."""
+    cand = getattr(getattr(sample, "tensors", None), "finger_names", None) or record.get("finger_names") or ()
+    if cand:
+        return tuple(str(x) for x in cand)
+    for parent in (npz_path.parent, npz_path.parent.parent):
+        mp = parent / "manifest.json"
+        if mp.exists():
+            if mp not in manifest_finger_cache:
+                try:
+                    man = json.loads(mp.read_text(encoding="utf-8"))
+                    manifest_finger_cache[mp] = tuple(str(x) for x in (man.get("finger_names") or ()))
+                except Exception:
+                    manifest_finger_cache[mp] = ()
+            if manifest_finger_cache[mp]:
+                return manifest_finger_cache[mp]
+    return ()
+
+
+def build_or_load_byname_cache(
+    *,
+    out_root: Optional[Path] = None,
+    drive_root: Optional[Path] = None,
+    unpacked_shifts_dir: Optional[Path] = None,
+    force_rerun: Optional[bool] = None,
+    workers: Optional[int] = None,
+    ws_b_split_path: Optional[Path | str] = None,
+    prospective_rule_path: Optional[Path | str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    # ALWAYS load and verify protection policy FIRST (even before checking Drive caches!)
+    policy = TrainingProtectionPolicy.load(
+        ws_b_split_path=ws_b_split_path,
+        prospective_rule_path=prospective_rule_path,
+    )
+
+    eff_out_root = Path(out_root) if out_root is not None else OUT_ROOT
+    eff_drive_root = Path(drive_root) if drive_root is not None else DRIVE_ROOT
+    eff_unpacked_dir = Path(unpacked_shifts_dir) if unpacked_shifts_dir is not None else UNPACKED_SHIFTS_DIR
+    eff_force_rerun = FORCE_RERUN if force_rerun is None else bool(force_rerun)
+    eff_workers = WORKERS if workers is None else int(workers)
+
+    cache_npz = eff_out_root / f"features_byname_{REV_SHORT}_v1.npz"
+    manifest_json = eff_out_root / f"manifest_byname_{REV_SHORT}_v1.json"
+    if (cache_npz.exists() or manifest_json.exists()) and not eff_force_rerun:
+        if not (cache_npz.exists() and manifest_json.exists()):
+            raise TrainingProtectionError(
+                f"run_colab_ablation_ae ABORT: incomplete feature cache ({cache_npz} / {manifest_json}) "
+                f"cannot prove its contents are safe. Delete the stale cache or rerun with PAXINI_FORCE_RERUN=1."
+            )
+        print(f"Loading and verifying strictly-by-name feature cache from {cache_npz} ...")
+        try:
+            with np.load(cache_npz, allow_pickle=True) as d:
+                data = {k: d[k] for k in d.files}
+            man = json.loads(manifest_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise TrainingProtectionError(
+                f"run_colab_ablation_ae ABORT: corrupt feature cache or manifest at {cache_npz}: {exc}"
+            ) from exc
+        policy.verify_feature_cache(
+            data,
+            man,
+            context="run_colab_ablation_ae.cache",
+            required_array_keys=_BYNAME_CACHE_REQUIRED_KEYS,
+            allow_eval_episodes=False,
+        )
         return data, man
 
     t0 = time.time()
     # Discover all unpacked shift manifest dirs (reuse /content/unpacked_shifts or unpack from HF cache)
     tmp_ctx = None
-    if UNPACKED_SHIFTS_DIR.exists() and any(UNPACKED_SHIFTS_DIR.rglob("manifest.json")):
-        ds_dirs = sorted(mp.parent for mp in UNPACKED_SHIFTS_DIR.rglob("manifest.json"))
-        print(f"Reusing {len(ds_dirs)} already-unpacked manifests in {UNPACKED_SHIFTS_DIR} (0 re-download).")
+    if eff_unpacked_dir.exists() and any(eff_unpacked_dir.rglob("manifest.json")):
+        ds_dirs = sorted(mp.parent for mp in eff_unpacked_dir.rglob("manifest.json"))
+        print(f"Reusing {len(ds_dirs)} already-unpacked manifests in {eff_unpacked_dir} (0 re-download).")
     else:
-        hf_dir = DRIVE_ROOT / "hf_cache" / REV_SHORT
+        hf_dir = eff_drive_root / "hf_cache" / REV_SHORT
         shift_zips = sorted(hf_dir.glob("shifts/**/*.zip"))
         if not shift_zips:
-            raise FileNotFoundError(f"No cached HF shift zips in {hf_dir} and no {UNPACKED_SHIFTS_DIR}")
+            raise FileNotFoundError(f"No cached HF shift zips in {hf_dir} and no {eff_unpacked_dir}")
         tmp_ctx = tempfile.TemporaryDirectory(prefix="paxini_ae_unpack_")
         unpacked = Path(tmp_ctx.name)
         ds_dirs = []
@@ -219,29 +323,7 @@ def build_or_load_byname_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
                 ds_dirs.append(mp.parent)
         print(f"Unpacked {len(ds_dirs)} manifests from cached HF zips in {time.time() - t0:.1f}s.")
 
-    policy = TrainingProtectionPolicy.load()
-
-    # Reuse exact deduplicated physical episode list from exp1 cache if available (saves ~7 min hashing)
-    exp1_cache = DRIVE_ROOT / "feature_cache" / f"features_{REV_SHORT}_v1.npz"
-    if exp1_cache.exists():
-        print(f"Reusing exact deduplicated physical episode list from {exp1_cache} ...")
-        c1 = np.load(exp1_cache, allow_pickle=True)
-        raw_ep_shas = [str(s).strip().lower() for s in c1["ep_shas"].tolist()]
-        raw_y = np.asarray(c1["y"], dtype=np.int64)
-        raw_specimens = [str(s) for s in c1["specimen_ids"].tolist()]
-        raw_devices = [str(s) for s in c1["device_ids"].tolist()]
-        raw_sessions = [str(s) for s in c1["session_ids"].tolist()]
-        keep_idx = [i for i, s in enumerate(raw_ep_shas) if s in policy.allowed_train_raw_shas and s not in policy.holdout_raw_shas]
-        excluded_cache = len(raw_ep_shas) - len(keep_idx)
-        print(f"[TRAINING PROTECTION] exp1_cache checked={len(raw_ep_shas)} allowed={len(keep_idx)} excluded={excluded_cache}")
-        if not keep_idx:
-            raise TrainingProtectionError("run_colab_ablation_ae ABORT: 0 allowed historical train SHAs remain in exp1_cache.")
-        ep_shas = [raw_ep_shas[i] for i in keep_idx]
-        y = raw_y[keep_idx]
-        specimen_ids = [raw_specimens[i] for i in keep_idx]
-        device_ids = [raw_devices[i] for i in keep_idx]
-        session_ids = [raw_sessions[i] for i in keep_idx]
-    else:
+    try:
         print("Running load_task_samples_from_dataset_dirs (strict physical provenance + protection filter) ...")
         samples, _ = load_task_samples_from_dataset_dirs(
             ds_dirs,
@@ -255,7 +337,15 @@ def build_or_load_byname_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
             context="run_colab_ablation_ae.loaded_samples",
             require_non_empty=True,
         )
-        ep_shas, y_l, specimen_ids, device_ids, session_ids = [], [], [], [], []
+
+        ep_shas: List[str] = []
+        y_l: List[int] = []
+        specimen_ids: List[str] = []
+        device_ids: List[str] = []
+        session_ids: List[str] = []
+        work_items: List[Tuple[str, str, Tuple[str, ...], int, Dict[str, Any], TrainingProtectionPolicy]] = []
+        manifest_finger_cache: Dict[Path, Tuple[str, ...]] = {}
+
         for s in samples:
             r = s.record
             em = r.get("training_eligibility_by_task") or {}
@@ -265,63 +355,43 @@ def build_or_load_byname_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
             sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
             if key not in CLASSES or not sha:
                 continue
+            vp = r.get("_verified_npz_path")
+            if not vp or not Path(str(vp)).exists():
+                raise TrainingProtectionError(
+                    f"run_colab_ablation_ae ABORT: sample sha={sha[:12]} missing _verified_npz_path "
+                    f"(refusing unverified manifest.json SHA lookup)."
+                )
+            verified_npz = Path(str(vp))
+            ep_fn = _resolve_finger_names_for_verified_npz(verified_npz, s, r, manifest_finger_cache)
+            ep_idx = len(ep_shas)
             ep_shas.append(sha)
             y_l.append(CLASSES.index(key))
             specimen_ids.append(str(r.get("physical_specimen_id") or sha))
             device_ids.append(str(r.get("device_id") or r.get("station_id") or r.get("device_pseudonym") or "unknown"))
             session_ids.append(str(r.get("session_id") or r.get("shift_id") or "unknown"))
+            work_items.append((sha, str(verified_npz), ep_fn, SEED + ep_idx, dict(r), policy))
+
+        if not work_items:
+            raise TrainingProtectionError(
+                "run_colab_ablation_ae ABORT: 0 eligible allowed historical training episodes remain."
+            )
         y = np.array(y_l, dtype=np.int64)
 
-    # Final guard on selected SHAs before any extraction from unpacked manifests
-    bad_shas = [s for s in ep_shas if s not in policy.allowed_train_raw_shas or s in policy.holdout_raw_shas]
-    if bad_shas:
-        raise TrainingProtectionError(
-            f"run_colab_ablation_ae ABORT: {len(bad_shas)} non-train/protected SHA(s) reached extraction."
-        )
+        print(f"Extracting strictly-by-name views for {len(work_items)} episodes using {eff_workers} workers ...")
+        t_ext = time.time()
+        with ProcessPoolExecutor(max_workers=eff_workers) as ex:
+            rows = list(ex.map(_extract_single_episode_views, work_items, chunksize=32))
+        print(f"Extracted all views in {time.time() - t_ext:.1f}s (0 missing Index-Tip + Middle-Tip).")
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
-    needed = set(ep_shas)
-    ds_dirs_sorted = sorted(
-        ds_dirs,
-        key=lambda d: (d / "manifest.json").stat().st_size if (d / "manifest.json").exists() else 0,
-        reverse=True,
+    verified_records = [r["verified_record"] for r in rows]
+    policy.assert_training_allowed(
+        verified_records,
+        context="run_colab_ablation_ae.pre_cache_save",
+        require_non_empty=True,
     )
-    sha_to_info: Dict[str, Tuple[Path, Tuple[str, ...], str]] = {}
-    for d in ds_dirs_sorted:
-        if len(sha_to_info) >= len(needed):
-            break
-        try:
-            man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        top_fn = tuple(str(x) for x in (man.get("finger_names") or []))
-        for ep in man.get("episodes", []):
-            if not isinstance(ep, dict):
-                continue
-            sha = str(ep.get("raw_tactile_sha256") or "").strip().lower()
-            if sha in needed and sha not in sha_to_info:
-                rel = str(ep.get("npz_file") or "")
-                if rel and (d / rel).exists():
-                    ep_fn = tuple(str(x) for x in (ep.get("finger_names") or [])) or top_fn
-                    ep_dev = str(ep.get("device_id") or ep.get("station_id") or "unknown")
-                    sha_to_info[sha] = (d / rel, ep_fn, ep_dev)
-
-    missing_shas = [s for s in ep_shas if s not in sha_to_info]
-    if missing_shas:
-        raise RuntimeError(f"Missing {len(missing_shas)} SHAs in unpacked manifests (first: {missing_shas[:5]})")
-
-    device_ids = [sha_to_info[sha][2] for sha in ep_shas]
-    work_items = [
-        (sha, str(sha_to_info[sha][0]), sha_to_info[sha][1], SEED + i)
-        for i, sha in enumerate(ep_shas)
-    ]
-    print(f"Extracting strictly-by-name views for {len(work_items)} episodes using {WORKERS} workers ...")
-    t_ext = time.time()
-    with ProcessPoolExecutor(max_workers=WORKERS) as ex:
-        rows = list(ex.map(_extract_single_episode_views, work_items, chunksize=32))
-    print(f"Extracted all views in {time.time() - t_ext:.1f}s (0 missing Index-Tip + Middle-Tip).")
-
-    if tmp_ctx is not None:
-        tmp_ctx.cleanup()
 
     Xp_4f = np.stack([r["full"][0] for r in rows])
     Xs_4f = np.stack([r["full"][1] for r in rows])
@@ -347,24 +417,44 @@ def build_or_load_byname_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     layouts = [r["layout"] for r in rows]
     im_is_01 = np.array([list(r["im_pair"]) == [0, 1] for r in rows], dtype=bool)
     top2_eq_im = np.array([bool(r["top2_matches_im"]) for r in rows], dtype=bool)
+    verified_ep_shas = [str(vr.get("raw_tactile_sha256") or "").strip().lower() for vr in verified_records]
+    active_contact_shas = [str(vr.get("active_contact_tactile_sha256") or "").strip().lower() for vr in verified_records]
+    batch_ids = [str(vr.get("batch_id") or "").strip() for vr in verified_records]
+    recorded_utcs = [str(extract_episode_utc_raw(vr) or "").strip() for vr in verified_records]
+    episode_ids = [str(vr.get("episode_id") or f"ep_{i:04d}").strip() for i, vr in enumerate(verified_records)]
+    episode_roles = ["train"] * len(verified_records)
 
-    np.savez_compressed(
-        cache_npz,
-        Xp_4f=Xp_4f, Xs_4f=Xs_4f, Xsp_4f=Xsp_4f,
-        Xp_top=Xp_top, Xs_top=Xs_top, Xsp_top=Xsp_top,
-        Xp_im=Xp_im, Xs_im=Xs_im, Xsp_im=Xsp_im,
-        Xp_n01=Xp_n01, Xs_n01=Xs_n01, Xsp_n01=Xsp_n01,
-        Xp_rand=Xp_rand, Xs_rand=Xs_rand, Xsp_rand=Xsp_rand,
-        y=y, n_fingers_raw=n_fingers_raw,
-        im_is_01=im_is_01, top2_eq_im=top2_eq_im,
-        layouts=np.array(layouts, dtype=object),
-        specimen_ids=np.array(specimen_ids, dtype=object),
-        device_ids=np.array(device_ids, dtype=object),
-        session_ids=np.array(session_ids, dtype=object),
-        ep_shas=np.array(ep_shas, dtype=object),
+    cache_arrays: Dict[str, Any] = {
+        "Xp_4f": Xp_4f, "Xs_4f": Xs_4f, "Xsp_4f": Xsp_4f,
+        "Xp_top": Xp_top, "Xs_top": Xs_top, "Xsp_top": Xsp_top,
+        "Xp_im": Xp_im, "Xs_im": Xs_im, "Xsp_im": Xsp_im,
+        "Xp_n01": Xp_n01, "Xs_n01": Xs_n01, "Xsp_n01": Xsp_n01,
+        "Xp_rand": Xp_rand, "Xs_rand": Xs_rand, "Xsp_rand": Xsp_rand,
+        "y": y, "n_fingers_raw": n_fingers_raw,
+        "im_is_01": im_is_01, "top2_eq_im": top2_eq_im,
+        "layouts": np.array(layouts, dtype=object),
+        "specimen_ids": np.array(specimen_ids, dtype=object),
+        "device_ids": np.array(device_ids, dtype=object),
+        "session_ids": np.array(session_ids, dtype=object),
+        "ep_shas": np.array(verified_ep_shas, dtype=object),
+        "active_contact_shas": np.array(active_contact_shas, dtype=object),
+        "batch_ids": np.array(batch_ids, dtype=object),
+        "recorded_utcs": np.array(recorded_utcs, dtype=object),
+        "episode_ids": np.array(episode_ids, dtype=object),
+        "episode_roles": np.array(episode_roles, dtype=object),
+    }
+
+    tp_attest = policy.build_feature_cache_attestation(
+        cache_arrays,
+        records=verified_records,
+        episode_roles=episode_roles,
+        context="run_colab_ablation_ae.build_cache",
     )
 
-    ds_fp = hashlib.sha256(",".join(sorted(ep_shas)).encode("utf-8")).hexdigest()
+    eff_out_root.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(cache_npz, **cache_arrays)
+
+    ds_fp = hashlib.sha256(",".join(sorted(verified_ep_shas)).encode("utf-8")).hexdigest()
     manifest = {
         "hf_dataset": HF_DATASET_ID,
         "hf_revision": HF_REVISION,
@@ -380,23 +470,11 @@ def build_or_load_byname_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
         "episodes_where_index_middle_is_not_01": int((~im_is_01).sum()),
         "episodes_where_top2_equals_index_middle": int(top2_eq_im.sum()),
         "strict_byname_verified_all_episodes": True,
+        "training_protection": tp_attest,
     }
     manifest_json.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(f"Saved audited by-name cache -> {cache_npz} | fingerprint={ds_fp}")
-    return {
-        "Xp_4f": Xp_4f, "Xs_4f": Xs_4f, "Xsp_4f": Xsp_4f,
-        "Xp_top": Xp_top, "Xs_top": Xs_top, "Xsp_top": Xsp_top,
-        "Xp_im": Xp_im, "Xs_im": Xs_im, "Xsp_im": Xsp_im,
-        "Xp_n01": Xp_n01, "Xs_n01": Xs_n01, "Xsp_n01": Xsp_n01,
-        "Xp_rand": Xp_rand, "Xs_rand": Xs_rand, "Xsp_rand": Xsp_rand,
-        "y": y, "n_fingers_raw": n_fingers_raw,
-        "im_is_01": im_is_01, "top2_eq_im": top2_eq_im,
-        "layouts": np.array(layouts, dtype=object),
-        "specimen_ids": np.array(specimen_ids, dtype=object),
-        "device_ids": np.array(device_ids, dtype=object),
-        "session_ids": np.array(session_ids, dtype=object),
-        "ep_shas": np.array(ep_shas, dtype=object),
-    }, manifest
+    return cache_arrays, manifest
 
 
 def fit_temperature(logits: np.ndarray, targets: np.ndarray) -> float:
@@ -500,6 +578,11 @@ def measure_numpy_latency_ms(model: TacNetV2, Xp, Xs, Xsp, max_n: int = 256) -> 
 
 
 def main() -> None:
+    if torch is None or F is None:
+        raise ImportError("PyTorch is required to run Colab A-E GPU ablation training.")
+    policy = TrainingProtectionPolicy.load()
+    for sub in ["artifacts", "checkpoints", "results"]:
+        (OUT_ROOT / sub).mkdir(parents=True, exist_ok=True)
     run_start_utc = datetime.now(timezone.utc).isoformat()
     print("=== A–E FIXED INDEX-TIP + MIDDLE-TIP (BY NAME) GPU ABLATION ===")
     print(f"Start UTC: {run_start_utc}")
@@ -510,6 +593,13 @@ def main() -> None:
     print(f"Output dir: {OUT_ROOT} | Epochs: {EPOCHS} | EarlyStop patience: {EARLY_STOP_PATIENCE}")
 
     data, manifest = build_or_load_byname_cache()
+    policy.verify_feature_cache(
+        data,
+        manifest,
+        context="run_colab_ablation_ae.main",
+        required_array_keys=_BYNAME_CACHE_REQUIRED_KEYS,
+        allow_eval_episodes=False,
+    )
     Xp_4f, Xs_4f, Xsp_4f = data["Xp_4f"], data["Xs_4f"], data["Xsp_4f"]
     Xp_top, Xs_top, Xsp_top = data["Xp_top"], data["Xs_top"], data["Xsp_top"]
     Xp_im, Xs_im, Xsp_im = data["Xp_im"], data["Xs_im"], data["Xsp_im"]

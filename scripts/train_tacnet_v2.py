@@ -52,11 +52,7 @@ from paxini_grip.tacnet_v2 import (
     export_torch_tacnet_v2_weights,
     extract_spatial_from_taxels,
 )
-from paxini_grip.task_training import (
-    evaluate_training_eligibility_by_task,
-    load_task_samples_from_dataset_dirs,
-    upgrade_legacy_record,
-)
+from paxini_grip.task_training import load_task_samples_from_dataset_dirs
 from paxini_grip.training_protection import TrainingProtectionError, TrainingProtectionPolicy
 
 
@@ -261,172 +257,6 @@ def _eval_arrays(model, stats, Xp_v: np.ndarray, Xs_v: np.ndarray, Xsp_v: np.nda
     return lg.cpu().numpy(), z.cpu().numpy()
 
 
-def select_protected_tacnet_v2_metadata(
-    sources: Sequence[Path | str],
-    *,
-    policy: TrainingProtectionPolicy,
-    classes: Sequence[str] = DEFAULT_BAKERY_JOINT_CLASSES,
-) -> Dict[str, Any]:
-    """Metadata-only selection matching ``load_protected_tacnet_v2_dataset`` (ZERO ``.npz`` decodes).
-
-    Inspects ``manifest.json`` + sidecar ``*_meta.json`` across unpacked directories and/or
-    ``.zip`` shift archives without ever opening or decoding any ``.npz`` array file.
-    Excludes all protected episodes before decoding, deduplicates by ``raw_tactile_sha256``,
-    applies the exact same task-eligibility + 6-class filter, and runs the final mandatory
-    guard on all selected metadata records.
-    """
-    class_set = set(classes)
-    excluded_by_category: Counter[str] = Counter()
-    excluded_by_reason: Counter[str] = Counter()
-    total_checked = 0
-    allowed_occurrences = 0
-    selected_by_sha: Dict[str, Dict[str, Any]] = {}
-
-    def _consider_meta(meta_in: Dict[str, Any]) -> None:
-        nonlocal total_checked, allowed_occurrences
-        total_checked += 1
-        dec = policy.classify_record(meta_in)
-        if not dec.allowed:
-            excluded_by_category[dec.category] += 1
-            for rsn in dec.reasons:
-                excluded_by_reason[rsn] += 1
-            return
-        allowed_occurrences += 1
-        sha = str(meta_in.get("raw_tactile_sha256") or "").strip().lower()
-        if not sha or sha in selected_by_sha:
-            return
-        try:
-            canonical = upgrade_legacy_record(meta_in, trust_legacy_provenance=False)
-            for pkey in (
-                "recorded_utc",
-                "recorded_at_utc",
-                "captured_at",
-                "captured_at_utc",
-                "timestamp_utc",
-                "timestamp",
-                "utc",
-                "batch_id",
-                "parent_raw_tactile_sha256",
-                "negative_label",
-                "is_negative_control",
-                "is_bread",
-            ):
-                if pkey in meta_in and meta_in[pkey] is not None and not canonical.get(pkey):
-                    canonical[pkey] = meta_in[pkey]
-            canonical["raw_tactile_sha256"] = sha
-            canonical["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
-                canonical, trust_legacy_missing=False, allow_non_physical=False
-            )
-        except Exception:
-            return
-        em = canonical.get("training_eligibility_by_task") or {}
-        if not (em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible")):
-            return
-        key = f"{canonical.get('product_identity')}|{canonical.get('freshness')}"
-        if key not in class_set:
-            return
-        selected_by_sha[sha] = canonical
-
-    def _scan_zip(zp: Path) -> None:
-        with zipfile.ZipFile(zp, "r") as zf:
-            names = zf.namelist()
-            name_set = set(names)
-            for mn in names:
-                if not (mn == "manifest.json" or mn.endswith("/manifest.json")):
-                    continue
-                prefix = mn[: -len("manifest.json")]
-                try:
-                    man = json.loads(zf.read(mn).decode("utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(man, dict):
-                    continue
-                for ep in man.get("episodes", []):
-                    if not isinstance(ep, dict):
-                        continue
-                    merged = dict(ep)
-                    rel_meta = str(ep.get("meta_file") or "").lstrip("./")
-                    if not rel_meta and ep.get("npz_file"):
-                        npzf = str(ep["npz_file"]).lstrip("./")
-                        if npzf.endswith(".npz"):
-                            rel_meta = npzf[:-4] + "_meta.json"
-                    m_mem = f"{prefix}{rel_meta}" if (prefix and rel_meta) else rel_meta
-                    if m_mem and m_mem in name_set:
-                        try:
-                            sm = json.loads(zf.read(m_mem).decode("utf-8"))
-                            if isinstance(sm, dict):
-                                sm.pop("calibrated_wrench_n", None)
-                                merged.update(sm)
-                        except Exception:
-                            pass
-                    _consider_meta(merged)
-
-    def _scan_manifest_dir(d: Path) -> None:
-        mp = d / "manifest.json"
-        if not mp.exists():
-            return
-        try:
-            man = json.loads(mp.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        if not isinstance(man, dict):
-            return
-        for ep in man.get("episodes", []):
-            if not isinstance(ep, dict):
-                continue
-            merged = dict(ep)
-            rel_meta = str(ep.get("meta_file") or "").lstrip("./")
-            if not rel_meta and ep.get("npz_file"):
-                npzf = str(ep["npz_file"]).lstrip("./")
-                if npzf.endswith(".npz"):
-                    rel_meta = npzf[:-4] + "_meta.json"
-            m_path = (d / rel_meta) if rel_meta else None
-            if m_path is not None and m_path.exists():
-                try:
-                    sm = json.loads(m_path.read_text(encoding="utf-8"))
-                    if isinstance(sm, dict):
-                        sm.pop("calibrated_wrench_n", None)
-                        merged.update(sm)
-                except Exception:
-                    pass
-            _consider_meta(merged)
-
-    for src in sources:
-        p = Path(src)
-        if not p.exists():
-            continue
-        if p.is_file() and p.suffix.lower() == ".zip":
-            _scan_zip(p)
-        elif p.is_dir():
-            if (p / "manifest.json").exists():
-                _scan_manifest_dir(p)
-            else:
-                for mp in sorted(p.rglob("manifest.json")):
-                    _scan_manifest_dir(mp.parent)
-                for zp in sorted(p.rglob("*.zip")):
-                    _scan_zip(zp)
-
-    selected_records = [selected_by_sha[s] for s in sorted(selected_by_sha)]
-    if selected_records:
-        policy.assert_training_allowed(
-            selected_records,
-            context="train_tacnet_v2.metadata_select.final_guard",
-            require_non_empty=True,
-        )
-    by_class = Counter(f"{r.get('product_identity')}|{r.get('freshness')}" for r in selected_records)
-    return {
-        "selected_records": selected_records,
-        "selected_shas": sorted(selected_by_sha),
-        "selected_count": len(selected_records),
-        "by_class_counts": dict(sorted(by_class.items())),
-        "total_occurrences_checked": total_checked,
-        "allowed_occurrences": allowed_occurrences,
-        "excluded_occurrences": int(sum(excluded_by_category.values())),
-        "excluded_by_category": dict(sorted(excluded_by_category.items())),
-        "excluded_by_reason": dict(sorted(excluded_by_reason.items())),
-    }
-
-
 def load_protected_tacnet_v2_dataset(
     ds_dirs: Sequence[Path],
     *,
@@ -459,42 +289,6 @@ def load_protected_tacnet_v2_dataset(
         require_non_empty=True,
     )
 
-    ds_dirs_sorted = sorted(
-        [Path(d) for d in ds_dirs],
-        key=lambda d: (d / "manifest.json").stat().st_size if (d / "manifest.json").exists() else 0,
-        reverse=True,
-    )
-    needed = set()
-    sha_to_npz: Dict[str, Path] = {}
-    for s in samples:
-        r = s.record
-        em = r.get("training_eligibility_by_task") or {}
-        if em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible"):
-            key = f"{r.get('product_identity')}|{r.get('freshness')}"
-            if key in classes:
-                sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
-                if sha:
-                    needed.add(sha)
-                    vp = r.get("_verified_npz_path")
-                    if vp and Path(str(vp)).exists():
-                        sha_to_npz[sha] = Path(str(vp))
-
-    for d in ds_dirs_sorted:
-        if len(sha_to_npz) >= len(needed):
-            break
-        try:
-            man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        for ep in man.get("episodes", []):
-            if not isinstance(ep, dict):
-                continue
-            sha = str(ep.get("raw_tactile_sha256") or "").strip().lower()
-            if sha in needed and sha not in sha_to_npz:
-                rel = str(ep.get("npz_file") or "")
-                if rel and (d / rel).exists():
-                    sha_to_npz[sha] = d / rel
-
     Xp_4f, Xs_4f, Xsp_4f = [], [], []
     Xp_2f, Xs_2f, Xsp_2f = [], [], []
     Xp_2fb, Xs_2fb, Xsp_2fb = [], [], []
@@ -507,9 +301,15 @@ def load_protected_tacnet_v2_dataset(
             continue
         key = f"{r.get('product_identity')}|{r.get('freshness')}"
         sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
-        npz_p = sha_to_npz.get(sha)
-        if key not in classes or npz_p is None:
+        if key not in classes or not sha:
             continue
+        vp = r.get("_verified_npz_path")
+        if not vp or not Path(str(vp)).exists():
+            raise TrainingProtectionError(
+                f"train_tacnet_v2 ABORT: sample sha={sha[:12]} missing _verified_npz_path "
+                f"(refusing unverified manifest.json SHA lookup)."
+            )
+        npz_p = Path(str(vp))
         with np.load(npz_p) as d:
             ts = np.array(d["timestamps_s"])
             tax = np.array(d["tactile_taxels"])
