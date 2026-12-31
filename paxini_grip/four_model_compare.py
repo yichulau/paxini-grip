@@ -10,37 +10,45 @@ raw 91 Hz recording through four frozen ``TacNetV2`` checkpoints side-by-side:
   4. ``E_prime_finetune``  — Corrected E' Fine-Tuned (``ws_d_shortcut_defended``)
 
 Safety & Scientific Invariants:
+  * **Round 2 Preprocessing Parity**: ``RawCapturedPinch`` always retains the
+    FULL pre-sliced raw arrays plus optional view indices. For
+    ``ws_d_shortcut_defended`` (B'/C'/E'), ``apply_shortcut_defences`` runs on
+    the FULL episode FIRST and view slicing happens AFTERWARDS (matching
+    ``75d1214d:scripts/run_colab_round2_verified.py`` ``_view_def``). For
+    ``gen5_raw`` (Gen 5), raw arrays are sliced directly (matching ``_view_raw``).
   * **Frozen / Non-Destructive**: Zero online adaptation; all weight arrays are
     set read-only; never modifies ``models/bakery_tacnet_v2.npz``, online state,
-    or calibration files. Writes ONLY to ``<eval_dir>/<session_id>/``.
+    or calibration files. Writes ONLY to a brand-new ``<eval_dir>/<session_id>/``
+    folder and refuses to overwrite an existing non-empty session directory.
+  * **Blind Ground-Truth Prompt (Anti-Bias)**: In live mode, predictions are
+    computed in memory and HELD BLIND until the operator enters ground truth
+    (``1-6``, ``n``, explicit ``s`` to skip — never bare Enter — or ``q``).
   * **Honest Abstention**: When any model decides ``NOT_BREAD`` (OOD) or
     ``UNCERTAIN``, user-visible terminal and Rerun outputs NEVER display a bread
-    class or confidence percentage.
-  * **Evaluation-Only Storage**: Every saved raw 91 Hz episode and manifest is
-    explicitly tagged ``dataset_role="evaluation_only"``,
-    ``exclude_from_training=True``, ``purpose="native_two_finger_and_four_model_live_eval"``.
-  * **Hardware Contention Guard**: Checks ``/Users/yclau/.paxini-hw/owner.lock``
-    and read-only ``lsof`` before touching any serial port in live mode; exits
-    cleanly without ever killing another process.
-  * **Untouched Final Holdout Guard**: Deterministic replay hard-blocks any
-    episode whose ``raw_tactile_sha256`` belongs to ``untouched_final_holdout``.
+    class, confidence percentage, or class-fingerprinting envelope limit.
+  * **Atomic Hardware Owner Lock**: Strictly parses explicit PID fields only,
+    refuses unless PID is explicitly confirmed dead, checks ``lsof``, atomically
+    acquires ``~/.paxini-hw/owner.lock`` (``O_CREAT | O_EXCL``), and releases
+    ONLY its own PID lock in ``finally``. Never kills any process.
+  * **Fail-Closed Holdout Guard**: Verifies split manifest SHA-256 and hashes
+    the FULL pre-sliced arrays on EVERY replay path (``.npz``, folder, or HF
+    snapshot), hard-blocking any ``untouched_final_holdout`` episode.
 """
 from __future__ import annotations
 
 import hashlib
 import io
 import json
-import math
 import os
+import re
 import shutil
 import subprocess
-import sys
 import time
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -59,7 +67,13 @@ from .challenge_runner import (
     format_public_abstention_reasons,
 )
 from .episode_qc import compute_raw_tactile_sha256
-from .rerun_ui import _connect_or_spawn_rerun, _import_rerun, compute_contact_metrics, compute_dome_normals, resolve_surface_coords
+from .rerun_ui import (
+    _connect_or_spawn_rerun,
+    _import_rerun,
+    compute_contact_metrics,
+    compute_dome_normals,
+    resolve_surface_coords,
+)
 from .shortcut_defences import apply_shortcut_defences, resolve_index_middle_strict
 from .tacnet_v2 import (
     DEFAULT_BAKERY_DISPLAY_NAMES,
@@ -81,23 +95,26 @@ VALID_PREPROCESSING_PATHS = (PREPROCESSING_GEN5_RAW, PREPROCESSING_WS_D_DEFENDED
 DATASET_ROLE_EVALUATION_ONLY = "evaluation_only"
 EVAL_PURPOSE = "native_two_finger_and_four_model_live_eval"
 DEFAULT_EVAL_DIR = Path("data/eval_recordings/four_model_compare")
-DEFAULT_HW_OWNER_LOCK_PATH = Path("/Users/yclau/.paxini-hw/owner.lock")
+DEFAULT_HW_OWNER_LOCK_PATH = Path.home() / ".paxini-hw" / "owner.lock"
 DEFAULT_SPLIT_MANIFEST_PATH = Path("reports/ws_d/round2_verified/splits/partition_6class_conservative_f5e872b4.json")
 EXPECTED_SPLIT_SHA256 = "2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282"
 HF_DATASET_ID = "YiChuLau/paxini-paper-bag-tactile-91hz"
 HF_DATASET_REVISION = "f5e872b406ffda029930e7fd7c828658adadd386"
 NOT_BREAD_LABEL = "NOT_BREAD"
 UNCERTAIN_LABEL = "UNCERTAIN"
+HW_LOCK_OWNER_TAG = "paxini-grip-compare-models"
 
 CAVEAT_BANNER_MARKDOWN = (
     "## EVALUATION ONLY — NOT PROMOTED\n\n"
-    "> **CRITICAL SCIENTIFIC CAVEAT:** Fine-tuned candidate checkpoints "
-    "(`B_prime_finetune`, `C_prime_finetune`, `E_prime_finetune`) were warm-started "
-    "from Gen 5 (**Gen 5 pretraining overlap contamination**) and trained with "
-    "**`n = 0` real 2-finger (2F) training data** (simulated 2F views only). "
-    "All 4 models run **strictly frozen** with zero online adaptation. "
-    "Raw 91 Hz captures are tagged `evaluation_only` (`exclude_from_training=true`). "
-    "**DO NOT PROMOTE** any candidate from this view alone."
+    "> **CRITICAL SCIENTIFIC CAVEAT (1 — Training Provenance):** Fine-tuned candidate checkpoints "
+    "(`B_prime_finetune`, `C_prime_finetune`, `E_prime_finetune`) were warm-started from Gen 5 "
+    "(**Gen 5 pretraining overlap contamination**) and trained with **`n = 0` real 2-finger (2F) "
+    "training data** (simulated 2F views only). **DO NOT PROMOTE** any candidate from this view alone.\n\n"
+    "> **GATE TRANSPARENCY (2 — Abstention Rules Differ Across Models):** `Gen5_Prod` runs `gen5_raw` "
+    "with **per-class Gen 5 bread plausibility envelopes** (per-class OOD limit + compliance/force/area "
+    "bounds) + confidence/margin gates; `B_prime_finetune`, `C_prime_finetune`, and `E_prime_finetune` "
+    "run `ws_d_shortcut_defended` with their own calibrated **global Mahalanobis OOD threshold** + "
+    "confidence (`>= 50%`) & margin (`>= 10 pp`) gates. All 4 models are strictly frozen (zero online adaptation)."
 )
 
 BREAD_CLASS_SHORT_LABELS: Dict[str, str] = {
@@ -136,6 +153,7 @@ class CompareModelSpec:
     expected_model_sha256: Optional[str] = None
     expected_backbone_fingerprint: Optional[str] = None
     expected_round2_backbone_fingerprint: Optional[str] = None
+    expected_dataset_revision: Optional[str] = None
     has_pretrain_overlap_caveat: bool = True
     use_gen5_envelopes: bool = False
 
@@ -155,6 +173,7 @@ DEFAULT_FOUR_MODEL_SPECS: Tuple[CompareModelSpec, ...] = (
         expected_model_sha256="e12ce9fe76208ebaae144dc0ba5eb0efa361264aa92359bec124705ba36f6d5b",
         expected_backbone_fingerprint="c65fe82a5c869f5fbc455784d55fbd7492489cc68e0aa502b6f0e908b6976596",
         expected_round2_backbone_fingerprint="ff8be31b1adaad0119fc364437268978c88de53c7da841e7f7a0de8ed3b3e1a5",
+        expected_dataset_revision=None,
         has_pretrain_overlap_caveat=False,
         use_gen5_envelopes=True,
     ),
@@ -172,6 +191,7 @@ DEFAULT_FOUR_MODEL_SPECS: Tuple[CompareModelSpec, ...] = (
         expected_model_sha256="71f620f3ad751b317cac7e5993af4e4acf6f7d5d3fd41e29d21a5e3ac324ac2c",
         expected_backbone_fingerprint="e397a9e65c6ffec40db2932b5b550436dc3118fe9fd09e0b32f728080cea6332",
         expected_round2_backbone_fingerprint="191085720a0c2cab1be80b401f65a3f824752b1824b691cbe57dfa998fc2b4eb",
+        expected_dataset_revision=HF_DATASET_REVISION,
         has_pretrain_overlap_caveat=True,
         use_gen5_envelopes=False,
     ),
@@ -189,6 +209,7 @@ DEFAULT_FOUR_MODEL_SPECS: Tuple[CompareModelSpec, ...] = (
         expected_model_sha256="4321ea5192b3279ec745b3016de4eeb54457af74244c949fabd51865b9301658",
         expected_backbone_fingerprint="e14e77a3607ebf14dc40be3ba815078d593e70c219850fa2de8463a2ef34f404",
         expected_round2_backbone_fingerprint="96ab85174e1352bd0058b1fa04e4bee15b25bcd0c4f1f0bde46e3b49d300e297",
+        expected_dataset_revision=HF_DATASET_REVISION,
         has_pretrain_overlap_caveat=True,
         use_gen5_envelopes=False,
     ),
@@ -206,6 +227,7 @@ DEFAULT_FOUR_MODEL_SPECS: Tuple[CompareModelSpec, ...] = (
         expected_model_sha256="5e5d03adeb7a0a7b382df5acbfb9f99839868e7e3e18e84d8480767418554971",
         expected_backbone_fingerprint="54239ac7e7cb46e12470b41cac00daec6cf63584a39f78047c5f40aa8c3bc09a",
         expected_round2_backbone_fingerprint="70fdd298d5b7a8392681f744cdad80e90892d1807b1f7e66e0d2ecbde6d377af",
+        expected_dataset_revision=HF_DATASET_REVISION,
         has_pretrain_overlap_caveat=True,
         use_gen5_envelopes=False,
     ),
@@ -221,7 +243,11 @@ class HardwareContentionError(RuntimeError):
 
 
 class HoldoutGuardError(ValueError):
-    """Raised when replay attempts to touch any episode in ``untouched_final_holdout``."""
+    """Raised when replay attempts to touch any episode in ``untouched_final_holdout`` or split guard fails."""
+
+
+class SessionExistsError(FileExistsError):
+    """Raised when the target evaluation session directory already exists and is non-empty."""
 
 
 @dataclass(frozen=True)
@@ -299,6 +325,19 @@ def _freeze_model_weights(model: TacNetV2) -> None:
             arr.setflags(write=False)
 
 
+def _require_non_empty_sha(item: Mapping[str, Any], key: str, model_id: str) -> str:
+    val = item.get(key)
+    if not isinstance(val, str) or len(val.strip()) != 64:
+        raise ManifestVerificationError(
+            f"Custom manifest entry [{model_id}] must provide a non-null 64-hex-char '{key}' "
+            f"(got {val!r}); null/unpinned expected hashes are forbidden."
+        )
+    s = val.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", s):
+        raise ManifestVerificationError(f"Custom manifest entry [{model_id}] has invalid hex '{key}': {val!r}")
+    return s
+
+
 def load_manifest_specs(
     manifest_json: Optional[Path] = None,
     *,
@@ -327,6 +366,7 @@ def load_manifest_specs(
                 expected_model_sha256=s.expected_model_sha256,
                 expected_backbone_fingerprint=s.expected_backbone_fingerprint,
                 expected_round2_backbone_fingerprint=s.expected_round2_backbone_fingerprint,
+                expected_dataset_revision=s.expected_dataset_revision,
                 has_pretrain_overlap_caveat=s.has_pretrain_overlap_caveat,
                 use_gen5_envelopes=s.use_gen5_envelopes,
             )
@@ -340,6 +380,22 @@ def load_manifest_specs(
         m_root = Path(manifest_json).resolve().parent
         specs = []
         for item in entries:
+            if not isinstance(item, dict) or not item.get("model_id"):
+                raise ManifestVerificationError(f"Invalid manifest entry in {manifest_json}: {item!r}")
+            mid = str(item["model_id"])
+            exp_file_sha = _require_non_empty_sha(item, "expected_file_sha256", mid)
+            exp_model_sha = _require_non_empty_sha(item, "expected_model_sha256", mid)
+            exp_bp = item.get("expected_backbone_fingerprint")
+            if exp_bp is not None:
+                exp_bp = _require_non_empty_sha(item, "expected_backbone_fingerprint", mid)
+            else:
+                raise ManifestVerificationError(
+                    f"Custom manifest entry [{mid}] must provide a non-null 64-hex-char 'expected_backbone_fingerprint'."
+                )
+            exp_r2_bp = item.get("expected_round2_backbone_fingerprint")
+            if exp_r2_bp is not None:
+                exp_r2_bp = _require_non_empty_sha(item, "expected_round2_backbone_fingerprint", mid)
+
             npz_p = Path(item["npz_path"])
             if not npz_p.is_absolute():
                 npz_p = (root / npz_p) if (root / npz_p).exists() else (m_root / npz_p)
@@ -350,8 +406,8 @@ def load_manifest_specs(
                 meta_p = mp if mp.is_absolute() else ((root / mp) if (root / mp).exists() else (m_root / mp))
             specs.append(
                 CompareModelSpec(
-                    model_id=str(item["model_id"]),
-                    display_label=str(item.get("display_label", item["model_id"])),
+                    model_id=mid,
+                    display_label=str(item.get("display_label", mid)),
                     npz_path=npz_p,
                     meta_path=meta_p,
                     preprocessing_path=str(item["preprocessing_path"]),
@@ -359,10 +415,13 @@ def load_manifest_specs(
                     split_sha256=str(item.get("split_sha256", "unknown")),
                     epochs=int(item.get("epochs", 0)),
                     source_commit=str(item.get("source_commit", "unknown")),
-                    expected_file_sha256=item.get("expected_file_sha256"),
-                    expected_model_sha256=item.get("expected_model_sha256"),
-                    expected_backbone_fingerprint=item.get("expected_backbone_fingerprint"),
-                    expected_round2_backbone_fingerprint=item.get("expected_round2_backbone_fingerprint"),
+                    expected_file_sha256=exp_file_sha,
+                    expected_model_sha256=exp_model_sha,
+                    expected_backbone_fingerprint=exp_bp,
+                    expected_round2_backbone_fingerprint=exp_r2_bp,
+                    expected_dataset_revision=(
+                        str(item["expected_dataset_revision"]) if item.get("expected_dataset_revision") else None
+                    ),
                     has_pretrain_overlap_caveat=bool(item.get("has_pretrain_overlap_caveat", True)),
                     use_gen5_envelopes=bool(item.get("use_gen5_envelopes", False)),
                 )
@@ -418,6 +477,24 @@ def verify_and_load_model_manifest(
                 meta_dict = meta_loaded
             except Exception as exc:
                 errors.append(f"[{spec.model_id}] CORRUPT sidecar metadata {spec.meta_path}: {exc}")
+                continue
+
+        # Strict sidecar provenance validation (candidate_id & dataset_revision)
+        meta_cand_id = meta_dict.get("candidate_id")
+        if meta_cand_id is not None and str(meta_cand_id).strip() != spec.model_id:
+            errors.append(
+                f"[{spec.model_id}] sidecar candidate_id MISMATCH: "
+                f"meta={meta_cand_id!r}, expected={spec.model_id!r}"
+            )
+            continue
+
+        meta_ds_rev = meta_dict.get("dataset_revision")
+        if spec.expected_dataset_revision:
+            if not meta_ds_rev or str(meta_ds_rev).strip() != spec.expected_dataset_revision:
+                errors.append(
+                    f"[{spec.model_id}] sidecar dataset_revision MISMATCH: "
+                    f"meta={meta_ds_rev!r}, expected={spec.expected_dataset_revision!r}"
+                )
                 continue
 
         actual_file_sha = compute_file_sha256(spec.npz_path)
@@ -565,14 +642,15 @@ def format_manifest_table_markdown(loaded_models: Sequence[LoadedCompareModel]) 
     lines = [
         "## Verified Frozen Model Manifest (Online Adaptation: DISABLED)",
         "",
-        "| Model ID | Preprocessing | `file_sha256` | `model_sha256` | `backbone_fp` | `init_mode` | `split_sha256` | Epochs | Source Commit | OOD Thr | Caveat |",
-        "| :--- | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :--- |",
+        "| Model ID | Preprocessing | Gate | `file_sha256` | `model_sha256` | `backbone_fp` | `init_mode` | `split_sha256` | Epochs | Commit | OOD Thr | Caveat |",
+        "| :--- | :--- | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :--- |",
     ]
     for lm in loaded_models:
         r = lm.record
+        gate = "Gen5 per-class envelopes" if r.use_gen5_envelopes else "Global OOD + conf/margin"
         caveat = "Pretrain overlap + n=0 real 2F" if r.has_pretrain_overlap_caveat else "Gen 5 prod baseline"
         lines.append(
-            f"| `{r.model_id}` | `{r.preprocessing_path}` | `{r.file_sha256[:12]}` | "
+            f"| `{r.model_id}` | `{r.preprocessing_path}` | {gate} | `{r.file_sha256[:12]}` | "
             f"`{r.model_sha256[:12]}` | `{r.backbone_fingerprint[:12]}` | `{r.init_mode}` | "
             f"`{r.split_sha256[:12]}` | `{r.epochs}` | `{r.source_commit}` | "
             f"`{r.ood_threshold:.4f}` | {caveat} |"
@@ -581,39 +659,55 @@ def format_manifest_table_markdown(loaded_models: Sequence[LoadedCompareModel]) 
 
 
 # ---------------------------------------------------------------------------
-# Hardware Contention Guard (Live Mode ONLY — Never Kills Any Process)
+# Strict Hardware Contention Guard & Atomic Lock Acquisition (Never Kills!)
 # ---------------------------------------------------------------------------
 
 
-def _pid_is_alive(pid: int) -> bool:
+def _pid_confirmed_dead(pid: int) -> bool:
+    """Return True ONLY if ``os.kill(pid, 0)`` specifically raises ``ProcessLookupError``."""
     if pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
         return False
-    except PermissionError:
+    except ProcessLookupError:
         return True
+    except PermissionError:
+        # Process exists (owned by another user)
+        return False
     except OSError:
         return False
 
 
-def _parse_lock_pid(text: str) -> Optional[int]:
+def _parse_lock_pid_strict(text: str) -> Optional[int]:
+    """Strictly parse an EXPLICIT PID field from an ``owner.lock`` file.
+
+    Accepts ONLY:
+      1. JSON object with an explicit positive integer ``"pid"`` key, OR
+      2. A file whose stripped contents are a single positive integer, OR
+      3. An explicit ``pid=<int>`` or ``pid: <int>`` key-value line.
+
+    NEVER extracts arbitrary numbers from timestamps, ISO dates, or free text.
+    """
     stripped = text.strip()
     if not stripped:
         return None
+    if re.fullmatch(r"\d+", stripped):
+        val = int(stripped)
+        return val if val > 0 else None
     try:
         data = json.loads(stripped)
-        if isinstance(data, dict) and "pid" in data:
-            return int(data["pid"])
+        if isinstance(data, dict):
+            raw_pid = data.get("pid")
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+                return int(raw_pid)
+            return None
     except Exception:
         pass
-    for token in stripped.replace("=", " ").replace(":", " ").split():
-        if token.isdigit():
-            val = int(token)
-            if val > 1:
-                return val
+    m = re.search(r"(?im)^\s*pid\s*[:=]\s*(\d+)\s*$", stripped)
+    if m:
+        val = int(m.group(1))
+        return val if val > 0 else None
     return None
 
 
@@ -625,12 +719,12 @@ def check_hardware_contention(
 ) -> List[str]:
     """Check hardware owner lock and serial port contention BEFORE opening any port.
 
-    Raises ``HardwareContentionError`` if held; never kills any process.
-    Returns the resolved port list (if ``ports`` was None, auto-detects Paxini ports).
+    Refuses unless ``owner.lock`` is absent OR contains an EXPLICIT PID that is
+    confirmed dead via ``ProcessLookupError``. Never kills any process.
     """
     my_pid = os.getpid()
 
-    # 1. Owner lock check
+    # 1. Strict owner lock check
     if lock_path.exists():
         try:
             lock_text = lock_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -639,9 +733,9 @@ def check_hardware_contention(
                 f"Hardware lock {lock_path} exists and cannot be read ({exc}). "
                 "Stop your running Paxini demo first before running compare-models."
             ) from exc
-        holder_pid = _parse_lock_pid(lock_text)
-        if holder_pid is None or (holder_pid != my_pid and _pid_is_alive(holder_pid)):
-            detail = f" (contents: {lock_text})" if lock_text else ""
+        holder_pid = _parse_lock_pid_strict(lock_text)
+        if holder_pid is None or not _pid_confirmed_dead(holder_pid):
+            detail = f" (contents: {lock_text})" if lock_text else " (empty/unparseable lock)"
             raise HardwareContentionError(
                 f"Paxini hardware lock is currently held at {lock_path}{detail}.\n"
                 "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`.\n"
@@ -689,7 +783,6 @@ def check_hardware_contention(
                     if cur_pid is not None and cur_pid != my_pid:
                         holders.append(f"{cur_cmd} (PID {cur_pid})")
             if not holders:
-                # Non--F formatted mock/fallback lsof output
                 lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
                 if lines and str(my_pid) not in out:
                     holders.append(lines[-1])
@@ -703,14 +796,108 @@ def check_hardware_contention(
     return resolved_ports
 
 
+class HardwareOwnerLock:
+    """Atomic ``O_CREAT | O_EXCL`` owner lock manager for live hardware runs.
+
+    Acquires ``lock_path`` only after confirming no live holder exists, writes JSON
+    ``{"pid": ..., "owner": "paxini-grip-compare-models", "started_at": ...}``,
+    and releases ONLY its own PID lock in ``release()`` / ``__exit__()``.
+    """
+
+    def __init__(self, lock_path: Path = DEFAULT_HW_OWNER_LOCK_PATH, *, ports: Sequence[str] = ()):
+        self.lock_path = Path(lock_path)
+        self.ports = list(ports)
+        self.pid = os.getpid()
+        self._acquired = False
+
+    def acquire(self) -> "HardwareOwnerLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        # If a confirmed-dead stale lock exists, remove ONLY that confirmed-dead lock before O_EXCL
+        if self.lock_path.exists():
+            try:
+                lock_text = self.lock_path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError as exc:
+                raise HardwareContentionError(
+                    f"Cannot inspect existing hardware lock {self.lock_path}: {exc}"
+                ) from exc
+            holder_pid = _parse_lock_pid_strict(lock_text)
+            if holder_pid is None or not _pid_confirmed_dead(holder_pid):
+                raise HardwareContentionError(
+                    f"Paxini hardware lock is currently held at {self.lock_path} (contents: {lock_text}).\n"
+                    "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`."
+                )
+            try:
+                self.lock_path.unlink()
+            except FileNotFoundError:
+                pass
+
+        payload = json.dumps(
+            {
+                "pid": self.pid,
+                "owner": HW_LOCK_OWNER_TAG,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "ports": self.ports,
+            },
+            indent=2,
+        )
+        try:
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError as exc:
+            raise HardwareContentionError(
+                f"Hardware lock {self.lock_path} was acquired concurrently by another process.\n"
+                "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`."
+            ) from exc
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                self.lock_path.unlink()
+            except OSError:
+                pass
+            raise
+        self._acquired = True
+        return self
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        try:
+            if not self.lock_path.exists():
+                return
+            raw = self.lock_path.read_text(encoding="utf-8", errors="replace").strip()
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("pid") == self.pid and data.get("owner") == HW_LOCK_OWNER_TAG:
+                self.lock_path.unlink()
+        except Exception:
+            # Never remove a lock file we cannot confirm belongs to us
+            pass
+
+    def __enter__(self) -> "HardwareOwnerLock":
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
 # ---------------------------------------------------------------------------
-# Single-Capture Raw Pinch Container & Per-Model Evaluation
+# Single-Capture Raw Pinch Container & Round-2-Parity Per-Model Evaluation
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class RawCapturedPinch:
-    """Immutable single-capture 91 Hz tactile pinch passed identically to all 4 models."""
+    """Immutable single-capture 91 Hz tactile pinch passed identically to all 4 models.
+
+    Always retains the FULL raw pre-sliced arrays (``timestamps_s``, ``tactile_taxels``,
+    ``resultant_wrench``, ``contact_metrics``, ``finger_names``) plus optional view
+    selection (``view_finger_indices``, ``view_finger_names``) so ``ws_d_shortcut_defended``
+    can run ``apply_shortcut_defences`` on the FULL episode BEFORE view slicing (matching
+    Round 2 ``_view_def`` bit-for-bit).
+    """
 
     timestamps_s: np.ndarray
     tactile_taxels: np.ndarray
@@ -718,35 +905,47 @@ class RawCapturedPinch:
     contact_metrics: Optional[np.ndarray]
     finger_names: Tuple[str, ...]
     pinch_mode: str
+    view_finger_indices: Optional[Tuple[int, ...]] = None
+    view_finger_names: Optional[Tuple[str, ...]] = None
     tare_metadata: Dict[str, Any] = field(default_factory=dict)
     sensor_health: Dict[str, Any] = field(default_factory=dict)
     source_metadata: Dict[str, Any] = field(default_factory=dict)
     ground_truth_label: Optional[str] = None
 
     def __post_init__(self) -> None:
+        # Preserve original numeric precision (no lossy float64->float32 cast!)
         self.timestamps_s = np.array(self.timestamps_s, dtype=np.float64, copy=True)
-        self.tactile_taxels = np.array(self.tactile_taxels, dtype=np.float32, copy=True)
-        self.resultant_wrench = np.array(self.resultant_wrench, dtype=np.float32, copy=True)
+        self.tactile_taxels = np.array(self.tactile_taxels, copy=True)
+        self.resultant_wrench = np.array(self.resultant_wrench, copy=True)
         if self.contact_metrics is not None:
-            self.contact_metrics = np.array(self.contact_metrics, dtype=np.float32, copy=True)
+            self.contact_metrics = np.array(self.contact_metrics, copy=True)
             self.contact_metrics.setflags(write=False)
         self.timestamps_s.setflags(write=False)
         self.tactile_taxels.setflags(write=False)
         self.resultant_wrench.setflags(write=False)
         self.finger_names = tuple(str(n) for n in self.finger_names)
+        if self.view_finger_indices is not None:
+            self.view_finger_indices = tuple(int(i) for i in self.view_finger_indices)
+            if self.view_finger_names is None:
+                self.view_finger_names = tuple(self.finger_names[i] for i in self.view_finger_indices)
+            else:
+                self.view_finger_names = tuple(str(n) for n in self.view_finger_names)
+        elif self.view_finger_names is not None:
+            self.view_finger_names = tuple(str(n) for n in self.view_finger_names)
+
+    @property
+    def active_finger_names(self) -> Tuple[str, ...]:
+        return self.view_finger_names if self.view_finger_names is not None else self.finger_names
 
     def raw_tactile_sha256(self) -> str:
+        """Hash of the FULL pre-sliced raw tactile arrays."""
         return compute_raw_tactile_sha256(self.tactile_taxels, self.resultant_wrench)
 
     def immutable_copies(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
-        ts = np.array(self.timestamps_s, dtype=np.float64, copy=True)
-        tax = np.array(self.tactile_taxels, dtype=np.float32, copy=True)
-        wr = np.array(self.resultant_wrench, dtype=np.float32, copy=True)
-        met = (
-            np.array(self.contact_metrics, dtype=np.float32, copy=True)
-            if self.contact_metrics is not None
-            else None
-        )
+        ts = np.array(self.timestamps_s, copy=True)
+        tax = np.array(self.tactile_taxels, copy=True)
+        wr = np.array(self.resultant_wrench, copy=True)
+        met = np.array(self.contact_metrics, copy=True) if self.contact_metrics is not None else None
         ts.setflags(write=False)
         tax.setflags(write=False)
         wr.setflags(write=False)
@@ -763,12 +962,15 @@ class ModelPinchEvaluation:
     display_label: str
     preprocessing_path: str
     has_pretrain_overlap_caveat: bool
+    use_gen5_envelopes: bool
     decision: str  # "BREAD" | "NOT_BREAD" | "UNCERTAIN"
     is_abstained: bool
     is_ood: bool
     ood_distance: float
     ood_threshold: float
     effective_ood_threshold: float
+    triggered_ood_threshold: float
+    triggered_ood_gate: str  # "none" | "global_ood" | "class_envelope" | "uncertainty"
     public_abstention_reasons: Tuple[str, ...]
     # User-visible fields (NEVER leak bread class or % when abstained!)
     visible_prediction_label: str
@@ -796,12 +998,15 @@ class ModelPinchEvaluation:
             "display_label": self.display_label,
             "preprocessing_path": self.preprocessing_path,
             "has_pretrain_overlap_caveat": self.has_pretrain_overlap_caveat,
+            "use_gen5_envelopes": self.use_gen5_envelopes,
             "decision": self.decision,
             "is_abstained": self.is_abstained,
             "is_ood": self.is_ood,
             "ood_distance": float(self.ood_distance),
             "ood_threshold": float(self.ood_threshold),
             "effective_ood_threshold": float(self.effective_ood_threshold),
+            "triggered_ood_threshold": float(self.triggered_ood_threshold),
+            "triggered_ood_gate": self.triggered_ood_gate,
             "public_abstention_reasons": list(self.public_abstention_reasons),
             "visible_prediction_label": self.visible_prediction_label,
             "visible_predicted_class": self.visible_predicted_class,
@@ -829,15 +1034,43 @@ def _preprocess_for_model(
     wr: np.ndarray,
     met: Optional[np.ndarray],
     finger_names: Sequence[str],
+    *,
+    view_finger_indices: Optional[Sequence[int]] = None,
+    view_finger_names: Optional[Sequence[str]] = None,
 ) -> EpisodeTensors:
-    """Apply ONLY the model's declared preprocessing path on immutable arrays."""
+    """Apply ONLY the model's declared preprocessing path matching Round 2 bit-for-bit.
+
+    * ``gen5_raw`` (``_view_raw``): slice ``tax``, ``wr``, and ``met`` directly to the
+      selected view indices before ``extract_episode_tensors``.
+    * ``ws_d_shortcut_defended`` (``_view_def``): run ``apply_shortcut_defences`` on
+      the FULL episode arrays FIRST, then slice ``tax_c[:, idxs]`` and ``wr_c[:, idxs]``
+      with ``met=None`` before ``extract_episode_tensors``.
+    """
+    idx_l = list(view_finger_indices) if view_finger_indices is not None else None
+    out_names = (
+        list(view_finger_names)
+        if view_finger_names is not None
+        else ([str(finger_names[i]) for i in idx_l] if idx_l is not None else list(finger_names))
+    )
+
     if preprocessing_path == PREPROCESSING_GEN5_RAW:
-        return extract_episode_tensors(ts, tax, wr, met, finger_names=list(finger_names))
+        if idx_l is not None:
+            tax_v = tax[:, idx_l]
+            wr_v = wr[:, idx_l]
+            met_v = met[:, idx_l] if (met is not None and met.ndim == 3) else None
+        else:
+            tax_v, wr_v, met_v = tax, wr, met
+        return extract_episode_tensors(ts, tax_v, wr_v, met_v, finger_names=out_names)
+
     if preprocessing_path == PREPROCESSING_WS_D_DEFENDED:
+        # Run shortcut defences on FULL episode arrays FIRST (matches Round 2 `_view_def`!)
         ts_c, tax_c, wr_c, _, _ = apply_shortcut_defences(ts, tax, wr)
-        # met=None forces contact metrics recomputation from baseline-subtracted active-contact arrays,
-        # matching Round 2 training/evaluation bit-for-bit.
-        return extract_episode_tensors(ts_c, tax_c, wr_c, None, finger_names=list(finger_names))
+        if idx_l is not None:
+            tax_c = tax_c[:, idx_l]
+            wr_c = wr_c[:, idx_l]
+        # met=None forces contact metrics recomputation from baseline-subtracted active-contact arrays
+        return extract_episode_tensors(ts_c, tax_c, wr_c, None, finger_names=out_names)
+
     raise ValueError(f"Unsupported preprocessing_path: {preprocessing_path!r}")
 
 
@@ -854,7 +1087,16 @@ def evaluate_single_model_on_pinch(
     rec = loaded.record
 
     t_total_start = time.perf_counter()
-    ep = _preprocess_for_model(rec.preprocessing_path, ts, tax, wr, met, pinch.finger_names)
+    ep = _preprocess_for_model(
+        rec.preprocessing_path,
+        ts,
+        tax,
+        wr,
+        met,
+        pinch.finger_names,
+        view_finger_indices=pinch.view_finger_indices,
+        view_finger_names=pinch.view_finger_names,
+    )
 
     t_fwd_start = time.perf_counter()
     logits, probs, z, ood_dist, is_ood = model.forward_episode(ep)
@@ -904,7 +1146,9 @@ def evaluate_single_model_on_pinch(
 
     peak_area_mm2: Optional[float] = None
     if met is not None and met.ndim == 3 and met.shape[2] >= 1 and met.size > 0:
-        peak_area_mm2 = float(np.max(met[:, :, 0]))
+        met_view = met[:, list(pinch.view_finger_indices)] if pinch.view_finger_indices is not None else met
+        if met_view.size > 0:
+            peak_area_mm2 = float(np.max(met_view[:, :, 0]))
 
     abst = evaluate_bread_abstention(
         pred,
@@ -917,8 +1161,24 @@ def evaluate_single_model_on_pinch(
     ranked = sorted(prob_map.items(), key=lambda kv: float(kv[1]), reverse=True)
     runner_up_cls = str(ranked[1][0]) if len(ranked) >= 2 else ""
     runner_up_conf = float(ranked[1][1]) if len(ranked) >= 2 else 0.0
-    runner_up_display = model.display_names.get(runner_up_cls, _default_display_name(runner_up_cls)) if runner_up_cls else ""
+    runner_up_display = (
+        model.display_names.get(runner_up_cls, _default_display_name(runner_up_cls)) if runner_up_cls else ""
+    )
     public_reasons = format_public_abstention_reasons(abst.reasons)
+
+    # Identify which gate triggered (for audit + non-leaking UI explanation)
+    if pred.is_ood:
+        triggered_gate = "global_ood"
+        triggered_thr = float(pred.ood_threshold)
+    elif abst.is_not_bread:
+        triggered_gate = "class_envelope"
+        triggered_thr = float(abst.effective_ood_threshold)
+    elif abst.is_uncertain:
+        triggered_gate = "uncertainty"
+        triggered_thr = float(pred.ood_threshold)
+    else:
+        triggered_gate = "none"
+        triggered_thr = float(abst.effective_ood_threshold)
 
     # HONEST ABSTENTION: NEVER display a bread class or percentage when OOD or UNCERTAIN!
     if abst.is_not_bread or pred.is_ood:
@@ -957,12 +1217,15 @@ def evaluate_single_model_on_pinch(
         display_label=rec.display_label,
         preprocessing_path=rec.preprocessing_path,
         has_pretrain_overlap_caveat=rec.has_pretrain_overlap_caveat,
+        use_gen5_envelopes=rec.use_gen5_envelopes,
         decision=decision,
         is_abstained=is_abstained,
         is_ood=bool(pred.is_ood),
         ood_distance=float(pred.ood_distance),
         ood_threshold=float(pred.ood_threshold),
         effective_ood_threshold=float(abst.effective_ood_threshold),
+        triggered_ood_threshold=triggered_thr,
+        triggered_ood_gate=triggered_gate,
         public_abstention_reasons=public_reasons,
         visible_prediction_label=visible_label,
         visible_predicted_class=visible_cls,
@@ -1139,7 +1402,9 @@ class FourModelSessionMetrics:
     def format_confusion_matrix_markdown(self, model_id: str) -> str:
         cm = self._confusion[model_id]
         acc = self.rolling_accuracy(model_id)
-        acc_str = f"{acc * 100:.1f}% ({self._correct_total[model_id]}/{self.labeled_pinches})" if acc is not None else "—"
+        acc_str = (
+            f"{acc * 100:.1f}% ({self._correct_total[model_id]}/{self.labeled_pinches})" if acc is not None else "—"
+        )
         col_headers = [BREAD_CLASS_SHORT_LABELS.get(c, c) for c in self.PRED_LABELS]
         lines = [
             f"### Confusion Matrix — `{model_id}`",
@@ -1157,7 +1422,7 @@ class FourModelSessionMetrics:
 
 
 # ---------------------------------------------------------------------------
-# Non-Destructive Evaluation-Only Storage
+# Non-Destructive Evaluation-Only Storage (Never Overwrites Existing Sessions)
 # ---------------------------------------------------------------------------
 
 
@@ -1172,7 +1437,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 class EvaluationSessionStore:
-    """Writes raw 91 Hz evaluation episodes strictly under ``<eval_dir>/<session_id>/``."""
+    """Writes raw 91 Hz evaluation episodes strictly under a brand-new ``<eval_dir>/<session_id>/``."""
 
     def __init__(
         self,
@@ -1184,6 +1449,12 @@ class EvaluationSessionStore:
         extra_session_meta: Optional[Mapping[str, Any]] = None,
     ):
         self.session_dir = Path(eval_dir) / session_id
+        if self.session_dir.exists() and any(self.session_dir.iterdir()):
+            raise SessionExistsError(
+                f"Evaluation session directory already exists and is non-empty: {self.session_dir}\n"
+                "Refusing to overwrite existing recordings or truncate session_manifest.json. "
+                "Choose a fresh --session-id (or omit --session-id for a unique timestamped folder)."
+            )
         self.episodes_dir = self.session_dir / "episodes"
         self.manifest_path = self.session_dir / "session_manifest.json"
         self.episodes_dir.mkdir(parents=True, exist_ok=True)
@@ -1209,7 +1480,8 @@ class EvaluationSessionStore:
             "online_adaptation_enabled": False,
             "caveat_notice": (
                 "EVALUATION ONLY — NOT PROMOTED. Fine-tuned candidates (B', C', E') have "
-                "Gen 5 pretraining overlap contamination and n=0 real 2F training data."
+                "Gen 5 pretraining overlap contamination and n=0 real 2F training data. "
+                "Gen5_Prod uses per-class bread envelopes; B'/C'/E' use global OOD + confidence/margin."
             ),
             "models": self._model_manifest,
             "episode_count": len(self._episodes_index),
@@ -1242,11 +1514,11 @@ class EvaluationSessionStore:
             else ("negative_not_bread" if ground_truth_label == NOT_BREAD_LABEL else "bread_6class")
         )
 
-        # Atomic NPZ write with explicit evaluation-only provenance arrays
+        # Atomic NPZ write storing FULL raw arrays + explicit view metadata & evaluation_only provenance
         npz_payload: Dict[str, Any] = {
             "timestamps_s": np.asarray(pinch.timestamps_s, dtype=np.float64),
-            "tactile_taxels": np.asarray(pinch.tactile_taxels, dtype=np.float32),
-            "resultant_wrench": np.asarray(pinch.resultant_wrench, dtype=np.float32),
+            "tactile_taxels": np.asarray(pinch.tactile_taxels),
+            "resultant_wrench": np.asarray(pinch.resultant_wrench),
             "finger_names": np.asarray(list(pinch.finger_names)),
             "dataset_role": np.array(DATASET_ROLE_EVALUATION_ONLY),
             "exclude_from_training": np.array(True),
@@ -1256,7 +1528,10 @@ class EvaluationSessionStore:
             "raw_tactile_sha256": np.array(raw_sha),
         }
         if pinch.contact_metrics is not None:
-            npz_payload["contact_metrics"] = np.asarray(pinch.contact_metrics, dtype=np.float32)
+            npz_payload["contact_metrics"] = np.asarray(pinch.contact_metrics)
+        if pinch.view_finger_indices is not None:
+            npz_payload["view_finger_indices"] = np.asarray(list(pinch.view_finger_indices), dtype=np.int64)
+            npz_payload["view_finger_names"] = np.asarray(list(pinch.active_finger_names))
 
         tmp_npz = npz_path.with_name(f".{npz_path.stem}.tmp.{os.getpid()}.npz")
         with tmp_npz.open("wb") as fh:
@@ -1281,6 +1556,8 @@ class EvaluationSessionStore:
             "n_frames": int(pinch.timestamps_s.shape[0]),
             "n_fingers": int(pinch.tactile_taxels.shape[1]),
             "finger_names": list(pinch.finger_names),
+            "view_finger_indices": (list(pinch.view_finger_indices) if pinch.view_finger_indices is not None else None),
+            "active_finger_names": list(pinch.active_finger_names),
             "tare_metadata": dict(pinch.tare_metadata),
             "sensor_health": dict(pinch.sensor_health),
             "source_metadata": dict(pinch.source_metadata),
@@ -1304,6 +1581,7 @@ class EvaluationSessionStore:
                 "raw_tactile_sha256": raw_sha,
                 "n_frames": int(pinch.timestamps_s.shape[0]),
                 "finger_names": list(pinch.finger_names),
+                "active_finger_names": list(pinch.active_finger_names),
                 "decisions": {
                     mid: {
                         "decision": ev.decision,
@@ -1311,6 +1589,7 @@ class EvaluationSessionStore:
                         "visible_confidence_pct": ev.visible_confidence_pct,
                         "ood_distance": round(float(ev.ood_distance), 4),
                         "ood_threshold": round(float(ev.ood_threshold), 4),
+                        "triggered_ood_gate": ev.triggered_ood_gate,
                         "total_latency_ms": round(float(ev.total_latency_ms), 3),
                     }
                     for mid, ev in evaluations.items()
@@ -1327,13 +1606,17 @@ class EvaluationSessionStore:
 
 
 def build_four_model_compare_blueprint(model_ids: Sequence[str]):
-    """Build a high-clarity 100% Rerun Blueprint for 4-model side-by-side evaluation."""
+    """Build a high-clarity 100% Rerun Blueprint for 4-model side-by-side evaluation.
+
+    All logged scalar series (rolling accuracy, pinch Fz/contact area/active fingers,
+    per-model latency, and per-model OOD distance) are bound to visible TimeSeriesViews.
+    """
     _, rrb = _import_rerun()
     mids = list(model_ids)
 
     caveat_view = rrb.TextDocumentView(
         origin="compare/shared/caveat_banner",
-        name="EVALUATION ONLY — CAVEAT BANNER",
+        name="EVALUATION ONLY — CAVEAT & GATE TRANSPARENCY",
     )
 
     model_panels = rrb.Horizontal(
@@ -1349,20 +1632,19 @@ def build_four_model_compare_blueprint(model_ids: Sequence[str]):
 
     shared_left = rrb.Tabs(
         rrb.TextDocumentView(origin="compare/shared/sensor_health", name="Sensor Health"),
+        rrb.TimeSeriesView(origin="compare/shared/telemetry", name="Pinch Fz & Contact"),
         rrb.TextDocumentView(origin="compare/shared/ground_truth", name="Ground Truth"),
         rrb.TextDocumentView(origin="compare/shared/manifest", name="Model Manifest"),
     )
 
     metrics_center = rrb.Vertical(
-        rrb.TimeSeriesView(
-            origin="compare/metrics/rolling_accuracy",
-            name="Rolling Accuracy (%)",
+        rrb.Tabs(
+            rrb.TimeSeriesView(origin="compare/metrics/rolling_accuracy", name="Rolling Accuracy (%)"),
+            rrb.TimeSeriesView(origin="compare/metrics/ood_distance", name="OOD Distance"),
+            rrb.TimeSeriesView(origin="compare/metrics/latency_ms", name="Latency (ms)"),
         ),
-        rrb.TextDocumentView(
-            origin="compare/metrics/summary",
-            name="Live Scoreboard",
-        ),
-        row_shares=[0.52, 0.48],
+        rrb.TextDocumentView(origin="compare/metrics/summary", name="Live Scoreboard"),
+        row_shares=[0.54, 0.46],
     )
 
     cm_right = rrb.Tabs(
@@ -1387,7 +1669,7 @@ def build_four_model_compare_blueprint(model_ids: Sequence[str]):
             caveat_view,
             model_panels,
             bottom_row,
-            row_shares=[0.14, 0.44, 0.42],
+            row_shares=[0.16, 0.42, 0.42],
         ),
         rrb.BlueprintPanel(state="collapsed"),
         rrb.SelectionPanel(state="collapsed"),
@@ -1400,37 +1682,39 @@ def format_model_panel_markdown(
     pinch_index: int,
     ground_truth: Optional[str] = None,
 ) -> str:
-    """Format one model's side-by-side Rerun panel with strict honest abstention."""
-    preproc_badge = (
-        "`ws_d_shortcut_defended` (baseline-sub + contact-trim)"
-        if ev.preprocessing_path == PREPROCESSING_WS_D_DEFENDED
-        else "`gen5_raw` (original Gen 5, no shortcut defences)"
-    )
-    caveat_tag = (
-        "EVALUATION ONLY (Gen 5 pretrain overlap · n=0 real 2F)"
-        if ev.has_pretrain_overlap_caveat
-        else "FROZEN PRODUCTION BASELINE"
-    )
-
+    """Format one model's side-by-side Rerun panel with VERDICT AT TOP & honest abstention."""
     if ev.decision == NOT_BREAD_LABEL:
-        verdict_heading = "### ABSTAIN / NOT BREAD"
+        verdict_heading = "# ABSTAIN / NOT BREAD"
         conf_line = "**Confidence:** `— (abstained — no bread class revealed)`"
         runner_line = "**Runner-up:** `— (hidden on abstention)`"
-        ood_status = f"`NOT_BREAD (ABSTAIN)` · dist `{ev.ood_distance:.2f}` vs limit `{ev.ood_threshold:.2f}`"
+        if ev.triggered_ood_gate == "class_envelope":
+            # Explain that the class-envelope gate triggered without leaking the class-specific numeric limit
+            ood_status = (
+                f"`NOT_BREAD (ABSTAIN)` · dist `{ev.ood_distance:.2f}` "
+                f"(global limit `{ev.ood_threshold:.2f}`; class-envelope gate triggered)"
+            )
+        else:
+            ood_status = f"`NOT_BREAD (ABSTAIN)` · dist `{ev.ood_distance:.2f}` > global limit `{ev.ood_threshold:.2f}`"
     elif ev.decision == UNCERTAIN_LABEL:
-        verdict_heading = "### UNCERTAIN — Squeeze Again"
+        verdict_heading = "# UNCERTAIN — Squeeze Again"
         conf_line = "**Confidence:** `— (abstained — no bread class revealed)`"
         runner_line = "**Runner-up:** `— (hidden on abstention)`"
-        ood_status = f"`UNCERTAIN (ABSTAIN)` · dist `{ev.ood_distance:.2f}` vs limit `{ev.ood_threshold:.2f}`"
+        ood_status = f"`UNCERTAIN (ABSTAIN)` · dist `{ev.ood_distance:.2f}` (global limit `{ev.ood_threshold:.2f}`)"
     else:
-        verdict_heading = f"### {ev.visible_prediction_label} (`{ev.qa_status}`)"
+        verdict_heading = f"# {ev.visible_prediction_label} (`{ev.qa_status}`)"
         conf_line = f"**Confidence:** `{ev.visible_confidence_pct:.1f}%` (margin `{ev.visible_gap_pp:.1f} pp`)"
         runner_line = (
             f"**Runner-up:** `{ev.visible_runner_up_label}` (`{ev.visible_runner_up_pct:.1f}%`)"
             if ev.visible_runner_up_label
             else "**Runner-up:** `—`"
         )
-        ood_status = f"`IN-DIST (BREAD)` · dist `{ev.ood_distance:.2f}` <= limit `{ev.effective_ood_threshold:.2f}`"
+        if abs(ev.effective_ood_threshold - ev.ood_threshold) > 1e-3:
+            ood_status = (
+                f"`IN-DIST (BREAD)` · dist `{ev.ood_distance:.2f}` <= "
+                f"class limit `{ev.effective_ood_threshold:.2f}` (global `{ev.ood_threshold:.2f}`)"
+            )
+        else:
+            ood_status = f"`IN-DIST (BREAD)` · dist `{ev.ood_distance:.2f}` <= limit `{ev.ood_threshold:.2f}`"
 
     reasons_line = (
         f"**Abstention Gate:** `{'; '.join(ev.public_abstention_reasons)}`"
@@ -1444,15 +1728,27 @@ def format_model_panel_markdown(
             matched = ev.decision == NOT_BREAD_LABEL
         else:
             matched = (ev.decision == "BREAD") and (ev.visible_predicted_class == ground_truth)
-        gt_disp = "NOT BREAD" if ground_truth == NOT_BREAD_LABEL else DEFAULT_BAKERY_DISPLAY_NAMES.get(ground_truth, ground_truth)
+        gt_disp = (
+            "NOT BREAD"
+            if ground_truth == NOT_BREAD_LABEL
+            else DEFAULT_BAKERY_DISPLAY_NAMES.get(ground_truth, ground_truth)
+        )
         gt_line = f"**vs Ground Truth (`{gt_disp}`):** {'`MATCH`' if matched else '`MISS`'}"
 
+    preproc_badge = (
+        "`ws_d_shortcut_defended` (full-ep baseline-sub + trim)"
+        if ev.preprocessing_path == PREPROCESSING_WS_D_DEFENDED
+        else "`gen5_raw` (original Gen 5, no shortcut defences)"
+    )
+    gate_badge = "Gen5 per-class envelopes" if ev.use_gen5_envelopes else "Global OOD + conf/margin"
+    caveat_tag = (
+        "EVALUATION ONLY (Gen 5 pretrain overlap · n=0 real 2F)"
+        if ev.has_pretrain_overlap_caveat
+        else "FROZEN PRODUCTION BASELINE"
+    )
+
+    # VERDICT AT VERY TOP for immediate readability on MacBook Pro screens
     lines = [
-        f"## {ev.display_label} (`{ev.model_id}`)",
-        f"**Status:** `{caveat_tag}`",
-        f"**Preprocessing:** {preproc_badge}",
-        f"**Pinch:** `#{pinch_index}`",
-        "",
         verdict_heading,
         conf_line,
         runner_line,
@@ -1462,6 +1758,15 @@ def format_model_panel_markdown(
     ]
     if gt_line:
         lines.append(gt_line)
+    lines.extend(
+        [
+            "",
+            "---",
+            f"**Model:** {ev.display_label} (`{ev.model_id}`) · **Pinch:** `#{pinch_index}`",
+            f"**Preprocessing:** {preproc_badge} · **Gate:** `{gate_badge}`",
+            f"**Status:** `{caveat_tag}`",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -1478,9 +1783,10 @@ def format_sensor_health_markdown(pinch: RawCapturedPinch, pinch_index: int) -> 
         f"| Pinch Mode | `{pinch.pinch_mode}` |",
         f"| Sample Rate | `{float(sh.get('sample_rate_hz', 0.0)):.1f} Hz` |",
         f"| Frames / Duration | `{int(pinch.timestamps_s.shape[0])}` frames (`{float(sh.get('duration_s', 0.0)):.2f} s`) |",
-        f"| Active Fingers | `{', '.join(pinch.finger_names)}` ({len(pinch.finger_names)} tips) |",
+        f"| Active View Fingers | `{', '.join(pinch.active_finger_names)}` ({len(pinch.active_finger_names)}/{len(pinch.finger_names)} tips) |",
         f"| Peak Active Taxels | `{int(sh.get('active_taxels_peak', 0))}` |",
         f"| Peak Force (`Fz`) | `{float(sh.get('peak_fz_n', 0.0)):.2f} N` |",
+        f"| Peak Contact Area | `{float(sh.get('peak_area_mm2', 0.0)):.1f} mm²` |",
         f"| Auto-Tare Status | `{tm.get('status', 'n/a')}` |",
         f"| Sensor Faults | `{fault_str}` |",
         f"| Raw Tactile SHA-256 | `{pinch.raw_tactile_sha256()[:16]}` |",
@@ -1505,18 +1811,18 @@ def format_ground_truth_markdown(
         gt_disp = f"{DEFAULT_BAKERY_DISPLAY_NAMES.get(ground_truth, ground_truth)} (`{ground_truth}`)"
 
     lines = [
-        f"## Actual Ground Truth & Session Storage",
+        "## Actual Ground Truth & Session Storage",
         f"**Latest Episode:** `{episode_id}` (Pinch `#{pinch_index}` · mode `{pinch_mode}`)",
         f"**Ground Truth:** **{gt_disp}**",
         f"**Labeled / Total Pinches:** `{metrics.labeled_pinches} / {metrics.total_pinches}`",
         f"**Dataset Role:** `{DATASET_ROLE_EVALUATION_ONLY}` (`exclude_from_training=true`)",
         f"**Session Folder:** `{eval_dir}`",
         "",
-        "### Operator Fast-Label Keys (Terminal)",
+        "### Blind Operator Fast-Label Keys (Terminal — Entered BEFORE Reveal)",
         "- `1` Fresh Croissant · `2` Stale Croissant",
         "- `3` Fresh Soft Bun · `4` Stale Soft Bun",
         "- `5` Fresh White Sandwich Bread · `6` Stale White Sandwich Bread",
-        "- `n` NOT_BREAD (negative) · `s` Skip label · `q` Quit",
+        "- `n` NOT_BREAD (negative) · `s` Skip label (explicit; bare Enter ignored) · `q` Quit",
     ]
     return "\n".join(lines)
 
@@ -1527,11 +1833,11 @@ def format_terminal_comparison_table(
     *,
     pinch_index: int,
 ) -> str:
-    """Format a concise side-by-side comparison table for terminal output (honest abstention)."""
+    """Format a concise side-by-side comparison table for terminal output (no bread-name truncation, honest abstention)."""
     lines = [
         f"\n--- Pinch #{pinch_index} — 4-Model Frozen Comparison (Zero Online Adaptation) ---",
-        f"{'Model ID':<18} | {'Decision / Prediction':<28} | {'Conf':>7} | {'Runner-up':<22} | {'OOD (d/thr)':<15} | {'Lat ms':>7}",
-        "-" * 112,
+        f"{'Model ID':<18} | {'Decision / Prediction':<36} | {'Conf':>7} | {'Runner-up':<34} | {'OOD (d/thr)':<20} | {'Lat ms':>7}",
+        "-" * 138,
     ]
     for mid in model_order:
         ev = evaluations[mid]
@@ -1539,19 +1845,30 @@ def format_terminal_comparison_table(
             pred_col = ev.visible_prediction_label
             conf_col = "—"
             ru_col = "— (abstained)"
+            if ev.triggered_ood_gate == "class_envelope":
+                ood_col = f"{ev.ood_distance:.2f}/{ev.ood_threshold:.2f} [env]"
+            else:
+                ood_col = f"{ev.ood_distance:.2f}/{ev.ood_threshold:.2f}"
         else:
             pred_col = f"{ev.visible_prediction_label} [{ev.qa_status}]"
             conf_col = f"{ev.visible_confidence_pct:.1f}%"
-            ru_col = f"{ev.visible_runner_up_label} ({ev.visible_runner_up_pct:.0f}%)" if ev.visible_runner_up_label else "—"
-        ood_col = f"{ev.ood_distance:.2f}/{ev.ood_threshold:.2f}"
+            ru_col = (
+                f"{ev.visible_runner_up_label} ({ev.visible_runner_up_pct:.0f}%)"
+                if ev.visible_runner_up_label
+                else "—"
+            )
+            if abs(ev.effective_ood_threshold - ev.ood_threshold) > 1e-3:
+                ood_col = f"{ev.ood_distance:.2f}/{ev.effective_ood_threshold:.2f} (g{ev.ood_threshold:.1f})"
+            else:
+                ood_col = f"{ev.ood_distance:.2f}/{ev.ood_threshold:.2f}"
         lines.append(
-            f"{mid:<18} | {pred_col[:28]:<28} | {conf_col:>7} | {ru_col[:22]:<22} | {ood_col:<15} | {ev.total_latency_ms:>7.2f}"
+            f"{mid:<18} | {pred_col:<36} | {conf_col:>7} | {ru_col:<34} | {ood_col:<20} | {ev.total_latency_ms:>7.2f}"
         )
     return "\n".join(lines)
 
 
 class FourModelRerunLogger:
-    """Manages Rerun initialization, blueprint, static series styling, and per-pinch logging."""
+    """Manages Rerun initialization, multi-sink live+file streaming, blueprint, and per-pinch logging."""
 
     def __init__(
         self,
@@ -1574,8 +1891,32 @@ class FourModelRerunLogger:
         self.rr = rr
         if self.save_rrd is not None:
             self.save_rrd.parent.mkdir(parents=True, exist_ok=True)
-            rr.init("paxini_four_model_compare", spawn=False)
-            rr.save(str(self.save_rrd))
+            if headless or no_viewer:
+                rr.init("paxini_four_model_compare", spawn=False)
+                rr.save(str(self.save_rrd))
+            elif hasattr(rr, "set_sinks") and hasattr(rr, "FileSink") and hasattr(rr, "GrpcSink"):
+                # Simultaneous live viewer + .rrd file recording via rerun-sdk multi-sink tee
+                rr.init("paxini_four_model_compare", spawn=False)
+                if spawn:
+                    try:
+                        rr.spawn()
+                    except Exception as exc:
+                        print(f"[Rerun] Warning: could not spawn viewer ({exc}); continuing with GrpcSink + FileSink.")
+                try:
+                    rr.set_sinks(rr.GrpcSink(), rr.FileSink(str(self.save_rrd)))
+                except Exception as exc:
+                    print(
+                        f"[Rerun] Multi-sink live+file tee unavailable ({exc}); "
+                        f"falling back to .rrd file recording only at {self.save_rrd}."
+                    )
+                    rr.save(str(self.save_rrd))
+            else:
+                print(
+                    f"[Rerun] Installed rerun-sdk does not support multi-sink tee; "
+                    f"saving .rrd only to {self.save_rrd} (live viewer disabled)."
+                )
+                rr.init("paxini_four_model_compare", spawn=False)
+                rr.save(str(self.save_rrd))
         elif headless:
             rr.init("paxini_four_model_compare", spawn=False)
         else:
@@ -1587,10 +1928,29 @@ class FourModelRerunLogger:
             make_default=True,
         )
         rr.set_time("pinch", sequence=0)
-        rr.log("compare/shared/caveat_banner", rr.TextDocument(CAVEAT_BANNER_MARKDOWN, media_type="text/markdown"), static=True)
+        rr.log(
+            "compare/shared/caveat_banner",
+            rr.TextDocument(CAVEAT_BANNER_MARKDOWN, media_type="text/markdown"),
+            static=True,
+        )
         rr.log(
             "compare/shared/manifest",
             rr.TextDocument(format_manifest_table_markdown(loaded_models), media_type="text/markdown"),
+            static=True,
+        )
+        rr.log(
+            "compare/shared/telemetry/peak_fz_n",
+            rr.SeriesLines(colors=(68, 206, 188), names="Peak Fz (N)", widths=2.2),
+            static=True,
+        )
+        rr.log(
+            "compare/shared/telemetry/peak_area_mm2",
+            rr.SeriesLines(colors=(245, 180, 72), names="Peak Contact Area (mm²)", widths=1.8),
+            static=True,
+        )
+        rr.log(
+            "compare/shared/telemetry/active_fingers",
+            rr.SeriesLines(colors=(120, 175, 255), names="Active Fingers", widths=1.8),
             static=True,
         )
         for mid in self.model_ids:
@@ -1601,14 +1961,44 @@ class FourModelRerunLogger:
                 static=True,
             )
             rr.log(
-                f"compare/models/{mid}/latency_ms",
+                f"compare/metrics/latency_ms/{mid}",
                 rr.SeriesLines(colors=col, names=f"{mid} latency (ms)", widths=1.8),
                 static=True,
             )
             rr.log(
-                f"compare/models/{mid}/ood_distance",
+                f"compare/metrics/ood_distance/{mid}",
                 rr.SeriesLines(colors=col, names=f"{mid} OOD dist", widths=1.8),
                 static=True,
+            )
+
+    def log_blind_capture_telemetry(
+        self,
+        *,
+        pinch_index: int,
+        pinch: RawCapturedPinch,
+    ) -> None:
+        """Log ONLY sensor health & force telemetry while predictions are held blind awaiting ground truth."""
+        if self.rr is None:
+            return
+        rr = self.rr
+        rr.set_time("pinch", sequence=int(pinch_index))
+        sh = pinch.sensor_health
+        rr.log(
+            "compare/shared/sensor_health",
+            rr.TextDocument(format_sensor_health_markdown(pinch, pinch_index), media_type="text/markdown"),
+        )
+        rr.log("compare/shared/telemetry/peak_fz_n", rr.Scalars(float(sh.get("peak_fz_n", 0.0))))
+        rr.log("compare/shared/telemetry/peak_area_mm2", rr.Scalars(float(sh.get("peak_area_mm2", 0.0))))
+        rr.log("compare/shared/telemetry/active_fingers", rr.Scalars(float(sh.get("active_fingers", 0))))
+        for mid in self.model_ids:
+            rr.log(
+                f"compare/models/{mid}/panel",
+                rr.TextDocument(
+                    f"# HELD BLIND — Pinch #{pinch_index}\n\n"
+                    "All 4 frozen models have finished inference in memory.\n\n"
+                    "Enter ground truth in the terminal (`1-6`, `n`, `s`, or `q`) to reveal predictions.",
+                    media_type="text/markdown",
+                ),
             )
 
     def log_pinch(
@@ -1627,10 +2017,14 @@ class FourModelRerunLogger:
             return
         rr = self.rr
         rr.set_time("pinch", sequence=int(pinch_index))
+        sh = pinch.sensor_health
         rr.log(
             "compare/shared/sensor_health",
             rr.TextDocument(format_sensor_health_markdown(pinch, pinch_index), media_type="text/markdown"),
         )
+        rr.log("compare/shared/telemetry/peak_fz_n", rr.Scalars(float(sh.get("peak_fz_n", 0.0))))
+        rr.log("compare/shared/telemetry/peak_area_mm2", rr.Scalars(float(sh.get("peak_area_mm2", 0.0))))
+        rr.log("compare/shared/telemetry/active_fingers", rr.Scalars(float(sh.get("active_fingers", 0))))
         rr.log(
             "compare/shared/ground_truth",
             rr.TextDocument(
@@ -1659,9 +2053,8 @@ class FourModelRerunLogger:
                     media_type="text/markdown",
                 ),
             )
-            rr.log(f"compare/models/{mid}/latency_ms", rr.Scalars(float(ev.total_latency_ms)))
-            rr.log(f"compare/models/{mid}/ood_distance", rr.Scalars(float(ev.ood_distance)))
-            rr.log(f"compare/models/{mid}/ood_threshold", rr.Scalars(float(ev.ood_threshold)))
+            rr.log(f"compare/metrics/latency_ms/{mid}", rr.Scalars(float(ev.total_latency_ms)))
+            rr.log(f"compare/metrics/ood_distance/{mid}", rr.Scalars(float(ev.ood_distance)))
             acc = metrics.rolling_accuracy(mid)
             if acc is not None:
                 rr.log(f"compare/metrics/rolling_accuracy/{mid}", rr.Scalars(float(acc * 100.0)))
@@ -1679,18 +2072,51 @@ class FourModelRerunLogger:
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Replay Loader with Hard `untouched_final_holdout` Guard
+# Deterministic Replay Loader with Fail-Closed `untouched_final_holdout` Guard
 # ---------------------------------------------------------------------------
 
 
-def load_holdout_sha_guard_set(split_manifest_path: Optional[Path] = DEFAULT_SPLIT_MANIFEST_PATH) -> Set[str]:
-    """Load the set of ``raw_tactile_sha256`` values in ``untouched_final_holdout`` to hard-block replay."""
-    if split_manifest_path is None or not Path(split_manifest_path).exists():
-        return set()
-    data = json.loads(Path(split_manifest_path).read_text(encoding="utf-8"))
-    splits = data.get("splits", {})
-    holdout = splits.get("untouched_final_holdout", [])
-    return {str(ep["raw_tactile_sha256"]) for ep in holdout if isinstance(ep, dict) and ep.get("raw_tactile_sha256")}
+def load_holdout_sha_guard_set(
+    split_manifest_path: Optional[Path] = DEFAULT_SPLIT_MANIFEST_PATH,
+    *,
+    expected_split_sha256: Optional[str] = EXPECTED_SPLIT_SHA256,
+) -> Tuple[Set[str], str]:
+    """Fail-closed loader for ``untouched_final_holdout`` SHA-256 hashes.
+
+    Raises ``HoldoutGuardError`` if the split manifest is missing, unreadable,
+    corrupted, or fails SHA-256 verification. Never silently disables the guard!
+    """
+    if split_manifest_path is None:
+        raise HoldoutGuardError(
+            "FAIL-CLOSED HOLDOUT GUARD: split_manifest_path is required for all replay paths "
+            "so untouched_final_holdout episodes can never be replayed."
+        )
+    manifest_p = Path(split_manifest_path)
+    if not manifest_p.exists():
+        raise HoldoutGuardError(
+            f"FAIL-CLOSED HOLDOUT GUARD: split manifest not found at {manifest_p}. "
+            "Refusing to run replay without a verified untouched_final_holdout exclusion list."
+        )
+    actual_sha = compute_file_sha256(manifest_p)
+    if expected_split_sha256 is not None and actual_sha != expected_split_sha256:
+        raise HoldoutGuardError(
+            f"FAIL-CLOSED HOLDOUT GUARD: split manifest SHA-256 mismatch at {manifest_p}: "
+            f"got {actual_sha}, expected {expected_split_sha256}"
+        )
+    try:
+        data = json.loads(manifest_p.read_text(encoding="utf-8"))
+        splits = data["splits"]
+        holdout = splits["untouched_final_holdout"]
+        if not isinstance(holdout, list) or not holdout:
+            raise ValueError("splits.untouched_final_holdout must be a non-empty list")
+        shas = {str(ep["raw_tactile_sha256"]) for ep in holdout if isinstance(ep, dict) and ep.get("raw_tactile_sha256")}
+        if not shas:
+            raise ValueError("no valid raw_tactile_sha256 entries found in untouched_final_holdout")
+        return shas, actual_sha
+    except HoldoutGuardError:
+        raise
+    except Exception as exc:
+        raise HoldoutGuardError(f"FAIL-CLOSED HOLDOUT GUARD: invalid split manifest {manifest_p}: {exc}") from exc
 
 
 def _compute_sensor_health_from_arrays(
@@ -1698,21 +2124,35 @@ def _compute_sensor_health_from_arrays(
     tax: np.ndarray,
     wr: np.ndarray,
     finger_names: Sequence[str],
+    met: Optional[np.ndarray] = None,
+    *,
+    view_finger_indices: Optional[Sequence[int]] = None,
     sensor_faults: Sequence[str] = (),
 ) -> Dict[str, Any]:
+    idx_l = list(view_finger_indices) if view_finger_indices is not None else None
+    tax_v = tax[:, idx_l] if idx_l is not None else tax
+    wr_v = wr[:, idx_l] if idx_l is not None else wr
+    met_v = met[:, idx_l] if (met is not None and met.ndim == 3 and idx_l is not None) else met
+    active_names = [str(finger_names[i]) for i in idx_l] if idx_l is not None else list(finger_names)
+
     t_len = int(ts.shape[0])
     dur = float(ts[-1] - ts[0]) if t_len >= 2 else 0.0
     hz = float((t_len - 1) / dur) if dur > 1e-6 and t_len >= 2 else 0.0
-    fz_per_frame = np.maximum(wr[:, :, 2], 0.0).sum(axis=1) if wr.ndim == 3 and wr.size else np.zeros((1,))
+    fz_per_frame = np.maximum(wr_v[:, :, 2], 0.0).sum(axis=1) if wr_v.ndim == 3 and wr_v.size else np.zeros((1,))
     peak_fz = float(np.max(fz_per_frame)) if fz_per_frame.size else 0.0
-    active_tax_peak = int(np.max((tax[:, :, :, 2] >= 3).sum(axis=(1, 2)))) if tax.ndim == 4 and tax.size else 0
+    active_tax_peak = int(np.max((tax_v[:, :, :, 2] >= 3).sum(axis=(1, 2)))) if tax_v.ndim == 4 and tax_v.size else 0
+    if met_v is not None and met_v.ndim == 3 and met_v.shape[2] >= 1 and met_v.size > 0:
+        peak_area = float(np.max(met_v[:, :, 0]))
+    else:
+        peak_area = float(active_tax_peak) * 2.0
     return {
         "sample_rate_hz": round(hz, 2),
         "duration_s": round(dur, 4),
-        "active_fingers": len(finger_names),
-        "finger_names": list(finger_names),
+        "active_fingers": len(active_names),
+        "finger_names": active_names,
         "active_taxels_peak": active_tax_peak,
         "peak_fz_n": round(peak_fz, 4),
+        "peak_area_mm2": round(peak_area, 2),
         "sensor_faults": list(sensor_faults),
     }
 
@@ -1732,23 +2172,17 @@ def _infer_pinch_mode(finger_names: Sequence[str], ground_truth: Optional[str], 
     return f"{len(finger_names)}F"
 
 
-def _apply_replay_view(
-    tax: np.ndarray,
-    wr: np.ndarray,
-    met: Optional[np.ndarray],
+def _resolve_replay_view_indices(
     finger_names: Sequence[str],
+    n_f: int,
     replay_view: str,
     ctx: str,
-) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], List[str]]:
-    names = list(finger_names)
+) -> Tuple[Optional[Tuple[int, ...]], Optional[Tuple[str, ...]]]:
     if replay_view == "full":
-        return tax, wr, met, names
+        return None, None
     if replay_view == "sim2f-im":
-        idxs = resolve_index_middle_strict(names, int(tax.shape[1]), ctx=ctx)
-        tax_s = tax[:, idxs]
-        wr_s = wr[:, idxs]
-        met_s = met[:, idxs] if (met is not None and met.ndim == 3) else None
-        return tax_s, wr_s, met_s, [names[i] for i in idxs]
+        idxs = resolve_index_middle_strict(finger_names, n_f, ctx=ctx)
+        return tuple(idxs), tuple(str(finger_names[i]) for i in idxs)
     raise ValueError(f"Unsupported replay_view: {replay_view!r} (expected 'full' or 'sim2f-im')")
 
 
@@ -1773,9 +2207,9 @@ def _load_single_npz_replay_pinch(
 
     with np.load(npz_path, allow_pickle=False) as d:
         ts = np.array(d["timestamps_s"], dtype=np.float64)
-        tax = np.array(d["tactile_taxels"], dtype=np.float32)
-        wr = np.array(d["resultant_wrench"], dtype=np.float32)
-        met = np.array(d["contact_metrics"], dtype=np.float32) if "contact_metrics" in d.files else None
+        tax = np.array(d["tactile_taxels"])
+        wr = np.array(d["resultant_wrench"])
+        met = np.array(d["contact_metrics"]) if "contact_metrics" in d.files else None
         if finger_names_override:
             fnames = [str(n) for n in finger_names_override]
         elif "finger_names" in d.files:
@@ -1796,7 +2230,7 @@ def _load_single_npz_replay_pinch(
             if raw_gt.strip():
                 gt = raw_gt.strip()
 
-    # HARD GUARD: Check raw_tactile_sha256 BEFORE any finger slicing against untouched_final_holdout!
+    # HARD GUARD: Check raw_tactile_sha256 on FULL pre-sliced arrays BEFORE view selection!
     full_sha = compute_raw_tactile_sha256(tax, wr)
     if full_sha in holdout_shas:
         raise HoldoutGuardError(
@@ -1804,9 +2238,10 @@ def _load_single_npz_replay_pinch(
             "`untouched_final_holdout` and is STRICTLY FORBIDDEN in replay!"
         )
 
-    tax_v, wr_v, met_v, fnames_v = _apply_replay_view(tax, wr, met, fnames, replay_view, ctx=str(npz_path))
-    sh = _compute_sensor_health_from_arrays(ts, tax_v, wr_v, fnames_v)
-    pmode = _infer_pinch_mode(fnames_v, gt)
+    view_idxs, view_names = _resolve_replay_view_indices(fnames, int(tax.shape[1]), replay_view, ctx=str(npz_path))
+    sh = _compute_sensor_health_from_arrays(ts, tax, wr, fnames, met, view_finger_indices=view_idxs)
+    active_fnames = list(view_names) if view_names is not None else fnames
+    pmode = _infer_pinch_mode(active_fnames, gt)
     src_meta = {
         "replay_source": str(npz_path),
         "replay_view": replay_view,
@@ -1817,11 +2252,13 @@ def _load_single_npz_replay_pinch(
 
     return RawCapturedPinch(
         timestamps_s=ts,
-        tactile_taxels=tax_v,
-        resultant_wrench=wr_v,
-        contact_metrics=met_v,
-        finger_names=tuple(fnames_v),
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        contact_metrics=met,
+        finger_names=tuple(fnames),
         pinch_mode=pmode,
+        view_finger_indices=view_idxs,
+        view_finger_names=view_names,
         tare_metadata={"status": "replay_recorded", "auto_tare_enabled": False},
         sensor_health=sh,
         source_metadata=src_meta,
@@ -1833,22 +2270,20 @@ def load_independent_val_episodes_from_hf_snapshot(
     hf_snapshot_dir: Path,
     *,
     split_manifest_path: Path = DEFAULT_SPLIT_MANIFEST_PATH,
-    limit: int = 3,
+    expected_split_sha256: Optional[str] = EXPECTED_SPLIT_SHA256,
+    limit: Optional[int] = 3,
     replay_view: str = "full",
     target_shas: Optional[Sequence[str]] = None,
 ) -> List[RawCapturedPinch]:
-    """Extract real ``independent_val`` episodes from an HF dataset snapshot (NEVER ``untouched_final_holdout``)."""
-    manifest_p = Path(split_manifest_path)
-    if not manifest_p.exists():
-        raise FileNotFoundError(f"Split manifest not found: {manifest_p}")
-    actual_split_sha = compute_file_sha256(manifest_p)
-    if actual_split_sha != EXPECTED_SPLIT_SHA256:
-        raise ValueError(
-            f"Split manifest SHA-256 mismatch at {manifest_p}: got {actual_split_sha}, expected {EXPECTED_SPLIT_SHA256}"
-        )
+    """Extract real ``independent_val`` episodes from an HF dataset snapshot (NEVER ``untouched_final_holdout``).
 
-    part = json.loads(manifest_p.read_text(encoding="utf-8"))
-    holdout_shas = {str(ep["raw_tactile_sha256"]) for ep in part["splits"]["untouched_final_holdout"]}
+    Retains FULL 4F raw arrays on each ``RawCapturedPinch`` with ``view_finger_indices``
+    so ``apply_shortcut_defences`` runs on the FULL 4F episode BEFORE slicing (matching Round 2 ``_view_def``).
+    """
+    holdout_shas, actual_split_sha = load_holdout_sha_guard_set(
+        split_manifest_path, expected_split_sha256=expected_split_sha256
+    )
+    part = json.loads(Path(split_manifest_path).read_text(encoding="utf-8"))
     indep_val = list(part["splits"]["independent_val"])
 
     if target_shas:
@@ -1864,6 +2299,8 @@ def load_independent_val_episodes_from_hf_snapshot(
             if sha not in by_sha:
                 raise ValueError(f"Requested sha {sha} is not in independent_val")
             selected_meta.append(by_sha[sha])
+    elif limit is None or int(limit) >= len(indep_val):
+        selected_meta = indep_val
     else:
         # Spread selection across distinct classes in independent_val for balanced verification
         by_cls: Dict[str, List[Dict[str, Any]]] = {}
@@ -1892,7 +2329,6 @@ def load_independent_val_episodes_from_hf_snapshot(
     if not shifts_root.exists():
         raise FileNotFoundError(f"HF snapshot shifts directory not found: {shifts_root}")
 
-    # Scan matching date directories first for speed
     date_dirs = sorted([d for d in shifts_root.iterdir() if d.is_dir()])
     prioritized_dirs = [d for d in date_dirs if d.name in wanted_dates] + [d for d in date_dirs if d.name not in wanted_dates]
 
@@ -1922,29 +2358,38 @@ def load_independent_val_episodes_from_hf_snapshot(
                         with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as d:
                             if "tactile_taxels" not in d.files or "resultant_wrench" not in d.files:
                                 continue
-                            tax = np.array(d["tactile_taxels"], dtype=np.float32)
-                            wr = np.array(d["resultant_wrench"], dtype=np.float32)
+                            tax = np.array(d["tactile_taxels"])
+                            wr = np.array(d["resultant_wrench"])
                             sha = compute_raw_tactile_sha256(tax, wr)
                             if sha not in wanted_by_sha or sha in found:
                                 continue
                             if sha in holdout_shas:
                                 raise HoldoutGuardError(f"HARD GUARD: {sha} in untouched_final_holdout!")
                             ts = np.array(d["timestamps_s"], dtype=np.float64)
-                            met = np.array(d["contact_metrics"], dtype=np.float32) if "contact_metrics" in d.files else None
+                            met = np.array(d["contact_metrics"]) if "contact_metrics" in d.files else None
                             ep_info = wanted_by_sha[sha]
-                            fnames = list(ep_info.get("finger_names") or zip_finger_names or [f"Finger-{i}" for i in range(int(tax.shape[1]))])
-                            tax_v, wr_v, met_v, fnames_v = _apply_replay_view(
-                                tax, wr, met, fnames, replay_view, ctx=f"{zpath.name}:{member}"
+                            fnames = list(
+                                ep_info.get("finger_names")
+                                or zip_finger_names
+                                or [f"Finger-{i}" for i in range(int(tax.shape[1]))]
+                            )
+                            view_idxs, view_names = _resolve_replay_view_indices(
+                                fnames, int(tax.shape[1]), replay_view, ctx=f"{zpath.name}:{member}"
                             )
                             gt = str(ep_info["joint_class"])
-                            sh = _compute_sensor_health_from_arrays(ts, tax_v, wr_v, fnames_v)
+                            sh = _compute_sensor_health_from_arrays(
+                                ts, tax, wr, fnames, met, view_finger_indices=view_idxs
+                            )
+                            active_fnames = list(view_names) if view_names is not None else fnames
                             found[sha] = RawCapturedPinch(
                                 timestamps_s=ts,
-                                tactile_taxels=tax_v,
-                                resultant_wrench=wr_v,
-                                contact_metrics=met_v,
-                                finger_names=tuple(fnames_v),
-                                pinch_mode=_infer_pinch_mode(fnames_v, gt),
+                                tactile_taxels=tax,
+                                resultant_wrench=wr,
+                                contact_metrics=met,
+                                finger_names=tuple(fnames),
+                                pinch_mode=_infer_pinch_mode(active_fnames, gt),
+                                view_finger_indices=view_idxs,
+                                view_finger_names=view_names,
                                 tare_metadata={"status": "replay_hf_independent_val", "auto_tare_enabled": False},
                                 sensor_health=sh,
                                 source_metadata={
@@ -1982,11 +2427,14 @@ def load_replay_episodes(
     replay_paths: Sequence[Path],
     *,
     split_manifest_path: Optional[Path] = DEFAULT_SPLIT_MANIFEST_PATH,
+    expected_split_sha256: Optional[str] = EXPECTED_SPLIT_SHA256,
     replay_limit: Optional[int] = None,
     replay_view: str = "full",
 ) -> List[RawCapturedPinch]:
-    """Load recorded 91 Hz episodes for deterministic replay (with hard ``untouched_final_holdout`` guard)."""
-    holdout_shas = load_holdout_sha_guard_set(split_manifest_path)
+    """Load recorded 91 Hz episodes for deterministic replay (FAIL-CLOSED ``untouched_final_holdout`` guard)."""
+    holdout_shas, _ = load_holdout_sha_guard_set(
+        split_manifest_path, expected_split_sha256=expected_split_sha256
+    )
     episodes: List[RawCapturedPinch] = []
 
     for rp in replay_paths:
@@ -1998,13 +2446,13 @@ def load_replay_episodes(
             episodes.extend(
                 load_independent_val_episodes_from_hf_snapshot(
                     p,
-                    split_manifest_path=(split_manifest_path or DEFAULT_SPLIT_MANIFEST_PATH),
+                    split_manifest_path=Path(split_manifest_path),  # type: ignore[arg-type]
+                    expected_split_sha256=expected_split_sha256,
                     limit=limit,
                     replay_view=replay_view,
                 )
             )
         elif p.is_dir():
-            # Load all .npz files in directory (optionally reading manifest.json for finger_names)
             dir_fnames: Optional[List[str]] = None
             mpath = p / "manifest.json"
             if mpath.exists():
@@ -2046,7 +2494,7 @@ def load_replay_episodes(
 
 
 # ---------------------------------------------------------------------------
-# Fast Operator Ground-Truth Prompt (Live Mode)
+# Blind Operator Ground-Truth Prompt (Live Mode — Explicit 's' to Skip!)
 # ---------------------------------------------------------------------------
 
 OPERATOR_KEY_MAP: Dict[str, str] = {
@@ -2063,16 +2511,14 @@ OPERATOR_KEY_MAP: Dict[str, str] = {
 def prompt_operator_ground_truth(
     input_fn: Callable[[str], str] = input,
 ) -> Tuple[Optional[str], bool]:
-    """Prompt operator for ground truth after a live pinch.
+    """Prompt operator for BLIND ground truth BEFORE revealing 4-model predictions.
 
     Returns ``(ground_truth_or_None, should_quit)``.
-    Keys:
-      1=Fresh Croissant, 2=Stale Croissant, 3=Fresh Soft Bun, 4=Stale Soft Bun,
-      5=Fresh White Sandwich Bread, 6=Stale White Sandwich Bread,
-      n=NOT_BREAD (negative), s=skip labeling, q=quit.
+    Requires explicit ``s`` (or ``skip``) to skip — bare Enter is ignored to prevent
+    accidental unlabeled pinches.
     """
     prompt_str = (
-        "Ground truth [1:Crois-Fr 2:Crois-St 3:Bun-Fr 4:Bun-St 5:WSB-Fr 6:WSB-St | "
+        "BLIND Ground Truth [1:Crois-Fr 2:Crois-St 3:Bun-Fr 4:Bun-St 5:WSB-Fr 6:WSB-St | "
         "n:NOT_BREAD | s:skip | q:quit]: "
     )
     while True:
@@ -2082,11 +2528,79 @@ def prompt_operator_ground_truth(
             return None, True
         if raw in ("q", "quit"):
             return None, True
-        if raw in ("s", "skip", ""):
+        if raw in ("s", "skip"):
             return None, False
         if raw in OPERATOR_KEY_MAP:
             return OPERATOR_KEY_MAP[raw], False
-        print("  Invalid choice — enter 1-6, n (NOT_BREAD), s (skip), or q (quit).")
+        if not raw:
+            print("  Bare Enter ignored — enter 1-6, n (NOT_BREAD), explicit s (skip), or q (quit).")
+        else:
+            print("  Invalid choice — enter 1-6, n (NOT_BREAD), s (skip), or q (quit).")
+
+
+def process_live_pinch_blind_then_reveal(
+    *,
+    pinch_index: int,
+    pinch: RawCapturedPinch,
+    loaded_models: Sequence[LoadedCompareModel],
+    model_ids: Sequence[str],
+    metrics: FourModelSessionMetrics,
+    store: EvaluationSessionStore,
+    rr_logger: FourModelRerunLogger,
+    min_confidence: float,
+    min_margin_pp: float,
+    pinch_mode_override: str,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[..., None] = print,
+) -> Tuple[Dict[str, Any], bool]:
+    """Execute one live pinch cycle: evaluate -> BLIND prompt -> record/save -> REVEAL all 4 models."""
+    evals = evaluate_pinch_across_models(
+        pinch,
+        loaded_models,
+        min_confidence=min_confidence,
+        min_margin_pp=min_margin_pp,
+    )
+    sh = pinch.sensor_health
+    print_fn(
+        f"\n[CAPTURED Pinch #{pinch_index}] {len(pinch.active_finger_names)} tip(s) · "
+        f"{int(pinch.timestamps_s.shape[0])} frames ({float(sh.get('duration_s', 0.0)):.2f}s) · "
+        f"Peak Fz={float(sh.get('peak_fz_n', 0.0)):.2f} N — 4 models computed & HELD BLIND.",
+        flush=True,
+    )
+    rr_logger.log_blind_capture_telemetry(pinch_index=pinch_index, pinch=pinch)
+
+    gt, should_quit = prompt_operator_ground_truth(input_fn=input_fn)
+    pmode = _infer_pinch_mode(pinch.active_finger_names, gt, override=pinch_mode_override)
+    metrics.record_pinch(evals, gt)
+    ep_id, npz_p, meta_p = store.save_episode(
+        pinch,
+        evals,
+        ground_truth_label=gt,
+        pinch_mode=pmode,
+        metrics_summary=metrics.summary_dict(),
+    )
+    # REVEAL all 4 predictions AFTER ground truth is locked in
+    print_fn(format_terminal_comparison_table(evals, model_ids, pinch_index=pinch_index), flush=True)
+    print_fn(f"  Ground truth: {gt or 'SKIPPED'} | Saved: {npz_p}", flush=True)
+    rr_logger.log_pinch(
+        pinch_index=pinch_index,
+        episode_id=ep_id,
+        pinch=pinch,
+        evaluations=evals,
+        ground_truth=gt,
+        pinch_mode=pmode,
+        eval_dir=store.session_dir,
+        metrics=metrics,
+    )
+    rec = {
+        "episode_id": ep_id,
+        "npz_path": str(npz_p),
+        "meta_path": str(meta_p),
+        "ground_truth_label": gt,
+        "raw_tactile_sha256": pinch.raw_tactile_sha256(),
+        "model_outputs": {mid: ev.to_audit_dict() for mid, ev in evals.items()},
+    }
+    return rec, should_quit
 
 
 # ---------------------------------------------------------------------------
@@ -2114,6 +2628,7 @@ def run_four_model_compare(
     replay_limit: Optional[int] = None,
     replay_view: str = "full",
     split_manifest_path: Optional[Path] = DEFAULT_SPLIT_MANIFEST_PATH,
+    expected_split_sha256: Optional[str] = EXPECTED_SPLIT_SHA256,
     save_rrd: Optional[Path] = None,
     headless: bool = False,
     spawn: bool = False,
@@ -2127,54 +2642,63 @@ def run_four_model_compare(
     loaded_models = verify_and_load_model_manifest(specs)
     model_ids = [lm.record.model_id for lm in loaded_models]
 
-    print("\n" + "=" * 112)
+    print("\n" + "=" * 124)
     print("PAXINI GRIP — 4-MODEL FROZEN SIDE-BY-SIDE COMPARISON (EVALUATION ONLY — NOT PROMOTED)")
     print("CAVEAT: Finetuned candidates (B', C', E') have Gen 5 pretraining overlap & n=0 real 2F training data.")
+    print("GATES : Gen5_Prod uses per-class bread envelopes; B'/C'/E' use global OOD + confidence/margin.")
     print("ONLINE ADAPTATION: DISABLED (all weights read-only; zero mutations to models/state/calibration)")
-    print("=" * 112)
+    print("=" * 124)
     print(format_manifest_table_text(loaded_models))
-    print("=" * 112 + "\n")
+    print("=" * 124 + "\n")
 
     is_replay = bool(replay_paths)
-    resolved_session_id = session_id or datetime.now(timezone.utc).strftime("session_%Y%m%d_%H%M%S")
+    resolved_session_id = session_id or datetime.now(timezone.utc).strftime("session_%Y%m%d_%H%M%S_%f")
 
-    # 2. Hardware contention guard (live mode only — BEFORE opening any serial port!)
+    # 2. Hardware contention guard + atomic lock acquisition (live mode only — BEFORE opening any serial port!)
     resolved_ports: List[str] = []
+    hw_lock: Optional[HardwareOwnerLock] = None
     if not is_replay:
         resolved_ports = check_hardware_contention(ports, lock_path=hw_lock_path)
+        hw_lock = HardwareOwnerLock(lock_path=hw_lock_path, ports=resolved_ports).acquire()
 
-    metrics = FourModelSessionMetrics(model_ids)
-    store = EvaluationSessionStore(
-        eval_dir=Path(eval_dir),
-        session_id=resolved_session_id,
-        mode=("replay" if is_replay else "live_hardware"),
-        loaded_models=loaded_models,
-        extra_session_meta={
-            "replay_view": replay_view if is_replay else "live",
-            "min_confidence": float(min_confidence),
-            "min_margin_pp": float(min_margin_pp),
-            "save_rrd": (str(save_rrd) if save_rrd is not None else None),
-        },
-    )
-    rr_logger = FourModelRerunLogger(
-        model_ids=model_ids,
-        loaded_models=loaded_models,
-        save_rrd=save_rrd,
-        headless=headless,
-        spawn=spawn,
-        no_viewer=no_viewer,
-    )
-
+    rr_logger: Optional[FourModelRerunLogger] = None
     episode_results: List[Dict[str, Any]] = []
 
     try:
+        # 3. Pre-load replay episodes (with fail-closed holdout guard) BEFORE creating session directory
+        replay_eps: List[RawCapturedPinch] = []
         if is_replay:
             replay_eps = load_replay_episodes(
                 [Path(p) for p in (replay_paths or ())],
                 split_manifest_path=split_manifest_path,
+                expected_split_sha256=expected_split_sha256,
                 replay_limit=replay_limit,
                 replay_view=replay_view,
             )
+
+        metrics = FourModelSessionMetrics(model_ids)
+        store = EvaluationSessionStore(
+            eval_dir=Path(eval_dir),
+            session_id=resolved_session_id,
+            mode=("replay" if is_replay else "live_hardware"),
+            loaded_models=loaded_models,
+            extra_session_meta={
+                "replay_view": replay_view if is_replay else "live",
+                "min_confidence": float(min_confidence),
+                "min_margin_pp": float(min_margin_pp),
+                "save_rrd": (str(save_rrd) if save_rrd is not None else None),
+            },
+        )
+        rr_logger = FourModelRerunLogger(
+            model_ids=model_ids,
+            loaded_models=loaded_models,
+            save_rrd=save_rrd,
+            headless=headless,
+            spawn=spawn,
+            no_viewer=no_viewer,
+        )
+
+        if is_replay:
             print(f"[REPLAY] Loaded {len(replay_eps)} verified recording(s) (view={replay_view}; holdout guard active).")
             for idx, pinch in enumerate(replay_eps, start=1):
                 evals = evaluate_pinch_across_models(
@@ -2184,7 +2708,7 @@ def run_four_model_compare(
                     min_margin_pp=min_margin_pp,
                 )
                 gt = pinch.ground_truth_label
-                pmode = _infer_pinch_mode(pinch.finger_names, gt, override=pinch_mode)
+                pmode = _infer_pinch_mode(pinch.active_finger_names, gt, override=pinch_mode)
                 metrics.record_pinch(evals, gt)
                 ep_id, npz_p, meta_p = store.save_episode(
                     pinch,
@@ -2238,12 +2762,15 @@ def run_four_model_compare(
 
                 print(
                     f"\n[LIVE] Ready on {len(all_names)} fingertip(s): {', '.join(all_names)}.\n"
-                    f"       Eval recordings dir: {store.session_dir}\n"
-                    "       Squeeze & release any bread or non-bread object (Ctrl+C or 'q' after a pinch to quit)."
+                    f"       Hardware lock acquired: {hw_lock_path}\n"
+                    f"       Eval recordings dir   : {store.session_dir}\n"
+                    "       Squeeze & release any bread or non-bread object (predictions held BLIND until labeled)."
                 )
 
                 in_contact = False
                 hold_aborted = False
+                awaiting_full_release = False
+                full_release_since: Optional[float] = None
                 contact_start_t = 0.0
                 release_start_t: Optional[float] = None
                 was_active: Dict[str, bool] = {n: False for n in all_names}
@@ -2278,7 +2805,7 @@ def run_four_model_compare(
                             rfy,
                             rfz,
                             t_now,
-                            in_contact=(in_contact or hold_aborted or was_active[name]),
+                            in_contact=(in_contact or hold_aborted or awaiting_full_release or was_active[name]),
                         )
                         frame_forces[name] = (fx, fy, fz)
                         frame_pts[name] = pts
@@ -2297,6 +2824,19 @@ def run_four_model_compare(
                                 coords_by_name[name], fx, fy, fz, pts, n_pts_by_name[name]
                             )
                         was_active[name] = is_active
+
+                    # Wait for full hand release after operator labeling before re-arming next pinch
+                    if awaiting_full_release:
+                        if currently_active:
+                            full_release_since = None
+                        else:
+                            if full_release_since is None:
+                                full_release_since = t_now
+                            elif (t_now - full_release_since) >= 0.12:
+                                awaiting_full_release = False
+                                full_release_since = None
+                                print("  [ARMED] Fingers released — ready for next pinch.", flush=True)
+                        continue
 
                     if in_contact and currently_active and (t_now - contact_start_t) >= 5.5:
                         if not hold_aborted:
@@ -2343,7 +2883,9 @@ def run_four_model_compare(
                         if len(ep_ts) < 5:
                             continue
 
-                        ep_check = extract_episode_tensors(ep_ts, ep_taxels, ep_wrench, ep_metrics, finger_names=all_names)
+                        ep_check = extract_episode_tensors(
+                            ep_ts, ep_taxels, ep_wrench, ep_metrics, finger_names=all_names
+                        )
                         guard = evaluate_bag_entry_guard(
                             ep_check,
                             min_duration_s=0.28,
@@ -2361,7 +2903,9 @@ def run_four_model_compare(
                         tax_arr = np.asarray(ep_taxels, dtype=np.float32)
                         wr_arr = np.asarray(ep_wrench, dtype=np.float32)
                         met_arr = np.asarray(ep_metrics, dtype=np.float32)
-                        sh = _compute_sensor_health_from_arrays(ts_arr, tax_arr, wr_arr, all_names, sensor_faults=faults)
+                        sh = _compute_sensor_health_from_arrays(
+                            ts_arr, tax_arr, wr_arr, all_names, met_arr, sensor_faults=faults
+                        )
                         pinch_idx += 1
                         pinch = RawCapturedPinch(
                             timestamps_s=ts_arr,
@@ -2378,56 +2922,26 @@ def run_four_model_compare(
                             sensor_health=sh,
                             source_metadata={"live_ports": list(resolved_ports), "baud": int(baud)},
                         )
-                        evals = evaluate_pinch_across_models(
-                            pinch,
-                            loaded_models,
+                        rec, should_quit = process_live_pinch_blind_then_reveal(
+                            pinch_index=pinch_idx,
+                            pinch=pinch,
+                            loaded_models=loaded_models,
+                            model_ids=model_ids,
+                            metrics=metrics,
+                            store=store,
+                            rr_logger=rr_logger,
                             min_confidence=min_confidence,
                             min_margin_pp=min_margin_pp,
+                            pinch_mode_override=pinch_mode,
+                            input_fn=input_fn,
                         )
-                        print(format_terminal_comparison_table(evals, model_ids, pinch_index=pinch_idx), flush=True)
-                        # Log live 4-model predictions to Rerun immediately before operator labels
-                        rr_logger.log_pinch(
-                            pinch_index=pinch_idx,
-                            episode_id=f"ep_{pinch_idx:04d} (awaiting label)",
-                            pinch=pinch,
-                            evaluations=evals,
-                            ground_truth=None,
-                            pinch_mode=pinch.pinch_mode,
-                            eval_dir=store.session_dir,
-                            metrics=metrics,
-                        )
-                        gt, should_quit = prompt_operator_ground_truth(input_fn=input_fn)
-                        pmode = _infer_pinch_mode(all_names, gt, override=pinch_mode)
-                        metrics.record_pinch(evals, gt)
-                        ep_id, npz_p, meta_p = store.save_episode(
-                            pinch,
-                            evals,
-                            ground_truth_label=gt,
-                            pinch_mode=pmode,
-                            metrics_summary=metrics.summary_dict(),
-                        )
-                        rr_logger.log_pinch(
-                            pinch_index=pinch_idx,
-                            episode_id=ep_id,
-                            pinch=pinch,
-                            evaluations=evals,
-                            ground_truth=gt,
-                            pinch_mode=pmode,
-                            eval_dir=store.session_dir,
-                            metrics=metrics,
-                        )
-                        episode_results.append(
-                            {
-                                "episode_id": ep_id,
-                                "npz_path": str(npz_p),
-                                "meta_path": str(meta_p),
-                                "ground_truth_label": gt,
-                                "raw_tactile_sha256": pinch.raw_tactile_sha256(),
-                                "model_outputs": {mid: ev.to_audit_dict() for mid, ev in evals.items()},
-                            }
-                        )
+                        episode_results.append(rec)
                         if should_quit:
                             break
+                        # Drain stale buffered frames & require full hand release before arming next pinch
+                        last_seqs = [w.snapshot()[0] for w in workers]
+                        awaiting_full_release = True
+                        full_release_since = None
             except KeyboardInterrupt:
                 print("\n[LIVE] Stopped cleanly by operator.")
             finally:
@@ -2437,7 +2951,10 @@ def run_four_model_compare(
                     except Exception:
                         pass
     finally:
-        rr_logger.close()
+        if rr_logger is not None:
+            rr_logger.close()
+        if hw_lock is not None:
+            hw_lock.release()
 
     return {
         "session_id": store.session_id,

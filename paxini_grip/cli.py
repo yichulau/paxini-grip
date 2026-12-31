@@ -804,6 +804,7 @@ def cmd_compare_models(a):
         HardwareContentionError,
         HoldoutGuardError,
         ManifestVerificationError,
+        SessionExistsError,
         run_four_model_compare,
     )
 
@@ -835,7 +836,14 @@ def cmd_compare_models(a):
             no_viewer=bool(a.no_viewer),
             hw_lock_path=Path(a.hw_lock),
         )
-    except (HardwareContentionError, ManifestVerificationError, HoldoutGuardError, FileNotFoundError, ValueError) as exc:
+    except (
+        HardwareContentionError,
+        ManifestVerificationError,
+        HoldoutGuardError,
+        SessionExistsError,
+        FileNotFoundError,
+        ValueError,
+    ) as exc:
         print(f"[compare-models ERROR] {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
@@ -1519,8 +1527,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--hw-lock",
         type=Path,
-        default=Path("/Users/yclau/.paxini-hw/owner.lock"),
-        help="hardware owner lock file checked before opening serial ports in live mode",
+        default=Path.home() / ".paxini-hw" / "owner.lock",
+        help="hardware owner lock file checked and acquired atomically before opening serial ports in live mode",
     )
     p.set_defaults(func=cmd_compare_models)
 

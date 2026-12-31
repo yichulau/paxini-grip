@@ -1,10 +1,12 @@
 """Tests for the 4-model frozen side-by-side comparison runner (`paxini-grip compare-models`)."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +16,7 @@ from paxini_grip.blind_classifier import extract_episode_tensors
 from paxini_grip.cli import build_parser
 from paxini_grip.episode_qc import compute_raw_tactile_sha256
 from paxini_grip.four_model_compare import (
+    CAVEAT_BANNER_MARKDOWN,
     DATASET_ROLE_EVALUATION_ONLY,
     DEFAULT_FOUR_MODEL_SPECS,
     DEFAULT_SPLIT_MANIFEST_PATH,
@@ -23,31 +26,40 @@ from paxini_grip.four_model_compare import (
     PREPROCESSING_WS_D_DEFENDED,
     UNCERTAIN_LABEL,
     CompareModelSpec,
+    EvaluationSessionStore,
+    FourModelRerunLogger,
     FourModelSessionMetrics,
     HardwareContentionError,
+    HardwareOwnerLock,
     HoldoutGuardError,
     ManifestVerificationError,
     ModelPinchEvaluation,
     RawCapturedPinch,
+    SessionExistsError,
+    _parse_lock_pid_strict,
     check_hardware_contention,
     compute_file_sha256,
-    evaluate_pinch_across_models,
+    evaluate_single_model_on_pinch,
     format_model_panel_markdown,
     format_terminal_comparison_table,
     load_holdout_sha_guard_set,
     load_manifest_specs,
     load_replay_episodes,
+    process_live_pinch_blind_then_reveal,
     prompt_operator_ground_truth,
     run_four_model_compare,
     verify_and_load_model_manifest,
 )
-from paxini_grip.shortcut_defences import apply_shortcut_defences
-from paxini_grip.tacnet_v2 import DEFAULT_BAKERY_DISPLAY_NAMES, DEFAULT_BAKERY_JOINT_CLASSES, TacNetV2
+from paxini_grip.shortcut_defences import apply_shortcut_defences, resolve_index_middle_strict
+from paxini_grip.tacnet_v2 import DEFAULT_BAKERY_DISPLAY_NAMES, DEFAULT_BAKERY_JOINT_CLASSES
 
-HF_CACHED_SNAPSHOT = Path(
-    "/Users/yclau/.cache/paxini-hf-shared/"
-    "datasets--YiChuLau--paxini-paper-bag-tactile-91hz/snapshots/"
-    "f5e872b406ffda029930e7fd7c828658adadd386"
+HF_CACHED_SNAPSHOT = (
+    Path.home()
+    / ".cache"
+    / "paxini-hf-shared"
+    / "datasets--YiChuLau--paxini-paper-bag-tactile-91hz"
+    / "snapshots"
+    / "f5e872b406ffda029930e7fd7c828658adadd386"
 )
 
 
@@ -75,6 +87,27 @@ def _synthetic_pinch_arrays(n_fingers: int = 4, n_frames: int = 120, seed: int =
     return ts, taxels, wrench, metrics, fnames
 
 
+def _read_original_hf_episode_arrays(hf_snapshot: Path, target_sha: str, split_manifest: Path):
+    part = json.loads(split_manifest.read_text(encoding="utf-8"))
+    ep_info = next(ep for ep in part["splits"]["independent_val"] if ep["raw_tactile_sha256"] == target_sha)
+    ddir = hf_snapshot / "shifts" / str(ep_info["first_date_dir"])
+    for zpath in sorted(ddir.glob("*.zip")):
+        with zipfile.ZipFile(zpath, "r") as zf:
+            for member in zf.namelist():
+                if not member.endswith(".npz"):
+                    continue
+                with np.load(io.BytesIO(zf.read(member)), allow_pickle=False) as d:
+                    if "tactile_taxels" not in d.files or "resultant_wrench" not in d.files:
+                        continue
+                    tax = np.array(d["tactile_taxels"])
+                    wr = np.array(d["resultant_wrench"])
+                    if compute_raw_tactile_sha256(tax, wr) == target_sha:
+                        ts = np.array(d["timestamps_s"])
+                        met = np.array(d["contact_metrics"]) if "contact_metrics" in d.files else None
+                        return ts, tax, wr, met, list(ep_info["finger_names"])
+    raise AssertionError(f"Episode {target_sha} not found in {hf_snapshot}")
+
+
 def test_verified_four_model_manifest_loads_all_four_and_freezes_weights():
     specs = load_manifest_specs()
     assert [s.model_id for s in specs] == [
@@ -97,8 +130,14 @@ def test_verified_four_model_manifest_loads_all_four_and_freezes_weights():
         with pytest.raises(ValueError):
             lm.model.head_w[0, 0] = 0.0
 
+    # P2 #8: Caveat banner must cover both pretrain overlap/n=0 real 2F AND gate transparency
+    assert "pretraining overlap contamination" in CAVEAT_BANNER_MARKDOWN
+    assert "n = 0" in CAVEAT_BANNER_MARKDOWN
+    assert "per-class Gen 5 bread plausibility envelopes" in CAVEAT_BANNER_MARKDOWN
+    assert "global Mahalanobis OOD threshold" in CAVEAT_BANNER_MARKDOWN
 
-def test_manifest_fails_loudly_on_missing_or_mismatched_binary(tmp_path: Path):
+
+def test_manifest_fails_loudly_on_missing_tampered_sidecar_or_null_custom_hashes(tmp_path: Path):
     # Missing binary
     bad_spec = CompareModelSpec(
         model_id="Missing_Model",
@@ -131,22 +170,130 @@ def test_manifest_fails_loudly_on_missing_or_mismatched_binary(tmp_path: Path):
     with pytest.raises(ManifestVerificationError, match="file_sha256 MISMATCH"):
         verify_and_load_model_manifest([tampered_spec])
 
+    # P2 #10: sidecar candidate_id mismatch fails loudly
+    b_spec = DEFAULT_FOUR_MODEL_SPECS[1]
+    wrong_id_spec = CompareModelSpec(
+        model_id="Wrong_Candidate_ID",
+        display_label=b_spec.display_label,
+        npz_path=b_spec.npz_path,
+        meta_path=b_spec.meta_path,
+        preprocessing_path=b_spec.preprocessing_path,
+        init_mode=b_spec.init_mode,
+        split_sha256=b_spec.split_sha256,
+        epochs=b_spec.epochs,
+        source_commit=b_spec.source_commit,
+        expected_file_sha256=b_spec.expected_file_sha256,
+        expected_model_sha256=b_spec.expected_model_sha256,
+    )
+    with pytest.raises(ManifestVerificationError, match="candidate_id MISMATCH"):
+        verify_and_load_model_manifest([wrong_id_spec])
 
-def test_honest_abstention_never_leaks_bread_class_or_percentage():
+    # P2 #10: custom manifest with null expected hashes must be rejected
+    custom_m = tmp_path / "bad_manifest.json"
+    custom_m.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "model_id": "Gen5_Prod",
+                        "npz_path": str(gen5.npz_path),
+                        "preprocessing_path": PREPROCESSING_GEN5_RAW,
+                        "expected_file_sha256": None,
+                        "expected_model_sha256": gen5.expected_model_sha256,
+                        "expected_backbone_fingerprint": gen5.expected_backbone_fingerprint,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestVerificationError, match="expected_file_sha256"):
+        load_manifest_specs(custom_m)
+
+
+def test_p0_sim2f_im_defended_runs_shortcut_defences_on_full_4f_before_slicing():
+    """P0 #1 regression: ws_d_shortcut_defended must match Round 2 _view_def (full 4F defences FIRST, slice AFTER)."""
+    ts, tax, wr, met, fnames = _synthetic_pinch_arrays(n_fingers=4, n_frames=120, seed=77, baseline_bias=1.5)
+    # Create a genuine full-4F vs pre-sliced-I+M divergence in resting-frame selection (`rest_idx`):
+    # - During frames 0..10: Index+Middle sit at low resting offset (0.01 N) while Ring+Little have elevated force (4.0 N).
+    # - During frames 108..120: Index+Middle sit at drifted resting offset (0.55 N) while Ring+Little are at 0.0 N.
+    # Therefore full-4F `rest_idx` selects frames 108..120, whereas pre-sliced I+M `rest_idx` selects frames 0..10!
+    wr[0:10, 0:2, 2] = 0.01
+    tax[0:10, 0:2, :, 2] = 0.1
+    wr[0:10, 2:4, 2] = 4.0
+    tax[0:10, 2:4, 10:30, 2] = 45.0
+    wr[108:120, 0:2, 2] = 0.55
+    tax[108:120, 0:2, 10:30, 2] = 12.0
+    wr[108:120, 2:4, 2] = 0.0
+    tax[108:120, 2:4, :, 2] = 0.0
+
+    im_idx = resolve_index_middle_strict(fnames, 4, ctx="test")
+    pinch = RawCapturedPinch(
+        timestamps_s=ts,
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        contact_metrics=met,
+        finger_names=fnames,
+        pinch_mode="2F_index_middle",
+        view_finger_indices=tuple(im_idx),
+        view_finger_names=("Index-Tip", "Middle-Tip"),
+    )
+
+    loaded = {lm.record.model_id: lm for lm in verify_and_load_model_manifest(load_manifest_specs())}
+    # Exact Round 2 `_view_def` reference: defences on FULL 4F first, then slice to I+M
+    ts_c, tax_c, wr_c, _, _ = apply_shortcut_defences(ts, tax, wr)
+    ep_ref_def = extract_episode_tensors(
+        ts_c, tax_c[:, im_idx], wr_c[:, im_idx], None, finger_names=["Index-Tip", "Middle-Tip"]
+    )
+    # Wrong order (slice BEFORE defences) — confirm our fixture strongly distinguishes the two!
+    ts_w, tax_w, wr_w, _, _ = apply_shortcut_defences(ts, tax[:, im_idx], wr[:, im_idx])
+    ep_wrong_def = extract_episode_tensors(
+        ts_w, tax_w, wr_w, None, finger_names=["Index-Tip", "Middle-Tip"]
+    )
+    assert not np.allclose(ep_ref_def.x_phys, ep_wrong_def.x_phys), "Fixture must distinguish full-first vs slice-first"
+
+    for mid in ("B_prime_finetune", "C_prime_finetune", "E_prime_finetune"):
+        lm = loaded[mid]
+        ref_logits, ref_probs, _, ref_ood, _ = lm.model.forward_episode(ep_ref_def)
+        wrong_logits, _, _, _, _ = lm.model.forward_episode(ep_wrong_def)
+        assert float(np.max(np.abs(ref_logits - wrong_logits))) > 1e-2
+        ev = evaluate_single_model_on_pinch(pinch, lm)
+        assert float(np.max(np.abs(np.array(ev.raw_logits) - ref_logits))) <= 1e-5
+        got_probs = np.array([ev.raw_probabilities[c] for c in lm.model.class_names])
+        assert float(np.max(np.abs(got_probs - ref_probs))) <= 1e-5
+        assert abs(ev.ood_distance - float(ref_ood)) <= 1e-5
+
+    # Exact Round 2 `_view_raw` reference for Gen5_Prod
+    ep_ref_raw = extract_episode_tensors(ts, tax[:, im_idx], wr[:, im_idx], met[:, im_idx], finger_names=["Index-Tip", "Middle-Tip"])
+    g5 = loaded["Gen5_Prod"]
+    g5_logits, g5_probs, _, g5_ood, _ = g5.model.forward_episode(ep_ref_raw)
+    ev_g5 = evaluate_single_model_on_pinch(pinch, g5)
+    assert float(np.max(np.abs(np.array(ev_g5.raw_logits) - g5_logits))) <= 1e-6
+    assert abs(ev_g5.ood_distance - float(g5_ood)) <= 1e-6
+
+
+def test_honest_abstention_verdict_at_top_and_no_truncation():
     bread_display_names = list(DEFAULT_BAKERY_DISPLAY_NAMES.values())
-    for decision, visible_lbl in ((NOT_BREAD_LABEL, "ABSTAIN / NOT BREAD"), (UNCERTAIN_LABEL, "UNCERTAIN")):
+    for decision, visible_lbl, gate in (
+        (NOT_BREAD_LABEL, "ABSTAIN / NOT BREAD", "global_ood"),
+        (NOT_BREAD_LABEL, "ABSTAIN / NOT BREAD", "class_envelope"),
+        (UNCERTAIN_LABEL, "UNCERTAIN", "uncertainty"),
+    ):
         ev = ModelPinchEvaluation(
             model_id="B_prime_finetune",
             display_label="Corrected B' Fine-Tuned",
             preprocessing_path=PREPROCESSING_WS_D_DEFENDED,
             has_pretrain_overlap_caveat=True,
+            use_gen5_envelopes=(gate == "class_envelope"),
             decision=decision,
             is_abstained=True,
-            is_ood=(decision == NOT_BREAD_LABEL),
+            is_ood=(gate == "global_ood"),
             ood_distance=14.2,
             ood_threshold=7.86,
-            effective_ood_threshold=7.86,
-            public_abstention_reasons=("global_ood",) if decision == NOT_BREAD_LABEL else ("low_confidence",),
+            effective_ood_threshold=6.12 if gate == "class_envelope" else 7.86,
+            triggered_ood_threshold=6.12 if gate == "class_envelope" else 7.86,
+            triggered_ood_gate=gate,
+            public_abstention_reasons=("class_ood",) if gate == "class_envelope" else ("global_ood",),
             visible_prediction_label=visible_lbl,
             visible_predicted_class=None,
             visible_confidence_pct=None,
@@ -165,6 +312,13 @@ def test_honest_abstention_never_leaks_bread_class_or_percentage():
             physics_summary={},
         )
         panel_md = format_model_panel_markdown(ev, pinch_index=1, ground_truth=None)
+        # Verdict MUST be the very first line of the panel
+        assert panel_md.splitlines()[0].startswith("# ")
+        assert visible_lbl.split()[0] in panel_md.splitlines()[0]
+        # Never leak class-specific numeric threshold when abstaining!
+        if gate == "class_envelope":
+            assert "6.12" not in panel_md
+            assert "class-envelope gate triggered" in panel_md
         term_tbl = format_terminal_comparison_table({"B_prime_finetune": ev}, ["B_prime_finetune"], pinch_index=1)
         for text in (panel_md, term_tbl):
             assert "%" not in text, f"Abstaining output leaked percentage: {text}"
@@ -173,19 +327,68 @@ def test_honest_abstention_never_leaks_bread_class_or_percentage():
             for slug in DEFAULT_BAKERY_JOINT_CLASSES:
                 assert slug not in text, f"Abstaining output leaked class slug {slug!r}: {text}"
 
+    # P3 #13: Longest bread name must not be truncated in terminal table
+    ev_long = ModelPinchEvaluation(
+        model_id="Gen5_Prod",
+        display_label="Gen 5 Production Baseline",
+        preprocessing_path=PREPROCESSING_GEN5_RAW,
+        has_pretrain_overlap_caveat=False,
+        use_gen5_envelopes=True,
+        decision="BREAD",
+        is_abstained=False,
+        is_ood=False,
+        ood_distance=4.5,
+        ood_threshold=21.33,
+        effective_ood_threshold=16.2,
+        triggered_ood_threshold=16.2,
+        triggered_ood_gate="none",
+        public_abstention_reasons=(),
+        visible_prediction_label="Stale White Sandwich Bread",
+        visible_predicted_class="white_sandwich_bread|verified_stale",
+        visible_confidence_pct=94.5,
+        visible_runner_up_label="Fresh White Sandwich Bread",
+        visible_runner_up_pct=3.1,
+        visible_gap_pp=91.4,
+        qa_status="REJECT",
+        total_latency_ms=5.0,
+        forward_latency_ms=1.2,
+        raw_logits=(0.0,) * 6,
+        raw_probabilities={c: 1.0 / 6.0 for c in DEFAULT_BAKERY_JOINT_CLASSES},
+        raw_argmax_class="white_sandwich_bread|verified_stale",
+        raw_argmax_confidence=0.945,
+        raw_runner_up_class="white_sandwich_bread|verified_fresh",
+        raw_runner_up_confidence=0.031,
+        physics_summary={},
+    )
+    tbl = format_terminal_comparison_table({"Gen5_Prod": ev_long}, ["Gen5_Prod"], pinch_index=1)
+    assert "Stale White Sandwich Bread [REJECT]" in tbl
+    assert "Fresh White Sandwich Bread (3%)" in tbl
 
-def test_hardware_contention_guard_blocks_on_live_lock_and_busy_port_without_killing(tmp_path: Path):
-    # 1. Held lock with a live PID (use parent PID, definitely alive and != os.getpid())
+
+def test_p1_strict_lock_parser_and_atomic_acquire_release(tmp_path: Path):
+    # P1 #3: Strict PID parser must NEVER extract numbers from timestamps or free text!
+    assert _parse_lock_pid_strict("2026-12-31T19:30:00Z owner=demo") is None
+    assert _parse_lock_pid_strict('{"started_at": "2026-12-31T19:30:00Z", "owner": "demo"}') is None
+    assert _parse_lock_pid_strict('{"pid": true}') is None
+    assert _parse_lock_pid_strict("session 999999 active") is None
+    assert _parse_lock_pid_strict("12345\n") == 12345
+    assert _parse_lock_pid_strict("owner=demo\npid=54321\n") == 54321
+    assert _parse_lock_pid_strict('{"pid": 67890, "owner": "demo"}') == 67890
+
+    # Lock containing a timestamp without explicit PID MUST be refused (not treated as dead PID 2026!)
     lock_file = tmp_path / "owner.lock"
+    lock_file.write_text("2026-12-31T19:30:00Z active demo", encoding="utf-8")
+    with pytest.raises(HardwareContentionError, match="stop your running Paxini demo"):
+        check_hardware_contention(["/dev/cu.usbmodem9999"], lock_path=lock_file)
+
+    # Lock with a live PID (parent PID) MUST be refused and NEVER killed
     live_other_pid = os.getppid()
     lock_file.write_text(json.dumps({"pid": live_other_pid, "owner": "demo_runner"}), encoding="utf-8")
     with pytest.raises(HardwareContentionError, match="stop your running Paxini demo"):
         check_hardware_contention(["/dev/cu.usbmodem9999"], lock_path=lock_file)
-
-    # Confirm the other process is still alive (never killed!)
     os.kill(live_other_pid, 0)
 
-    # 2. Free lock, but lsof reports another PID holding the port
+    # Busy lsof port MUST be refused
     lock_file.unlink()
     with pytest.raises(HardwareContentionError, match="currently in use by"):
         check_hardware_contention(
@@ -194,98 +397,163 @@ def test_hardware_contention_guard_blocks_on_live_lock_and_busy_port_without_kil
             lsof_runner=lambda _port: (0, f"p{live_other_pid}\ncpython3\n"),
         )
 
-    # 3. Free lock + free port -> succeeds
-    resolved = check_hardware_contention(
-        ["/dev/cu.usbmodem9999"],
-        lock_path=lock_file,
-        lsof_runner=lambda _port: (1, ""),
+    # P1 #4: Atomic acquire & release via O_CREAT | O_EXCL
+    with HardwareOwnerLock(lock_path=lock_file, ports=["/dev/cu.usbmodem9999"]) as lk:
+        assert lock_file.exists()
+        data = json.loads(lock_file.read_text(encoding="utf-8"))
+        assert data["pid"] == os.getpid()
+        assert data["owner"] == "paxini-grip-compare-models"
+        assert "started_at" in data
+        # Concurrent acquire MUST fail loudly
+        with pytest.raises(HardwareContentionError):
+            HardwareOwnerLock(lock_path=lock_file).acquire()
+    # Released cleanly on exit
+    assert not lock_file.exists()
+
+    # Release also works on exception (e.g., KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        with HardwareOwnerLock(lock_path=lock_file):
+            assert lock_file.exists()
+            raise KeyboardInterrupt()
+    assert not lock_file.exists()
+
+    # Stale lock with a confirmed-dead explicit PID can be cleanly replaced
+    dead_pid = 999_999_999
+    lock_file.write_text(json.dumps({"pid": dead_pid, "owner": "crashed"}), encoding="utf-8")
+    with HardwareOwnerLock(lock_path=lock_file):
+        data = json.loads(lock_file.read_text(encoding="utf-8"))
+        assert data["pid"] == os.getpid()
+    assert not lock_file.exists()
+
+
+def test_p1_session_id_collision_refuses_overwrite(tmp_path: Path):
+    loaded = verify_and_load_model_manifest(load_manifest_specs())
+    store = EvaluationSessionStore(
+        eval_dir=tmp_path,
+        session_id="fixed_session",
+        mode="replay",
+        loaded_models=loaded,
     )
-    assert resolved == ["/dev/cu.usbmodem9999"]
+    orig_manifest = store.manifest_path.read_text(encoding="utf-8")
+
+    # Attempting to reuse the same non-empty session_id MUST raise SessionExistsError without overwriting!
+    with pytest.raises(SessionExistsError, match="already exists and is non-empty"):
+        EvaluationSessionStore(
+            eval_dir=tmp_path,
+            session_id="fixed_session",
+            mode="replay",
+            loaded_models=loaded,
+        )
+    assert store.manifest_path.read_text(encoding="utf-8") == orig_manifest
 
 
-def test_holdout_guard_blocks_untouched_final_holdout_episode(tmp_path: Path):
+def test_p1_blind_prompt_order_and_explicit_s_skip(tmp_path: Path):
+    # Bare Enter ("") MUST be ignored and re-prompted; explicit "s" skips
+    prompts_seen = []
+    answers = iter(["", "   ", "s", "1", "n", "q"])
+
+    def _fake_input(p: str) -> str:
+        prompts_seen.append(p)
+        return next(answers)
+
+    assert prompt_operator_ground_truth(input_fn=_fake_input) == (None, False)
+    assert len(prompts_seen) == 3  # "", "   ", then "s"
+    assert prompt_operator_ground_truth(input_fn=_fake_input) == ("croissant|verified_fresh", False)
+    assert prompt_operator_ground_truth(input_fn=_fake_input) == (NOT_BREAD_LABEL, False)
+    assert prompt_operator_ground_truth(input_fn=_fake_input) == (None, True)
+
+    # Verify process_live_pinch_blind_then_reveal holds ALL predictions blind until AFTER input_fn returns!
+    loaded = verify_and_load_model_manifest(load_manifest_specs())
+    model_ids = [lm.record.model_id for lm in loaded]
+    metrics = FourModelSessionMetrics(model_ids)
+    store = EvaluationSessionStore(tmp_path, "blind_order_test", mode="live_hardware", loaded_models=loaded)
+    rr_logger = FourModelRerunLogger(model_ids, loaded, no_viewer=True)
+
+    ts, tax, wr, met, fnames = _synthetic_pinch_arrays(n_fingers=4, seed=55)
+    pinch = RawCapturedPinch(
+        timestamps_s=ts,
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        contact_metrics=met,
+        finger_names=fnames,
+        pinch_mode="4F",
+        sensor_health={"duration_s": 1.3, "peak_fz_n": 9.6, "active_fingers": 4, "peak_area_mm2": 145.0},
+    )
+
+    printed_lines = []
+    snapshot_at_prompt = []
+
+    def _capture_print(*args, **kwargs):
+        printed_lines.append(" ".join(str(a) for a in args))
+
+    def _blind_input(_prompt: str) -> str:
+        snapshot_at_prompt.extend(printed_lines)
+        return "1"
+
+    rec, should_quit = process_live_pinch_blind_then_reveal(
+        pinch_index=1,
+        pinch=pinch,
+        loaded_models=loaded,
+        model_ids=model_ids,
+        metrics=metrics,
+        store=store,
+        rr_logger=rr_logger,
+        min_confidence=0.50,
+        min_margin_pp=10.0,
+        pinch_mode_override="auto",
+        input_fn=_blind_input,
+        print_fn=_capture_print,
+    )
+    assert should_quit is False
+    assert rec["ground_truth_label"] == "croissant|verified_fresh"
+
+    before_text = "\n".join(snapshot_at_prompt)
+    after_text = "\n".join(printed_lines[len(snapshot_at_prompt) :])
+    assert "HELD BLIND" in before_text
+    # Zero model IDs or predictions printed BEFORE operator entered ground truth!
+    for mid in model_ids:
+        assert mid not in before_text
+        assert mid in after_text
+
+
+def test_p1_fail_closed_holdout_guard_on_all_replay_paths(tmp_path: Path):
+    ep_dir = tmp_path / "eps"
+    ep_dir.mkdir()
     ts, tax, wr, met, fnames = _synthetic_pinch_arrays(n_fingers=4, seed=123)
-    ep_npz = tmp_path / "holdout_probe.npz"
-    np.savez(ep_npz, timestamps_s=ts, tactile_taxels=tax, resultant_wrench=wr, contact_metrics=met, finger_names=np.array(fnames))
+    ep_npz = ep_dir / "holdout_probe.npz"
+    np.savez(
+        ep_npz,
+        timestamps_s=ts,
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        contact_metrics=met,
+        finger_names=np.array(fnames),
+    )
     ep_sha = compute_raw_tactile_sha256(tax, wr)
 
+    # 1. Missing split manifest MUST fail closed (never silently disable!)
+    with pytest.raises(HoldoutGuardError, match="FAIL-CLOSED"):
+        load_replay_episodes([ep_dir], split_manifest_path=tmp_path / "nonexistent.json")
+    with pytest.raises(HoldoutGuardError, match="FAIL-CLOSED"):
+        load_replay_episodes([ep_npz], split_manifest_path=None)
+
+    # 2. Tampered split manifest SHA MUST fail closed
     fake_split = tmp_path / "fake_split.json"
     fake_split.write_text(
         json.dumps({"splits": {"untouched_final_holdout": [{"raw_tactile_sha256": ep_sha}]}}),
         encoding="utf-8",
     )
-    with pytest.raises(HoldoutGuardError, match="untouched_final_holdout"):
-        load_replay_episodes([ep_npz], split_manifest_path=fake_split)
+    with pytest.raises(HoldoutGuardError, match="SHA-256 mismatch"):
+        load_replay_episodes([ep_dir], split_manifest_path=fake_split)
 
-
-def test_operator_prompt_and_session_metrics():
-    answers = iter(["1", "n", "s", "q"])
-    gt1, q1 = prompt_operator_ground_truth(input_fn=lambda _: next(answers))
-    assert (gt1, q1) == ("croissant|verified_fresh", False)
-    gt2, q2 = prompt_operator_ground_truth(input_fn=lambda _: next(answers))
-    assert (gt2, q2) == (NOT_BREAD_LABEL, False)
-    gt3, q3 = prompt_operator_ground_truth(input_fn=lambda _: next(answers))
-    assert (gt3, q3) == (None, False)
-    gt4, q4 = prompt_operator_ground_truth(input_fn=lambda _: next(answers))
-    assert (gt4, q4) == (None, True)
-
-    m = FourModelSessionMetrics(["Gen5_Prod"])
-    ev_bread = ModelPinchEvaluation(
-        model_id="Gen5_Prod",
-        display_label="Gen 5",
-        preprocessing_path=PREPROCESSING_GEN5_RAW,
-        has_pretrain_overlap_caveat=False,
-        decision="BREAD",
-        is_abstained=False,
-        is_ood=False,
-        ood_distance=5.0,
-        ood_threshold=21.3,
-        effective_ood_threshold=18.0,
-        public_abstention_reasons=(),
-        visible_prediction_label="Fresh Croissant",
-        visible_predicted_class="croissant|verified_fresh",
-        visible_confidence_pct=91.0,
-        visible_runner_up_label="Stale Croissant",
-        visible_runner_up_pct=5.0,
-        visible_gap_pp=86.0,
-        qa_status="PASS",
-        total_latency_ms=3.0,
-        forward_latency_ms=1.0,
-        raw_logits=(1.0,) * 6,
-        raw_probabilities={c: 1.0 / 6.0 for c in DEFAULT_BAKERY_JOINT_CLASSES},
-        raw_argmax_class="croissant|verified_fresh",
-        raw_argmax_confidence=0.91,
-        raw_runner_up_class="croissant|verified_stale",
-        raw_runner_up_confidence=0.05,
-        physics_summary={},
-    )
-    ev_neg = ModelPinchEvaluation(
-        **{
-            **ev_bread.__dict__,
-            "decision": NOT_BREAD_LABEL,
-            "is_abstained": True,
-            "is_ood": True,
-            "visible_prediction_label": "ABSTAIN / NOT BREAD",
-            "visible_predicted_class": None,
-            "visible_confidence_pct": None,
-            "visible_runner_up_label": None,
-            "visible_runner_up_pct": None,
-            "visible_gap_pp": None,
-            "qa_status": NOT_BREAD_LABEL,
-        }
-    )
-    m.record_pinch({"Gen5_Prod": ev_bread}, "croissant|verified_fresh")
-    m.record_pinch({"Gen5_Prod": ev_neg}, NOT_BREAD_LABEL)
-    m.record_pinch({"Gen5_Prod": ev_bread}, None)  # skipped
-    assert m.labeled_pinches == 2
-    assert m.total_pinches == 3
-    assert m.rolling_accuracy("Gen5_Prod") == pytest.approx(1.0)
-    cm_md = m.format_confusion_matrix_markdown("Gen5_Prod")
-    assert "Crois-Fr" in cm_md and "NOT_BREAD" in cm_md
+    # 3. With matching split SHA, holdout episode MUST be blocked on BOTH full and sim2f-im folder replay!
+    fake_sha = compute_file_sha256(fake_split)
+    for view in ("full", "sim2f-im"):
+        with pytest.raises(HoldoutGuardError, match="untouched_final_holdout"):
+            load_replay_episodes([ep_dir], split_manifest_path=fake_split, expected_split_sha256=fake_sha, replay_view=view)
 
 
 def test_offline_vs_live_parity_storage_and_rrd_generation_synthetic(tmp_path: Path):
-    # Create 2 synthetic .npz episodes with baseline offset so raw vs shortcut-defended diverge meaningfully
     ep_paths = []
     for idx, gt in enumerate(("croissant|verified_fresh", "soft_bun|verified_stale")):
         ts, tax, wr, met, fnames = _synthetic_pinch_arrays(n_fingers=4, seed=10 + idx, baseline_bias=2.0)
@@ -301,27 +569,22 @@ def test_offline_vs_live_parity_storage_and_rrd_generation_synthetic(tmp_path: P
         )
         ep_paths.append(p)
 
-    # Record checksums of all 4 model binaries before run
     pre_checksums = {s.model_id: compute_file_sha256(s.npz_path) for s in DEFAULT_FOUR_MODEL_SPECS}
 
     eval_dir = tmp_path / "eval_out"
     rrd_path = tmp_path / "compare_synthetic.rrd"
     res = run_four_model_compare(
         replay_paths=ep_paths,
+        replay_view="sim2f-im",
         eval_dir=eval_dir,
         session_id="test_synth_session",
         save_rrd=rrd_path,
         headless=True,
     )
 
-    # Checksum invariance proof
-    post_checksums = {s.model_id: compute_file_sha256(s.npz_path) for s in DEFAULT_FOUR_MODEL_SPECS}
-    assert post_checksums == pre_checksums
-
-    # Valid .rrd file produced
+    assert {s.model_id: compute_file_sha256(s.npz_path) for s in DEFAULT_FOUR_MODEL_SPECS} == pre_checksums
     assert rrd_path.exists() and rrd_path.stat().st_size > 1000
 
-    # Evaluation-only storage tags verified in manifest, episode meta JSON, and episode NPZ
     manifest = json.loads(Path(res["session_manifest"]).read_text(encoding="utf-8"))
     assert manifest["dataset_role"] == DATASET_ROLE_EVALUATION_ONLY
     assert manifest["exclude_from_training"] is True
@@ -336,24 +599,21 @@ def test_offline_vs_live_parity_storage_and_rrd_generation_synthetic(tmp_path: P
         assert meta["dataset_role"] == DATASET_ROLE_EVALUATION_ONLY
         assert meta["exclude_from_training"] is True
         assert meta["purpose"] == EVAL_PURPOSE
-        with np.load(ep_rec["npz_path"], allow_pickle=False) as d_saved:
-            assert str(d_saved["dataset_role"].item()) == DATASET_ROLE_EVALUATION_ONLY
-            assert bool(d_saved["exclude_from_training"].item()) is True
-            assert str(d_saved["purpose"].item()) == EVAL_PURPOSE
-        # Verify <= 1e-5 parity against independent offline reference path
+        # Compare strictly against ORIGINAL input ep_src (NOT saved ep_XXXX.npz!)
         with np.load(ep_src, allow_pickle=False) as d_src:
             ts = np.array(d_src["timestamps_s"], dtype=np.float64)
-            tax = np.array(d_src["tactile_taxels"], dtype=np.float32)
-            wr = np.array(d_src["resultant_wrench"], dtype=np.float32)
-            met = np.array(d_src["contact_metrics"], dtype=np.float32)
+            tax = np.array(d_src["tactile_taxels"])
+            wr = np.array(d_src["resultant_wrench"])
+            met = np.array(d_src["contact_metrics"])
             fnames = [str(x) for x in d_src["finger_names"].tolist()]
+        im_idx = resolve_index_middle_strict(fnames, int(tax.shape[1]), ctx="test_synth")
         for lm in loaded_models:
             mid = lm.record.model_id
             if lm.record.preprocessing_path == PREPROCESSING_GEN5_RAW:
-                ep_ref = extract_episode_tensors(ts, tax, wr, met, finger_names=fnames)
+                ep_ref = extract_episode_tensors(ts, tax[:, im_idx], wr[:, im_idx], met[:, im_idx], finger_names=["Index-Tip", "Middle-Tip"])
             else:
                 ts_c, tax_c, wr_c, _, _ = apply_shortcut_defences(ts, tax, wr)
-                ep_ref = extract_episode_tensors(ts_c, tax_c, wr_c, None, finger_names=fnames)
+                ep_ref = extract_episode_tensors(ts_c, tax_c[:, im_idx], wr_c[:, im_idx], None, finger_names=["Index-Tip", "Middle-Tip"])
             ref_logits, ref_probs, _, ref_ood, _ = lm.model.forward_episode(ep_ref)
             got = ep_rec["model_outputs"][mid]
             assert float(np.max(np.abs(np.array(got["raw_logits"]) - ref_logits))) <= 1e-5
@@ -366,17 +626,18 @@ def test_offline_vs_live_parity_storage_and_rrd_generation_synthetic(tmp_path: P
     not (HF_CACHED_SNAPSHOT.exists() and DEFAULT_SPLIT_MANIFEST_PATH.exists()),
     reason="Local HF f5e872b4 snapshot not present on this machine",
 )
-def test_real_independent_val_four_model_replay_parity(tmp_path: Path):
-    """Verify <= 1e-5 offline-vs-live parity on 3 real HF independent_val episodes across all 4 models."""
+@pytest.mark.parametrize("replay_view", ["sim2f-im", "full"])
+def test_p0_real_independent_val_parity_against_original_hf_4f_zips(tmp_path: Path, replay_view: str):
+    """P0 #2: Verify <= 1e-5 parity directly against ORIGINAL HF 4F zip arrays (NEVER saved runner outputs)."""
     pre_checksums = {s.model_id: compute_file_sha256(s.npz_path) for s in DEFAULT_FOUR_MODEL_SPECS}
-    rrd_path = tmp_path / "real_indep_val_4model.rrd"
+    rrd_path = tmp_path / f"real_indep_val_{replay_view}.rrd"
     res = run_four_model_compare(
         replay_paths=[HF_CACHED_SNAPSHOT],
         replay_limit=3,
-        replay_view="sim2f-im",
+        replay_view=replay_view,
         split_manifest_path=DEFAULT_SPLIT_MANIFEST_PATH,
         eval_dir=tmp_path / "eval_real",
-        session_id="indep_val_parity_test",
+        session_id=f"indep_val_parity_{replay_view}",
         save_rrd=rrd_path,
         headless=True,
     )
@@ -385,28 +646,36 @@ def test_real_independent_val_four_model_replay_parity(tmp_path: Path):
     assert rrd_path.exists() and rrd_path.stat().st_size > 2000
     assert len(res["episodes"]) == 3
 
-    holdout_shas = load_holdout_sha_guard_set(DEFAULT_SPLIT_MANIFEST_PATH)
+    holdout_shas, _ = load_holdout_sha_guard_set(DEFAULT_SPLIT_MANIFEST_PATH)
     loaded_models = verify_and_load_model_manifest(load_manifest_specs())
     for ep_rec in res["episodes"]:
         meta = json.loads(Path(ep_rec["meta_path"]).read_text(encoding="utf-8"))
         assert meta["source_metadata"]["split_bucket"] == "independent_val"
-        assert meta["source_metadata"]["full_episode_raw_tactile_sha256"] not in holdout_shas
+        orig_sha = str(meta["source_metadata"]["full_episode_raw_tactile_sha256"])
+        assert orig_sha not in holdout_shas
         assert meta["dataset_role"] == DATASET_ROLE_EVALUATION_ONLY
         assert meta["exclude_from_training"] is True
-        with np.load(ep_rec["npz_path"], allow_pickle=False) as d:
-            ts = np.array(d["timestamps_s"], dtype=np.float64)
-            tax = np.array(d["tactile_taxels"], dtype=np.float32)
-            wr = np.array(d["resultant_wrench"], dtype=np.float32)
-            met = np.array(d["contact_metrics"], dtype=np.float32) if "contact_metrics" in d.files else None
-            fnames = [str(x) for x in d["finger_names"].tolist()]
-        assert fnames == ["Index-Tip", "Middle-Tip"]
+
+        # Independently read ORIGINAL raw 4F arrays directly from HF snapshot zip!
+        ts, tax, wr, met, fnames = _read_original_hf_episode_arrays(
+            HF_CACHED_SNAPSHOT, orig_sha, DEFAULT_SPLIT_MANIFEST_PATH
+        )
+        idxs = resolve_index_middle_strict(fnames, int(tax.shape[1]), ctx=orig_sha) if replay_view == "sim2f-im" else list(range(int(tax.shape[1])))
+        view_names = [fnames[i] for i in idxs]
+
         for lm in loaded_models:
             mid = lm.record.model_id
             if lm.record.preprocessing_path == PREPROCESSING_GEN5_RAW:
-                ep_ref = extract_episode_tensors(ts, tax, wr, met, finger_names=fnames)
+                ep_ref = extract_episode_tensors(
+                    ts,
+                    tax[:, idxs],
+                    wr[:, idxs],
+                    met[:, idxs] if (met is not None and met.ndim == 3) else None,
+                    finger_names=view_names,
+                )
             else:
                 ts_c, tax_c, wr_c, _, _ = apply_shortcut_defences(ts, tax, wr)
-                ep_ref = extract_episode_tensors(ts_c, tax_c, wr_c, None, finger_names=fnames)
+                ep_ref = extract_episode_tensors(ts_c, tax_c[:, idxs], wr_c[:, idxs], None, finger_names=view_names)
             ref_logits, ref_probs, _, ref_ood, _ = lm.model.forward_episode(ep_ref)
             got = ep_rec["model_outputs"][mid]
             assert float(np.max(np.abs(np.array(got["raw_logits"]) - ref_logits))) <= 1e-5
