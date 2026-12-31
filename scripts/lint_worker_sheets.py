@@ -47,12 +47,17 @@ from collections import Counter
 from dataclasses import dataclass, field
 import fnmatch
 import hashlib
+import html as _html_mod
 from html.parser import HTMLParser
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -3738,12 +3743,31 @@ def _lint_svg_subtree(
     )
     vb_scale = _compute_svg_viewbox_scale(svg_node, node_styles)
 
+    # Resolve the SVG's inherited HTML font-size context once (including UA-scaled <small>/<h5>/<h6>
+    # and ancestor CSS zoom/scale/transform) so relative SVG font-sizes (em, %, etc.) and
+    # unstyled SVG text both enforce the 10.67px (8pt) HTML floor and UA-default checks.
+    inh_html_px: Optional[float] = None
+    inh_ua_tag: Optional[str] = None
+    html_scale = 1.0
+    anc_h: Optional[DOMNode] = svg_node.parent
+    while anc_h is not None and anc_h.tag != "#document":
+        st_h = node_styles.get(id(anc_h))
+        if st_h:
+            if inh_html_px is None and st_h["font_size_px"] is not None:
+                inh_html_px = float(st_h["font_size_px"])
+                if st_h.get("ua_scaled_font"):
+                    inh_ua_tag = anc_h.tag
+            html_scale *= float(st_h["zoom"]) * float(st_h["css_scale"]) * float(st_h["transform_scale"])
+        anc_h = anc_h.parent
+
     def _walk(
         node: DOMNode,
         inherited_fill: Optional[Tuple[str, float]],
         inherited_stroke: Optional[Tuple[str, float]],
         inherited_stroke_width: float,
         inherited_font_size: Optional[float],
+        inherited_font_is_css_px: bool,
+        inherited_font_ua_tag: Optional[str],
         inherited_font_weight: int,
         inherited_opacity: float,
         inherited_fill_opacity: float,
@@ -3952,24 +3976,30 @@ def _lint_svg_subtree(
             local_fill = css_st["fill"]
 
         local_font_size = inherited_font_size
+        local_font_is_css_px = inherited_font_is_css_px
+        local_font_ua_tag = inherited_font_ua_tag
         if "font-size" in node.attrs:
             raw_fs = node.attrs["font-size"].strip()
             if _NUM_RE.match(raw_fs):
                 local_font_size = float(raw_fs)
+                local_font_is_css_px = False
+                local_font_ua_tag = None
             else:
-                parent_fs_fallback = inherited_font_size
-                if parent_fs_fallback is None:
-                    anc_fb = svg_node.parent
-                    while anc_fb is not None and anc_fb.tag != "#document":
-                        st_fb = node_styles.get(id(anc_fb))
-                        if st_fb and st_fb["font_size_px"] is not None:
-                            parent_fs_fallback = float(st_fb["font_size_px"])
-                            break
-                        anc_fb = anc_fb.parent
-                parsed_len = parse_length_px(raw_fs, parent_font_size_px=parent_fs_fallback)
-                if parsed_len is not None:
-                    local_font_size = parsed_len[0]
+                low_fs = raw_fs.lower()
+                if inherited_font_size is not None:
+                    parent_fs_base: Optional[float] = inherited_font_size
+                    parent_ua_base: Optional[str] = inherited_font_ua_tag
+                elif inh_html_px is not None:
+                    parent_fs_base = inh_html_px * html_scale
+                    parent_ua_base = inh_ua_tag
                 else:
+                    parent_fs_base = None
+                    parent_ua_base = None
+
+                pct_m = re.match(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))%$", low_fs)
+                if pct_m:
+                    # Percentage font-size in SVG is undeclared (fail closed) AND resolved against
+                    # parent/inherited HTML font-size so 10.67px floor & UA-default checks still run.
                     violations.append(
                         Violation(
                             file=rel_file,
@@ -3979,8 +4009,38 @@ def _lint_svg_subtree(
                             line=node.line,
                         )
                     )
+                    if parent_fs_base is not None:
+                        local_font_size = (float(pct_m.group(1)) / 100.0) * parent_fs_base
+                        local_font_is_css_px = True
+                        local_font_ua_tag = parent_ua_base
+                    else:
+                        local_font_size = None
+                        local_font_is_css_px = True
+                        local_font_ua_tag = None
+                else:
+                    parsed_len = parse_length_px(raw_fs, parent_font_size_px=parent_fs_base)
+                    if parsed_len is not None:
+                        local_font_size = parsed_len[0]
+                        local_font_is_css_px = True
+                        if low_fs.endswith("em") and not low_fs.endswith("rem"):
+                            local_font_ua_tag = parent_ua_base
+                        else:
+                            local_font_ua_tag = None
+                    else:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="undeclared-font-size",
+                                selector=f"svg[{svg_index}] {node.tag}[font-size]",
+                                detail=f"svg font-size: {raw_fs}",
+                                line=node.line,
+                            )
+                        )
         if css_st and css_st["font_size_px"] is not None:
             local_font_size = css_st["font_size_px"]
+            local_font_is_css_px = True
+            if css_st.get("ua_scaled_font"):
+                local_font_ua_tag = node.tag
 
         local_font_weight = inherited_font_weight
         if "font-weight" in node.attrs:
@@ -4270,12 +4330,30 @@ def _lint_svg_subtree(
                 resolved_font_size = local_font_size
                 if resolved_font_size is not None:
                     eff_size_units = resolved_font_size * scale_min * vb_scale
-                    if eff_size_units < MIN_SVG_FONT_SIZE_UNITS - 1e-6:
-                        detail_val = (
-                            f"svg font-size: {resolved_font_size:g} < {MIN_SVG_FONT_SIZE_UNITS:g}"
-                            if abs(vb_scale * scale_min - 1.0) < 1e-6
-                            else f"svg font-size: {resolved_font_size:g} scaled to {eff_size_units:.2f} < {MIN_SVG_FONT_SIZE_UNITS:g}"
+                    if local_font_ua_tag is not None:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="undeclared-font-size",
+                                selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                detail=f"svg text inherits browser default font-size from <{local_font_ua_tag}> (~{eff_size_units:.2f}px)",
+                                line=node.line,
+                            )
                         )
+                    floor = MIN_CSS_FONT_SIZE_PX if local_font_is_css_px else MIN_SVG_FONT_SIZE_UNITS
+                    if eff_size_units < floor - 1e-6:
+                        if local_font_is_css_px:
+                            detail_val = (
+                                f"svg font-size: {resolved_font_size:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px"
+                                if abs(vb_scale * scale_min - 1.0) < 1e-6
+                                else f"svg font-size: {resolved_font_size:.2f}px scaled to {eff_size_units:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px"
+                            )
+                        else:
+                            detail_val = (
+                                f"svg font-size: {resolved_font_size:g} < {MIN_SVG_FONT_SIZE_UNITS:g}"
+                                if abs(vb_scale * scale_min - 1.0) < 1e-6
+                                else f"svg font-size: {resolved_font_size:g} scaled to {eff_size_units:.2f} < {MIN_SVG_FONT_SIZE_UNITS:g}"
+                            )
                         violations.append(
                             Violation(
                                 file=rel_file,
@@ -4288,19 +4366,6 @@ def _lint_svg_subtree(
                 else:
                     # No SVG font-size resolved: inherit cascaded HTML font-size (including unstyled
                     # <small>/<h5>/<h6>) and enforce floor, or fail closed if indeterminate.
-                    inh_html_px: Optional[float] = None
-                    inh_ua_tag: Optional[str] = None
-                    html_scale = 1.0
-                    anc_h: Optional[DOMNode] = svg_node.parent
-                    while anc_h is not None and anc_h.tag != "#document":
-                        st_h = node_styles.get(id(anc_h))
-                        if st_h:
-                            if inh_html_px is None and st_h["font_size_px"] is not None:
-                                inh_html_px = float(st_h["font_size_px"])
-                                if st_h.get("ua_scaled_font"):
-                                    inh_ua_tag = anc_h.tag
-                            html_scale *= float(st_h["zoom"]) * float(st_h["css_scale"]) * float(st_h["transform_scale"])
-                        anc_h = anc_h.parent
                     if inh_html_px is None:
                         violations.append(
                             Violation(
@@ -4481,6 +4546,8 @@ def _lint_svg_subtree(
                 local_stroke,
                 local_stroke_width,
                 local_font_size,
+                local_font_is_css_px,
+                local_font_ua_tag,
                 local_font_weight,
                 local_op,
                 local_fill_op,
@@ -4495,6 +4562,8 @@ def _lint_svg_subtree(
         ("#111111", 1.0),
         None,
         1.0,
+        None,
+        False,
         None,
         400,
         svg_base_op,
@@ -4999,6 +5068,106 @@ def load_baseline(
     return counts, files_scanned, errors
 
 
+_RENDERED_SVG_MEASURE_JS = r"""
+<script>
+(function () {
+  const items = [];
+  document.querySelectorAll('svg').forEach(function (svg, si) {
+    svg.querySelectorAll('text, tspan').forEach(function (el) {
+      let direct = '';
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3) direct += n.nodeValue || '';
+      }
+      direct = direct.replace(/\s+/g, ' ').trim();
+      if (!direct) return;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
+      const fs = parseFloat(cs.fontSize);
+      const ctm = el.getScreenCTM();
+      const sc = ctm ? Math.min(Math.hypot(ctm.a, ctm.b), Math.hypot(ctm.c, ctm.d)) : 1;
+      items.push({svg: si, tag: el.tagName.toLowerCase(), text: direct, rendered: fs * sc});
+    });
+  });
+  const out = document.createElement('pre');
+  out.id = 'lws-svg-measure';
+  out.textContent = JSON.stringify(items);
+  document.body.appendChild(out);
+})();
+</script>
+"""
+
+
+def _find_chrome_binary() -> Optional[str]:
+    candidates = [
+        os.environ.get("CHROME", ""),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        shutil.which("google-chrome") or "",
+        shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def _check_rendered_svg_font_sizes_chrome(
+    html_file: Path,
+    rel_file: str,
+    chrome_bin: Optional[str] = None,
+) -> Tuple[List[Violation], Optional[str]]:
+    """Measure rendered SVG <text>/<tspan> font sizes in headless Chrome at A4 (794x1123)."""
+    chrome = chrome_bin or _find_chrome_binary()
+    if not chrome:
+        return [], f"Chrome/Chromium binary not found for rendered SVG check on {rel_file}"
+    src = html_file.read_text(encoding="utf-8")
+    if "<svg" not in src.lower():
+        return [], None
+    injected = src.replace("</body>", _RENDERED_SVG_MEASURE_JS + "</body>") if "</body>" in src else (src + _RENDERED_SVG_MEASURE_JS)
+    with tempfile.TemporaryDirectory(prefix="lws_svg_") as td:
+        probe = Path(td) / html_file.name
+        probe.write_text(injected, encoding="utf-8")
+        try:
+            res = subprocess.run(
+                [
+                    chrome,
+                    "--headless",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--user-data-dir={td}/profile",
+                    "--window-size=794,1123",
+                    "--virtual-time-budget=3000",
+                    "--dump-dom",
+                    probe.as_uri(),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except Exception as exc:
+            return [], f"Rendered SVG probe failed on {rel_file}: {exc}"
+    m = re.search(r'<pre id="lws-svg-measure">(.*?)</pre>', res.stdout, re.S)
+    if not m:
+        return [], f"Rendered SVG probe produced no output on {rel_file} (rc={res.returncode})"
+    items = json.loads(_html_mod.unescape(m.group(1)))
+    viols: List[Violation] = []
+    for item in items:
+        rendered = float(item["rendered"])
+        if rendered < MIN_CSS_FONT_SIZE_PX - 1e-6:
+            viols.append(
+                Violation(
+                    file=rel_file,
+                    rule="min-font-size",
+                    selector=f"svg[{item['svg']}] {item['tag']}({item['text']!r})",
+                    detail=f"rendered svg font-size: {rendered:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px (8pt)",
+                    line=0,
+                )
+            )
+    return viols, None
+
+
 def run_lint(
     *,
     repo_root: Path = REPO_ROOT,
@@ -5006,6 +5175,7 @@ def run_lint(
     baseline_path: Optional[Path] = None,
     explicit_files: Optional[Sequence[Path]] = None,
     write_baseline: bool = False,
+    check_rendered_svg: bool = False,
 ) -> Dict[str, Any]:
     root = repo_root.resolve()
     c_path = (contract_path or (root / "design-contract.json")).resolve()
@@ -5071,10 +5241,16 @@ def run_lint(
             errors.append(f"Target HTML file not found: {html_file}")
             continue
         try:
-            scanned_rel.append(html_file.relative_to(root).as_posix())
+            rel_path = html_file.relative_to(root).as_posix()
         except ValueError:
-            scanned_rel.append(html_file.as_posix())
+            rel_path = html_file.as_posix()
+        scanned_rel.append(rel_path)
         all_violations.extend(lint_html_file(html_file, repo_root=root, tokens=tokens))
+        if check_rendered_svg:
+            r_viols, r_err = _check_rendered_svg_font_sizes_chrome(html_file, rel_path)
+            if r_err:
+                errors.append(r_err)
+            all_violations.extend(r_viols)
 
     if write_baseline:
         b_path.parent.mkdir(parents=True, exist_ok=True)
@@ -5192,6 +5368,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate/overwrite the baseline file from current violations (manual onboarding/burn-down only).",
     )
     ap.add_argument(
+        "--check-rendered-svg",
+        dest="check_rendered_svg",
+        action="store_true",
+        default=None,
+        help="Require headless Chrome measurement of rendered SVG <text>/<tspan> font sizes (>= 8pt / 10.67px).",
+    )
+    ap.add_argument(
+        "--no-rendered-svg",
+        dest="check_rendered_svg",
+        action="store_false",
+        help="Skip headless Chrome measurement of rendered SVG text sizes.",
+    )
+    ap.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
@@ -5202,12 +5391,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    use_rendered = (
+        args.check_rendered_svg
+        if args.check_rendered_svg is not None
+        else (_find_chrome_binary() is not None)
+    )
     report = run_lint(
         repo_root=args.repo_root,
         contract_path=args.contract,
         baseline_path=args.baseline,
         explicit_files=args.files,
         write_baseline=args.write_baseline,
+        check_rendered_svg=use_rendered,
     )
     if args.as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

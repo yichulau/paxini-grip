@@ -58,6 +58,26 @@ MEASURE_JS = r"""
     const h = svg.getBoundingClientRect().height / mm;
     if (h < 15) problems.push('illustration#' + i + ' only ' + h.toFixed(1) + 'mm tall');
   });
+  const minSvgPx = 8 * 96 / 72;
+  document.querySelectorAll('svg').forEach(function (svg, si) {
+    svg.querySelectorAll('text, tspan').forEach(function (el) {
+      let direct = '';
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3) direct += n.nodeValue || '';
+      }
+      direct = direct.replace(/\s+/g, ' ').trim();
+      if (!direct) return;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
+      const fs = parseFloat(cs.fontSize);
+      const ctm = el.getScreenCTM();
+      const sc = ctm ? Math.min(Math.hypot(ctm.a, ctm.b), Math.hypot(ctm.c, ctm.d)) : 1;
+      const rendered = fs * sc;
+      if (rendered < minSvgPx - 1e-6) {
+        problems.push('svg#' + si + ' ' + el.tagName.toLowerCase() + '("' + direct + '") rendered at ' + rendered.toFixed(2) + 'px < 10.67px');
+      }
+    });
+  });
   const out = document.createElement('pre');
   out.id = 'qs-measure';
   out.textContent = JSON.stringify({boxes: boxes.length, problems: problems,
