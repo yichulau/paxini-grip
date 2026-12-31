@@ -193,3 +193,22 @@ def test_check_symlinks_rejects_regular_directory(tmp_path):
     issues = aevo_verify_core.check_symlinks(repo)
     assert any("CLAUDE.md must be a git symlink" in m for m in issues), issues
     assert any(".claude/skills must be a git symlink" in m for m in issues), issues
+
+
+def test_workflow_declares_independent_g6_dispatch_inputs_and_guards():
+    wf = (REPO_ROOT / ".github" / "workflows" / "aevo-verification.yml").read_text(encoding="utf-8")
+    for required_token in (
+        "verifier_role:",
+        "independent_verifier",
+        "g6_verdict:",
+        "request_changes",
+        "escalate",
+        "actor:",
+        "author_actor:",
+        "g6_evidence_note:",
+        "--author-actor",
+        "--g6-verdict",
+        "requires non-empty author_actor",
+        "requires actor",
+    ):
+        assert required_token in wf, f"Missing expected G6 dispatch config/guard token: {required_token!r}"
