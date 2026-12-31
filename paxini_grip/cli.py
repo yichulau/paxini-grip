@@ -848,6 +848,97 @@ def cmd_compare_models(a):
         raise SystemExit(2) from None
 
 
+def cmd_collect_native_2f(a):
+    from .four_model_compare import HardwareContentionError, HoldoutGuardError
+    from .native_2f_collection import (
+        DEFAULT_NATIVE_2F_OUT_DIR,
+        GroundTruthRequiredError,
+        MaxPinchesExceededError,
+        Native2FCollectionStore,
+        ReplayDirectoryError,
+        SensorKeyingError,
+        SpecimenConsistencyError,
+        SplitSeparationError,
+        run_native_2f_collection,
+    )
+
+    if a.void_episode:
+        try:
+            target_dir = Path(a.out_dir) if a.out_dir is not None else DEFAULT_NATIVE_2F_OUT_DIR
+            if not (target_dir / "plan_manifest.json").exists():
+                raise FileNotFoundError(f"No plan_manifest.json found in {target_dir}")
+            raw_plan = json.loads((target_dir / "plan_manifest.json").read_text(encoding="utf-8"))
+            store = Native2FCollectionStore(
+                out_dir=target_dir,
+                operator=str(a.operator),
+                device_id=str(a.device_id),
+                store_mode=str(raw_plan.get("store_mode", "live_hardware")),
+            )
+            audit_rec = store.void_or_relabel_episode(
+                str(a.void_episode),
+                action="void",
+                reason=str(a.audit_reason or ""),
+                operator=str(a.operator),
+            )
+            print(
+                f"[VOIDED {audit_rec['episode_id']}] audit_seq={audit_rec['audit_seq']} | "
+                f"reason={audit_rec['reason']!r} | raw_npz_preserved={audit_rec['raw_npz_preserved']}"
+            )
+            return
+        except (
+            KeyError,
+            FileNotFoundError,
+            ValueError,
+            SpecimenConsistencyError,
+            SplitSeparationError,
+            ReplayDirectoryError,
+        ) as exc:
+            print(f"[collect-native-2f ERROR] {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
+
+    ports = [p.strip() for p in a.ports.split(",") if p.strip()] if a.ports else None
+    try:
+        run_native_2f_collection(
+            out_dir=(Path(a.out_dir) if a.out_dir is not None else None),
+            split_role=str(a.split_role),
+            operator=str(a.operator),
+            device_id=str(a.device_id),
+            batch_id=str(a.batch or ""),
+            bakery=str(a.bakery or ""),
+            grip=str(a.grip),
+            ports=ports,
+            baud=int(a.baud),
+            calibrate=bool(a.calibrate),
+            auto_tare=not bool(a.no_auto_tare),
+            threshold_n=float(a.threshold_n),
+            threshold_lsb=int(a.threshold_lsb),
+            sensor_part=a.sensor_part,
+            seed=int(a.seed),
+            collection_specimens_per_class=int(a.collection_specimens_per_class),
+            eval_specimens_per_class=int(a.eval_specimens_per_class),
+            max_pinches_per_specimen=int(a.max_pinches),
+            require_index_middle=not bool(a.allow_other_sensors),
+            replay_paths=(list(a.replay) if a.replay else None),
+            replay_limit=a.replay_limit,
+            split_manifest_path=(Path(a.split_manifest) if a.split_manifest else None),
+            hw_lock_path=Path(a.hw_lock),
+        )
+    except (
+        HardwareContentionError,
+        HoldoutGuardError,
+        GroundTruthRequiredError,
+        SpecimenConsistencyError,
+        MaxPinchesExceededError,
+        SplitSeparationError,
+        ReplayDirectoryError,
+        SensorKeyingError,
+        FileNotFoundError,
+        ValueError,
+    ) as exc:
+        print(f"[collect-native-2f ERROR] {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
+
 def cmd_worker(a):
     from .i18n import validate_language
     from .worker_mode import run_worker_mode
@@ -1525,6 +1616,107 @@ def build_parser() -> argparse.ArgumentParser:
         help="hardware owner lock file checked and acquired atomically before opening serial ports in live mode",
     )
     p.set_defaults(func=cmd_compare_models)
+
+    p = sub.add_parser(
+        "collect-native-2f",
+        help="YC native Index-Tip + Middle-Tip 2-sensor collection runner (explicit GT, zero model inference, resumable plan)",
+    )
+    p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="output root containing plan_manifest.json, collection/, and eval/ (defaults to data/native_2f_collection in live mode; REQUIRED explicitly for --replay)",
+    )
+    p.add_argument(
+        "--split-role",
+        choices=["collection", "eval"],
+        default="collection",
+        help="target split directory: collection (training-pool candidates) or eval (untouched held-out specimens)",
+    )
+    p.add_argument("--operator", default="YC", help="operator identifier recorded in metadata (default: YC)")
+    p.add_argument(
+        "--device-id",
+        default="macbook_native_2f_im",
+        help="hardware device identifier recorded in metadata (default: macbook_native_2f_im)",
+    )
+    p.add_argument("--batch", default="", help="optional initial batch ID (confirmed explicitly per pinch)")
+    p.add_argument("--bakery", default="", help="optional initial bakery or object provenance source")
+    p.add_argument(
+        "--grip",
+        default="index_middle_pinch",
+        help="default grip choice offered for explicit confirmation (default: index_middle_pinch)",
+    )
+    p.add_argument(
+        "--ports",
+        default=None,
+        help="comma-separated Paxini serial port(s), e.g. /dev/cu.usbmodem8BC869775C301 (auto-detects if omitted)",
+    )
+    p.add_argument("--baud", type=int, default=921600, help="GEN4 serial baud rate (default: 921600)")
+    p.add_argument(
+        "--calibrate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="zero connected board before streaming (default: enabled)",
+    )
+    p.add_argument("--no-auto-tare", action="store_true", help="disable rolling glove drift auto-tare for contact metrics")
+    p.add_argument("--threshold-n", type=float, default=0.35, help="normal force Fz activation threshold in Newtons")
+    p.add_argument("--threshold-lsb", type=int, default=3, help="per-taxel Fz LSB activation threshold")
+    p.add_argument("--sensor-part", default=None, help="override 3D dome layout (default: PXSR-STDDP03E for 85-pt)")
+    p.add_argument("--seed", type=int, default=42, help="deterministic seed for interleaved presentation plan")
+    p.add_argument(
+        "--collection-specimens-per-class",
+        type=int,
+        default=8,
+        help="physical specimens per bread class in collection split (default: 8)",
+    )
+    p.add_argument(
+        "--eval-specimens-per-class",
+        type=int,
+        default=2,
+        help="separate untouched physical specimens per bread class in eval split (default: 2)",
+    )
+    p.add_argument(
+        "--max-pinches",
+        type=int,
+        default=3,
+        help="hard maximum accepted pinches per physical specimen (1..3, default: 3)",
+    )
+    p.add_argument(
+        "--allow-other-sensors",
+        action="store_true",
+        help="allow sensor pairs other than Index-Tip + Middle-Tip (still keyed strictly by sensor name)",
+    )
+    p.add_argument(
+        "--replay",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="hardware-free replay verification from recorded .npz file(s) or fixture directory",
+    )
+    p.add_argument("--replay-limit", type=int, default=None, help="maximum number of replay episodes to step through")
+    p.add_argument(
+        "--split-manifest",
+        type=Path,
+        default=Path("reports/ws_d/round2_verified/splits/partition_6class_conservative_f5e872b4.json"),
+        help="WS-D split partition JSON used by the fail-closed untouched_final_holdout guard in --replay mode",
+    )
+    p.add_argument(
+        "--hw-lock",
+        type=Path,
+        default=Path.home() / ".paxini-hw" / "owner.lock",
+        help="hardware owner lock file checked and acquired atomically before opening serial ports in live mode",
+    )
+    p.add_argument(
+        "--void-episode",
+        default=None,
+        help="append-only audit action: void a previously saved episode ID (never deletes raw .npz) without opening hardware",
+    )
+    p.add_argument(
+        "--audit-reason",
+        default="",
+        help="required audit reason when using --void-episode",
+    )
+    p.set_defaults(func=cmd_collect_native_2f)
 
     p = sub.add_parser(
         "factory-setup",

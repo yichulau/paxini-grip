@@ -771,11 +771,21 @@ def _parse_lock_pid_strict(text: str) -> Optional[int]:
     return None
 
 
+def _lock_rerun_hint(owner_tag: str) -> str:
+    tag = str(owner_tag or HW_LOCK_OWNER_TAG).strip()
+    if tag == HW_LOCK_OWNER_TAG:
+        return "`paxini-grip compare-models`"
+    if tag == "paxini-grip-collect-native-2f":
+        return "`python -m paxini_grip.cli collect-native-2f`"
+    return f"`{tag}`"
+
+
 def check_hardware_contention(
     ports: Optional[Sequence[str]] = None,
     *,
     lock_path: Path = DEFAULT_HW_OWNER_LOCK_PATH,
     lsof_runner: Optional[Callable[[str], Tuple[int, str]]] = None,
+    owner_tag: str = HW_LOCK_OWNER_TAG,
 ) -> List[str]:
     """Check hardware owner lock and serial port contention BEFORE opening any port.
 
@@ -783,6 +793,7 @@ def check_hardware_contention(
     confirmed dead via ``ProcessLookupError``. Never kills any process.
     """
     my_pid = os.getpid()
+    cmd_hint = _lock_rerun_hint(owner_tag)
 
     # 1. Strict owner lock check
     if lock_path.exists():
@@ -791,14 +802,14 @@ def check_hardware_contention(
         except OSError as exc:
             raise HardwareContentionError(
                 f"Hardware lock {lock_path} exists and cannot be read ({exc}). "
-                "Stop your running Paxini demo first before running compare-models."
+                f"Stop your running Paxini demo first before running {cmd_hint}."
             ) from exc
         holder_pid = _parse_lock_pid_strict(lock_text)
         if holder_pid is None or not _pid_confirmed_dead(holder_pid):
             detail = f" (contents: {lock_text})" if lock_text else " (empty/unparseable lock)"
             raise HardwareContentionError(
                 f"Paxini hardware lock is currently held at {lock_path}{detail}.\n"
-                "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`.\n"
+                f"Please stop your running Paxini demo first, then re-run {cmd_hint}.\n"
                 "(Refusing to touch hardware or kill any process.)"
             )
 
@@ -849,7 +860,7 @@ def check_hardware_contention(
             if holders:
                 raise HardwareContentionError(
                     f"Serial port {port} is currently in use by: {', '.join(holders)}.\n"
-                    "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`.\n"
+                    f"Please stop your running Paxini demo first, then re-run {cmd_hint}.\n"
                     "(Refusing to touch hardware or kill any process.)"
                 )
 
@@ -864,9 +875,16 @@ class HardwareOwnerLock:
     and releases ONLY its own PID lock in ``release()`` / ``__exit__()``.
     """
 
-    def __init__(self, lock_path: Path = DEFAULT_HW_OWNER_LOCK_PATH, *, ports: Sequence[str] = ()):
+    def __init__(
+        self,
+        lock_path: Path = DEFAULT_HW_OWNER_LOCK_PATH,
+        *,
+        ports: Sequence[str] = (),
+        owner_tag: str = HW_LOCK_OWNER_TAG,
+    ):
         self.lock_path = Path(lock_path)
         self.ports = list(ports)
+        self.owner_tag = str(owner_tag or HW_LOCK_OWNER_TAG)
         self.pid = os.getpid()
         self._acquired = False
 
@@ -884,7 +902,7 @@ class HardwareOwnerLock:
             if holder_pid is None or not _pid_confirmed_dead(holder_pid):
                 raise HardwareContentionError(
                     f"Paxini hardware lock is currently held at {self.lock_path} (contents: {lock_text}).\n"
-                    "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`."
+                    "Please stop your running Paxini demo first, then re-run."
                 )
             try:
                 self.lock_path.unlink()
@@ -894,7 +912,7 @@ class HardwareOwnerLock:
         payload = json.dumps(
             {
                 "pid": self.pid,
-                "owner": HW_LOCK_OWNER_TAG,
+                "owner": self.owner_tag,
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "ports": self.ports,
             },
@@ -905,7 +923,7 @@ class HardwareOwnerLock:
         except FileExistsError as exc:
             raise HardwareContentionError(
                 f"Hardware lock {self.lock_path} was acquired concurrently by another process.\n"
-                "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`."
+                "Please stop your running Paxini demo first, then re-run."
             ) from exc
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -930,7 +948,7 @@ class HardwareOwnerLock:
                 return
             raw = self.lock_path.read_text(encoding="utf-8", errors="replace").strip()
             data = json.loads(raw)
-            if isinstance(data, dict) and data.get("pid") == self.pid and data.get("owner") == HW_LOCK_OWNER_TAG:
+            if isinstance(data, dict) and data.get("pid") == self.pid and data.get("owner") == self.owner_tag:
                 self.lock_path.unlink()
         except Exception:
             # Never remove a lock file we cannot confirm belongs to us

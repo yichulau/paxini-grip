@@ -28,6 +28,7 @@ firmware/.vscode/
 data/sessions/
 data/datasets/
 data/eval_recordings/
+data/native_2f_collection/
 data/demo/
 data/exports/
 data/factory_inbox/
