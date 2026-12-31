@@ -210,7 +210,7 @@
       "rule": "low-contrast-text",
       "selector": "header .sub .sep",
       "detail": "#888888 on #ffffff (3.54:1 < 4.5:1)",
-      "count": 1
+      "count": 2
     },
     {
       "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
@@ -280,7 +280,7 @@
       "rule": "min-font-size",
       "selector": ".tri i",
       "detail": "font-size: 7.6pt (10.13px < 10.67px / 8pt)",
-      "count": 1
+      "count": 12
     },
     {
       "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",

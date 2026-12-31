@@ -211,7 +211,7 @@ def test_finding2_stale_or_inflated_baseline_entries_fail_until_shrunk(tmp_path)
     assert rep_shrunk["ok"] is True, rep_shrunk
     assert rep_shrunk["new_violations"] == []
     assert rep_shrunk["stale_baseline_entries"] == []
-    assert rep_shrunk["total_violations"] < 44
+    assert rep_shrunk["total_violations"] < 56
 
 
 def test_finding3_font_shorthand_checked_against_font_size_and_floor(tmp_path):
@@ -920,5 +920,162 @@ def test_re_review_8_em_parent_scaling_zoom_transform_viewbox_and_svg_path_polyg
         nv["rule"] == "low-contrast-text" and "text('onpoly')" in nv["selector"] and "#111111 on #10262c" in nv["detail"]
         for nv in rep_poly["new_violations"]
     ), rep_poly["new_violations"]
+
+
+def test_re_review2_1_per_element_counting_catches_duplicated_lang_and_meta(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # Duplicating <div class="lang">Bahasa Indonesia</div> increases low-contrast-text count 1 -> 2 -> MUST FAIL
+    needle = '<div class="lang">Bahasa Indonesia</div>'
+    assert needle in src
+    sheet.write_text(src.replace(needle, needle + "\n    " + needle, 1), encoding="utf-8")
+    rep_lang = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_lang["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text"
+        and nv["selector"] == ".lang"
+        and nv["current_count"] == 2
+        and nv["baseline_count"] == 1
+        for nv in rep_lang["new_violations"]
+    ), rep_lang["new_violations"]
+
+    # Duplicating <div class="meta"> increases min-font-size count 1 -> 2 -> MUST FAIL
+    sheet.write_text(src.replace('<div class="meta">', '<div class="meta">extra</div>\n  <div class="meta">', 1), encoding="utf-8")
+    rep_meta = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_meta["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size"
+        and nv["selector"] == ".meta"
+        and nv["current_count"] == 2
+        and nv["baseline_count"] == 1
+        for nv in rep_meta["new_violations"]
+    ), rep_meta["new_violations"]
+
+
+def test_re_review2_2_revert_layer_resets_color_and_background_and_fails(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # .num { color: revert-layer } resets #fff to inherited #111 on #111 background -> FAILS
+    sheet.write_text(src.replace("</style>", "  .num { color: revert-layer; }\n</style>"), encoding="utf-8")
+    rep_num = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_num["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#111111 on #111111" in nv["detail"]
+        for nv in rep_num["new_violations"]
+    ), rep_num["new_violations"]
+
+    # .lang { background-color: revert-layer } resets #1d9e55 to inherited #fff -> #ffffff on #ffffff -> FAILS
+    sheet.write_text(src.replace("</style>", "  .lang { background-color: revert-layer; }\n</style>"), encoding="utf-8")
+    rep_lang = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_lang["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#ffffff on #ffffff" in nv["detail"]
+        for nv in rep_lang["new_violations"]
+    ), rep_lang["new_violations"]
+
+
+def test_re_review2_3_mix_blend_mode_non_normal_fails_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    sheet.write_text(src.replace("</style>", "  .notice p { mix-blend-mode: difference; }\n</style>"), encoding="utf-8")
+    rep = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and "mix-blend-mode: difference" in nv["detail"]
+        for nv in rep["new_violations"]
+    ), rep["new_violations"]
+
+
+def test_re_review2_4_scale_font_size_adjust_and_perspective_translatez_fail(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    for rule_css, expected_sub in (
+        (".notice { scale: 0.5; }", "scale: 0.5"),
+        (".notice { font-size-adjust: 0.2; }", "font-size-adjust: 0.2"),
+        (".notice { transform: perspective(200px) translateZ(-100px); }", "perspective("),
+    ):
+        sheet.write_text(src.replace("</style>", f"  {rule_css}\n</style>"), encoding="utf-8")
+        rep = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep["ok"] is False, rule_css
+        assert any(
+            nv["rule"] == "min-font-size" and expected_sub in nv["detail"]
+            for nv in rep["new_violations"]
+        ), (rule_css, rep["new_violations"])
+
+
+def test_re_review2_5_svg_filter_and_mask_attributes_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # filter="url(#x)" on <svg>
+    sheet.write_text(src.replace('<svg viewBox="0 0 100 100"', '<svg filter="url(#x)" viewBox="0 0 100 100"', 1), encoding="utf-8")
+    rep_f = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_f["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and "filter: url(#x)" in nv["detail"]
+        for nv in rep_f["new_violations"]
+    ), rep_f["new_violations"]
+
+    # mask="url(#m)" on <g>
+    sheet.write_text(src.replace('<g fill="#f24e48">', '<g mask="url(#m)" fill="#f24e48">', 1), encoding="utf-8")
+    rep_m = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_m["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and "mask: url(#m)" in nv["detail"]
+        for nv in rep_m["new_violations"]
+    ), rep_m["new_violations"]
+
+
+def test_re_review2_6_unmodelled_svg_backdrops_polyline_line_stroke_path_image_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    cases = [
+        (
+            '<svg viewBox="0 0 100 40"><polyline points="0,0 100,0 100,40 0,40" fill="#10262c"/>'
+            '<text x="20" y="25" font-size="10" fill="#111111">onpolyline</text></svg>',
+            "onpolyline",
+            "polyline",
+        ),
+        (
+            '<svg viewBox="0 0 100 40"><line x1="0" y1="22" x2="100" y2="22" stroke="#10262c" stroke-width="20"/>'
+            '<text x="20" y="25" font-size="10" fill="#111111">online</text></svg>',
+            "online",
+            "stroked line/path",
+        ),
+        (
+            '<svg viewBox="0 0 100 40"><path d="M0 22 L100 22" fill="none" stroke="#10262c" stroke-width="20"/>'
+            '<text x="20" y="25" font-size="10" fill="#111111">onstrokepath</text></svg>',
+            "onstrokepath",
+            "stroked line/path",
+        ),
+        (
+            '<svg viewBox="0 0 100 40"><image href="photo.png" x="0" y="0" width="100" height="40"/>'
+            '<text x="20" y="25" font-size="10" fill="#111111">onimage</text></svg>',
+            "onimage",
+            "<image>",
+        ),
+    ]
+    for svg_html, label, detail_sub in cases:
+        sheet.write_text(src.replace('<div class="meta">', svg_html + '\n  <div class="meta">'), encoding="utf-8")
+        rep = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep["ok"] is False, label
+        assert any(
+            nv["rule"] == "indeterminate-contrast"
+            and label in nv["selector"]
+            and detail_sub in nv["detail"]
+            for nv in rep["new_violations"]
+        ), (label, rep["new_violations"])
+
 
 
