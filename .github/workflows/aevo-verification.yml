@@ -1,0 +1,190 @@
+name: Aevo Verification
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Baseline git ref (default: origin/master)"
+        required: false
+        default: "origin/master"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  aevo-verify:
+    name: Aevo Verification (Windows x64 Fail-Closed)
+    runs-on: windows-latest
+
+    steps:
+      - name: Enable git symlinks globally before checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.symlinks true
+
+      - name: Checkout candidate commit with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Verify real git symlinks on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config core.symlinks true
+          if (-not (Get-Item CLAUDE.md -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -Force CLAUDE.md
+            git checkout -- CLAUDE.md
+          }
+          if (-not (Get-Item .claude/skills -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -Force -Recurse .claude/skills
+            git checkout -- .claude/skills
+          }
+          $modes = git ls-files -s CLAUDE.md .claude/skills
+          Write-Host $modes
+          if (($modes | Select-String "^120000 ").Count -ne 2) {
+            throw "Expected both CLAUDE.md and .claude/skills to be tracked as git mode 120000 symlinks."
+          }
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Verify Python sees real symlinks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -c "import os, pathlib, sys; p1, p2 = pathlib.Path('CLAUDE.md'), pathlib.Path('.claude/skills'); print('CLAUDE.md:', p1.is_symlink(), repr(os.readlink(p1)) if p1.is_symlink() else None, 'exists=', p1.exists()); print('.claude/skills:', p2.is_symlink(), repr(os.readlink(p2)) if p2.is_symlink() else None, 'exists=', p2.exists()); sys.exit(0 if (p1.is_symlink() and p2.is_symlink() and p1.exists() and p2.exists()) else 1)"
+
+      - name: Install project + test dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,game,factory,parquet]" pypdf requests scipy
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $default = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $default) {
+              Write-Host "Found preinstalled Inno Setup at $default"
+              "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              Write-Host "Installing Inno Setup via Chocolatey..."
+              choco install innosetup -y --no-progress
+              "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /? | Select-Object -First 3
+
+      - name: Resolve dynamic baseline ref
+        id: base
+        shell: pwsh
+        env:
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request" -and -not [string]::IsNullOrWhiteSpace($env:GITHUB_BASE_REF)) {
+            if ($env:GITHUB_BASE_REF -notmatch '^[A-Za-z0-9._/@~^+:-]+$' -or $env:GITHUB_BASE_REF.StartsWith('-')) {
+              throw "Invalid GITHUB_BASE_REF: $($env:GITHUB_BASE_REF)"
+            }
+            git fetch --no-tags origin "+refs/heads/$($env:GITHUB_BASE_REF):refs/remotes/origin/$($env:GITHUB_BASE_REF)"
+            $baseRef = "origin/$($env:GITHUB_BASE_REF)"
+          } else {
+            $baseRef = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_BASE_REF)) { $env:INPUT_BASE_REF } else { "origin/master" }
+            if ($baseRef -notmatch '^[A-Za-z0-9._/@~^+:-]+$' -or $baseRef.StartsWith('-')) {
+              throw "Invalid BASE_REF: $baseRef"
+            }
+            if ($baseRef.StartsWith("origin/")) {
+              $branchName = $baseRef.Substring("origin/".Length)
+              git fetch --no-tags origin "+refs/heads/${branchName}:refs/remotes/origin/${branchName}"
+            }
+          }
+          $baseSha = (git rev-parse --verify "${baseRef}^{commit}").Trim()
+          $candidateSha = (git rev-parse --verify "HEAD^{commit}").Trim()
+          "base_ref=$baseRef" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "base_sha=$baseSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "candidate_sha=$candidateSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Resolved baseline: $baseRef ($baseSha) -> candidate: $candidateSha"
+          $dirty = git status --porcelain
+          if ($dirty) {
+            Write-Host $dirty
+            throw "Working tree is dirty before running aevo-verify."
+          }
+
+      - name: Run aevo-verify doctor (G0 readiness)
+        shell: pwsh
+        env:
+          BASE_REF: ${{ steps.base.outputs.base_ref }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/aevo-verify doctor --base "$env:BASE_REF" --role ci --actor "github-actions" --json
+
+      - name: Run aevo-verify plan (diff-aware gate plan)
+        shell: pwsh
+        env:
+          BASE_REF: ${{ steps.base.outputs.base_ref }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/aevo-verify plan --base "$env:BASE_REF" --json
+
+      - name: Run aevo-verify all (G0-G4 + feature acceptance + mandatory invariants)
+        shell: pwsh
+        env:
+          BASE_REF: ${{ steps.base.outputs.base_ref }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/aevo-verify all --base "$env:BASE_REF" --timeout 1800 --role ci --actor "github-actions" --json
+
+      - name: Validate generated verification receipts
+        shell: pwsh
+        env:
+          BASE_REF: ${{ steps.base.outputs.base_ref }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $receipts = Get-ChildItem -Path ".aevo-verify/receipts" -Filter "*.json" -File -ErrorAction SilentlyContinue
+          if (-not $receipts -or $receipts.Count -eq 0) {
+            throw "No verification receipts generated under .aevo-verify/receipts/"
+          }
+          foreach ($r in $receipts) {
+            Write-Host "Validating receipt: $($r.FullName)"
+            python scripts/validate_artifacts.py receipt $r.FullName --repo-dir . --base "$env:BASE_REF" --json
+          }
+          $dirty = git status --porcelain
+          if ($dirty) {
+            Write-Host $dirty
+            throw "Working tree became dirty during aevo-verify execution."
+          }
+
+      - name: Upload structured verification receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aevo-verify-receipts-${{ steps.base.outputs.candidate_sha || github.event.pull_request.head.sha || github.sha }}
+          path: .aevo-verify/receipts/*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
