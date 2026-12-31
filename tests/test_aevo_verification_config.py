@@ -205,10 +205,133 @@ def test_workflow_declares_independent_g6_dispatch_inputs_and_guards():
         "escalate",
         "actor:",
         "author_actor:",
+        "expected_sha:",
+        "dry_run:",
         "g6_evidence_note:",
-        "--author-actor",
-        "--g6-verdict",
-        "requires non-empty author_actor",
-        "requires actor",
+        "aevo_dispatch_guard.py",
+        "--session-id",
+        "--dry-run",
+        "github.run_id",
+        ".aevo-verify/g6-evidence-note.txt",
     ):
         assert required_token in wf, f"Missing expected G6 dispatch config/guard token: {required_token!r}"
+
+
+def test_dispatch_guard_pull_request_ignores_dispatch_inputs_and_sets_session_id(tmp_path):
+    from scripts import aevo_dispatch_guard
+
+    sha = "a" * 40
+    res = aevo_dispatch_guard.resolve_and_validate(
+        event_name="pull_request",
+        candidate_sha=sha,
+        run_id="99999",
+        run_attempt="2",
+        triggering_actor="yichulau",
+        verifier_role="independent_verifier",
+        g6_verdict="pass",
+        actor="fake-reviewer",
+        author_actor="gemini-4-neon",
+        expected_sha="b" * 40,
+        dry_run="true",
+        g6_evidence_note="should be ignored on pull_request",
+        repo_dir=tmp_path,
+    )
+    assert res["verifier_role"] == "ci"
+    assert res["g6_verdict"] == "none"
+    assert res["actor"] == "github-actions"
+    assert res["author_actor"] == ""
+    assert res["dry_run"] == "false"
+    assert res["session_id"] == "gha-99999-2-yichulau-pull_request"
+    assert res["artifact_name"] == f"aevo-verify-receipts-{sha}"
+    assert res["g6_evidence_file"] == ""
+    assert not (tmp_path / ".aevo-verify" / "g6-evidence-note.txt").exists()
+
+
+def test_dispatch_guard_independent_verifier_happy_path_and_dry_run(tmp_path):
+    from scripts import aevo_dispatch_guard
+
+    sha = "1234567890abcdef" * 2 + "12345678"
+    res = aevo_dispatch_guard.resolve_and_validate(
+        event_name="workflow_dispatch",
+        candidate_sha=sha,
+        run_id="530999",
+        run_attempt="1",
+        triggering_actor="yichulau",
+        verifier_role="independent_verifier",
+        g6_verdict="pass",
+        actor="claude-opus-5-5-g6",
+        author_actor="gemini-4-neon",
+        expected_sha=sha.upper(),
+        dry_run="true",
+        g6_evidence_note="Dry-run test note",
+        repo_dir=tmp_path,
+    )
+    assert res["verifier_role"] == "independent_verifier"
+    assert res["g6_verdict"] == "pass"
+    assert res["actor"] == "claude-opus-5-5-g6"
+    assert res["author_actor"] == "gemini-4-neon"
+    assert res["expected_sha"] == sha
+    assert res["dry_run"] == "true"
+    assert res["session_id"] == "gha-530999-1-yichulau-workflow_dispatch"
+    assert res["artifact_name"] == f"aevo-verify-g6-receipts-{sha}-530999"
+    assert res["g6_evidence_file"] == ".aevo-verify/g6-evidence-note.txt"
+    assert (tmp_path / ".aevo-verify" / "g6-evidence-note.txt").read_text(encoding="utf-8").strip() == "Dry-run test note"
+
+
+def test_dispatch_guard_enforces_b2_n1_n3_fail_closed():
+    import pytest
+    from scripts import aevo_dispatch_guard
+
+    sha = "b" * 40
+    base = dict(
+        event_name="workflow_dispatch",
+        candidate_sha=sha,
+        run_id="12345",
+        run_attempt="1",
+        triggering_actor="yichulau",
+        verifier_role="independent_verifier",
+        g6_verdict="pass",
+        actor="opus-reviewer",
+        author_actor="gemini-4-neon",
+        expected_sha=sha,
+        dry_run="false",
+    )
+
+    # B2: expected_sha required, must be 40 hex, must match candidate_sha
+    for bad_sha in ("", "b" * 7, "z" * 40, "c" * 40):
+        with pytest.raises(ValueError):
+            aevo_dispatch_guard.resolve_and_validate(**{**base, "expected_sha": bad_sha})
+
+    # N1: actor and author_actor restricted to ^[A-Za-z0-9._@-]+$, reject newlines
+    for bad_actor in ("opus\n", "opus\r\nfoo", "opus reviewer", "opus;id", "opus/bot"):
+        with pytest.raises(ValueError):
+            aevo_dispatch_guard.resolve_and_validate(**{**base, "actor": bad_actor})
+        with pytest.raises(ValueError):
+            aevo_dispatch_guard.resolve_and_validate(**{**base, "author_actor": bad_actor})
+
+    # N3: reject generic/empty actors for independent_verifier
+    for generic_actor in ("", "github-actions", "GitHub-Actions", "ci", "CI"):
+        with pytest.raises(ValueError):
+            aevo_dispatch_guard.resolve_and_validate(**{**base, "actor": generic_actor})
+
+    # Self-review & missing author_actor rejected
+    with pytest.raises(ValueError):
+        aevo_dispatch_guard.resolve_and_validate(**{**base, "author_actor": ""})
+    with pytest.raises(ValueError):
+        aevo_dispatch_guard.resolve_and_validate(**{**base, "author_actor": "OPUS-REVIEWER"})
+
+    # Non-none g6_verdict under ci role rejected
+    with pytest.raises(ValueError):
+        aevo_dispatch_guard.resolve_and_validate(
+            **{**base, "verifier_role": "ci", "actor": "github-actions", "author_actor": "", "expected_sha": ""}
+        )
+
+
+def test_dispatch_guard_persist_dry_run_receipt(tmp_path):
+    from scripts import aevo_dispatch_guard
+
+    payload = json.dumps({"command": "all", "dry_run": True, "receipt": {"candidate_sha": "deadbeef" * 5, "mode": "all"}})
+    out = aevo_dispatch_guard.persist_dry_run_receipt(payload, tmp_path)
+    assert out.is_file()
+    assert out.name == "deadbeefde-all-dry-run.json"
+    assert json.loads(out.read_text(encoding="utf-8"))["mode"] == "all"
