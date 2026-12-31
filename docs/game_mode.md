@@ -1,3 +1,5 @@
+> This guide does not replace the pre-shift pilot protocol. During calibration or the pre-shift pilot, if any warning appears, stop immediately and call the supervisor. Do not retry, reset the baseline, or recalibrate.
+
 # Blind Challenge · Game Mode
 
 Use the project environment with the game extra installed and a connected GEN4 glove.

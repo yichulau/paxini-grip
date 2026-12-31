@@ -48,7 +48,7 @@ flowchart LR
 | Message | Do this |
 | :--- | :--- |
 | **Please connect your glove.** / **Reconnecting** | Pilot: stop immediately and call the supervisor. Do not recalibrate. |
-| **Please release the bread.** + *Pressure detected* | Pilot: stop immediately and call the supervisor. Do not recalibrate. |
+| **Please release the bread.** + *Pressure detected* | Open your hand fully and put the bread down. If this appears during calibration or the pre-shift pilot, stop immediately and call the supervisor. Do not recalibrate. |
 | **Recalibration refused: the glove is under pressure** | Stop immediately and call the supervisor. Do not recalibrate. |
 | **Hand moved during calibration** | Pilot: stop immediately and call the supervisor. Do not recalibrate. |
 | **A fingertip sensor is missing** / *Sensor problem* | Pilot: stop immediately and call the supervisor. Do not recalibrate. |

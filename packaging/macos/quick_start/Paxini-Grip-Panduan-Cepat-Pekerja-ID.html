@@ -14,7 +14,7 @@
   }
   /* Exactly one A4 page. No overflow:hidden on purpose: overflowing content would spill onto a
      second page (caught by the page-count check), and render_quick_start.sh also measures every box. */
-  .page { width: 210mm; height: 296.5mm; padding: 8mm 9mm 6mm; display: flex; flex-direction: column; gap: 3.2mm; }
+  .page { width: 210mm; height: 296.5mm; padding: 8mm 9mm 6mm; display: flex; flex-direction: column; gap: 2.4mm; }
 
   header { display: flex; align-items: center; gap: 4mm; border-bottom: 1.2mm solid #111; padding-bottom: 2.6mm; }
   header svg { width: 17mm; height: 17mm; flex: none; }
@@ -26,7 +26,7 @@
   .notice svg { width: 10mm; height: 10mm; flex: none; }
   .notice p { font-size: 10pt; line-height: 1.28; }
 
-  .steps { flex: 1; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(3, 1fr); gap: 3.2mm; min-height: 0; }
+  .steps { flex: 1; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(3, 1fr); gap: 2.4mm; min-height: 0; }
   .step { border: 0.7mm solid #111; border-radius: 3mm; padding: 2.4mm 3mm; display: flex; flex-direction: column; min-height: 0; }
   .head { display: flex; align-items: center; gap: 2.6mm; }
   .num { width: 11.5mm; height: 11.5mm; border-radius: 50%; background: #111; color: #fff; font-size: 21pt; font-weight: 800;
@@ -70,7 +70,7 @@
 
   <div class="notice" role="note" data-fit>
     <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 3 46 43H2Z" fill="#111"/><path d="M24 9 41 40H7Z" fill="#ffd400"/><rect x="21.6" y="17" width="4.8" height="13" rx="1.2" fill="#111"/><circle cx="24" cy="35" r="2.6" fill="#111"/></svg>
-    <p><b>Mode pengumpulan data uji coba.</b> Tugas Anda: cubit roti dengan benar pada batch yang benar. Aplikasi tidak menilai roti.
+    <p><b>Mode pengumpulan data uji coba.</b> Tugas Anda: cubit roti pada batch yang benar. Aplikasi tidak menilai roti.
       <b>Uji coba: jika ada peringatan, berhenti dan panggil supervisor. Jangan kalibrasi ulang.</b></p>
   </div>
 
@@ -234,14 +234,14 @@
         <span class="dot" style="background:#28c840"></span><span><b>Hijau</b> — siap / berhasil. Lanjutkan.</span>
         <span class="dot" style="background:#1c6096"></span><span><b>Biru</b> — ikuti petunjuk besar.</span>
         <span class="dot" style="background:#ffb300"></span><span><b>Kuning/oranye</b> — berhenti, panggil supervisor.</span>
-        <span class="dot" style="background:#e53935"></span><span><b>Merah</b> — periksa kabel, panggil supervisor.</span>
+        <span class="dot" style="background:#e53935"></span><span><b>Merah</b> — berhenti, panggil supervisor.</span>
       </div>
-      <div style="margin-top:1.2mm"><b>Tanpa internet?</b> Tidak apa-apa: data aman di komputer ini dan dikirim nanti.</div>
+      <div style="margin-top:1.2mm"><b>Tanpa internet?</b> Data aman dan dikirim nanti.</div>
       <h3 style="margin-top:1.6mm">Ada masalah?</h3>
       <div class="fix">
         <b>Merah / kabel</b><span>Berhenti, panggil supervisor.</span>
-        <b>“Lepaskan roti.”</b><span>Buka tangan penuh, taruh roti, diam.</span>
-        <b>Masih merah</b><span>Panggil supervisor. Jangan menebak batch.</span>
+        <span style="grid-column: 1 / -1"><b>“Lepaskan roti.”</b> Buka tangan penuh dan taruh roti. Jika muncul saat kalibrasi atau uji coba sebelum shift, berhenti segera dan panggil supervisor. Jangan kalibrasi ulang.</span>
+        <b>Batch tidak jelas</b><span>Panggil supervisor. Jangan menebak.</span>
       </div>
     </div>
     <div class="box" data-fit>

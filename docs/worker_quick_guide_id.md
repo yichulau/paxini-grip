@@ -51,6 +51,7 @@ Saat internet kembali, data dikirim otomatis dan Anda mendengar **Semua data ber
 
 | Masalah | Periksa |
 | :--- | :--- |
+| **Lepaskan roti.** / terdeteksi tekanan | Buka tangan penuh dan taruh roti. Jika muncul saat kalibrasi atau uji coba sebelum shift, berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
 | **Sarung tangan terlepas.** | Uji coba: berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
 | Kalibrasi tidak berhasil | Berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
 | Sering **Silakan coba lagi.** | Saat uji coba: berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
