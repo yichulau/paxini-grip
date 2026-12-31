@@ -17,8 +17,10 @@ zero PyTorch dependency at runtime.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -301,7 +303,10 @@ class TacNetV2:
             raise ValueError(f"TacNetV2 missing required weight keys: {missing}")
 
         for k in REQUIRED_V2_WEIGHT_KEYS:
-            setattr(self, k, np.asarray(weights[k], dtype=np.float32))
+            arr = np.asarray(weights[k], dtype=np.float32)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"TacNetV2 weight '{k}' contains non-finite values (NaN/Inf)")
+            setattr(self, k, arr)
 
         self.phys_mean = self.phys_mean.reshape(V2_PHYS_DIM)
         self.phys_std = self.phys_std.reshape(V2_PHYS_DIM)
@@ -560,7 +565,7 @@ class TacNetV2:
 
     def metadata_dict(self) -> Dict[str, Any]:
         return {
-            "schema": TACNET_V2_SCHEMA,
+            "schema": self.schema,
             "architecture": self.architecture,
             "model_generation": self.model_generation,
             "class_names": list(self.class_names),
@@ -574,17 +579,56 @@ class TacNetV2:
             "metrics": dict(self.metrics),
         }
 
+    def backbone_fingerprint(self) -> str:
+        """Deterministic SHA-256 fingerprint covering model type, schema/version, all weights/norm/OOD params, and ordered class names."""
+        h = hashlib.sha256()
+        h.update(b"paxini_backbone:TacNetV2\x00")
+        header = json.dumps(
+            {
+                "model_type": "TacNetV2",
+                "schema": str(self.schema),
+                "architecture": str(self.architecture),
+                "model_generation": int(self.model_generation),
+                "class_names": list(self.class_names),
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        h.update(f"header:{len(header)}:".encode("ascii"))
+        h.update(header)
+        for k in REQUIRED_V2_WEIGHT_KEYS:
+            arr = np.ascontiguousarray(getattr(self, k), dtype="<f4")
+            raw = arr.tobytes()
+            meta_tag = f"\x00{k}:{','.join(str(d) for d in arr.shape)}:{len(raw)}:".encode("utf-8")
+            h.update(meta_tag)
+            h.update(raw)
+        return h.hexdigest()
+
     def save(self, npz_path: Path | str, meta_path: Optional[Path | str] = None) -> Tuple[Path, Path]:
         w_path = Path(npz_path)
         m_path = _resolve_meta_path(w_path, meta_path)
         w_path.parent.mkdir(parents=True, exist_ok=True)
         m_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_w = w_path.with_name(f".{w_path.stem}_tmp.npz")
-        np.savez(tmp_w, **self.weight_dict())
-        tmp_w.replace(w_path)
-        tmp_m = m_path.with_suffix(m_path.suffix + ".tmp")
-        tmp_m.write_text(json.dumps(self.metadata_dict(), indent=2), encoding="utf-8")
-        tmp_m.replace(m_path)
+        tmp_w = w_path.with_name(f".{w_path.stem}.tmp.{os.getpid()}.npz")
+        tmp_m = m_path.with_name(f".{m_path.name}.tmp.{os.getpid()}")
+        try:
+            with tmp_w.open("wb") as fh:
+                np.savez(fh, **self.weight_dict())
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_w, w_path)
+            with tmp_m.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(self.metadata_dict(), indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_m, m_path)
+        finally:
+            for p_tmp in (tmp_w, tmp_m):
+                if p_tmp.exists():
+                    try:
+                        p_tmp.unlink()
+                    except OSError:
+                        pass
         return w_path, m_path
 
     @classmethod
@@ -597,12 +641,16 @@ class TacNetV2:
         if m_path.exists():
             try:
                 loaded = json.loads(m_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    meta = loaded
-            except Exception:
-                meta = {}
-        with np.load(w_path, allow_pickle=False) as data:
-            weights = {k: np.array(data[k]) for k in data.files if k in REQUIRED_V2_WEIGHT_KEYS}
+            except Exception as exc:
+                raise ValueError(f"Invalid TacNetV2 metadata JSON at {m_path}: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise ValueError(f"TacNetV2 metadata at {m_path} must be a JSON object")
+            meta = loaded
+        try:
+            with np.load(w_path, allow_pickle=False) as data:
+                weights = {k: np.array(data[k]) for k in data.files if k in REQUIRED_V2_WEIGHT_KEYS}
+        except Exception as exc:
+            raise ValueError(f"Invalid or corrupted TacNetV2 checkpoint {w_path}: {exc}") from exc
         return cls(weights=weights, meta=meta)
 
 
@@ -634,9 +682,15 @@ def load_tactile_model(
     meta_path: Optional[Path | str] = None,
 ) -> TacNetV2 | TacNet91Hz:
     """Auto-detect and load either `TacNetV2` (spatial 85-taxel) or legacy `TacNet91Hz`."""
-    if is_tacnet_v2_checkpoint(npz_path, meta_path):
-        return TacNetV2.load(npz_path, meta_path)
-    return TacNet91Hz.load(npz_path, meta_path)
+    w_path = Path(npz_path)
+    if not w_path.exists():
+        raise FileNotFoundError(f"Tactile model checkpoint not found: {w_path}")
+    if is_tacnet_v2_checkpoint(w_path, meta_path):
+        return TacNetV2.load(w_path, meta_path)
+    return TacNet91Hz.load(w_path, meta_path)
+
+
+ALL_TACTILE_BACKBONE_CLASSES: Tuple[type, ...] = (TacNet91Hz, TacNetV2)
 
 
 # ---------------------------------------------------------------------------

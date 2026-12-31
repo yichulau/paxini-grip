@@ -71,11 +71,93 @@ except ImportError:  # pragma: no cover
     termios = None  # type: ignore[assignment]
     tty = None  # type: ignore[assignment]
 
-DEFAULT_MODEL_PATH = Path("models/paper_bag_tacnet.npz")
-DEFAULT_ONLINE_STATE_PATH = Path("models/paper_bag_online_state.npz")
+DEFAULT_MODEL_PATH = Path("models/bakery_tacnet_v2.npz")
+DEFAULT_ONLINE_STATE_PATH = Path("models/bakery_tacnet_v2_online_state.npz")
 DEFAULT_COLLECT_OUT_DIR = Path("data/datasets/paper_bag_v1")
 DEFAULT_LIVE_DATASET_DIR = Path("data/datasets/paper_bag_live")
 DEFAULT_CHALLENGE_LOG_DIR = Path("data/sessions")
+
+
+@dataclass(frozen=True)
+class BreadPlausibilityEnvelope:
+    """Per-class tactile plausibility envelope calibrated from recorded Gen-5 bread training shifts.
+
+    Derived strictly from recorded 2026-12-28..29 GOLD bread shifts (2F+4F pooled, zero fitting on
+    live negative sessions):
+      - ``max_ood_distance``: ``min(global_ood_threshold, train_p95 * 1.35)``
+      - ``min_compliance_mm2_per_n``: ``train_p02`` (rigid surfaces barely indent -> low Area/Fz)
+      - ``max_peak_fz_n``: ``train_p99`` (hard impacts produce excessive force without indentation)
+      - ``min_hysteresis_pct`` / ``max_hysteresis_pct``: ``[min(train_p01, 1.0), min(98.5, train_p99.5)]``
+      - ``min_peak_area_mm2``: minimum contact patch area (``20.0 mm²``, ~10 active taxels)
+    """
+
+    max_ood_distance: float
+    min_compliance_mm2_per_n: float
+    max_peak_fz_n: float
+    min_hysteresis_pct: float
+    max_hysteresis_pct: float
+    min_peak_area_mm2: float = 20.0
+
+
+# Calibrated strictly from HF dataset YiChuLau/paxini-paper-bag-tactile-91hz rev f5e872b4
+# training shifts (2026-12-28..29 GOLD, 2F+4F pooled) against frozen models/bakery_tacnet_v2.npz.
+DEFAULT_GEN5_BREAD_ENVELOPES: Dict[str, BreadPlausibilityEnvelope] = {
+    "croissant|verified_fresh": BreadPlausibilityEnvelope(
+        max_ood_distance=8.61,
+        min_compliance_mm2_per_n=4.38,
+        max_peak_fz_n=13.20,
+        min_hysteresis_pct=1.0,
+        max_hysteresis_pct=98.5,
+    ),
+    "croissant|verified_stale": BreadPlausibilityEnvelope(
+        max_ood_distance=9.23,
+        min_compliance_mm2_per_n=6.07,
+        max_peak_fz_n=7.75,
+        min_hysteresis_pct=1.0,
+        max_hysteresis_pct=98.5,
+    ),
+    "soft_bun|verified_fresh": BreadPlausibilityEnvelope(
+        max_ood_distance=14.53,
+        min_compliance_mm2_per_n=13.23,
+        max_peak_fz_n=6.60,
+        min_hysteresis_pct=1.0,
+        max_hysteresis_pct=97.0,
+    ),
+    "soft_bun|verified_stale": BreadPlausibilityEnvelope(
+        max_ood_distance=12.37,
+        min_compliance_mm2_per_n=10.25,
+        max_peak_fz_n=7.00,
+        min_hysteresis_pct=0.6,
+        max_hysteresis_pct=95.4,
+    ),
+    "white_sandwich_bread|verified_fresh": BreadPlausibilityEnvelope(
+        max_ood_distance=9.96,
+        min_compliance_mm2_per_n=10.95,
+        max_peak_fz_n=5.40,
+        min_hysteresis_pct=1.0,
+        max_hysteresis_pct=98.5,
+    ),
+    "white_sandwich_bread|verified_stale": BreadPlausibilityEnvelope(
+        max_ood_distance=8.15,
+        min_compliance_mm2_per_n=5.16,
+        max_peak_fz_n=10.40,
+        min_hysteresis_pct=1.0,
+        max_hysteresis_pct=98.5,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class BreadAbstentionResult:
+    """Result of open-set NOT_BREAD / UNCERTAIN abstention gating for a live touch."""
+
+    verdict: str  # "BREAD" | "NOT_BREAD" | "UNCERTAIN"
+    is_not_bread: bool
+    is_uncertain: bool
+    runner_up: str
+    gap_pp: float
+    effective_ood_threshold: float
+    reasons: Tuple[str, ...]
 
 
 def assess_prediction_confidence(
@@ -98,6 +180,96 @@ def assess_prediction_confidence(
         return False, runner_up, gap_pp
     is_uncertain = (pred.confidence < float(min_confidence)) or (gap_pp < float(min_margin_pp))
     return is_uncertain, runner_up, gap_pp
+
+
+def evaluate_bread_abstention(
+    pred: BlindPrediction,
+    *,
+    min_confidence: float = 0.50,
+    min_margin_pp: float = 10.0,
+    peak_area_mm2: Optional[float] = None,
+    envelopes: Optional[Dict[str, BreadPlausibilityEnvelope]] = DEFAULT_GEN5_BREAD_ENVELOPES,
+) -> BreadAbstentionResult:
+    """Apply per-class Mahalanobis OOD + physical plausibility gating (NOT_BREAD / UNCERTAIN).
+
+    Closes the closed-set softmax gap where hard/rigid non-bread surfaces (table, laptop, mouse pad,
+    water bottle) otherwise map into stale bread classes under the wide global 21.33 OOD threshold.
+    """
+    ranked = sorted(pred.probabilities.items(), key=lambda kv: float(kv[1]), reverse=True)
+    top_prob = float(ranked[0][1]) if ranked else float(pred.confidence)
+    runner_up = str(ranked[1][0]) if len(ranked) >= 2 else ""
+    second_prob = float(ranked[1][1]) if len(ranked) >= 2 else 0.0
+    gap_pp = max(0.0, (top_prob - second_prob) * 100.0)
+
+    env = envelopes.get(pred.predicted_class) if envelopes else None
+    eff_ood_thr = (
+        min(float(pred.ood_threshold), float(env.max_ood_distance))
+        if env is not None
+        else float(pred.ood_threshold)
+    )
+
+    reasons: List[str] = []
+    if pred.is_ood:
+        reasons.append(f"global_ood({pred.ood_distance:.2f}>{pred.ood_threshold:.2f})")
+    elif env is not None and float(pred.ood_distance) > eff_ood_thr:
+        reasons.append(f"class_ood({pred.ood_distance:.2f}>{eff_ood_thr:.2f})")
+
+    if env is not None:
+        s = pred.summary or {}
+        if "compliance_mm2_per_n" in s:
+            comp = float(s["compliance_mm2_per_n"])
+            if comp < env.min_compliance_mm2_per_n:
+                reasons.append(f"rigid_compliance({comp:.2f}<{env.min_compliance_mm2_per_n:.2f}mm2/N)")
+        if "peak_fz_n" in s:
+            pk_fz = float(s["peak_fz_n"])
+            if pk_fz > env.max_peak_fz_n:
+                reasons.append(f"excessive_force({pk_fz:.2f}>{env.max_peak_fz_n:.2f}N)")
+        if "hysteresis_pct" in s:
+            hyst = float(s["hysteresis_pct"])
+            if hyst < env.min_hysteresis_pct:
+                reasons.append(f"elastic_hysteresis({hyst:.1f}%<{env.min_hysteresis_pct:.1f}%)")
+            elif hyst > env.max_hysteresis_pct:
+                reasons.append(f"extreme_hysteresis({hyst:.1f}%>{env.max_hysteresis_pct:.1f}%)")
+        if peak_area_mm2 is not None and float(peak_area_mm2) > 0.0 and float(peak_area_mm2) < env.min_peak_area_mm2:
+            reasons.append(f"small_contact_area({float(peak_area_mm2):.1f}<{env.min_peak_area_mm2:.1f}mm2)")
+
+    if reasons:
+        return BreadAbstentionResult(
+            verdict="NOT_BREAD",
+            is_not_bread=True,
+            is_uncertain=False,
+            runner_up=runner_up,
+            gap_pp=gap_pp,
+            effective_ood_threshold=eff_ood_thr,
+            reasons=tuple(reasons),
+        )
+
+    is_uncertain = (pred.confidence < float(min_confidence)) or (gap_pp < float(min_margin_pp))
+    if is_uncertain:
+        unc_reasons: List[str] = []
+        if pred.confidence < float(min_confidence):
+            unc_reasons.append(f"low_conf({pred.confidence * 100:.1f}%<{float(min_confidence) * 100:.0f}%)")
+        if gap_pp < float(min_margin_pp):
+            unc_reasons.append(f"narrow_margin({gap_pp:.1f}pp<{float(min_margin_pp):.0f}pp)")
+        return BreadAbstentionResult(
+            verdict="UNCERTAIN",
+            is_not_bread=False,
+            is_uncertain=True,
+            runner_up=runner_up,
+            gap_pp=gap_pp,
+            effective_ood_threshold=eff_ood_thr,
+            reasons=tuple(unc_reasons),
+        )
+
+    return BreadAbstentionResult(
+        verdict="BREAD",
+        is_not_bread=False,
+        is_uncertain=False,
+        runner_up=runner_up,
+        gap_pp=gap_pp,
+        effective_ood_threshold=eff_ood_thr,
+        reasons=(),
+    )
 
 
 class MultiTouchVoter:
@@ -189,6 +361,9 @@ def _append_challenge_telemetry_jsonl(
     ep_metrics: Sequence[Sequence[Tuple[float, float, float]]],
     sensor_faults: Sequence[str],
     vote_count: int = 1,
+    is_not_bread: bool = False,
+    abstention_reasons: Sequence[str] = (),
+    class_ood_threshold: Optional[float] = None,
 ) -> Dict[str, object]:
     """Append one structured JSONL telemetry record per squeeze for offline/field audit."""
     per_finger_peak_fz: Dict[str, float] = {}
@@ -202,7 +377,13 @@ def _append_challenge_telemetry_jsonl(
             if fi < met.shape[1]:
                 per_finger_max_area[fname] = round(float(np.max(np.clip(met[:, fi, 0], 0.0, None))), 2)
 
-    decision = "unknown" if pred.is_ood else ("uncertain" if is_uncertain else pred.predicted_class)
+    decision = (
+        "not_bread"
+        if is_not_bread
+        else ("unknown" if pred.is_ood else ("uncertain" if is_uncertain else pred.predicted_class))
+    )
+    qa_status = "NOT_BREAD" if is_not_bread else ("UNCERTAIN" if is_uncertain else pred.qa_status)
+    eff_thr = float(class_ood_threshold) if class_ood_threshold is not None else float(pred.ood_threshold)
     row: Dict[str, object] = {
         "utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
         "session_s": round(float(session_s), 3),
@@ -211,11 +392,14 @@ def _append_challenge_telemetry_jsonl(
         "confidence_pct": round(float(pred.confidence) * 100.0, 2),
         "runner_up": runner_up,
         "gap_pp": round(float(gap_pp), 2),
+        "is_not_bread": bool(is_not_bread),
         "is_uncertain": bool(is_uncertain),
         "is_ood": bool(pred.is_ood),
         "ood_distance": round(float(pred.ood_distance), 3),
         "ood_threshold": round(float(pred.ood_threshold), 3),
-        "qa_status": "UNCERTAIN" if is_uncertain else pred.qa_status,
+        "class_ood_threshold": round(eff_thr, 3),
+        "abstention_reasons": list(abstention_reasons),
+        "qa_status": qa_status,
         "source": pred.source,
         "votes": int(vote_count),
         "sensor_faults": list(sensor_faults),
@@ -803,6 +987,9 @@ def _format_reveal_markdown(
     enroll_state: Optional[Tuple[str, int, int]] = None,
     pending_feedback: bool = False,
     is_uncertain: bool = False,
+    is_not_bread: bool = False,
+    abstention_reasons: Sequence[str] = (),
+    effective_ood_threshold: Optional[float] = None,
     runner_up: str = "",
     gap_pp: float = 0.0,
     sensor_faults: Sequence[str] = (),
@@ -849,9 +1036,10 @@ def _format_reveal_markdown(
         }.get(pred.qa_status, "⚪")
         conf_pct = pred.confidence * 100.0
         runner_disp = display_names.get(runner_up, runner_up) if runner_up else ""
-        if pred.is_ood:
-            title = f"❓ UNKNOWN MATERIAL (closest: {pred.display_name})"
-            qa_shown = "UNKNOWN"
+        eff_ood_thr = float(effective_ood_threshold) if effective_ood_threshold is not None else float(pred.ood_threshold)
+        if is_not_bread or pred.is_ood:
+            title = f"🚫 NOT_BREAD — Non-Bread / Hard Surface (rejected closest: {pred.display_name})"
+            qa_shown = "NOT_BREAD"
         elif is_uncertain:
             vs_txt = f" vs {runner_disp}" if runner_disp else ""
             title = f"⚠️ UNCERTAIN — {pred.display_name}{vs_txt} (squeeze again)"
@@ -860,11 +1048,20 @@ def _format_reveal_markdown(
             title = f"{qa_icon} {pred.display_name}"
             qa_shown = pred.qa_status
         s = pred.summary
+        ood_line = (
+            f"**OOD Distance:** `{pred.ood_distance:.2f}` (class limit `{eff_ood_thr:.2f}`, global `{pred.ood_threshold:.2f}`)"
+            if abs(eff_ood_thr - float(pred.ood_threshold)) > 1e-3
+            else f"**OOD Distance:** `{pred.ood_distance:.2f}` (limit `{pred.ood_threshold:.2f}`)"
+        )
         lines.extend([
             "",
             f"## {title}",
             f"**Confidence:** `{conf_pct:.1f}%` (margin `{gap_pp:.1f} pp`) · **QA Verdict:** `{qa_shown}` · **Source:** `{pred.source}`",
-            f"**OOD Distance:** `{pred.ood_distance:.2f}` (limit `{pred.ood_threshold:.2f}`)",
+            ood_line,
+        ])
+        if abstention_reasons and (is_not_bread or is_uncertain or pred.is_ood):
+            lines.append(f"**Abstention Gate:** `{'; '.join(abstention_reasons)}`")
+        lines.extend([
             "",
             "### 91 Hz Physics Evidence (Impossible with Camera / Load Cell)",
             "| Metric | Live Touch |",
@@ -923,6 +1120,56 @@ def _format_reveal_markdown(
     return "\n".join(lines)
 
 
+def _format_startup_summary_lines(
+    adapter: OnlineRecursiveAdapter,
+    *,
+    model_path: Path,
+    finger_specs: Sequence[Tuple[str, str]],
+    n_pts_by_name: Dict[str, int],
+    run_mode: str,
+    is_eval_mode: bool,
+    game_mode: bool,
+    is_blind: bool,
+    explore: bool,
+    min_touches: int,
+    max_touches: int,
+    votes: int,
+    online_status: str,
+) -> List[str]:
+    """Build deterministic startup diagnostic lines for console & audit logs."""
+    bb = adapter.backbone
+    fp = bb.backbone_fingerprint()
+    short_fp = fp[:12]
+    arch = str(getattr(bb, "architecture", type(bb).__name__))
+    gen_str = f"Gen {int(bb.model_generation)}"
+    cls_str = ", ".join(adapter.class_names)
+    finger_parts = [f"{name} ({int(n_pts_by_name.get(name, 85))} taxels)" for name, _ in finger_specs]
+    finger_cfg = f"{len(finger_specs)}F [{', '.join(finger_parts)}]" if finger_specs else "0F []"
+    if game_mode:
+        mode_tag = "GAME (frozen blind exploration)"
+    elif is_eval_mode:
+        mode_tag = "FROZEN EVAL (isolated)"
+    else:
+        mode_tag = f"LIVE {run_mode.upper()}"
+    vision_tag = "BLIND (0% vision)" if is_blind else "CAMERA + TOUCH"
+    touch_tag = (
+        f"Active Exploration ({min_touches}-{max_touches} touches)"
+        if explore
+        else (f"{votes}-Touch Voting" if votes > 1 else "Single-Touch")
+    )
+    return [
+        "=== PaXini Tactile Challenge Startup ===",
+        f"  Model          : {model_path}",
+        f"  Architecture   : {type(bb).__name__} ({arch})",
+        f"  Generation     : {gen_str}",
+        f"  Checksum       : {short_fp} (sha256)",
+        f"  Classes ({len(adapter.class_names)})    : {cls_str}",
+        f"  Fingers        : {finger_cfg}",
+        f"  Inference Mode : {mode_tag} | {vision_tag} | {touch_tag}",
+        f"  Online Adapt   : {online_status}",
+    ]
+
+
 def _format_telemetry_markdown(
     adapter: OnlineRecursiveAdapter,
     *,
@@ -930,18 +1177,24 @@ def _format_telemetry_markdown(
     online_state_path: Path,
     live_dataset_dir: Path,
     live_saved: int,
+    is_eval_mode: bool = False,
+    online_status: str = "",
 ) -> str:
     tel = adapter.telemetry()
     gen = int(tel["model_generation"])
     gen_label = f"Gen {gen}" if gen > 0 else "Gen 0 (Physics Bootstrap)"
+    arch = str(tel.get("architecture") or type(adapter.backbone).__name__)
+    short_fp = str(tel.get("backbone_fingerprint") or "")[:12]
     ho = adapter.backbone.holdout_accuracy
     ho_str = f"{ho * 100:.1f}%" if ho is not None else "—"
     enrolled = list(tel["enrolled_classes"])
     enr_str = ", ".join(f"`{c}`" for c in enrolled) if enrolled else "*none yet (press `n`)*"
+    adapt_label = online_status or ("DISABLED (frozen eval)" if is_eval_mode else "ENABLED (Tier-1 live)")
     lines = [
-        f"### Recursive Learning — **{gen_label}**",
+        f"### Recursive Learning — **{gen_label}** (`{arch}` · `{short_fp}`)",
         "| Metric | Count / Value |",
         "| :--- | :---: |",
+        f"| Online Adaptation | `{adapt_label}` |",
         f"| Locked Holdout Accuracy | `{ho_str}` |",
         f"| Total Learned Episodes | `{tel['total_learned_episodes']}` |",
         f"| Tier-1 Online Updates | `{tel['online_updates']}` (`GOLD`: `{tel['gold_updates']}`, `SILVER`: `{tel['silver_updates']}`) |",
@@ -950,16 +1203,23 @@ def _format_telemetry_markdown(
         "",
         f"**Base Classes ({len(tel['base_classes'])}):** " + ", ".join(f"`{c}`" for c in tel["base_classes"]),
         f"**Enrolled Live ({len(enrolled)}):** {enr_str}",
-        f"*Weights:* `{model_path}` · *State:* `{online_state_path}`",
+        f"*Weights:* `{model_path}` · *State:* `{online_state_path if not is_eval_mode else 'isolated (frozen)'}`",
     ]
     return "\n".join(lines)
 
 
-def _log_probability_bars(rr, pred: BlindPrediction, class_names: Sequence[str]) -> None:
+def _log_probability_bars(
+    rr,
+    pred: BlindPrediction,
+    class_names: Sequence[str],
+    *,
+    effective_ood_threshold: Optional[float] = None,
+) -> None:
     vals = np.array([float(pred.probabilities.get(c, 0.0)) * 100.0 for c in class_names], dtype=np.float32)
     rr.log("challenge/probabilities/bars", rr.BarChart(vals))
     rr.log("challenge/ood/distance", rr.Scalars(float(pred.ood_distance)))
-    rr.log("challenge/ood/threshold", rr.Scalars(float(pred.ood_threshold)))
+    thr = float(effective_ood_threshold) if effective_ood_threshold is not None else float(pred.ood_threshold)
+    rr.log("challenge/ood/threshold", rr.Scalars(thr))
 
 
 def _log_evolution_curve(rr, adapter: OnlineRecursiveAdapter) -> None:
@@ -2074,6 +2334,7 @@ def run_paper_bag_challenge(
     min_margin_pp: float = 10.0,
     telemetry_log_path: Optional[Path] = None,
     mode: str = "learn",
+    frozen_eval: bool = False,
     explore: bool = False,
     min_touches: int = 3,
     max_touches: int = 5,
@@ -2086,7 +2347,6 @@ def run_paper_bag_challenge(
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
     eval_tracker = None
-    is_eval_mode = False
     game = game_view = None
     if game_mode:
         if no_viewer or camera_index is not None:
@@ -2096,39 +2356,60 @@ def run_paper_bag_challenge(
         from .game_session import GameSession
         from .rerun_ui import GameViewer
         blind, explore, mode = True, True, "eval"
+    if frozen_eval:
+        mode = "eval"
+    run_mode = str(mode or "learn").strip().lower()
+    if run_mode not in ("learn", "eval"):
+        raise ValueError(f"Unsupported challenge mode {mode!r}; expected 'learn' or 'eval'.")
+    is_eval_mode = (run_mode == "eval") or bool(frozen_eval) or bool(game_mode)
+    if is_eval_mode and reset_online:
+        raise ValueError("Frozen evaluation mode (--mode eval / --frozen-eval) never modifies online state. Omit --reset-online.")
+
     model_p = Path(model_path)
     state_p = Path(online_state_path)
     live_dir = Path(live_dataset_dir)
 
-    if model_p.exists():
-        from .tacnet_v2 import load_tactile_model
-
-        backbone = load_tactile_model(model_p)
-        print(
-            f"Loaded {type(backbone).__name__} Gen {backbone.model_generation} from {model_p} "
-            f"({len(backbone.class_names)} classes)"
+    if not model_p.exists():
+        raise FileNotFoundError(
+            f"Tactile model checkpoint not found: {model_p} "
+            "(pass --model <path> to an existing TacNetV2 or TacNet91Hz .npz checkpoint; "
+            "silent bootstrap fallback is disabled)"
         )
-    else:
-        if game_mode:
-            raise FileNotFoundError(model_p)
-        backbone = TacNet91Hz.create_bootstrap_model()
-        print(f"Model {model_p} not found — running physics-calibrated Bootstrap TacNet91Hz (Gen 0)")
+    from .tacnet_v2 import load_tactile_model
 
-    adapter = OnlineRecursiveAdapter(backbone)
-    if reset_online:
+    try:
+        backbone = load_tactile_model(model_p)
+    except Exception as exc:
+        raise ValueError(f"Invalid or unreadable tactile model checkpoint '{model_p}': {exc}") from exc
+
+    adapter = OnlineRecursiveAdapter(backbone, shadow_mode=is_eval_mode)
+    if is_eval_mode:
+        online_status = "DISABLED (isolated frozen eval — no state load/save, zero adaptation updates)"
+    elif reset_online:
         adapter.reset_online()
         if state_p.exists():
             try:
                 state_p.unlink()
             except OSError:
                 pass
+        online_status = f"ENABLED (reset clean via --reset-online; state={state_p})"
         print("Reset Tier-1 online state (--reset-online).")
-    elif not game_mode and state_p.exists():
+    elif state_p.exists():
         if adapter.load_state(state_p):
+            online_status = (
+                f"ENABLED (restored {adapter.online_updates} updates, "
+                f"enrolled={adapter.enrolled_classes} from {state_p})"
+            )
             print(
                 f"Restored Tier-1 online state from {state_p} "
                 f"({adapter.online_updates} updates, enrolled={adapter.enrolled_classes})"
             )
+        else:
+            rej_reason = adapter.last_rejection_reason or "incompatible checkpoint"
+            online_status = f"ENABLED (ignored incompatible state {state_p}: {rej_reason}; clean start)"
+            print(f"[challenge] Ignored incompatible online state {state_p}: {rej_reason} (starting clean with 0 updates)")
+    else:
+        online_status = f"ENABLED (clean start, 0 updates; state={state_p})"
 
     rr = None
     if not no_viewer:
@@ -2151,7 +2432,7 @@ def run_paper_bag_challenge(
             print(f"  - {name}: {n_pts_by_name[name]} pts -> {part_lbl}")
 
         all_names = [n for n, _ in finger_specs]
-        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare)
+        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare, tare_during_contact=False)
         live_recorder = VisuoTactileDatasetRecorder(
             live_dir,
             task="paper_bag_live",
@@ -2207,13 +2488,28 @@ def run_paper_bag_challenge(
             if rr is not None:
                 log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, zero_pts, show_arrows=show_arrows)
 
-        run_mode = str(mode or "learn").strip().lower()
-        if run_mode not in ("learn", "eval"):
-            run_mode = "learn"
-        is_eval_mode = (run_mode == "eval")
         is_blind_now = True if (blind or cam_worker is None) else False
+        for line in _format_startup_summary_lines(
+            adapter,
+            model_path=model_p,
+            finger_specs=finger_specs,
+            n_pts_by_name=n_pts_by_name,
+            run_mode=run_mode,
+            is_eval_mode=is_eval_mode,
+            game_mode=game_mode,
+            is_blind=is_blind_now,
+            explore=explore,
+            min_touches=min_touches,
+            max_touches=max_touches,
+            votes=max(1, int(votes)),
+            online_status=online_status,
+        ):
+            print(line)
         latest_pred: Optional[BlindPrediction] = None
         latest_uncertain = False
+        latest_not_bread = False
+        latest_abstention_reasons: Tuple[str, ...] = ()
+        latest_eff_ood_thr: Optional[float] = None
         latest_runner_up = ""
         latest_gap_pp = 0.0
         latest_faults: Tuple[str, ...] = ()
@@ -2271,6 +2567,9 @@ def run_paper_bag_challenge(
                         enroll_state=e_state,
                         pending_feedback=(last_captured is not None and not last_feedback_applied),
                         is_uncertain=latest_uncertain,
+                        is_not_bread=latest_not_bread,
+                        abstention_reasons=latest_abstention_reasons,
+                        effective_ood_threshold=latest_eff_ood_thr,
                         runner_up=latest_runner_up,
                         gap_pp=latest_gap_pp,
                         sensor_faults=latest_faults,
@@ -2290,6 +2589,8 @@ def run_paper_bag_challenge(
                         online_state_path=state_p,
                         live_dataset_dir=live_dir,
                         live_saved=live_saved,
+                        is_eval_mode=is_eval_mode,
+                        online_status=online_status,
                     ),
                     media_type="text/markdown",
                 ),
@@ -2330,6 +2631,7 @@ def run_paper_bag_challenge(
         ep_kf_peak: Optional[np.ndarray] = None
         ep_kf_peak_fz = 0.0
         in_contact = False
+        hold_aborted = False
         contact_start_t = 0.0
         release_start_t: Optional[float] = None
         prev_fz_peak_running = 0.0
@@ -2373,6 +2675,9 @@ def run_paper_bag_challenge(
                             last_feedback_applied = True
                             latest_pred = last_captured = latest_explore_status = None
                             latest_uncertain = False
+                            latest_not_bread = False
+                            latest_abstention_reasons = ()
+                            latest_eff_ood_thr = None
                             latest_runner_up, latest_gap_pp = "", 0.
                             active_explore_caps = []
                             last_exploration_caps = []
@@ -2666,7 +2971,7 @@ def run_paper_bag_challenge(
                         game.quiet_since = None
                         game.message = result
                         if result == "OK":
-                            tare_tracker = AutoTareTracker(all_names, enabled=auto_tare)
+                            tare_tracker = AutoTareTracker(all_names, enabled=auto_tare, tare_during_contact=False)
                             game.message = "Zero complete."
                             game_view.last_readings = None
                         print("[GAME] Zero:", result, flush=True)
@@ -2685,7 +2990,14 @@ def run_paper_bag_challenge(
                     pts = dist.get(raw_mod, [])
                     if game:
                         (rfx, rfy, rfz), pts = game.zero.apply(name, (rfx, rfy, rfz), pts)
-                    fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
+                    fx, fy, fz = tare_tracker.apply(
+                        name,
+                        rfx,
+                        rfy,
+                        rfz,
+                        t_now,
+                        in_contact=(in_contact or hold_aborted or was_active[name]),
+                    )
                     frame_forces[name] = (fx, fy, fz)
                     frame_pts[name] = pts
                     # Match strict collect-bag contact gating (relaxed=False) for squeezes,
@@ -2743,25 +3055,46 @@ def run_paper_bag_challenge(
                         game_view.render(explorer, latest_pred, faults)
                         if not allow:
                             in_contact = False
+                            hold_aborted = False
                             release_start_t = None
                             continue
                         if in_contact and t_now-contact_start_t >= 5.5:
-                            game.message = "Contact too long. Release fully and retry."
+                            game.message = "Contact too long (>= 5.5 s). Open hand and release all fingers before retrying."
                             game.arm()
                             in_contact = False
+                            hold_aborted = False
                             release_start_t = None
+                            ep_ts = []
+                            ep_taxels = []
+                            ep_wrench = []
+                            ep_metrics = []
                             continue
 
-                # Strap-deadlock guard (5.5 s continuous contact)
-                force_release = False
+                # Sustained-hold timeout guard (>= 5.5 s continuous contact):
+                # Never zero-tare a loaded fingertip (latching bread force as zero).
+                # Abort the touch and prompt the operator to open their hand and fully release
+                # all fingers before rearming.
                 if in_contact and currently_active and (t_now - contact_start_t) >= 5.5:
-                    for stuck_name in list(currently_active):
-                        w_s, raw_m_s = finger_binding[stuck_name]
-                        _, f_s, _ = snaps[w_s.board_idx]
-                        rfx_s, rfy_s, rfz_s = f_s.get(raw_m_s, (0.0, 0.0, 0.0))
-                        tare_tracker.force_tare(stuck_name, rfx_s, rfy_s, rfz_s)
-                    force_release = True
-                    currently_active = []
+                    if not hold_aborted:
+                        hold_aborted = True
+                        ep_ts = []
+                        ep_taxels = []
+                        ep_wrench = []
+                        ep_metrics = []
+                        ep_kf_start = None
+                        ep_kf_peak = None
+                        ep_kf_peak_fz = 0.0
+                        status_banner = (
+                            "✋ Contact held too long (>= 5.5 s) — touch aborted. "
+                            "Open hand and fully release all fingers before retrying."
+                        )
+                        print(
+                            "\n  [ABORT] Contact held >= 5.5 s — touch aborted. "
+                            "Open hand and fully release all fingers before retrying.",
+                            flush=True,
+                        )
+                        announcer.chime("reject")
+                        _refresh_rerun_cards(t_now)
 
                 if cam_worker is not None:
                     cam_worker.set_touch_active(bool(currently_active))
@@ -2782,22 +3115,24 @@ def run_paper_bag_challenge(
                         prev_fz_peak_running = 0.0
                         prev_fz_val = mean_fz
                         in_contact = True
+                        hold_aborted = False
                         contact_start_t = t_now
 
                     # Loading-phase micro-fracture visual spike indicator (strictly while rising near running peak)
                     crackle_spike = 0.0
-                    if mean_fz >= prev_fz_peak_running:
-                        prev_fz_peak_running = mean_fz
-                    elif prev_fz_val > mean_fz and (prev_fz_val - mean_fz) >= 0.08 and mean_fz >= 0.65 * prev_fz_peak_running:
-                        crackle_spike = float(prev_fz_val - mean_fz) * 4.0
-                    prev_fz_val = mean_fz
+                    if not hold_aborted:
+                        if mean_fz >= prev_fz_peak_running:
+                            prev_fz_peak_running = mean_fz
+                        elif prev_fz_val > mean_fz and (prev_fz_val - mean_fz) >= 0.08 and mean_fz >= 0.65 * prev_fz_peak_running:
+                            crackle_spike = float(prev_fz_val - mean_fz) * 4.0
+                        prev_fz_val = mean_fz
 
                     if rr is not None:
                         rr.log("challenge/signals/fz", rr.Scalars(mean_fz))
                         rr.log("challenge/signals/fxy", rr.Scalars(mean_fxy))
                         rr.log("challenge/signals/crackle", rr.Scalars(crackle_spike))
 
-                    if (t_now - contact_start_t) <= 4.5:
+                    if (not hold_aborted) and (t_now - contact_start_t) <= 4.5:
                         row_tax: List[List[Tuple[int, int, int]]] = []
                         row_wr: List[Tuple[float, float, float]] = []
                         row_met: List[Tuple[float, float, float]] = []
@@ -2820,14 +3155,20 @@ def run_paper_bag_challenge(
                             ep_kf_peak = latest_cam_bgr.copy()
 
                 elif in_contact:
-                    if not force_release:
-                        if release_start_t is None:
-                            release_start_t = t_now
-                            continue
-                        if (t_now - release_start_t) < 0.12:
-                            continue
+                    if release_start_t is None:
+                        release_start_t = t_now
+                        continue
+                    if (t_now - release_start_t) < 0.12:
+                        continue
                     in_contact = False
                     release_start_t = None
+
+                    if hold_aborted:
+                        hold_aborted = False
+                        status_banner = "🖐️ Hand released — ready for next squeeze."
+                        print("  [READY] Hand released — ready for next squeeze.", flush=True)
+                        _refresh_rerun_cards(t_now)
+                        continue
 
                     if len(ep_ts) < 5:
                         if game and not game.dev:
@@ -2910,7 +3251,7 @@ def run_paper_bag_challenge(
                         continue
 
                     # Mode B: Blindfolded Tactile Classification (Active Exploration or Multi-Touch / Single-Touch)
-                    raw_pred = adapter.predict(ep)
+                    raw_pred = adapter.predict_frozen(ep) if is_eval_mode else adapter.predict(ep)
                     latest_faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
 
                     if explorer is not None:
@@ -3011,26 +3352,42 @@ def run_paper_bag_challenge(
                             spoken_templates=adapter.spoken_templates,
                         )
 
-                    is_uncertain, runner_up, gap_pp = assess_prediction_confidence(
+                    ep_max_area = (
+                        float(np.max(np.asarray(ep_metrics, dtype=np.float64)[:, :, 0]))
+                        if ep_metrics
+                        else None
+                    )
+                    abstention = evaluate_bread_abstention(
                         pred,
                         min_confidence=min_confidence,
                         min_margin_pp=min_margin_pp,
+                        peak_area_mm2=ep_max_area,
                     )
+                    is_not_bread = abstention.is_not_bread
+                    is_uncertain = abstention.is_uncertain
+                    runner_up = abstention.runner_up
+                    gap_pp = abstention.gap_pp
                     latest_pred = pred
+                    latest_not_bread = is_not_bread
                     latest_uncertain = is_uncertain
+                    latest_abstention_reasons = abstention.reasons
+                    latest_eff_ood_thr = abstention.effective_ood_threshold
                     latest_runner_up = runner_up
                     latest_gap_pp = gap_pp
                     last_captured = cap
                     last_feedback_applied = False
                     if game and not game.dev:
                         game.reveal(pred, last_exploration_id, last_trial_touches,
-                                    last_trial_elapsed_s, last_trial_retry, is_uncertain)
+                                    last_trial_elapsed_s, last_trial_retry, (is_uncertain or is_not_bread))
 
                     t_row = _append_challenge_telemetry_jsonl(
                         telem_path,
                         session_s=t_now,
                         pred=pred,
                         is_uncertain=is_uncertain,
+                        is_not_bread=is_not_bread,
+                        abstention_reasons=abstention.reasons,
+                        class_ood_threshold=abstention.effective_ood_threshold,
                         runner_up=runner_up,
                         gap_pp=gap_pp,
                         finger_names=all_names,
@@ -3055,6 +3412,7 @@ def run_paper_bag_challenge(
                             and vis_cls == pred.predicted_class
                             and pred.confidence >= 0.85
                             and not pred.is_ood
+                            and not is_not_bread
                             and not is_uncertain
                         ):
                             if adapter.update(ep, vis_cls, trust_tier="SILVER", was_correction=False):
@@ -3076,6 +3434,7 @@ def run_paper_bag_challenge(
                                 silver_applied = True
 
                     runner_disp = adapter.display_names.get(runner_up, runner_up) if runner_up else ""
+                    reasons_str = "; ".join(abstention.reasons)
                     if camera_fooled and vlm_fusion_banner:
                         status_banner = vlm_fusion_banner
                     elif silver_applied:
@@ -3083,8 +3442,11 @@ def run_paper_bag_challenge(
                             f"🥈 Cross-modal **SILVER** auto-verified (`{pred.display_name}` agreed with Vision, "
                             f"weight `0.7`)"
                         )
-                    elif pred.is_ood:
-                        status_banner = "❓ OOD Material detected — press `n` to learn it live in 3 touches!"
+                    elif is_not_bread or pred.is_ood:
+                        status_banner = (
+                            f"🚫 **NOT_BREAD** — contact outside bread envelope (`{reasons_str}`). "
+                            "Squeeze bread or press `n` in learn mode to enroll a new material."
+                        )
                     elif is_uncertain:
                         status_banner = (
                             f"⚠️ **Uncertain** (`{pred.display_name}` `{pred.confidence * 100:.0f}%` vs "
@@ -3103,35 +3465,59 @@ def run_paper_bag_challenge(
                         f"{k.split('-')[0]}={v:.1f}N/{t_row['per_finger_max_area_mm2'].get(k, 0):.0f}mm2"
                         for k, v in dict(t_row["per_finger_peak_fz_n"]).items()
                     )
-                    qa_label = "UNCERTAIN" if is_uncertain else pred.qa_status
-                    print(
-                        f"\n  [REVEAL t={t_now:6.2f}s] {pred.display_name} ({pred.confidence * 100:.1f}%, "
-                        f"gap={gap_pp:.1f}pp vs {runner_up}, QA={qa_label}, "
-                        f"OOD={pred.ood_distance:.2f}/{pred.ood_threshold:.2f}, src={pred.source}){fault_note}"
-                    )
+                    qa_label = "NOT_BREAD" if is_not_bread else ("UNCERTAIN" if is_uncertain else pred.qa_status)
+                    if is_not_bread or pred.is_ood:
+                        print(
+                            f"\n  [REVEAL t={t_now:6.2f}s] NOT_BREAD (rejected closest: {pred.display_name} "
+                            f"{pred.confidence * 100:.1f}%, gap={gap_pp:.1f}pp, QA={qa_label}, "
+                            f"OOD={pred.ood_distance:.2f}/{abstention.effective_ood_threshold:.2f}, "
+                            f"reasons={reasons_str}, src={pred.source}){fault_note}"
+                        )
+                    elif is_uncertain:
+                        print(
+                            f"\n  [REVEAL t={t_now:6.2f}s] UNCERTAIN ({pred.display_name} {pred.confidence * 100:.1f}% "
+                            f"vs {runner_up}, gap={gap_pp:.1f}pp, QA={qa_label}, "
+                            f"OOD={pred.ood_distance:.2f}/{abstention.effective_ood_threshold:.2f}, "
+                            f"src={pred.source}){fault_note}"
+                        )
+                    else:
+                        print(
+                            f"\n  [REVEAL t={t_now:6.2f}s] {pred.display_name} ({pred.confidence * 100:.1f}%, "
+                            f"gap={gap_pp:.1f}pp vs {runner_up}, QA={qa_label}, "
+                            f"OOD={pred.ood_distance:.2f}/{abstention.effective_ood_threshold:.2f}, "
+                            f"src={pred.source}){fault_note}"
+                        )
                     print(
                         f"           [{f_diag}] comp={pred.summary.get('compliance_mm2_per_n', 0):.1f} "
                         f"mu={pred.summary.get('shear_ratio_mu', 0):.2f} hyst={pred.summary.get('hysteresis_pct', 0):.0f}% "
                         f"crk={pred.summary.get('crackle_drops', 0):.1f}"
                     )
-                    spoken_line = (
-                        f"Uncertain! {pred.display_name} or {runner_disp}, only {pred.confidence * 100:.0f} percent sure. Please squeeze once more."
-                        if is_uncertain
-                        else pred.spoken_text
-                    )
-                    if game and not game.dev and (is_uncertain or pred.is_ood):
-                        spoken_line = "Uncertain. Please check the result."
+                    if is_not_bread or pred.is_ood:
+                        spoken_line = "Not bread. Contact outside bread tactile envelope."
+                    elif is_uncertain:
+                        spoken_line = (
+                            f"Uncertain! {pred.display_name} or {runner_disp}, only {pred.confidence * 100:.0f} percent sure. Please squeeze once more."
+                        )
+                    else:
+                        spoken_line = pred.spoken_text
+                    if game and not game.dev and (is_uncertain or is_not_bread or pred.is_ood):
+                        spoken_line = "Not bread. Please check the object." if (is_not_bread or pred.is_ood) else "Uncertain. Please check the result."
                     print(f'           "{spoken_line}"')
                     if silver_applied:
                         print(f"           [SILVER AUTO-VERIFIED] Agreed with Vision ({latest_det.bread_type if latest_det else ''})")
 
-                    cue = "warn" if (pred.is_ood or is_uncertain) else ("reject" if pred.qa_status in ("REJECT", "DECOY") else "pass")
+                    cue = "warn" if (is_not_bread or pred.is_ood or is_uncertain) else ("reject" if pred.qa_status in ("REJECT", "DECOY") else "pass")
                     announcer.chime(cue)
                     announcer.speak(spoken_line)
 
                     if rr is not None:
                         rr.set_time("session_s", duration=t_now)
-                        _log_probability_bars(rr, pred, adapter.class_names)
+                        _log_probability_bars(
+                            rr,
+                            pred,
+                            adapter.class_names,
+                            effective_ood_threshold=abstention.effective_ood_threshold,
+                        )
                     _refresh_rerun_cards(t_now)
 
     except KeyboardInterrupt:
@@ -3165,4 +3551,10 @@ def run_paper_bag_challenge(
             if game.phase != "stopped" and game.act("stop") == "error":
                 print("[GAME] Could not save final status.")
             game_view.close()
+        elif rr is not None:
+            try:
+                if hasattr(rr, "disconnect"):
+                    rr.disconnect()
+            except Exception:
+                pass
     return 0

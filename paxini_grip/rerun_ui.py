@@ -418,31 +418,101 @@ def log_finger_frame(
             )
 
 
+def _rerun_executable_names() -> Tuple[str, ...]:
+    """Return platform-appropriate Rerun executable filenames in search priority order."""
+    if sys.platform == "win32":
+        return ("rerun.exe", "rerun.cmd", "rerun.bat", "rerun")
+    return ("rerun",)
+
+
+def _is_executable_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if sys.platform == "win32":
+        return True
+    return os.access(str(path), os.X_OK)
+
+
+def _rerun_candidate_dirs(
+    *,
+    executable: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    include_rerun_cli: Optional[bool] = None,
+) -> List[Path]:
+    """Collect candidate directories containing the ``rerun`` viewer binary, preserving symlinked venv paths."""
+    target_env = os.environ if env is None else env
+    use_rerun_cli = (executable is None) if include_rerun_cli is None else bool(include_rerun_cli)
+
+    base_dirs: List[Path] = []
+    override = str(target_env.get("RERUN_CLI_PATH") or "").strip()
+    if override:
+        ov_path = Path(override).expanduser()
+        if ov_path.is_file():
+            base_dirs.append(ov_path.parent)
+        elif ov_path.is_dir():
+            base_dirs.append(ov_path)
+
+    raw_exe = Path(os.path.abspath(str(executable or sys.executable)))
+    venv_exe_dir = raw_exe.parent
+    resolved_exe_dir = raw_exe.resolve().parent
+
+    for d in (venv_exe_dir, venv_exe_dir.resolve(), resolved_exe_dir):
+        if d.is_dir():
+            base_dirs.append(d)
+    if executable is None:
+        prefix = Path(os.path.abspath(sys.prefix))
+        for sub in ("bin", "Scripts"):
+            sub_dir = prefix / sub
+            if sub_dir.is_dir():
+                base_dirs.append(sub_dir)
+                base_dirs.append(sub_dir.resolve())
+
+    candidate_dirs: List[Path] = []
+    for d in base_dirs:
+        candidate_dirs.append(d)
+        for sub in ("Scripts", "bin"):
+            sub_dir = d / sub
+            if sub_dir.is_dir():
+                candidate_dirs.append(sub_dir)
+
+    if use_rerun_cli:
+        try:
+            import rerun_cli  # type: ignore[import-not-found]
+
+            cli_file = getattr(rerun_cli, "__file__", None)
+            if cli_file:
+                cli_dir = Path(cli_file).resolve().parent
+                if cli_dir.is_dir():
+                    candidate_dirs.append(cli_dir)
+                    macos_dir = cli_dir / "Rerun.app" / "Contents" / "MacOS"
+                    if macos_dir.is_dir():
+                        candidate_dirs.append(macos_dir)
+        except Exception:
+            pass
+
+    deduped: List[Path] = []
+    seen: set[str] = set()
+    for d in candidate_dirs:
+        key = os.path.normcase(str(d))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(d)
+    return deduped
+
+
 def ensure_rerun_on_path(
     *,
     executable: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """Prepend bundled Python bin/Scripts and ``rerun_cli`` dirs to PATH so ``rerun`` / ``rerun.exe`` resolves."""
-    target_env = os.environ if env is None else env
-    exe_dir = Path(executable or sys.executable).resolve().parent
-    candidate_dirs: List[Path] = [exe_dir]
-    scripts_dir = exe_dir / "Scripts"
-    if scripts_dir.is_dir():
-        candidate_dirs.append(scripts_dir)
-    bin_dir = exe_dir / "bin"
-    if bin_dir.is_dir():
-        candidate_dirs.append(bin_dir)
-    try:
-        import rerun_cli  # type: ignore[import-not-found]
+    """Prepend bundled/venv Python bin/Scripts and ``rerun_cli`` dirs to PATH so ``rerun`` / ``rerun.exe`` resolves.
 
-        cli_file = getattr(rerun_cli, "__file__", None)
-        if cli_file:
-            cli_dir = Path(cli_file).resolve().parent
-            if cli_dir.is_dir():
-                candidate_dirs.append(cli_dir)
-    except Exception:
-        pass
+    Preserves symlinked virtual-environment paths (e.g. ``.venv/bin/python -> /opt/homebrew/.../python3.14``)
+    by inspecting ``abspath(executable).parent`` and ``sys.prefix/{bin,Scripts}`` before dereferencing the
+    Python binary symlink, so ``.venv/bin/rerun`` is found even when the venv is not activated or PATH is minimal.
+    """
+    target_env = os.environ if env is None else env
+    candidate_dirs = _rerun_candidate_dirs(executable=executable, env=target_env, include_rerun_cli=True)
 
     existing = [p for p in target_env.get("PATH", "").split(os.pathsep) if p]
     existing_norm = {os.path.normcase(p) for p in existing}
@@ -456,6 +526,108 @@ def ensure_rerun_on_path(
     if prepended:
         target_env["PATH"] = os.pathsep.join(prepended + existing)
     return prepended
+
+
+def resolve_rerun_executable(
+    *,
+    executable: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    include_rerun_cli: Optional[bool] = None,
+) -> Optional[Path]:
+    """Resolve the exact path to the Rerun viewer executable across activated, unactivated, and minimal-PATH shells.
+
+    Search priority:
+      1. ``RERUN_CLI_PATH`` environment variable override (when pointing to an executable file).
+      2. Unresolved Python venv / executable directory (``<venv>/bin/rerun`` or ``Scripts/rerun.exe``)
+         and ``sys.prefix/{bin,Scripts}`` before following Python symlinks.
+      3. Bundled ``rerun_cli`` native binary (``Rerun.app/Contents/MacOS/Rerun`` on macOS, ``rerun(.exe)`` elsewhere).
+      4. Resolved Python executable directory and ``PATH`` lookup.
+    """
+    import shutil
+
+    target_env = os.environ if env is None else env
+    use_rerun_cli = (executable is None) if include_rerun_cli is None else bool(include_rerun_cli)
+
+    override = str(target_env.get("RERUN_CLI_PATH") or "").strip()
+    if override:
+        ov_path = Path(override).expanduser()
+        if _is_executable_file(ov_path):
+            return ov_path
+
+    exe_names = _rerun_executable_names()
+    for d in _rerun_candidate_dirs(executable=executable, env=target_env, include_rerun_cli=False):
+        for name in exe_names:
+            cand = d / name
+            if _is_executable_file(cand):
+                return cand
+
+    if use_rerun_cli:
+        try:
+            import rerun_cli  # type: ignore[import-not-found]
+
+            cli_file = getattr(rerun_cli, "__file__", None)
+            if cli_file:
+                cli_dir = Path(cli_file).resolve().parent
+                bundled_candidates: List[Path] = []
+                if sys.platform == "darwin":
+                    bundled_candidates.extend(
+                        [
+                            cli_dir / "Rerun.app" / "Contents" / "MacOS" / "Rerun",
+                            cli_dir / "rerun",
+                        ]
+                    )
+                elif sys.platform == "win32":
+                    bundled_candidates.extend(cli_dir / name for name in exe_names)
+                else:
+                    bundled_candidates.append(cli_dir / "rerun")
+                for cand in bundled_candidates:
+                    if _is_executable_file(cand):
+                        return cand
+        except Exception:
+            pass
+
+    path_str = target_env.get("PATH", "")
+    for name in exe_names:
+        found = shutil.which(name, path=path_str)
+        if found:
+            found_p = Path(found)
+            if _is_executable_file(found_p):
+                return found_p
+    return None
+
+
+def _require_rerun_executable(
+    *,
+    executable: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    include_rerun_cli: Optional[bool] = None,
+) -> Path:
+    """Resolve the Rerun viewer executable or raise an actionable ``FileNotFoundError``."""
+    exe = resolve_rerun_executable(
+        executable=executable,
+        env=env,
+        include_rerun_cli=include_rerun_cli,
+    )
+    if exe is not None:
+        return exe
+    target_env = os.environ if env is None else env
+    searched = [
+        str(d)
+        for d in _rerun_candidate_dirs(
+            executable=executable,
+            env=target_env,
+            include_rerun_cli=include_rerun_cli,
+        )
+    ]
+    path_val = target_env.get("PATH", "")
+    raise FileNotFoundError(
+        "Could not locate the Rerun viewer executable ('rerun').\n"
+        f"  Python executable : {executable or sys.executable}\n"
+        f"  Searched dirs     : {searched or ['<none>']}\n"
+        f"  PATH              : {path_val or '<empty>'}\n"
+        "Fix: install rerun-sdk into your virtual environment (`pip install rerun-sdk`) "
+        "or set RERUN_CLI_PATH=/path/to/rerun."
+    )
 
 
 def detect_low_ram_windows(*, threshold_gib: float = 9.0) -> bool:
@@ -520,14 +692,22 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
         rr.connect_grpc()
     else:
         ensure_rerun_on_path()
+        rerun_exe = _require_rerun_executable()
         rr.init(app_id, spawn=False)
         mem_limit = "256MiB" if sys.platform == "win32" else "512MiB"
         srv_limit = "64MiB" if sys.platform == "win32" else "128MiB"
         try:
             # Cap Rerun RAM so 10-hour continuous factory shifts never OOM-crash rerun.exe.
-            rr.spawn(memory_limit=mem_limit, server_memory_limit=srv_limit)
+            rr.spawn(
+                memory_limit=mem_limit,
+                server_memory_limit=srv_limit,
+                executable_path=str(rerun_exe),
+            )
         except TypeError:
-            rr.spawn()
+            try:
+                rr.spawn(memory_limit=mem_limit, server_memory_limit=srv_limit)
+            except TypeError:
+                rr.spawn()
 
 
 def _init_rerun_session(
@@ -944,11 +1124,28 @@ class GameViewer:
         self.visible = ()
         self.last_meter = 0.
         self.last_readings = None
+        ensure_rerun_on_path()
+        rerun_exe = _require_rerun_executable()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        self.viewer = rr.Viewer.spawn(port=port, memory_limit="700MiB", server_memory_limit="100MiB",
-                                      hide_welcome_screen=True, detach_process=False)
+        try:
+            self.viewer = rr.Viewer.spawn(
+                port=port,
+                memory_limit="700MiB",
+                server_memory_limit="100MiB",
+                hide_welcome_screen=True,
+                detach_process=False,
+                executable_path=str(rerun_exe),
+            )
+        except TypeError:
+            self.viewer = rr.Viewer.spawn(
+                port=port,
+                memory_limit="700MiB",
+                server_memory_limit="100MiB",
+                hide_welcome_screen=True,
+                detach_process=False,
+            )
         rr.init("PaXini Blind Challenge")
         rr.connect_grpc(self.viewer.url)
         print(f"[GAME] Rerun {self.viewer.url} | Scores: {game.path}", flush=True)
