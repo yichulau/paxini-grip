@@ -1,0 +1,1 @@
+SUPERSEDED. This dry run used min_episodes=5 and a cached snapshot as remote proof. The 6-episode PASS is not a current pass. Use pilot_checker.py on the evidence branch.

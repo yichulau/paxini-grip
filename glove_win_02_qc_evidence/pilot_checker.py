@@ -646,6 +646,16 @@ def evaluate_pilot(
     over_limit = {k: v for k, v in specimen_counts.items() if v > 3}
     gate_8_specimen_limit = missing_specimen_id == 0 and not over_limit and accepted_gold > 0
 
+    calibration_ids = set()
+    missing_calibration_id = 0
+    for item in ordered:
+        cid = item['meta'].get('calibration_id') or item['meta'].get('calibration_version')
+        if not cid:
+            missing_calibration_id += 1
+        else:
+            calibration_ids.add(str(cid))
+    gate_9_no_recalibration = missing_calibration_id == 0 and len(calibration_ids) == 1
+
     primary_dev = devices_seen.most_common(1)[0][0] if devices_seen else None
     primary_shift = shift_ids_seen.most_common(1)[0][0] if shift_ids_seen else None
     if hf_repo:
@@ -714,6 +724,11 @@ def evaluate_pilot(
             "tail3_cal_median_n": round(float(np.median(tail3_cal_series)), 3),
             "tail3_raw_median_n": round(float(np.median(tail3_raw_series)), 3),
             "broad_2lsb_tail_finger_episodes": dict(per_finger_broad_2lsb_tail_eps),
+        },
+        "9_no_recalibration": {
+            "passed": gate_9_no_recalibration,
+            "calibration_ids": sorted(calibration_ids),
+            "missing_calibration_id": missing_calibration_id,
         },
         "8_max_three_per_specimen": {
             "passed": gate_8_specimen_limit,

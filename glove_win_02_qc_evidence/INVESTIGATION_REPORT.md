@@ -9,7 +9,8 @@ Three separate records:
    - Earlier PR #25 integrity fixes remain at ed69418d409a6d4ecdf474a090a7ed37d058863b. These are software changes, not physical validation.
    - Evidence branch later commit f23a3117da547930f341852a3d36ea6ecde83626: --layout no longer drops episodes, and the stale report instructions were marked superseded.
    - PR #25 later commit 42174578a3420ab64bfb5eb7578db3de898e7035: baseline-drift and stuck-baseline messages tell the worker to stop and call the supervisor, and not to recalibrate. Windows CI run 53006628536 on 4217457 succeeded: 584 passed, 5 skipped.
-   - Current PR #25 head is 42174578a3420ab64bfb5eb7578db3de898e7035. Mentions of ed69418 below are the earlier Windows-build check, not the current head.
+   - PR #25 later commit 56bcef128e2f876460bb957dbe028f3d7caf3c02: English worker guide drift row says stop and call the supervisor, do not recalibrate. Windows CI run 53007960312 on 56bcef1 succeeded: 584 passed, 5 skipped.
+   - Current PR #25 head is 56bcef128e2f876460bb957dbe028f3d7caf3c02 unless a later commit on this branch supersedes it. Mentions of ed69418 in the historical Windows-build section are not the current head.
 3. Physical hardware validation: NONE so far. Do not call glove_win_02 healthy until a physical pilot passes.
 
 ## 1,215 versus 1,221
@@ -229,7 +230,7 @@ Full episode-level SHA-256 manifest saved to [`quarantine_episodes_manifest.csv`
 Based strictly on `.github/workflows/build-windows-installer.yml`, `packaging/windows/paxini_grip.iss`, `packaging/windows/build_standalone_windows.py`, and `packaging/windows/ADMIN_PROVISIONING.md` (note: this repo currently has `0` GitHub Releases and builds installers via GitHub Actions artifacts):
 
 1. **Merge PR #25 into `master`** (do NOT merge before YC is ready):
-   - PR #25 (`ws-c/parity-health-incomplete-release` @ `ed69418d409a6d4ecdf474a090a7ed37d058863b`) -> `master`.
+   - Do not merge. If YC later approves a merge, use the current PR #25 head, not ed69418.
    - Merging to `master` automatically triggers `.github/workflows/build-windows-installer.yml` (`on: push: branches: [master]`) on `windows-latest`.
 2. **Wait for the `master` workflow run to succeed & download the built artifacts:**
    - Open GitHub Actions -> **Build & Verify Windows x64 Standalone Installer** for the new `master` merge commit `<sha7>`.
