@@ -197,8 +197,92 @@ def test_finger_health_by_sensor_name_order_independent():
     assert res["by_sensor_name"]["Index-Tip"]["flatline_peak_fz_episodes"] == 2
     assert res["by_sensor_name"]["Index-Tip"]["explicit_dead_flag_episodes"] == 1
     assert res["by_sensor_name"]["Thumb-Tip"]["present_episodes"] == 1
-    assert res["by_sensor_name"]["Thumb-Tip"]["absent_episodes"] == 1
+    # On ep2 (3-finger drop from glove's modal Thumb/Index/Middle/Ring set), Thumb-Tip is missing
+    # while Little-Tip is not part of the configured sensor set (never flagged as missing).
+    assert res["by_sensor_name"]["Thumb-Tip"]["missing_from_configured_set_episodes"] == 1
+    assert res["by_sensor_name"]["Little-Tip"]["missing_from_configured_set_episodes"] == 0
+    assert res["by_sensor_name"]["Little-Tip"]["not_in_configured_set_episodes"] == 2
     assert res["by_sensor_name"]["Middle-Tip"]["flatline_peak_fz_episodes"] == 0
+
+
+def test_worker_glove_thumb_tip_not_flagged_as_missing_fault():
+    # Worker gloves configured as Index/Middle/Ring/Little; 1 episode drops Ring-Tip (<4 fingers)
+    eps = [
+        _make_ep(
+            sha=f"w{i}",
+            device_id="glove_win_02",
+            finger_names=["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+        )
+        for i in range(4)
+    ]
+    eps.append(
+        _make_ep(
+            sha="w_drop",
+            device_id="glove_win_02",
+            finger_names=["Index-Tip", "Middle-Tip", "Little-Tip"],
+        )
+    )
+    res = qm.compute_finger_health_metrics(eps)
+    assert res["under_4_finger_episodes"] == 1
+    assert res["by_sensor_name"]["Thumb-Tip"]["missing_from_configured_set_episodes"] == 0
+    assert res["by_sensor_name"]["Thumb-Tip"]["not_in_configured_set_episodes"] == 5
+    assert res["by_sensor_name"]["Ring-Tip"]["missing_from_configured_set_episodes"] == 1
+    assert res["by_sensor_name"]["Ring-Tip"]["not_in_configured_set_episodes"] == 0
+
+    # Recommendations must NOT blame Thumb-Tip as missing, while keeping Ring-Tip & <4 fingers
+    snap = {
+        "revision": "a" * 40,
+        "last_modified": "2026-12-31T02:00:00Z",
+        "resolved_via": "hf_api",
+        "all_files": ["shifts/2026-12-31/20261231_glove_win_02.zip"],
+        "skipped_protected_files": [],
+        "shift_zips": ["shifts/2026-12-31/20261231_glove_win_02.zip"],
+        "archive_occurrences": [],
+        "unique_meta_records": eps,
+        "unique_episodes": eps,
+        "sha_occurrences": {e["raw_tactile_sha256"]: [e] for e in eps},
+        "legacy_rows": [],
+    }
+    rep = qm.run_all_checks(snap, qm.DEFAULT_YC_TARGETS, None, datetime(2026, 12, 31, 4, 0, tzinfo=timezone.utc))
+    en_text = " ".join(rep["recommendations"]["english"])
+    assert "Thumb-Tip" not in en_text
+    assert "Ring-Tip missing from configured set in 1 episode(s)" in en_text
+
+
+def test_recommendations_pinch_limit_and_upper_bound_deficit_text():
+    # Auto-incremented batch triggers pinch limit recommendation & upper-bound deficit wording
+    auto_eps = [
+        _make_ep(
+            ep_id=f"ep_{i:04d}",
+            sha=f"a_{i}",
+            ts=f"2026-12-29T06:00:{i * 4:02d}+00:00",
+            batch_id="B20261229-SOFT-FRESH-R1",
+            specimen_id=f"B20261229-SOFT-FRESH-R1-S{i + 1:04d}",
+        )
+        for i in range(8)
+    ]
+    snap = {
+        "revision": "b" * 40,
+        "last_modified": "2026-12-31T02:00:00Z",
+        "resolved_via": "hf_api",
+        "all_files": ["shifts/2026-12-29/20261229_glove_win_02.zip"],
+        "skipped_protected_files": [],
+        "shift_zips": ["shifts/2026-12-29/20261229_glove_win_02.zip"],
+        "archive_occurrences": [],
+        "unique_meta_records": auto_eps,
+        "unique_episodes": auto_eps,
+        "sha_occurrences": {e["raw_tactile_sha256"]: [e] for e in auto_eps},
+        "legacy_rows": [],
+    }
+    rep = qm.run_all_checks(snap, qm.DEFAULT_YC_TARGETS, None, datetime(2026, 12, 31, 4, 0, tzinfo=timezone.utc))
+    en_text = " ".join(rep["recommendations"]["english"])
+    id_text = " ".join(rep["recommendations"]["bahasa_indonesia"])
+    assert "at most 3 accepted pinches per physical specimen under one fixed specimen ID" in en_text
+    assert "3-5 pinches" not in en_text
+    assert "maksimal 3 jepitan diterima per spesimen fisik dengan satu ID spesimen tetap" in id_text
+    assert "upper bound" in en_text.lower()
+    assert "est. 1–1 of 60" in en_text
+    assert "batas atas" in id_text.lower()
 
 
 def test_qc_rates_incomplete_release_and_baseline_drift():
@@ -526,7 +610,11 @@ def test_duplicate_metrics_and_compact_meta_extraction():
     assert dup["cross_session_bare_episode_id_reuses"] == 1
 
 
-def test_no_write_dry_run_preserves_missing_or_existing_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_no_write_dry_run_preserves_missing_or_existing_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
     state_file = tmp_path / "state.json"
     json_out = tmp_path / "out.json"
     md_out = tmp_path / "out.md"
@@ -561,4 +649,9 @@ def test_no_write_dry_run_preserves_missing_or_existing_state(tmp_path: Path, mo
     assert json_out.exists()
     assert md_out.exists()
     assert "## Rekomendasi Pengumpulan Data (Bahasa Indonesia)" in md_out.read_text(encoding="utf-8")
+    out_lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert len(out_lines) == 1
+    assert f"rev={'f' * 40}" in out_lines[0]
+    assert "session_boundary=YES" in out_lines[0]
+    assert "exit=0" in out_lines[0]
 

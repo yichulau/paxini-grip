@@ -196,8 +196,15 @@ CANONICAL_FINGERS: Tuple[str, ...] = (
     "Little-Tip",
 )
 
+# Legitimate 4-finger GEN4 glove sensor sets (worker gloves use Index..Little; some sessions use Thumb..Ring)
+STANDARD_4F_GLOVE_CONFIGS: Tuple[frozenset[str], ...] = (
+    frozenset({"Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"}),
+    frozenset({"Thumb-Tip", "Index-Tip", "Middle-Tip", "Ring-Tip"}),
+)
+
 _BATCH_DATE_RE = re.compile(r"B(20\d{2})(\d{2})(\d{2})\b")
 _SPECIMEN_SUFFIX_RE = re.compile(r"-S(\d+)$", re.IGNORECASE)
+_IMMUTABLE_SHIFT_ZIP_RE = re.compile(r"_[0-9a-f]{12}\.zip$")
 _SHIFT_PATH_RE = re.compile(
     r"^shifts/(\d{4}-\d{2}-\d{2})/\d{8}_([A-Za-z0-9_]+?)(?:_[0-9a-f]{12})?\.zip$"
 )
@@ -625,8 +632,8 @@ def fetch_metas_from_remote_zip(
     entries: Sequence[Mapping[str, Any]],
     *,
     timeout: int = 30,
-    coalesce_gap_bytes: int = 131072,
-    max_chunk_bytes: int = 4 * 1024 * 1024,
+    coalesce_gap_bytes: int = 262144,
+    max_chunk_bytes: int = 8 * 1024 * 1024,
 ) -> List[Tuple[str, Dict[str, Any]]]:
     """Fetch and parse selected ``*_meta.json`` entries via coalesced HTTP Range requests."""
     url = f"https://huggingface.co/datasets/{repo}/resolve/{rev}/{urllib.parse.quote(rel_path, safe='/')}"
@@ -830,6 +837,8 @@ def extract_compact_episode_meta(meta: Mapping[str, Any]) -> Dict[str, Any]:
     fcfg = meta.get("finger_configuration") if isinstance(meta.get("finger_configuration"), Mapping) else {}
     raw_fnames = meta.get("finger_names") or fcfg.get("finger_names") or []
     finger_names = [str(f).strip() for f in raw_fnames if str(f).strip()]
+    raw_cfg_fnames = fcfg.get("finger_names") or raw_fnames
+    configured_finger_names = [str(f).strip() for f in raw_cfg_fnames if str(f).strip()]
 
     health = (
         meta.get("calibration_and_sensor_health")
@@ -981,6 +990,7 @@ def extract_compact_episode_meta(meta: Mapping[str, Any]) -> Dict[str, Any]:
         "missing_frame_frac": _opt_float(diag.get("missing_frame_frac")),
         "max_sampling_gap_s": _opt_float(diag.get("max_sampling_gap_s")),
         "finger_names": finger_names,
+        "configured_finger_names": configured_finger_names,
         "dead_finger_flags": dead_finger_flags,
         "calibration_id": str(
             health.get("calibration_id")
@@ -1140,12 +1150,26 @@ def load_dataset_snapshot(
     )
 
     # 1. Central Directory index for this revision (cached atomically in one .json.gz)
+    # Also share a cross-revision cache for immutable content-hash-suffixed shift zips
+    # (*_<12hex>.zip) so incremental runs only fetch CDs for newly added/base zips.
     cd_cache_path = rev_dir / "cd_index.json.gz"
+    immutable_cd_path = cache_dir / "immutable_zip_cd_cache.json.gz"
     cd_index: Optional[Dict[str, Any]] = read_json_gz(cd_cache_path)
     if not isinstance(cd_index, dict) or set(cd_index.keys()) != set(shift_zips):
         existing_cd = cd_index if isinstance(cd_index, dict) else {}
-        missing_zips = [p for p in shift_zips if p not in existing_cd]
-        new_cd: Dict[str, Any] = {p: existing_cd[p] for p in shift_zips if p in existing_cd}
+        immutable_cd = read_json_gz(immutable_cd_path)
+        if not isinstance(immutable_cd, dict):
+            immutable_cd = {}
+        new_cd: Dict[str, Any] = {}
+        missing_zips: List[str] = []
+        for p in shift_zips:
+            if p in existing_cd:
+                new_cd[p] = existing_cd[p]
+            elif _IMMUTABLE_SHIFT_ZIP_RE.search(p) and p in immutable_cd:
+                new_cd[p] = immutable_cd[p]
+            else:
+                missing_zips.append(p)
+        immutable_dirty = False
         if missing_zips:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
                 futs = {
@@ -1154,9 +1178,15 @@ def load_dataset_snapshot(
                 }
                 for fut in concurrent.futures.as_completed(futs):
                     info = fut.result()
-                    new_cd[info["path"]] = info
+                    zp = info["path"]
+                    new_cd[zp] = info
+                    if _IMMUTABLE_SHIFT_ZIP_RE.search(zp):
+                        immutable_cd[zp] = info
+                        immutable_dirty = True
         cd_index = {p: new_cd[p] for p in shift_zips}
         atomic_write_json_gz(cd_cache_path, cd_index)
+        if immutable_dirty:
+            atomic_write_json_gz(immutable_cd_path, immutable_cd)
 
     # 2. Global compact metadata cache keyed by (crc32, file_size)
     compact_cache_path = cache_dir / "compact_metas_cache.json.gz"
@@ -1754,54 +1784,90 @@ def compute_finger_health_metrics(
     *,
     dead_peak_fz_threshold_n: float = 0.05,
 ) -> Dict[str, Any]:
-    """Check 5: Missing or dead fingers strictly by sensor NAME (never array position)."""
+    """Check 5: Missing or dead fingers strictly by sensor NAME (never array position).
+
+    Evaluates missing sensors strictly against each episode's configured sensor set
+    (``finger_configuration.finger_names`` or that glove's modal 4-finger layout), and
+    tracks sensors outside the configured layout separately under
+    ``not_in_configured_set_episodes`` so non-configured fingers (e.g. ``Thumb-Tip`` on
+    ``Index/Middle/Ring/Little`` worker gloves) are never flagged as faults.
+    """
     n_total = len(episodes)
     config_counts: Dict[str, int] = collections.Counter()
     presence_by_name: Dict[str, int] = collections.Counter()
+    missing_from_config_by_name: Dict[str, int] = collections.Counter()
+    not_in_config_by_name: Dict[str, int] = collections.Counter()
     explicit_dead_by_name: Dict[str, int] = collections.Counter()
     flatline_by_name: Dict[str, int] = collections.Counter()
     sensor_fault_episodes = 0
     under_4_finger_episodes = 0
     under_4_missing_names: Dict[str, int] = collections.Counter()
 
-    # Per-glove tracking by sensor name
+    # Group by glove first so we can determine each glove's modal 4-finger configured set
     glove_eps: Dict[str, List[Mapping[str, Any]]] = collections.defaultdict(list)
     for ep in episodes:
         glove_eps[str(ep.get("device_id") or "unknown")].append(ep)
 
-        fnames = [str(f) for f in (ep.get("finger_names") or []) if str(f)]
-        config_key = ", ".join(fnames) if fnames else "(none)"
-        config_counts[config_key] += 1
-        fset = set(fnames)
-        for fn in fset:
-            presence_by_name[fn] += 1
+    glove_modal_4f: Dict[str, frozenset[str]] = {}
+    for g, geps in glove_eps.items():
+        four_sets: Dict[frozenset[str], int] = collections.Counter()
+        for e in geps:
+            cnames = e.get("configured_finger_names") or e.get("finger_names") or []
+            fs = frozenset(str(f) for f in cnames if str(f))
+            if len(fs) >= 4:
+                four_sets[fs] += 1
+        if four_sets:
+            # Deterministic tie-break by sorted sensor names
+            glove_modal_4f[g] = min(
+                four_sets.keys(),
+                key=lambda s: (-four_sets[s], tuple(sorted(s))),
+            )
 
-        if len(fset) < 4:
-            under_4_finger_episodes += 1
-            for canon in CANONICAL_FINGERS:
-                if canon not in fset:
-                    under_4_missing_names[canon] += 1
+    def _classify_episode_sensors(
+        ep: Mapping[str, Any],
+        modal_4f: Optional[frozenset[str]],
+    ) -> Tuple[Set[str], Set[str], Set[str]]:
+        active = {str(f) for f in (ep.get("finger_names") or []) if str(f)}
+        declared = {
+            str(f)
+            for f in (ep.get("configured_finger_names") or ep.get("finger_names") or [])
+            if str(f)
+        }
+        # Valid full 4-finger configuration: matches declared (>=4) AND either equals the
+        # glove's modal 4-finger layout or is one of the standard 4-finger GEN4 layouts.
+        is_valid_full_config = (
+            len(active) >= 4
+            and not (declared - active)
+            and (
+                (modal_4f is not None and frozenset(active) == modal_4f)
+                or frozenset(active) in STANDARD_4F_GLOVE_CONFIGS
+                or modal_4f is None
+            )
+        )
+        if is_valid_full_config:
+            expected = active
+        elif declared - active:
+            expected = declared
+        elif modal_4f is not None:
+            expected = set(modal_4f)
+        else:
+            expected = declared or active
 
-        for fn, is_dead in (ep.get("dead_finger_flags") or {}).items():
-            if is_dead:
-                explicit_dead_by_name[str(fn)] += 1
-
-        if ep.get("sensor_faults"):
-            sensor_fault_episodes += 1
-
-        pf_peak = ep.get("per_finger_peak_fz_n") or {}
-        for fn in fset:
-            if fn in pf_peak and float(pf_peak[fn]) <= dead_peak_fz_threshold_n:
-                flatline_by_name[fn] += 1
+        missing = expected - active
+        not_configured = set(CANONICAL_FINGERS) - (active | expected)
+        return active, missing, not_configured
 
     # Per-glove breakdown & consecutive flatline streaks per sensor name
     by_glove: Dict[str, Dict[str, Any]] = {}
     for g in sorted(glove_eps.keys()):
         geps = sorted(glove_eps[g], key=lambda e: str(e.get("timestamp") or ""))
+        modal_4f = glove_modal_4f.get(g)
         g_configs = collections.Counter(
             ", ".join(str(f) for f in (e.get("finger_names") or [])) for e in geps
         )
         g_present: Dict[str, int] = collections.Counter()
+        g_missing_cfg: Dict[str, int] = collections.Counter()
+        g_not_cfg: Dict[str, int] = collections.Counter()
         g_flat: Dict[str, int] = collections.Counter()
         g_dead_flag: Dict[str, int] = collections.Counter()
         cur_streak: Dict[str, int] = collections.Counter()
@@ -1809,17 +1875,40 @@ def compute_finger_health_metrics(
         g_under_4 = 0
 
         for e in geps:
-            fset = {str(f) for f in (e.get("finger_names") or []) if str(f)}
+            fnames = [str(f) for f in (e.get("finger_names") or []) if str(f)]
+            config_key = ", ".join(fnames) if fnames else "(none)"
+            config_counts[config_key] += 1
+
+            fset, missing_set, not_cfg_set = _classify_episode_sensors(e, modal_4f)
             if len(fset) < 4:
+                under_4_finger_episodes += 1
                 g_under_4 += 1
+                for mfn in missing_set:
+                    under_4_missing_names[mfn] += 1
+
+            for mfn in missing_set:
+                missing_from_config_by_name[mfn] += 1
+                g_missing_cfg[mfn] += 1
+            for nfn in not_cfg_set:
+                not_in_config_by_name[nfn] += 1
+                g_not_cfg[nfn] += 1
+
+            if e.get("sensor_faults"):
+                sensor_fault_episodes += 1
+
             pf = e.get("per_finger_peak_fz_n") or {}
             dflags = e.get("dead_finger_flags") or {}
+            for fn, is_dead in dflags.items():
+                if is_dead:
+                    explicit_dead_by_name[str(fn)] += 1
+                    g_dead_flag[str(fn)] += 1
+
             for fn in sorted(fset):
+                presence_by_name[fn] += 1
                 g_present[fn] += 1
-                if dflags.get(fn):
-                    g_dead_flag[fn] += 1
                 is_flat = fn in pf and float(pf[fn]) <= dead_peak_fz_threshold_n
                 if is_flat:
+                    flatline_by_name[fn] += 1
                     g_flat[fn] += 1
                     cur_streak[fn] += 1
                     if cur_streak[fn] > max_streak[fn]:
@@ -1834,7 +1923,8 @@ def compute_finger_health_metrics(
             fl = g_flat.get(fn, 0)
             per_sensor[fn] = {
                 "present_episodes": pres,
-                "absent_episodes": len(geps) - pres,
+                "missing_from_configured_set_episodes": g_missing_cfg.get(fn, 0),
+                "not_in_configured_set_episodes": g_not_cfg.get(fn, 0),
                 "present_rate_pct": pct(pres, len(geps)),
                 "explicit_dead_flag_episodes": g_dead_flag.get(fn, 0),
                 "flatline_peak_fz_episodes": fl,
@@ -1843,6 +1933,7 @@ def compute_finger_health_metrics(
             }
         by_glove[g] = {
             "episodes": len(geps),
+            "modal_configured_set": sorted(modal_4f) if modal_4f else [],
             "under_4_finger_episodes": g_under_4,
             "finger_configs": dict(sorted(g_configs.items(), key=lambda kv: (-kv[1], kv[0]))),
             "by_sensor_name": per_sensor,
@@ -1852,7 +1943,8 @@ def compute_finger_health_metrics(
     overall_by_name = {
         fn: {
             "present_episodes": presence_by_name.get(fn, 0),
-            "absent_episodes": n_total - presence_by_name.get(fn, 0),
+            "missing_from_configured_set_episodes": missing_from_config_by_name.get(fn, 0),
+            "not_in_configured_set_episodes": not_in_config_by_name.get(fn, 0),
             "present_rate_pct": pct(presence_by_name.get(fn, 0), n_total),
             "explicit_dead_flag_episodes": explicit_dead_by_name.get(fn, 0),
             "flatline_peak_fz_episodes": flatline_by_name.get(fn, 0),
@@ -2740,42 +2832,72 @@ def compute_target_gaps_and_recommendations(
             f"Do NOT treat historical raw specimen IDs ({spec['raw_specimen_ids_gold']} GOLD IDs) as "
             f"independent loaves: {spec['auto_increment_batch_count']}/{batches['total_batches']} batches "
             f"auto-incremented specimen ID on every GOLD pinch. Collect verified independent physical specimens "
-            f"(3-5 pinches per physical item under one fixed specimen ID)."
+            f"(at most 3 accepted pinches per physical specimen under one fixed specimen ID)."
         )
         id_recs.append(
             f"JANGAN anggap ID spesimen historis ({spec['raw_specimen_ids_gold']} ID GOLD) sebagai roti fisik "
             f"yang independen: {spec['auto_increment_batch_count']}/{batches['total_batches']} batch menaikkan "
             f"ID spesimen secara otomatis di setiap jepitan GOLD. Kumpulkan spesimen fisik independen yang terverifikasi "
-            f"(3-5 jepitan per satu roti fisik dengan satu ID spesimen tetap)."
+            f"(maksimal 3 jepitan diterima per spesimen fisik dengan satu ID spesimen tetap)."
         )
 
     need_en_parts: List[str] = []
     need_id_parts: List[str] = []
+    any_est_deficit = False
     for cls in ordered_classes:
         g = per_class_gap[cls]
         if g["specimen_deficit_conservative"] > 0:
-            est_tag = " (est. conservative)" if g["is_estimate"] else ""
-            need_en_parts.append(
-                f"{g['specimen_deficit_conservative']} {CLASS_DISPLAY_EN[cls]} "
-                f"(need {g['batch_deficit']} more batch(es))" if g["batch_deficit"] > 0
-                else f"{g['specimen_deficit_conservative']} {CLASS_DISPLAY_EN[cls]}"
-            )
-            need_id_parts.append(
-                f"{g['specimen_deficit_conservative']} {CLASS_DISPLAY_ID[cls]} "
-                f"(butuh {g['batch_deficit']} batch lagi)" if g["batch_deficit"] > 0
-                else f"{g['specimen_deficit_conservative']} {CLASS_DISPLAY_ID[cls]}"
-            )
+            tgt = g["target_specimens"]
+            lo = g["conservative_estimate"]
+            hi = g["pause_cluster_60s_estimate"]
+            if g["is_estimate"]:
+                any_est_deficit = True
+                range_en = f"est. {lo}–{hi} of {tgt}"
+                range_id = f"est. {lo}–{hi} dari {tgt}"
+                b_en = f"; need {g['batch_deficit']} more batch(es)" if g["batch_deficit"] > 0 else ""
+                b_id = f"; butuh {g['batch_deficit']} batch lagi" if g["batch_deficit"] > 0 else ""
+                need_en_parts.append(
+                    f"up to {g['specimen_deficit_conservative']} {CLASS_DISPLAY_EN[cls]} ({range_en}{b_en})"
+                )
+                need_id_parts.append(
+                    f"hingga {g['specimen_deficit_conservative']} {CLASS_DISPLAY_ID[cls]} ({range_id}{b_id})"
+                )
+            else:
+                b_en = f" (need {g['batch_deficit']} more batch(es))" if g["batch_deficit"] > 0 else ""
+                b_id = f" (butuh {g['batch_deficit']} batch lagi)" if g["batch_deficit"] > 0 else ""
+                need_en_parts.append(
+                    f"{g['specimen_deficit_conservative']} {CLASS_DISPLAY_EN[cls]}{b_en}"
+                )
+                need_id_parts.append(
+                    f"{g['specimen_deficit_conservative']} {CLASS_DISPLAY_ID[cls]}{b_id}"
+                )
     if need_en_parts:
-        en.append(
-            "Priority physical specimen collection deficits (conservative verified count): we need "
-            + "; ".join(need_en_parts)
-            + "."
-        )
-        id_recs.append(
-            "Prioritas kekurangan spesimen fisik (hitungan konservatif terverifikasi): kita membutuhkan "
-            + "; ".join(need_id_parts)
-            + "."
-        )
+        if any_est_deficit:
+            en.append(
+                "Priority physical specimen collection deficits (upper bound — true historical physical specimen "
+                "counts are unknown and lie between the conservative 1-per-batch lower bound and the 60s-pause "
+                "heuristic, so these deficits are upper bounds rather than exact needs): we need "
+                + "; ".join(need_en_parts)
+                + "."
+            )
+            id_recs.append(
+                "Prioritas kekurangan spesimen fisik (batas atas — jumlah spesimen fisik historis yang sebenarnya "
+                "tidak diketahui dan berada di antara batas bawah konservatif 1-per-batch dan estimasi jeda 60 detik, "
+                "sehingga angka ini adalah batas atas dan bukan kebutuhan pasti): kita membutuhkan "
+                + "; ".join(need_id_parts)
+                + "."
+            )
+        else:
+            en.append(
+                "Priority physical specimen collection deficits: we need "
+                + "; ".join(need_en_parts)
+                + "."
+            )
+            id_recs.append(
+                "Prioritas kekurangan spesimen fisik: kita membutuhkan "
+                + "; ".join(need_id_parts)
+                + "."
+            )
 
     # Flag over-represented class if imbalance is high
     imb_all = cls_bal.get("imbalance_ratio_all")
@@ -2844,19 +2966,41 @@ def compute_target_gaps_and_recommendations(
             f"dan jeda >=0,3 detik setelah setiap jepitan sebelum menyentuh roti berikutnya."
         )
 
-    # Missing / flatline sensors by name
-    thumb_absent = fingers["by_sensor_name"].get("Thumb-Tip", {}).get("absent_episodes", 0)
-    idx_flat = fingers["by_sensor_name"].get("Index-Tip", {}).get("flatline_peak_fz_episodes", 0)
-    if thumb_absent > 0 or fingers["under_4_finger_episodes"] > 0 or idx_flat > 20:
+    # Missing / flatline sensors by name (strictly within configured sensor sets — never flag
+    # non-configured sensors like Thumb-Tip on Index/Middle/Ring/Little worker gloves)
+    missing_issues_en: List[str] = []
+    missing_issues_id: List[str] = []
+    flatline_issues_en: List[str] = []
+    flatline_issues_id: List[str] = []
+    for fn, fs in sorted(fingers["by_sensor_name"].items()):
+        m_cnt = int(fs.get("missing_from_configured_set_episodes", 0))
+        if m_cnt > 0:
+            missing_issues_en.append(f"{fn} missing from configured set in {m_cnt} episode(s)")
+            missing_issues_id.append(f"{fn} hilang dari set terkonfigurasi di {m_cnt} episode")
+        fl_cnt = int(fs.get("flatline_peak_fz_episodes", 0))
+        if fl_cnt > 20 or (fs.get("present_episodes", 0) >= 10 and fs.get("flatline_rate_pct", 0.0) >= 5.0):
+            flatline_issues_en.append(f"{fn} read <=0.05 N (flatline/no-contact) in {fl_cnt} episode(s)")
+            flatline_issues_id.append(f"{fn} terbaca <=0,05 N (datar/tanpa kontak) di {fl_cnt} episode")
+
+    if missing_issues_en or flatline_issues_en or fingers["under_4_finger_episodes"] > 0:
+        parts_en: List[str] = []
+        parts_id: List[str] = []
+        if fingers["under_4_finger_episodes"] > 0:
+            parts_en.append(f"{fingers['under_4_finger_episodes']} episodes had <4 fingers connected")
+            parts_id.append(f"{fingers['under_4_finger_episodes']} episode hanya memiliki <4 jari terhubung")
+        parts_en.extend(missing_issues_en)
+        parts_id.extend(missing_issues_id)
+        parts_en.extend(flatline_issues_en)
+        parts_id.extend(flatline_issues_id)
         en.append(
-            f"Inspect fingertip sensors by name before each shift: Thumb-Tip was absent in {thumb_absent} episodes, "
-            f"{fingers['under_4_finger_episodes']} episodes had <4 fingers connected, and Index-Tip read <=0.05 N "
-            f"(flatline/no-contact) in {idx_flat} episodes. Verify connectors and run open-hand tare calibration."
+            "Inspect fingertip sensors by name before each shift: "
+            + "; ".join(parts_en)
+            + ". Verify connectors and run open-hand tare calibration."
         )
         id_recs.append(
-            f"Periksa sensor ujung jari berdasarkan nama sebelum shift: Thumb-Tip tidak hadir di {thumb_absent} episode, "
-            f"{fingers['under_4_finger_episodes']} episode hanya memiliki <4 jari terhubung, dan Index-Tip terbaca <=0,05 N "
-            f"(datar/tanpa kontak) di {idx_flat} episode. Periksa kabel konektor dan jalankan kalibrasi tare tangan terbuka."
+            "Periksa sensor ujung jari berdasarkan nama sebelum shift: "
+            + "; ".join(parts_id)
+            + ". Periksa kabel konektor dan jalankan kalibrasi tare tangan terbuka."
         )
 
     # 6. Negative controls
@@ -3121,12 +3265,24 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- Episodes with `<4` connected fingers: `{c5['under_4_finger_episodes']}` ({c5['under_4_finger_rate_pct']:.1f}%); "
         f"explicit `sensor_faults`: `{c5['sensor_fault_episodes']}`."
     )
-    lines.append("| Sensor Name | Present Eps (%) | Absent Eps | Explicit Dead Flag | Flatline <=0.05 N (%) |")
-    lines.append("| :--- | ---: | ---: | ---: | ---: |")
+    not_cfg_notes = [
+        f"`{fn}` ({fs['not_in_configured_set_episodes']} eps)"
+        for fn, fs in sorted(c5["by_sensor_name"].items())
+        if fs.get("not_in_configured_set_episodes", 0) > 0
+    ]
+    if not_cfg_notes:
+        lines.append(
+            f"- Sensors not in configured 4-finger sensor set (not counted as faults): {', '.join(not_cfg_notes)}."
+        )
+    lines.append(
+        "| Sensor Name | Present Eps (%) | Missing From Config | Not In Config Set | Explicit Dead Flag | Flatline <=0.05 N (%) |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
     for fn, fs in c5["by_sensor_name"].items():
         lines.append(
             f"| `{fn}` | {fs['present_episodes']} ({fs['present_rate_pct']:.1f}%) | "
-            f"{fs['absent_episodes']} | {fs['explicit_dead_flag_episodes']} | "
+            f"{fs['missing_from_configured_set_episodes']} | {fs['not_in_configured_set_episodes']} | "
+            f"{fs['explicit_dead_flag_episodes']} | "
             f"{fs['flatline_peak_fz_episodes']} ({fs['flatline_rate_pct']:.1f}%) |"
         )
     lines.append("")
@@ -3285,8 +3441,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--json-out", default=None, help="Optional path to write structured JSON report.")
     p.add_argument("--report-out", default=None, help="Optional path to write Markdown report (EN + ID).")
     p.add_argument("--no-write", action="store_true", help="Dry run: do not modify the state file.")
-    p.add_argument("--quiet", action="store_true", help="Do not print Markdown report to stdout.")
-    p.add_argument("--workers", type=int, default=12, help="Concurrent HTTP Range fetch workers (default: 12).")
+    p.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress full Markdown report on stdout; print a one-line status trace instead.",
+    )
+    p.add_argument("--workers", type=int, default=16, help="Concurrent HTTP Range fetch workers (default: 16).")
     p.add_argument("--timeout", type=int, default=30, help="HTTP timeout in seconds (default: 30).")
     p.add_argument("--now-utc", default=None, help="Optional ISO-8601 UTC timestamp override for determinism.")
     return p
@@ -3328,7 +3488,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             next_state = build_next_state(report, snapshot, prev_state)
             atomic_write_json(state_path, next_state)
 
-        if not args.quiet:
+        if args.quiet:
+            c13 = report["checks"]["check_13_hf_sync"]
+            s = report["summary"]
+            sys.stdout.write(
+                f"qc_monitor status=OK rev={c13['current_revision']} "
+                f"session_boundary={'YES' if c13['session_boundary_detected'] else 'NO'} "
+                f"new_rev={c13['is_new_revision']} episodes={s['unique_episodes']} "
+                f"gold={s['gold_episodes']} exit=0\n"
+            )
+        else:
             sys.stdout.write(markdown)
             if not markdown.endswith("\n"):
                 sys.stdout.write("\n")
