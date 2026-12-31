@@ -1,0 +1,62 @@
+{
+  "schema": "paxini_ws_d1_parity_report_v1",
+  "generated_at_utc": "2026-12-31T08:33:58+00:00",
+  "overall_passed": true,
+  "checkpoint_integrity": {
+    "checkpoint_path": "models/bakery_tacnet_v2.npz",
+    "checkpoint_sha256": "01bee60782b910157c72c6b8d0809f7f90a32afadc36d2b5132051939f44cdc7",
+    "checkpoint_size_bytes": 888676,
+    "meta_path": "models/bakery_tacnet_v2_meta.json",
+    "meta_sha256": "2dfd2f97015a693a97b481576d78b79f9214e52608489fc2de9e53654bee6553",
+    "architecture": "tacnet_v2_spatial",
+    "model_generation": 5,
+    "class_names": [
+      "croissant|verified_fresh",
+      "croissant|verified_stale",
+      "soft_bun|verified_fresh",
+      "soft_bun|verified_stale",
+      "white_sandwich_bread|verified_fresh",
+      "white_sandwich_bread|verified_stale"
+    ],
+    "n_required_weight_keys": 52,
+    "n_present_keys": 53,
+    "missing_keys": [],
+    "total_parameters": 218810,
+    "non_finite_keys": [],
+    "all_stds_positive": true,
+    "temperature": 1.199547,
+    "ood_threshold": 21.333536,
+    "ood_inv_cov_symmetry_err": 0.0,
+    "ood_inv_cov_min_eigenvalue": 3.640384,
+    "ood_inv_cov_max_eigenvalue": 64.741907,
+    "ood_inv_cov_spd": true,
+    "passed": true
+  },
+  "float64_reference_parity": {
+    "n_samples_checked": 71,
+    "views_checked": {
+      "4f": 35,
+      "sim_2f_index_middle": 36
+    },
+    "max_abs_logit_diff": 3.3356221084135385e-06,
+    "max_abs_prob_diff": 5.560216964628495e-07,
+    "max_abs_embed_diff": 2.1509144927378543e-06,
+    "max_abs_ood_dist_diff": 8.763686050627939e-06,
+    "argmax_agreement_rate": 1.0,
+    "ood_flag_agreement_rate": 1.0,
+    "repeat_call_determinism_max_diff": 0.0,
+    "tolerance_logits": 0.0001,
+    "passed": true
+  },
+  "bn_folding_math_parity": {
+    "passed": true,
+    "conv1d_bn_max_abs_diff": 3.050653059055719e-07,
+    "linear_bn_max_abs_diff": 1.4706192175140131e-07,
+    "tolerance": 1e-05
+  },
+  "pytorch_runtime_parity": {
+    "torch_available": false,
+    "passed": null,
+    "note": "PyTorch is not installed in this Mac Studio CPU inference environment (heavy GPU PyTorch training runs on Google Colab). Numerical parity is verified via the independent float64 reference implementation + exact BatchNorm-folding equivalence proof; run this same function on Colab to verify live PyTorch kernel agreement."
+  }
+}

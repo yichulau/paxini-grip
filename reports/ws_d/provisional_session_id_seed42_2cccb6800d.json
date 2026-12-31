@@ -10,7 +10,7 @@
     "active_contact_tactile_sha256"
   ],
   "dataset_sha256": "926103f722b5b7ff99b33a25d997d961df558a07ee8f9026c49b1e84eafd38b1",
-  "created_at_utc": "2026-12-31T08:14:42+00:00",
+  "created_at_utc": "2026-12-31T08:34:00+00:00",
   "split_counts": {
     "test": 1045,
     "train": 1194
@@ -2282,7 +2282,7 @@
   },
   "metadata": {
     "seed": 42,
-    "test_fraction": 0.2,
+    "test_fraction": 0.25,
     "diagnostics": {
       "group_field": "session_id",
       "distinct_groups": 6,

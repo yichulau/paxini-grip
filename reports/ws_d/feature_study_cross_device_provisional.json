@@ -1,0 +1,5261 @@
+{
+  "schema": "paxini_ws_d4_feature_study_v1",
+  "generated_at_utc": "2026-12-31T08:40:16+00:00",
+  "split_status": "PROVISIONAL",
+  "split_manifest_id": "provisional_specimen_seed42_5add710ff1",
+  "dataset_sha256": "926103f722b5b7ff99b33a25d997d961df558a07ee8f9026c49b1e84eafd38b1",
+  "feature_rankings_4f": {
+    "available": true,
+    "view": "4f",
+    "joint_6class_permutation": {
+      "base_macro_f1": 0.4989,
+      "n_test": 419,
+      "ranked_features": [
+        {
+          "feature": "peak_kpa_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.09786,
+          "perm_f1_drop_std": 0.01359
+        },
+        {
+          "feature": "shear_ratio_mu_max",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.03972,
+          "perm_f1_drop_std": 0.0134
+        },
+        {
+          "feature": "peak_compliance_mm2_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.01936,
+          "perm_f1_drop_std": 0.00929
+        },
+        {
+          "feature": "spatial_top5_taxel_share",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.01719,
+          "perm_f1_drop_std": 0.00777
+        },
+        {
+          "feature": "spatial_crackle_map_mean",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": 0.01673,
+          "perm_f1_drop_std": 0.00894
+        },
+        {
+          "feature": "spatial_shear_map_mean",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.01521,
+          "perm_f1_drop_std": 0.00768
+        },
+        {
+          "feature": "active_taxel_frac_peak",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.01238,
+          "perm_f1_drop_std": 0.00735
+        },
+        {
+          "feature": "early_compliance_mm2_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.00899,
+          "perm_f1_drop_std": 0.01299
+        },
+        {
+          "feature": "spatial_crackle_map_max",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": 0.00885,
+          "perm_f1_drop_std": 0.00572
+        },
+        {
+          "feature": "finger_force_cv",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00512,
+          "perm_f1_drop_std": 0.00819
+        },
+        {
+          "feature": "spatial_hysteresis_l1",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": 0.00466,
+          "perm_f1_drop_std": 0.0051
+        },
+        {
+          "feature": "spatial_roughness_mean",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.00392,
+          "perm_f1_drop_std": 0.00683
+        },
+        {
+          "feature": "duration_s",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00372,
+          "perm_f1_drop_std": 0.00808
+        },
+        {
+          "feature": "crackle_drops_mean",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": 0.00282,
+          "perm_f1_drop_std": 0.00673
+        },
+        {
+          "feature": "yuan_comp_ratio_60",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.00158,
+          "perm_f1_drop_std": 0.00526
+        },
+        {
+          "feature": "finger_compliance_cv",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00134,
+          "perm_f1_drop_std": 0.00601
+        },
+        {
+          "feature": "shear_ratio_mu_mean",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.00037,
+          "perm_f1_drop_std": 0.01133
+        },
+        {
+          "feature": "active_finger_count",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00036,
+          "perm_f1_drop_std": 0.00763
+        },
+        {
+          "feature": "spatial_active_frac_peak",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.00034,
+          "perm_f1_drop_std": 0.00642
+        },
+        {
+          "feature": "rise_time_s",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.0003,
+          "perm_f1_drop_std": 0.00747
+        },
+        {
+          "feature": "yuan_comp_ratio_100",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": -0.00085,
+          "perm_f1_drop_std": 0.00509
+        },
+        {
+          "feature": "spatial_top15_taxel_share",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00107,
+          "perm_f1_drop_std": 0.00527
+        },
+        {
+          "feature": "hysteresis_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": -0.00122,
+          "perm_f1_drop_std": 0.0056
+        },
+        {
+          "feature": "spatial_cross_finger_disagree",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": -0.00216,
+          "perm_f1_drop_std": 0.0084
+        },
+        {
+          "feature": "spatial_pressure_entropy",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00249,
+          "perm_f1_drop_std": 0.00678
+        },
+        {
+          "feature": "crackle_drops_max",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": -0.00261,
+          "perm_f1_drop_std": 0.0043
+        },
+        {
+          "feature": "relax_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": -0.00279,
+          "perm_f1_drop_std": 0.00793
+        },
+        {
+          "feature": "fz_slope_norm",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": -0.00329,
+          "perm_f1_drop_std": 0.00686
+        },
+        {
+          "feature": "spatial_active_frac_release",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00366,
+          "perm_f1_drop_std": 0.00741
+        },
+        {
+          "feature": "springback_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": -0.00496,
+          "perm_f1_drop_std": 0.00617
+        },
+        {
+          "feature": "yuan_comp_ratio_40",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": -0.00515,
+          "perm_f1_drop_std": 0.00901
+        },
+        {
+          "feature": "spatial_active_frac_load",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00641,
+          "perm_f1_drop_std": 0.00598
+        },
+        {
+          "feature": "yuan_comp_ratio_80",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": -0.00752,
+          "perm_f1_drop_std": 0.00455
+        },
+        {
+          "feature": "rise_to_dur_ratio",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": -0.00759,
+          "perm_f1_drop_std": 0.00521
+        },
+        {
+          "feature": "crackle_fft_bandpower_15_45hz",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": -0.00779,
+          "perm_f1_drop_std": 0.00696
+        },
+        {
+          "feature": "taxel_cv_mean",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00824,
+          "perm_f1_drop_std": 0.00848
+        },
+        {
+          "feature": "shear_sign_reversal_rate",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": -0.0106,
+          "perm_f1_drop_std": 0.01123
+        },
+        {
+          "feature": "yuan_comp_ratio_20",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": -0.01242,
+          "perm_f1_drop_std": 0.00737
+        },
+        {
+          "feature": "shear_ratio_mu_std",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": -0.01251,
+          "perm_f1_drop_std": 0.00685
+        },
+        {
+          "feature": "spatial_finger_force_dominance",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": -0.01382,
+          "perm_f1_drop_std": 0.00735
+        }
+      ]
+    },
+    "blind_3sku_permutation": {
+      "base_macro_f1": 0.6463,
+      "n_test": 419,
+      "ranked_features": [
+        {
+          "feature": "peak_kpa_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.09009,
+          "perm_f1_drop_std": 0.01486
+        },
+        {
+          "feature": "shear_ratio_mu_max",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.02637,
+          "perm_f1_drop_std": 0.01001
+        },
+        {
+          "feature": "duration_s",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.02391,
+          "perm_f1_drop_std": 0.00767
+        },
+        {
+          "feature": "taxel_cv_mean",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.02238,
+          "perm_f1_drop_std": 0.00781
+        },
+        {
+          "feature": "spatial_finger_force_dominance",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.01953,
+          "perm_f1_drop_std": 0.00372
+        },
+        {
+          "feature": "yuan_comp_ratio_40",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.0156,
+          "perm_f1_drop_std": 0.0084
+        },
+        {
+          "feature": "active_finger_count",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.01426,
+          "perm_f1_drop_std": 0.00921
+        },
+        {
+          "feature": "active_taxel_frac_peak",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.01386,
+          "perm_f1_drop_std": 0.00697
+        },
+        {
+          "feature": "spatial_active_frac_load",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.01347,
+          "perm_f1_drop_std": 0.00446
+        },
+        {
+          "feature": "spatial_crackle_map_mean",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": 0.01328,
+          "perm_f1_drop_std": 0.00853
+        },
+        {
+          "feature": "yuan_comp_ratio_80",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.01282,
+          "perm_f1_drop_std": 0.00906
+        },
+        {
+          "feature": "spatial_shear_map_mean",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.01237,
+          "perm_f1_drop_std": 0.00498
+        },
+        {
+          "feature": "spatial_hysteresis_l1",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": 0.01208,
+          "perm_f1_drop_std": 0.0087
+        },
+        {
+          "feature": "spatial_pressure_entropy",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.01143,
+          "perm_f1_drop_std": 0.00642
+        },
+        {
+          "feature": "yuan_comp_ratio_100",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.01132,
+          "perm_f1_drop_std": 0.00783
+        },
+        {
+          "feature": "yuan_comp_ratio_20",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.01124,
+          "perm_f1_drop_std": 0.00547
+        },
+        {
+          "feature": "peak_compliance_mm2_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.0105,
+          "perm_f1_drop_std": 0.00682
+        },
+        {
+          "feature": "relax_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": 0.0093,
+          "perm_f1_drop_std": 0.00641
+        },
+        {
+          "feature": "shear_ratio_mu_mean",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.00782,
+          "perm_f1_drop_std": 0.00726
+        },
+        {
+          "feature": "spatial_active_frac_release",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.00669,
+          "perm_f1_drop_std": 0.00406
+        },
+        {
+          "feature": "finger_compliance_cv",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00661,
+          "perm_f1_drop_std": 0.00532
+        },
+        {
+          "feature": "spatial_cross_finger_disagree",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00527,
+          "perm_f1_drop_std": 0.0083
+        },
+        {
+          "feature": "hysteresis_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": 0.00463,
+          "perm_f1_drop_std": 0.00372
+        },
+        {
+          "feature": "spatial_top5_taxel_share",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.00438,
+          "perm_f1_drop_std": 0.00579
+        },
+        {
+          "feature": "spatial_active_frac_peak",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.00412,
+          "perm_f1_drop_std": 0.0037
+        },
+        {
+          "feature": "crackle_fft_bandpower_15_45hz",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": 0.00358,
+          "perm_f1_drop_std": 0.00471
+        },
+        {
+          "feature": "spatial_crackle_map_max",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": 0.00352,
+          "perm_f1_drop_std": 0.00569
+        },
+        {
+          "feature": "finger_force_cv",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00335,
+          "perm_f1_drop_std": 0.005
+        },
+        {
+          "feature": "fz_slope_norm",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.00297,
+          "perm_f1_drop_std": 0.00646
+        },
+        {
+          "feature": "rise_time_s",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00224,
+          "perm_f1_drop_std": 0.00387
+        },
+        {
+          "feature": "early_compliance_mm2_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.00196,
+          "perm_f1_drop_std": 0.01399
+        },
+        {
+          "feature": "shear_sign_reversal_rate",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.00194,
+          "perm_f1_drop_std": 0.0048
+        },
+        {
+          "feature": "shear_ratio_mu_std",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.00173,
+          "perm_f1_drop_std": 0.00572
+        },
+        {
+          "feature": "springback_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": 0.00159,
+          "perm_f1_drop_std": 0.00488
+        },
+        {
+          "feature": "crackle_drops_max",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": 0.00128,
+          "perm_f1_drop_std": 0.0017
+        },
+        {
+          "feature": "yuan_comp_ratio_60",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.00121,
+          "perm_f1_drop_std": 0.00747
+        },
+        {
+          "feature": "rise_to_dur_ratio",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00112,
+          "perm_f1_drop_std": 0.00818
+        },
+        {
+          "feature": "spatial_top15_taxel_share",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00238,
+          "perm_f1_drop_std": 0.00483
+        },
+        {
+          "feature": "spatial_roughness_mean",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00414,
+          "perm_f1_drop_std": 0.00883
+        },
+        {
+          "feature": "crackle_drops_mean",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": -0.00701,
+          "perm_f1_drop_std": 0.00547
+        }
+      ]
+    },
+    "blind_freshness_permutation": {
+      "base_macro_f1": 0.7032,
+      "n_test": 419,
+      "ranked_features": [
+        {
+          "feature": "peak_kpa_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.06865,
+          "perm_f1_drop_std": 0.01031
+        },
+        {
+          "feature": "spatial_shear_map_mean",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.0341,
+          "perm_f1_drop_std": 0.01299
+        },
+        {
+          "feature": "peak_compliance_mm2_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.03262,
+          "perm_f1_drop_std": 0.01656
+        },
+        {
+          "feature": "finger_force_cv",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.01774,
+          "perm_f1_drop_std": 0.01166
+        },
+        {
+          "feature": "taxel_cv_mean",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.01284,
+          "perm_f1_drop_std": 0.00547
+        },
+        {
+          "feature": "shear_ratio_mu_max",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.01003,
+          "perm_f1_drop_std": 0.01058
+        },
+        {
+          "feature": "shear_sign_reversal_rate",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": 0.00594,
+          "perm_f1_drop_std": 0.01056
+        },
+        {
+          "feature": "spatial_roughness_mean",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": 0.0057,
+          "perm_f1_drop_std": 0.00759
+        },
+        {
+          "feature": "yuan_comp_ratio_40",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.0054,
+          "perm_f1_drop_std": 0.00557
+        },
+        {
+          "feature": "relax_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": 0.00431,
+          "perm_f1_drop_std": 0.00812
+        },
+        {
+          "feature": "spatial_crackle_map_mean",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": 0.00403,
+          "perm_f1_drop_std": 0.00891
+        },
+        {
+          "feature": "fz_slope_norm",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.00323,
+          "perm_f1_drop_std": 0.00455
+        },
+        {
+          "feature": "rise_to_dur_ratio",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00233,
+          "perm_f1_drop_std": 0.00629
+        },
+        {
+          "feature": "spatial_hysteresis_l1",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": 0.00193,
+          "perm_f1_drop_std": 0.00593
+        },
+        {
+          "feature": "yuan_comp_ratio_80",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.00109,
+          "perm_f1_drop_std": 0.00642
+        },
+        {
+          "feature": "finger_compliance_cv",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": 0.00096,
+          "perm_f1_drop_std": 0.00707
+        },
+        {
+          "feature": "yuan_comp_ratio_100",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": 0.00054,
+          "perm_f1_drop_std": 0.00497
+        },
+        {
+          "feature": "yuan_comp_ratio_20",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": -0.0002,
+          "perm_f1_drop_std": 0.00511
+        },
+        {
+          "feature": "shear_ratio_mu_std",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": -0.00076,
+          "perm_f1_drop_std": 0.00627
+        },
+        {
+          "feature": "spatial_active_frac_release",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00093,
+          "perm_f1_drop_std": 0.00393
+        },
+        {
+          "feature": "early_compliance_mm2_per_n",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": -0.00126,
+          "perm_f1_drop_std": 0.00757
+        },
+        {
+          "feature": "springback_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": -0.00244,
+          "perm_f1_drop_std": 0.00291
+        },
+        {
+          "feature": "spatial_active_frac_peak",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00309,
+          "perm_f1_drop_std": 0.0054
+        },
+        {
+          "feature": "duration_s",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": -0.0033,
+          "perm_f1_drop_std": 0.00548
+        },
+        {
+          "feature": "rise_time_s",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": -0.00332,
+          "perm_f1_drop_std": 0.00428
+        },
+        {
+          "feature": "spatial_cross_finger_disagree",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": -0.00394,
+          "perm_f1_drop_std": 0.00782
+        },
+        {
+          "feature": "crackle_drops_max",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": -0.00422,
+          "perm_f1_drop_std": 0.00286
+        },
+        {
+          "feature": "active_finger_count",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": -0.00427,
+          "perm_f1_drop_std": 0.00216
+        },
+        {
+          "feature": "crackle_fft_bandpower_15_45hz",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": -0.00469,
+          "perm_f1_drop_std": 0.0059
+        },
+        {
+          "feature": "shear_ratio_mu_mean",
+          "family": "tangential_shear_friction",
+          "perm_f1_drop_mean": -0.00518,
+          "perm_f1_drop_std": 0.00288
+        },
+        {
+          "feature": "crackle_drops_mean",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": -0.00523,
+          "perm_f1_drop_std": 0.00486
+        },
+        {
+          "feature": "hysteresis_pct",
+          "family": "hysteresis_relaxation",
+          "perm_f1_drop_mean": -0.0055,
+          "perm_f1_drop_std": 0.00243
+        },
+        {
+          "feature": "spatial_finger_force_dominance",
+          "family": "multifinger_temporal_dynamics",
+          "perm_f1_drop_mean": -0.00555,
+          "perm_f1_drop_std": 0.006
+        },
+        {
+          "feature": "spatial_top15_taxel_share",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00568,
+          "perm_f1_drop_std": 0.00471
+        },
+        {
+          "feature": "yuan_comp_ratio_60",
+          "family": "stiffness_compliance",
+          "perm_f1_drop_mean": -0.00583,
+          "perm_f1_drop_std": 0.00466
+        },
+        {
+          "feature": "spatial_pressure_entropy",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00597,
+          "perm_f1_drop_std": 0.00813
+        },
+        {
+          "feature": "active_taxel_frac_peak",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00633,
+          "perm_f1_drop_std": 0.00847
+        },
+        {
+          "feature": "spatial_active_frac_load",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00643,
+          "perm_f1_drop_std": 0.00368
+        },
+        {
+          "feature": "spatial_crackle_map_max",
+          "family": "crust_crackle",
+          "perm_f1_drop_mean": -0.00707,
+          "perm_f1_drop_std": 0.00348
+        },
+        {
+          "feature": "spatial_top5_taxel_share",
+          "family": "contact_area_spatial_dome",
+          "perm_f1_drop_mean": -0.00731,
+          "perm_f1_drop_std": 0.00739
+        }
+      ]
+    },
+    "per_sku_freshness_permutation": {
+      "croissant": {
+        "base_macro_f1": 0.7685,
+        "n_test": 160,
+        "ranked_features": [
+          {
+            "feature": "yuan_comp_ratio_40",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.05281,
+            "perm_f1_drop_std": 0.01579
+          },
+          {
+            "feature": "peak_kpa_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.03613,
+            "perm_f1_drop_std": 0.01655
+          },
+          {
+            "feature": "finger_force_cv",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.03359,
+            "perm_f1_drop_std": 0.0109
+          },
+          {
+            "feature": "spatial_roughness_mean",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.02702,
+            "perm_f1_drop_std": 0.00926
+          },
+          {
+            "feature": "shear_ratio_mu_max",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.02258,
+            "perm_f1_drop_std": 0.01159
+          },
+          {
+            "feature": "spatial_hysteresis_l1",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": 0.02188,
+            "perm_f1_drop_std": 0.01095
+          },
+          {
+            "feature": "shear_ratio_mu_std",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.02049,
+            "perm_f1_drop_std": 0.00886
+          },
+          {
+            "feature": "duration_s",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.01829,
+            "perm_f1_drop_std": 0.01047
+          },
+          {
+            "feature": "active_taxel_frac_peak",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.01706,
+            "perm_f1_drop_std": 0.00397
+          },
+          {
+            "feature": "early_compliance_mm2_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.01616,
+            "perm_f1_drop_std": 0.00844
+          },
+          {
+            "feature": "spatial_top5_taxel_share",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.01489,
+            "perm_f1_drop_std": 0.01898
+          },
+          {
+            "feature": "finger_compliance_cv",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.01429,
+            "perm_f1_drop_std": 0.01501
+          },
+          {
+            "feature": "peak_compliance_mm2_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.01395,
+            "perm_f1_drop_std": 0.01233
+          },
+          {
+            "feature": "spatial_pressure_entropy",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.01183,
+            "perm_f1_drop_std": 0.00861
+          },
+          {
+            "feature": "shear_ratio_mu_mean",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.01061,
+            "perm_f1_drop_std": 0.00734
+          },
+          {
+            "feature": "spatial_crackle_map_max",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.01043,
+            "perm_f1_drop_std": 0.00794
+          },
+          {
+            "feature": "yuan_comp_ratio_100",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.00993,
+            "perm_f1_drop_std": 0.01119
+          },
+          {
+            "feature": "spatial_finger_force_dominance",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.0083,
+            "perm_f1_drop_std": 0.00629
+          },
+          {
+            "feature": "spatial_cross_finger_disagree",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.00681,
+            "perm_f1_drop_std": 0.00652
+          },
+          {
+            "feature": "taxel_cv_mean",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.00567,
+            "perm_f1_drop_std": 0.01633
+          },
+          {
+            "feature": "yuan_comp_ratio_60",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.00526,
+            "perm_f1_drop_std": 0.00815
+          },
+          {
+            "feature": "crackle_drops_max",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.00302,
+            "perm_f1_drop_std": 0.00642
+          },
+          {
+            "feature": "shear_sign_reversal_rate",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.00264,
+            "perm_f1_drop_std": 0.00894
+          },
+          {
+            "feature": "crackle_drops_mean",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.00256,
+            "perm_f1_drop_std": 0.01287
+          },
+          {
+            "feature": "rise_time_s",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.0019,
+            "perm_f1_drop_std": 0.01283
+          },
+          {
+            "feature": "yuan_comp_ratio_20",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.00173,
+            "perm_f1_drop_std": 0.00563
+          },
+          {
+            "feature": "spatial_shear_map_mean",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.00124,
+            "perm_f1_drop_std": 0.00827
+          },
+          {
+            "feature": "fz_slope_norm",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": -0.00064,
+            "perm_f1_drop_std": 0.01265
+          },
+          {
+            "feature": "yuan_comp_ratio_80",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": -0.0007,
+            "perm_f1_drop_std": 0.00946
+          },
+          {
+            "feature": "spatial_active_frac_release",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.00199,
+            "perm_f1_drop_std": 0.00622
+          },
+          {
+            "feature": "spatial_top15_taxel_share",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.00206,
+            "perm_f1_drop_std": 0.00931
+          },
+          {
+            "feature": "active_finger_count",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": -0.00246,
+            "perm_f1_drop_std": 0.00575
+          },
+          {
+            "feature": "spatial_crackle_map_mean",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": -0.00317,
+            "perm_f1_drop_std": 0.0194
+          },
+          {
+            "feature": "crackle_fft_bandpower_15_45hz",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": -0.00453,
+            "perm_f1_drop_std": 0.01049
+          },
+          {
+            "feature": "hysteresis_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": -0.00542,
+            "perm_f1_drop_std": 0.01121
+          },
+          {
+            "feature": "spatial_active_frac_peak",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.00629,
+            "perm_f1_drop_std": 0.00919
+          },
+          {
+            "feature": "springback_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": -0.00679,
+            "perm_f1_drop_std": 0.00593
+          },
+          {
+            "feature": "relax_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": -0.00873,
+            "perm_f1_drop_std": 0.01287
+          },
+          {
+            "feature": "rise_to_dur_ratio",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": -0.01509,
+            "perm_f1_drop_std": 0.00638
+          },
+          {
+            "feature": "spatial_active_frac_load",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.01736,
+            "perm_f1_drop_std": 0.01243
+          }
+        ]
+      },
+      "soft_bun": {
+        "base_macro_f1": 0.8497,
+        "n_test": 142,
+        "ranked_features": [
+          {
+            "feature": "peak_compliance_mm2_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.10259,
+            "perm_f1_drop_std": 0.02282
+          },
+          {
+            "feature": "duration_s",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.06019,
+            "perm_f1_drop_std": 0.01415
+          },
+          {
+            "feature": "spatial_crackle_map_max",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.04728,
+            "perm_f1_drop_std": 0.01438
+          },
+          {
+            "feature": "spatial_hysteresis_l1",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": 0.04725,
+            "perm_f1_drop_std": 0.01009
+          },
+          {
+            "feature": "peak_kpa_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.04237,
+            "perm_f1_drop_std": 0.01433
+          },
+          {
+            "feature": "crackle_drops_mean",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.03537,
+            "perm_f1_drop_std": 0.01473
+          },
+          {
+            "feature": "fz_slope_norm",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.03387,
+            "perm_f1_drop_std": 0.01097
+          },
+          {
+            "feature": "spatial_cross_finger_disagree",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.03308,
+            "perm_f1_drop_std": 0.01094
+          },
+          {
+            "feature": "shear_ratio_mu_std",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.02897,
+            "perm_f1_drop_std": 0.00759
+          },
+          {
+            "feature": "spatial_shear_map_mean",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.02858,
+            "perm_f1_drop_std": 0.00634
+          },
+          {
+            "feature": "yuan_comp_ratio_100",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.02743,
+            "perm_f1_drop_std": 0.00684
+          },
+          {
+            "feature": "shear_ratio_mu_mean",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.02387,
+            "perm_f1_drop_std": 0.00951
+          },
+          {
+            "feature": "yuan_comp_ratio_20",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.02209,
+            "perm_f1_drop_std": 0.01241
+          },
+          {
+            "feature": "hysteresis_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": 0.02161,
+            "perm_f1_drop_std": 0.00681
+          },
+          {
+            "feature": "spatial_finger_force_dominance",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.0202,
+            "perm_f1_drop_std": 0.01033
+          },
+          {
+            "feature": "spatial_crackle_map_mean",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.01935,
+            "perm_f1_drop_std": 0.01001
+          },
+          {
+            "feature": "early_compliance_mm2_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.0188,
+            "perm_f1_drop_std": 0.01128
+          },
+          {
+            "feature": "shear_sign_reversal_rate",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.01827,
+            "perm_f1_drop_std": 0.01185
+          },
+          {
+            "feature": "yuan_comp_ratio_60",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.0174,
+            "perm_f1_drop_std": 0.00633
+          },
+          {
+            "feature": "yuan_comp_ratio_80",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.0169,
+            "perm_f1_drop_std": 0.00919
+          },
+          {
+            "feature": "finger_compliance_cv",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.016,
+            "perm_f1_drop_std": 0.0215
+          },
+          {
+            "feature": "rise_to_dur_ratio",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.01548,
+            "perm_f1_drop_std": 0.00859
+          },
+          {
+            "feature": "spatial_active_frac_peak",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.01504,
+            "perm_f1_drop_std": 0.00937
+          },
+          {
+            "feature": "active_taxel_frac_peak",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.01459,
+            "perm_f1_drop_std": 0.00731
+          },
+          {
+            "feature": "spatial_top15_taxel_share",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.01338,
+            "perm_f1_drop_std": 0.00705
+          },
+          {
+            "feature": "crackle_drops_max",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.01312,
+            "perm_f1_drop_std": 0.0066
+          },
+          {
+            "feature": "finger_force_cv",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.01288,
+            "perm_f1_drop_std": 0.01036
+          },
+          {
+            "feature": "spatial_top5_taxel_share",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.01268,
+            "perm_f1_drop_std": 0.00779
+          },
+          {
+            "feature": "spatial_active_frac_load",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.01195,
+            "perm_f1_drop_std": 0.00359
+          },
+          {
+            "feature": "active_finger_count",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.0113,
+            "perm_f1_drop_std": 0.00645
+          },
+          {
+            "feature": "yuan_comp_ratio_40",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.00985,
+            "perm_f1_drop_std": 0.0102
+          },
+          {
+            "feature": "spatial_pressure_entropy",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.00912,
+            "perm_f1_drop_std": 0.00422
+          },
+          {
+            "feature": "taxel_cv_mean",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.00884,
+            "perm_f1_drop_std": 0.00703
+          },
+          {
+            "feature": "shear_ratio_mu_max",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.00872,
+            "perm_f1_drop_std": 0.00804
+          },
+          {
+            "feature": "rise_time_s",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.00849,
+            "perm_f1_drop_std": 0.00529
+          },
+          {
+            "feature": "relax_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": 0.00777,
+            "perm_f1_drop_std": 0.00748
+          },
+          {
+            "feature": "spatial_active_frac_release",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.007,
+            "perm_f1_drop_std": 0.0035
+          },
+          {
+            "feature": "spatial_roughness_mean",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.00527,
+            "perm_f1_drop_std": 0.00704
+          },
+          {
+            "feature": "springback_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": 0.0041,
+            "perm_f1_drop_std": 0.00509
+          },
+          {
+            "feature": "crackle_fft_bandpower_15_45hz",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": -0.00061,
+            "perm_f1_drop_std": 0.00721
+          }
+        ]
+      },
+      "white_sandwich_bread": {
+        "base_macro_f1": 0.7139,
+        "n_test": 117,
+        "ranked_features": [
+          {
+            "feature": "shear_ratio_mu_mean",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.0224,
+            "perm_f1_drop_std": 0.02354
+          },
+          {
+            "feature": "spatial_cross_finger_disagree",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.02221,
+            "perm_f1_drop_std": 0.01252
+          },
+          {
+            "feature": "yuan_comp_ratio_100",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.02139,
+            "perm_f1_drop_std": 0.0068
+          },
+          {
+            "feature": "shear_ratio_mu_max",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": 0.01995,
+            "perm_f1_drop_std": 0.01369
+          },
+          {
+            "feature": "peak_compliance_mm2_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.0168,
+            "perm_f1_drop_std": 0.02425
+          },
+          {
+            "feature": "peak_kpa_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.01086,
+            "perm_f1_drop_std": 0.01428
+          },
+          {
+            "feature": "crackle_fft_bandpower_15_45hz",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.00949,
+            "perm_f1_drop_std": 0.01245
+          },
+          {
+            "feature": "active_taxel_frac_peak",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.00776,
+            "perm_f1_drop_std": 0.0126
+          },
+          {
+            "feature": "taxel_cv_mean",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.00759,
+            "perm_f1_drop_std": 0.01395
+          },
+          {
+            "feature": "duration_s",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.00366,
+            "perm_f1_drop_std": 0.01371
+          },
+          {
+            "feature": "spatial_hysteresis_l1",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": 0.00318,
+            "perm_f1_drop_std": 0.00826
+          },
+          {
+            "feature": "early_compliance_mm2_per_n",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": 0.00262,
+            "perm_f1_drop_std": 0.01128
+          },
+          {
+            "feature": "rise_to_dur_ratio",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": 0.00259,
+            "perm_f1_drop_std": 0.01288
+          },
+          {
+            "feature": "spatial_active_frac_release",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": 0.00063,
+            "perm_f1_drop_std": 0.00764
+          },
+          {
+            "feature": "relax_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": 0.00016,
+            "perm_f1_drop_std": 0.00979
+          },
+          {
+            "feature": "crackle_drops_max",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": 0.0,
+            "perm_f1_drop_std": 0.0
+          },
+          {
+            "feature": "crackle_drops_mean",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": -0.00092,
+            "perm_f1_drop_std": 0.00277
+          },
+          {
+            "feature": "fz_slope_norm",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": -0.00144,
+            "perm_f1_drop_std": 0.01005
+          },
+          {
+            "feature": "spatial_active_frac_load",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.00161,
+            "perm_f1_drop_std": 0.00323
+          },
+          {
+            "feature": "active_finger_count",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": -0.00242,
+            "perm_f1_drop_std": 0.0037
+          },
+          {
+            "feature": "shear_ratio_mu_std",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": -0.00285,
+            "perm_f1_drop_std": 0.01465
+          },
+          {
+            "feature": "hysteresis_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": -0.00323,
+            "perm_f1_drop_std": 0.00396
+          },
+          {
+            "feature": "finger_force_cv",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": -0.00375,
+            "perm_f1_drop_std": 0.01016
+          },
+          {
+            "feature": "shear_sign_reversal_rate",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": -0.00389,
+            "perm_f1_drop_std": 0.00962
+          },
+          {
+            "feature": "spatial_top15_taxel_share",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.00404,
+            "perm_f1_drop_std": 0.00542
+          },
+          {
+            "feature": "yuan_comp_ratio_40",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": -0.00552,
+            "perm_f1_drop_std": 0.00391
+          },
+          {
+            "feature": "spatial_pressure_entropy",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.00565,
+            "perm_f1_drop_std": 0.0037
+          },
+          {
+            "feature": "spatial_top5_taxel_share",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.00646,
+            "perm_f1_drop_std": 0.00484
+          },
+          {
+            "feature": "rise_time_s",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": -0.00705,
+            "perm_f1_drop_std": 0.0084
+          },
+          {
+            "feature": "spatial_crackle_map_mean",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": -0.00793,
+            "perm_f1_drop_std": 0.00872
+          },
+          {
+            "feature": "yuan_comp_ratio_20",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": -0.00807,
+            "perm_f1_drop_std": 0.0051
+          },
+          {
+            "feature": "spatial_active_frac_peak",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.00807,
+            "perm_f1_drop_std": 0.00361
+          },
+          {
+            "feature": "springback_pct",
+            "family": "hysteresis_relaxation",
+            "perm_f1_drop_mean": -0.00888,
+            "perm_f1_drop_std": 0.00435
+          },
+          {
+            "feature": "spatial_crackle_map_max",
+            "family": "crust_crackle",
+            "perm_f1_drop_mean": -0.00946,
+            "perm_f1_drop_std": 0.00268
+          },
+          {
+            "feature": "finger_compliance_cv",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": -0.00976,
+            "perm_f1_drop_std": 0.0095
+          },
+          {
+            "feature": "yuan_comp_ratio_60",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": -0.0104,
+            "perm_f1_drop_std": 0.00744
+          },
+          {
+            "feature": "spatial_shear_map_mean",
+            "family": "tangential_shear_friction",
+            "perm_f1_drop_mean": -0.01049,
+            "perm_f1_drop_std": 0.0037
+          },
+          {
+            "feature": "spatial_roughness_mean",
+            "family": "contact_area_spatial_dome",
+            "perm_f1_drop_mean": -0.01196,
+            "perm_f1_drop_std": 0.01013
+          },
+          {
+            "feature": "spatial_finger_force_dominance",
+            "family": "multifinger_temporal_dynamics",
+            "perm_f1_drop_mean": -0.01236,
+            "perm_f1_drop_std": 0.00697
+          },
+          {
+            "feature": "yuan_comp_ratio_80",
+            "family": "stiffness_compliance",
+            "perm_f1_drop_mean": -0.01802,
+            "perm_f1_drop_std": 0.00986
+          }
+        ]
+      }
+    },
+    "family_permutation_importance_sum": {
+      "stiffness_compliance": 0.12779,
+      "tangential_shear_friction": 0.0553,
+      "contact_area_spatial_dome": 0.03383,
+      "crust_crackle": 0.0284,
+      "multifinger_temporal_dynamics": 0.01084,
+      "hysteresis_relaxation": 0.00466
+    },
+    "univariate_stats": [
+      {
+        "feature": "early_compliance_mm2_per_n",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 16.34,
+        "anova_f_blind_3sku": 20.39,
+        "cohens_d_stale_vs_fresh": -0.2281,
+        "auroc_blind_freshness": 0.555,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0862,
+            "auroc": 0.5185
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.4763,
+            "auroc": 0.6301
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.0033,
+            "auroc": 0.5327
+          }
+        }
+      },
+      {
+        "feature": "peak_compliance_mm2_per_n",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 63.09,
+        "anova_f_blind_3sku": 36.29,
+        "cohens_d_stale_vs_fresh": -0.5335,
+        "auroc_blind_freshness": 0.6469,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.0152,
+            "auroc": 0.5195
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -1.0286,
+            "auroc": 0.7953
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.5285,
+            "auroc": 0.6771
+          }
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_20",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 14.65,
+        "anova_f_blind_3sku": 1.4,
+        "cohens_d_stale_vs_fresh": 0.1421,
+        "auroc_blind_freshness": 0.55,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.2184,
+            "auroc": 0.5563
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.6767,
+            "auroc": 0.7097
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.1797,
+            "auroc": 0.5598
+          }
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_40",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 7.83,
+        "anova_f_blind_3sku": 4.96,
+        "cohens_d_stale_vs_fresh": 0.1901,
+        "auroc_blind_freshness": 0.5611,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.3452,
+            "auroc": 0.6011
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.0531,
+            "auroc": 0.5094
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.1933,
+            "auroc": 0.5776
+          }
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_60",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 9.26,
+        "anova_f_blind_3sku": 0.58,
+        "cohens_d_stale_vs_fresh": -0.0644,
+        "auroc_blind_freshness": 0.516,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.2244,
+            "auroc": 0.5607
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.4894,
+            "auroc": 0.6448
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.0182,
+            "auroc": 0.502
+          }
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_80",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 8.41,
+        "anova_f_blind_3sku": 2.91,
+        "cohens_d_stale_vs_fresh": -0.2066,
+        "auroc_blind_freshness": 0.5643,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0033,
+            "auroc": 0.5084
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.4454,
+            "auroc": 0.6382
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.2701,
+            "auroc": 0.5805
+          }
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_100",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 14.61,
+        "anova_f_blind_3sku": 4.14,
+        "cohens_d_stale_vs_fresh": -0.3032,
+        "auroc_blind_freshness": 0.5873,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0441,
+            "auroc": 0.5068
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.5518,
+            "auroc": 0.6652
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.3875,
+            "auroc": 0.624
+          }
+        }
+      },
+      {
+        "feature": "crackle_drops_mean",
+        "family": "crust_crackle",
+        "anova_f_joint_6class": 7.18,
+        "anova_f_blind_3sku": 5.9,
+        "cohens_d_stale_vs_fresh": -0.0738,
+        "auroc_blind_freshness": 0.5114,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.2077,
+            "auroc": 0.5501
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.2926,
+            "auroc": 0.5656
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.1201,
+            "auroc": 0.515
+          }
+        }
+      },
+      {
+        "feature": "crackle_drops_max",
+        "family": "crust_crackle",
+        "anova_f_joint_6class": 6.08,
+        "anova_f_blind_3sku": 4.97,
+        "cohens_d_stale_vs_fresh": -0.1241,
+        "auroc_blind_freshness": 0.5234,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.1123,
+            "auroc": 0.5219
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.2837,
+            "auroc": 0.5636
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.1651,
+            "auroc": 0.5298
+          }
+        }
+      },
+      {
+        "feature": "crackle_fft_bandpower_15_45hz",
+        "family": "crust_crackle",
+        "anova_f_joint_6class": 2.7,
+        "anova_f_blind_3sku": 0.61,
+        "cohens_d_stale_vs_fresh": -0.1506,
+        "auroc_blind_freshness": 0.5407,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.211,
+            "auroc": 0.5517
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.1694,
+            "auroc": 0.551
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.0527,
+            "auroc": 0.5122
+          }
+        }
+      },
+      {
+        "feature": "hysteresis_pct",
+        "family": "hysteresis_relaxation",
+        "anova_f_joint_6class": 5.72,
+        "anova_f_blind_3sku": 6.98,
+        "cohens_d_stale_vs_fresh": 0.0086,
+        "auroc_blind_freshness": 0.503,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.256,
+            "auroc": 0.5745
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.1363,
+            "auroc": 0.5388
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.0863,
+            "auroc": 0.5246
+          }
+        }
+      },
+      {
+        "feature": "springback_pct",
+        "family": "hysteresis_relaxation",
+        "anova_f_joint_6class": 5.72,
+        "anova_f_blind_3sku": 6.98,
+        "cohens_d_stale_vs_fresh": -0.0086,
+        "auroc_blind_freshness": 0.503,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.256,
+            "auroc": 0.5745
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.1363,
+            "auroc": 0.5388
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.0863,
+            "auroc": 0.5246
+          }
+        }
+      },
+      {
+        "feature": "relax_pct",
+        "family": "hysteresis_relaxation",
+        "anova_f_joint_6class": 10.34,
+        "anova_f_blind_3sku": 8.72,
+        "cohens_d_stale_vs_fresh": -0.248,
+        "auroc_blind_freshness": 0.5784,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.3391,
+            "auroc": 0.6082
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.2739,
+            "auroc": 0.5861
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.1292,
+            "auroc": 0.5426
+          }
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_mean",
+        "family": "tangential_shear_friction",
+        "anova_f_joint_6class": 23.39,
+        "anova_f_blind_3sku": 29.65,
+        "cohens_d_stale_vs_fresh": -0.2627,
+        "auroc_blind_freshness": 0.5689,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0239,
+            "auroc": 0.5162
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.4699,
+            "auroc": 0.6091
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.5839,
+            "auroc": 0.6759
+          }
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_max",
+        "family": "tangential_shear_friction",
+        "anova_f_joint_6class": 92.86,
+        "anova_f_blind_3sku": 198.38,
+        "cohens_d_stale_vs_fresh": -0.19,
+        "auroc_blind_freshness": 0.5553,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0603,
+            "auroc": 0.5074
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.5536,
+            "auroc": 0.6347
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.3587,
+            "auroc": 0.6282
+          }
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_std",
+        "family": "tangential_shear_friction",
+        "anova_f_joint_6class": 42.85,
+        "anova_f_blind_3sku": 104.78,
+        "cohens_d_stale_vs_fresh": -0.0273,
+        "auroc_blind_freshness": 0.5058,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.1295,
+            "auroc": 0.5356
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.0087,
+            "auroc": 0.5126
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.0698,
+            "auroc": 0.5301
+          }
+        }
+      },
+      {
+        "feature": "shear_sign_reversal_rate",
+        "family": "tangential_shear_friction",
+        "anova_f_joint_6class": 10.68,
+        "anova_f_blind_3sku": 9.5,
+        "cohens_d_stale_vs_fresh": 0.0603,
+        "auroc_blind_freshness": 0.5154,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.006,
+            "auroc": 0.5002
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.4427,
+            "auroc": 0.6239
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.2428,
+            "auroc": 0.5725
+          }
+        }
+      },
+      {
+        "feature": "taxel_cv_mean",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 30.4,
+        "anova_f_blind_3sku": 40.27,
+        "cohens_d_stale_vs_fresh": 0.2201,
+        "auroc_blind_freshness": 0.5623,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.2465,
+            "auroc": 0.5683
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.4423,
+            "auroc": 0.6317
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.4798,
+            "auroc": 0.6398
+          }
+        }
+      },
+      {
+        "feature": "spatial_roughness_mean",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 24.84,
+        "anova_f_blind_3sku": 9.62,
+        "cohens_d_stale_vs_fresh": 0.3948,
+        "auroc_blind_freshness": 0.6114,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.043,
+            "auroc": 0.5108
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.6772,
+            "auroc": 0.6899
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.464,
+            "auroc": 0.6378
+          }
+        }
+      },
+      {
+        "feature": "peak_kpa_per_n",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 158.51,
+        "anova_f_blind_3sku": 362.09,
+        "cohens_d_stale_vs_fresh": -0.1664,
+        "auroc_blind_freshness": 0.5557,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.2404,
+            "auroc": 0.5767
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.465,
+            "auroc": 0.6358
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.2628,
+            "auroc": 0.6084
+          }
+        }
+      },
+      {
+        "feature": "active_taxel_frac_peak",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 79.29,
+        "anova_f_blind_3sku": 189.21,
+        "cohens_d_stale_vs_fresh": -0.2458,
+        "auroc_blind_freshness": 0.5629,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.1518,
+            "auroc": 0.5306
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.2299,
+            "auroc": 0.5566
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.1377,
+            "auroc": 0.5417
+          }
+        }
+      },
+      {
+        "feature": "rise_time_s",
+        "family": "multifinger_temporal_dynamics",
+        "anova_f_joint_6class": 8.6,
+        "anova_f_blind_3sku": 4.17,
+        "cohens_d_stale_vs_fresh": 0.0986,
+        "auroc_blind_freshness": 0.5591,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.4804,
+            "auroc": 0.6656
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.1046,
+            "auroc": 0.5265
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.0517,
+            "auroc": 0.5363
+          }
+        }
+      },
+      {
+        "feature": "duration_s",
+        "family": "multifinger_temporal_dynamics",
+        "anova_f_joint_6class": 17.83,
+        "anova_f_blind_3sku": 30.16,
+        "cohens_d_stale_vs_fresh": -0.1076,
+        "auroc_blind_freshness": 0.5423,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.1437,
+            "auroc": 0.5155
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.3569,
+            "auroc": 0.6154
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.0772,
+            "auroc": 0.5204
+          }
+        }
+      },
+      {
+        "feature": "rise_to_dur_ratio",
+        "family": "multifinger_temporal_dynamics",
+        "anova_f_joint_6class": 6.72,
+        "anova_f_blind_3sku": 1.94,
+        "cohens_d_stale_vs_fresh": 0.1469,
+        "auroc_blind_freshness": 0.5627,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.4356,
+            "auroc": 0.6481
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.0163,
+            "auroc": 0.537
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.0175,
+            "auroc": 0.5201
+          }
+        }
+      },
+      {
+        "feature": "active_finger_count",
+        "family": "multifinger_temporal_dynamics",
+        "anova_f_joint_6class": 8.47,
+        "anova_f_blind_3sku": 12.98,
+        "cohens_d_stale_vs_fresh": -0.018,
+        "auroc_blind_freshness": 0.5082,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.1938,
+            "auroc": 0.5518
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.1692,
+            "auroc": 0.5288
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.2046,
+            "auroc": 0.5292
+          }
+        }
+      },
+      {
+        "feature": "finger_compliance_cv",
+        "family": "multifinger_temporal_dynamics",
+        "anova_f_joint_6class": 6.48,
+        "anova_f_blind_3sku": 8.24,
+        "cohens_d_stale_vs_fresh": 0.0456,
+        "auroc_blind_freshness": 0.513,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.1834,
+            "auroc": 0.5579
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.073,
+            "auroc": 0.5205
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.2756,
+            "auroc": 0.5762
+          }
+        }
+      },
+      {
+        "feature": "finger_force_cv",
+        "family": "multifinger_temporal_dynamics",
+        "anova_f_joint_6class": 37.76,
+        "anova_f_blind_3sku": 66.62,
+        "cohens_d_stale_vs_fresh": -0.1372,
+        "auroc_blind_freshness": 0.5403,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.4733,
+            "auroc": 0.6339
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.2013,
+            "auroc": 0.5601
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.2358,
+            "auroc": 0.5769
+          }
+        }
+      },
+      {
+        "feature": "fz_slope_norm",
+        "family": "stiffness_compliance",
+        "anova_f_joint_6class": 13.73,
+        "anova_f_blind_3sku": 13.02,
+        "cohens_d_stale_vs_fresh": -0.2205,
+        "auroc_blind_freshness": 0.5622,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.4067,
+            "auroc": 0.6335
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.3192,
+            "auroc": 0.5708
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.1714,
+            "auroc": 0.5435
+          }
+        }
+      },
+      {
+        "feature": "spatial_pressure_entropy",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 67.86,
+        "anova_f_blind_3sku": 141.82,
+        "cohens_d_stale_vs_fresh": -0.2387,
+        "auroc_blind_freshness": 0.5652,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0397,
+            "auroc": 0.507
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.4974,
+            "auroc": 0.6578
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.0079,
+            "auroc": 0.5018
+          }
+        }
+      },
+      {
+        "feature": "spatial_top5_taxel_share",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 49.37,
+        "anova_f_blind_3sku": 107.98,
+        "cohens_d_stale_vs_fresh": 0.2036,
+        "auroc_blind_freshness": 0.5579,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.2391,
+            "auroc": 0.5633
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.3165,
+            "auroc": 0.6205
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.1272,
+            "auroc": 0.5314
+          }
+        }
+      },
+      {
+        "feature": "spatial_top15_taxel_share",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 56.23,
+        "anova_f_blind_3sku": 116.87,
+        "cohens_d_stale_vs_fresh": 0.2022,
+        "auroc_blind_freshness": 0.5548,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.0636,
+            "auroc": 0.512
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.464,
+            "auroc": 0.6473
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.111,
+            "auroc": 0.526
+          }
+        }
+      },
+      {
+        "feature": "spatial_active_frac_peak",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 58.02,
+        "anova_f_blind_3sku": 113.62,
+        "cohens_d_stale_vs_fresh": -0.2544,
+        "auroc_blind_freshness": 0.5597,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0694,
+            "auroc": 0.5083
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.5161,
+            "auroc": 0.6423
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.0233,
+            "auroc": 0.5091
+          }
+        }
+      },
+      {
+        "feature": "spatial_active_frac_load",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 64.72,
+        "anova_f_blind_3sku": 124.18,
+        "cohens_d_stale_vs_fresh": -0.2555,
+        "auroc_blind_freshness": 0.5617,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0474,
+            "auroc": 0.5144
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.5596,
+            "auroc": 0.6524
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.0522,
+            "auroc": 0.5133
+          }
+        }
+      },
+      {
+        "feature": "spatial_active_frac_release",
+        "family": "contact_area_spatial_dome",
+        "anova_f_joint_6class": 63.46,
+        "anova_f_blind_3sku": 129.21,
+        "cohens_d_stale_vs_fresh": -0.1923,
+        "auroc_blind_freshness": 0.5404,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0101,
+            "auroc": 0.5046
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.4843,
+            "auroc": 0.6283
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.1483,
+            "auroc": 0.5393
+          }
+        }
+      },
+      {
+        "feature": "spatial_hysteresis_l1",
+        "family": "hysteresis_relaxation",
+        "anova_f_joint_6class": 51.62,
+        "anova_f_blind_3sku": 74.3,
+        "cohens_d_stale_vs_fresh": -0.2954,
+        "auroc_blind_freshness": 0.5783,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.1957,
+            "auroc": 0.5441
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.6596,
+            "auroc": 0.704
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.1541,
+            "auroc": 0.5474
+          }
+        }
+      },
+      {
+        "feature": "spatial_crackle_map_mean",
+        "family": "crust_crackle",
+        "anova_f_joint_6class": 54.49,
+        "anova_f_blind_3sku": 93.62,
+        "cohens_d_stale_vs_fresh": -0.3929,
+        "auroc_blind_freshness": 0.6114,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.2982,
+            "auroc": 0.6017
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.5058,
+            "auroc": 0.6625
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.1999,
+            "auroc": 0.5386
+          }
+        }
+      },
+      {
+        "feature": "spatial_crackle_map_max",
+        "family": "crust_crackle",
+        "anova_f_joint_6class": 6.93,
+        "anova_f_blind_3sku": 11.92,
+        "cohens_d_stale_vs_fresh": -0.1332,
+        "auroc_blind_freshness": 0.5405,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.2835,
+            "auroc": 0.5992
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.0466,
+            "auroc": 0.5057
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.0153,
+            "auroc": 0.5017
+          }
+        }
+      },
+      {
+        "feature": "spatial_shear_map_mean",
+        "family": "tangential_shear_friction",
+        "anova_f_joint_6class": 86.88,
+        "anova_f_blind_3sku": 142.69,
+        "cohens_d_stale_vs_fresh": -0.395,
+        "auroc_blind_freshness": 0.5968,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.0532,
+            "auroc": 0.534
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.6799,
+            "auroc": 0.702
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.1204,
+            "auroc": 0.534
+          }
+        }
+      },
+      {
+        "feature": "spatial_cross_finger_disagree",
+        "family": "multifinger_temporal_dynamics",
+        "anova_f_joint_6class": 33.36,
+        "anova_f_blind_3sku": 76.5,
+        "cohens_d_stale_vs_fresh": -0.1271,
+        "auroc_blind_freshness": 0.532,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": 0.1084,
+            "auroc": 0.5377
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": -0.1684,
+            "auroc": 0.5505
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": -0.2168,
+            "auroc": 0.5601
+          }
+        }
+      },
+      {
+        "feature": "spatial_finger_force_dominance",
+        "family": "multifinger_temporal_dynamics",
+        "anova_f_joint_6class": 67.25,
+        "anova_f_blind_3sku": 99.93,
+        "cohens_d_stale_vs_fresh": 0.1833,
+        "auroc_blind_freshness": 0.5564,
+        "per_sku_freshness": {
+          "croissant": {
+            "cohens_d_stale_vs_fresh": -0.4051,
+            "auroc": 0.6135
+          },
+          "soft_bun": {
+            "cohens_d_stale_vs_fresh": 0.7709,
+            "auroc": 0.7154
+          },
+          "white_sandwich_bread": {
+            "cohens_d_stale_vs_fresh": 0.1819,
+            "auroc": 0.5508
+          }
+        }
+      }
+    ],
+    "family_ablation": {
+      "4f": {
+        "full_40_acc": 0.5155,
+        "full_40_macro_f1": 0.4989,
+        "families": {
+          "stiffness_compliance": {
+            "n_features": 9,
+            "only_family_acc": 0.4487,
+            "only_family_macro_f1": 0.4342,
+            "drop_family_acc": 0.4869,
+            "drop_family_macro_f1": 0.477,
+            "delta_acc_when_dropped": -0.0286,
+            "delta_f1_when_dropped": -0.0219
+          },
+          "crust_crackle": {
+            "n_features": 5,
+            "only_family_acc": 0.2697,
+            "only_family_macro_f1": 0.252,
+            "drop_family_acc": 0.5107,
+            "drop_family_macro_f1": 0.4992,
+            "delta_acc_when_dropped": -0.0048,
+            "delta_f1_when_dropped": 0.0003
+          },
+          "hysteresis_relaxation": {
+            "n_features": 4,
+            "only_family_acc": 0.2434,
+            "only_family_macro_f1": 0.2221,
+            "drop_family_acc": 0.5346,
+            "drop_family_macro_f1": 0.5194,
+            "delta_acc_when_dropped": 0.0191,
+            "delta_f1_when_dropped": 0.0205
+          },
+          "contact_area_spatial_dome": {
+            "n_features": 9,
+            "only_family_acc": 0.3938,
+            "only_family_macro_f1": 0.3904,
+            "drop_family_acc": 0.537,
+            "drop_family_macro_f1": 0.5256,
+            "delta_acc_when_dropped": 0.0215,
+            "delta_f1_when_dropped": 0.0267
+          },
+          "tangential_shear_friction": {
+            "n_features": 5,
+            "only_family_acc": 0.3771,
+            "only_family_macro_f1": 0.3728,
+            "drop_family_acc": 0.5442,
+            "drop_family_macro_f1": 0.5272,
+            "delta_acc_when_dropped": 0.0286,
+            "delta_f1_when_dropped": 0.0283
+          },
+          "multifinger_temporal_dynamics": {
+            "n_features": 8,
+            "only_family_acc": 0.3317,
+            "only_family_macro_f1": 0.321,
+            "drop_family_acc": 0.5131,
+            "drop_family_macro_f1": 0.5015,
+            "delta_acc_when_dropped": -0.0024,
+            "delta_f1_when_dropped": 0.0026
+          }
+        }
+      },
+      "sim_2f_index_middle": {
+        "full_40_acc": 0.5302,
+        "full_40_macro_f1": 0.5233,
+        "families": {
+          "stiffness_compliance": {
+            "n_features": 9,
+            "only_family_acc": 0.3915,
+            "only_family_macro_f1": 0.3827,
+            "drop_family_acc": 0.4787,
+            "drop_family_macro_f1": 0.4708,
+            "delta_acc_when_dropped": -0.0515,
+            "delta_f1_when_dropped": -0.0526
+          },
+          "crust_crackle": {
+            "n_features": 5,
+            "only_family_acc": 0.2349,
+            "only_family_macro_f1": 0.2279,
+            "drop_family_acc": 0.5168,
+            "drop_family_macro_f1": 0.5079,
+            "delta_acc_when_dropped": -0.0134,
+            "delta_f1_when_dropped": -0.0154
+          },
+          "hysteresis_relaxation": {
+            "n_features": 4,
+            "only_family_acc": 0.226,
+            "only_family_macro_f1": 0.2211,
+            "drop_family_acc": 0.5123,
+            "drop_family_macro_f1": 0.5089,
+            "delta_acc_when_dropped": -0.0179,
+            "delta_f1_when_dropped": -0.0145
+          },
+          "contact_area_spatial_dome": {
+            "n_features": 9,
+            "only_family_acc": 0.396,
+            "only_family_macro_f1": 0.3926,
+            "drop_family_acc": 0.519,
+            "drop_family_macro_f1": 0.5144,
+            "delta_acc_when_dropped": -0.0112,
+            "delta_f1_when_dropped": -0.0089
+          },
+          "tangential_shear_friction": {
+            "n_features": 5,
+            "only_family_acc": 0.3221,
+            "only_family_macro_f1": 0.3212,
+            "drop_family_acc": 0.5302,
+            "drop_family_macro_f1": 0.5187,
+            "delta_acc_when_dropped": 0.0,
+            "delta_f1_when_dropped": -0.0047
+          },
+          "multifinger_temporal_dynamics": {
+            "n_features": 8,
+            "only_family_acc": 0.349,
+            "only_family_macro_f1": 0.3401,
+            "drop_family_acc": 0.5056,
+            "drop_family_macro_f1": 0.4995,
+            "delta_acc_when_dropped": -0.0246,
+            "delta_f1_when_dropped": -0.0238
+          }
+        }
+      }
+    },
+    "stability_4f_to_2f_index_middle": {
+      "early_compliance_mm2_per_n": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4537,
+        "standardized_mean_shift_2f_minus_4f": 0.0351,
+        "mean_abs_diff": 14.45581
+      },
+      "peak_compliance_mm2_per_n": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.6968,
+        "standardized_mean_shift_2f_minus_4f": -0.0754,
+        "mean_abs_diff": 9.90505
+      },
+      "yuan_comp_ratio_20": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4831,
+        "standardized_mean_shift_2f_minus_4f": 0.4593,
+        "mean_abs_diff": 0.29747
+      },
+      "yuan_comp_ratio_40": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.256,
+        "standardized_mean_shift_2f_minus_4f": -0.1979,
+        "mean_abs_diff": 0.16047
+      },
+      "yuan_comp_ratio_60": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4139,
+        "standardized_mean_shift_2f_minus_4f": -0.4264,
+        "mean_abs_diff": 0.12855
+      },
+      "yuan_comp_ratio_80": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4347,
+        "standardized_mean_shift_2f_minus_4f": -0.3348,
+        "mean_abs_diff": 0.11158
+      },
+      "yuan_comp_ratio_100": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4782,
+        "standardized_mean_shift_2f_minus_4f": -0.2157,
+        "mean_abs_diff": 0.09809
+      },
+      "crackle_drops_mean": {
+        "family": "crust_crackle",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.6508,
+        "standardized_mean_shift_2f_minus_4f": 0.1214,
+        "mean_abs_diff": 0.81391
+      },
+      "crackle_drops_max": {
+        "family": "crust_crackle",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.6367,
+        "standardized_mean_shift_2f_minus_4f": -0.2692,
+        "mean_abs_diff": 1.16352
+      },
+      "crackle_fft_bandpower_15_45hz": {
+        "family": "crust_crackle",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4356,
+        "standardized_mean_shift_2f_minus_4f": 0.0816,
+        "mean_abs_diff": 0.14283
+      },
+      "hysteresis_pct": {
+        "family": "hysteresis_relaxation",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.1386,
+        "standardized_mean_shift_2f_minus_4f": 0.0869,
+        "mean_abs_diff": 29.7492
+      },
+      "springback_pct": {
+        "family": "hysteresis_relaxation",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.1412,
+        "standardized_mean_shift_2f_minus_4f": -0.0907,
+        "mean_abs_diff": 29.71547
+      },
+      "relax_pct": {
+        "family": "hysteresis_relaxation",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.5809,
+        "standardized_mean_shift_2f_minus_4f": 0.2584,
+        "mean_abs_diff": 6.5455
+      },
+      "shear_ratio_mu_mean": {
+        "family": "tangential_shear_friction",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.8499,
+        "standardized_mean_shift_2f_minus_4f": 0.1281,
+        "mean_abs_diff": 0.31812
+      },
+      "shear_ratio_mu_max": {
+        "family": "tangential_shear_friction",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.8203,
+        "standardized_mean_shift_2f_minus_4f": 0.4269,
+        "mean_abs_diff": 0.41934
+      },
+      "shear_ratio_mu_std": {
+        "family": "tangential_shear_friction",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.8303,
+        "standardized_mean_shift_2f_minus_4f": 0.7152,
+        "mean_abs_diff": 0.13372
+      },
+      "shear_sign_reversal_rate": {
+        "family": "tangential_shear_friction",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.6963,
+        "standardized_mean_shift_2f_minus_4f": -1.5293,
+        "mean_abs_diff": 0.0623
+      },
+      "taxel_cv_mean": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.6813,
+        "standardized_mean_shift_2f_minus_4f": 0.0757,
+        "mean_abs_diff": 0.04598
+      },
+      "spatial_roughness_mean": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.6574,
+        "standardized_mean_shift_2f_minus_4f": 0.2099,
+        "mean_abs_diff": 0.05896
+      },
+      "peak_kpa_per_n": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.7907,
+        "standardized_mean_shift_2f_minus_4f": 0.0194,
+        "mean_abs_diff": 42.23581
+      },
+      "active_taxel_frac_peak": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.5722,
+        "standardized_mean_shift_2f_minus_4f": 0.0929,
+        "mean_abs_diff": 0.04579
+      },
+      "rise_time_s": {
+        "family": "multifinger_temporal_dynamics",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.6233,
+        "standardized_mean_shift_2f_minus_4f": -0.0911,
+        "mean_abs_diff": 0.21602
+      },
+      "duration_s": {
+        "family": "multifinger_temporal_dynamics",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.9758,
+        "standardized_mean_shift_2f_minus_4f": -0.0355,
+        "mean_abs_diff": 0.03975
+      },
+      "rise_to_dur_ratio": {
+        "family": "multifinger_temporal_dynamics",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.618,
+        "standardized_mean_shift_2f_minus_4f": -0.0841,
+        "mean_abs_diff": 0.09477
+      },
+      "active_finger_count": {
+        "family": "multifinger_temporal_dynamics",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.762,
+        "standardized_mean_shift_2f_minus_4f": -3.188,
+        "mean_abs_diff": 1.85159
+      },
+      "finger_compliance_cv": {
+        "family": "multifinger_temporal_dynamics",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.3355,
+        "standardized_mean_shift_2f_minus_4f": -0.9683,
+        "mean_abs_diff": 0.2582
+      },
+      "finger_force_cv": {
+        "family": "multifinger_temporal_dynamics",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4432,
+        "standardized_mean_shift_2f_minus_4f": -0.9529,
+        "mean_abs_diff": 0.20688
+      },
+      "fz_slope_norm": {
+        "family": "stiffness_compliance",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4818,
+        "standardized_mean_shift_2f_minus_4f": 0.0812,
+        "mean_abs_diff": 1.70657
+      },
+      "spatial_pressure_entropy": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.5516,
+        "standardized_mean_shift_2f_minus_4f": -1.2295,
+        "mean_abs_diff": 0.08338
+      },
+      "spatial_top5_taxel_share": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4636,
+        "standardized_mean_shift_2f_minus_4f": 0.7883,
+        "mean_abs_diff": 0.06945
+      },
+      "spatial_top15_taxel_share": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.495,
+        "standardized_mean_shift_2f_minus_4f": 0.8637,
+        "mean_abs_diff": 0.14794
+      },
+      "spatial_active_frac_peak": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.5043,
+        "standardized_mean_shift_2f_minus_4f": -0.712,
+        "mean_abs_diff": 0.16337
+      },
+      "spatial_active_frac_load": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4825,
+        "standardized_mean_shift_2f_minus_4f": -0.6268,
+        "mean_abs_diff": 0.14689
+      },
+      "spatial_active_frac_release": {
+        "family": "contact_area_spatial_dome",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4691,
+        "standardized_mean_shift_2f_minus_4f": -0.6671,
+        "mean_abs_diff": 0.14784
+      },
+      "spatial_hysteresis_l1": {
+        "family": "hysteresis_relaxation",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4915,
+        "standardized_mean_shift_2f_minus_4f": -0.0422,
+        "mean_abs_diff": 0.02157
+      },
+      "spatial_crackle_map_mean": {
+        "family": "crust_crackle",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.549,
+        "standardized_mean_shift_2f_minus_4f": -0.0388,
+        "mean_abs_diff": 0.06904
+      },
+      "spatial_crackle_map_max": {
+        "family": "crust_crackle",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.5114,
+        "standardized_mean_shift_2f_minus_4f": 0.3177,
+        "mean_abs_diff": 0.21355
+      },
+      "spatial_shear_map_mean": {
+        "family": "tangential_shear_friction",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.556,
+        "standardized_mean_shift_2f_minus_4f": -0.1489,
+        "mean_abs_diff": 0.06373
+      },
+      "spatial_cross_finger_disagree": {
+        "family": "multifinger_temporal_dynamics",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.4554,
+        "standardized_mean_shift_2f_minus_4f": -1.0595,
+        "mean_abs_diff": 0.06193
+      },
+      "spatial_finger_force_dominance": {
+        "family": "multifinger_temporal_dynamics",
+        "n_paired": 1853,
+        "pearson_r_4f_vs_2f": 0.6876,
+        "standardized_mean_shift_2f_minus_4f": 2.9287,
+        "mean_abs_diff": 0.29306
+      }
+    }
+  },
+  "group_metadata_audit": {
+    "device_id": {
+      "glove_win_01": {
+        "n_episodes": 71,
+        "unique_specimens": 71,
+        "n_classes": 4,
+        "class_counts": {
+          "soft_bun|verified_fresh": 5,
+          "soft_bun|verified_stale": 5,
+          "white_sandwich_bread|verified_fresh": 50,
+          "white_sandwich_bread|verified_stale": 11
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 3,
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 68
+        },
+        "dates": [
+          "2026-12-28"
+        ]
+      },
+      "glove_win_02": {
+        "n_episodes": 2163,
+        "unique_specimens": 2155,
+        "n_classes": 6,
+        "class_counts": {
+          "croissant|verified_fresh": 400,
+          "croissant|verified_stale": 400,
+          "soft_bun|verified_fresh": 450,
+          "soft_bun|verified_stale": 250,
+          "white_sandwich_bread|verified_fresh": 252,
+          "white_sandwich_bread|verified_stale": 411
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Little-Tip": 134,
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 2024,
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 5
+        },
+        "dates": [
+          "2026-12-28",
+          "2026-12-29",
+          "2026-12-30",
+          "2026-12-31"
+        ]
+      },
+      "glove_win_03": {
+        "n_episodes": 5,
+        "unique_specimens": 5,
+        "n_classes": 1,
+        "class_counts": {
+          "soft_bun|verified_fresh": 5
+        },
+        "finger_configs": {
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 5
+        },
+        "dates": [
+          "2026-12-28"
+        ]
+      }
+    },
+    "operator_id": {
+      "glove_win_01": {
+        "n_episodes": 71,
+        "unique_specimens": 71,
+        "n_classes": 4,
+        "class_counts": {
+          "soft_bun|verified_fresh": 5,
+          "soft_bun|verified_stale": 5,
+          "white_sandwich_bread|verified_fresh": 50,
+          "white_sandwich_bread|verified_stale": 11
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 3,
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 68
+        },
+        "dates": [
+          "2026-12-28"
+        ]
+      },
+      "glove_win_02": {
+        "n_episodes": 2163,
+        "unique_specimens": 2155,
+        "n_classes": 6,
+        "class_counts": {
+          "croissant|verified_fresh": 400,
+          "croissant|verified_stale": 400,
+          "soft_bun|verified_fresh": 450,
+          "soft_bun|verified_stale": 250,
+          "white_sandwich_bread|verified_fresh": 252,
+          "white_sandwich_bread|verified_stale": 411
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Little-Tip": 134,
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 2024,
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 5
+        },
+        "dates": [
+          "2026-12-28",
+          "2026-12-29",
+          "2026-12-30",
+          "2026-12-31"
+        ]
+      },
+      "glove_win_03": {
+        "n_episodes": 5,
+        "unique_specimens": 5,
+        "n_classes": 1,
+        "class_counts": {
+          "soft_bun|verified_fresh": 5
+        },
+        "finger_configs": {
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 5
+        },
+        "dates": [
+          "2026-12-28"
+        ]
+      }
+    },
+    "session_id": {
+      "20261228_glove_win_01": {
+        "n_episodes": 71,
+        "unique_specimens": 71,
+        "n_classes": 4,
+        "class_counts": {
+          "soft_bun|verified_fresh": 5,
+          "soft_bun|verified_stale": 5,
+          "white_sandwich_bread|verified_fresh": 50,
+          "white_sandwich_bread|verified_stale": 11
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 3,
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 68
+        },
+        "dates": [
+          "2026-12-28"
+        ]
+      },
+      "20261228_glove_win_02": {
+        "n_episodes": 57,
+        "unique_specimens": 57,
+        "n_classes": 2,
+        "class_counts": {
+          "soft_bun|verified_fresh": 50,
+          "white_sandwich_bread|verified_fresh": 7
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 52,
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 5
+        },
+        "dates": [
+          "2026-12-28"
+        ]
+      },
+      "20261228_glove_win_03": {
+        "n_episodes": 5,
+        "unique_specimens": 5,
+        "n_classes": 1,
+        "class_counts": {
+          "soft_bun|verified_fresh": 5
+        },
+        "finger_configs": {
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 5
+        },
+        "dates": [
+          "2026-12-28"
+        ]
+      },
+      "20261229_glove_win_02": {
+        "n_episodes": 912,
+        "unique_specimens": 908,
+        "n_classes": 6,
+        "class_counts": {
+          "croissant|verified_fresh": 200,
+          "croissant|verified_stale": 200,
+          "soft_bun|verified_fresh": 200,
+          "soft_bun|verified_stale": 57,
+          "white_sandwich_bread|verified_fresh": 45,
+          "white_sandwich_bread|verified_stale": 210
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Little-Tip": 134,
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 778
+        },
+        "dates": [
+          "2026-12-29"
+        ]
+      },
+      "20261230_glove_win_02": {
+        "n_episodes": 1111,
+        "unique_specimens": 1107,
+        "n_classes": 6,
+        "class_counts": {
+          "croissant|verified_fresh": 200,
+          "croissant|verified_stale": 200,
+          "soft_bun|verified_fresh": 117,
+          "soft_bun|verified_stale": 193,
+          "white_sandwich_bread|verified_fresh": 200,
+          "white_sandwich_bread|verified_stale": 201
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 1111
+        },
+        "dates": [
+          "2026-12-30"
+        ]
+      },
+      "20261231_glove_win_02": {
+        "n_episodes": 83,
+        "unique_specimens": 83,
+        "n_classes": 1,
+        "class_counts": {
+          "soft_bun|verified_fresh": 83
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 83
+        },
+        "dates": [
+          "2026-12-31"
+        ]
+      }
+    },
+    "collection_date": {
+      "2026-12-28": {
+        "n_episodes": 133,
+        "unique_specimens": 116,
+        "n_classes": 4,
+        "class_counts": {
+          "soft_bun|verified_fresh": 60,
+          "soft_bun|verified_stale": 5,
+          "white_sandwich_bread|verified_fresh": 57,
+          "white_sandwich_bread|verified_stale": 11
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 55,
+          "Thumb-Tip+Index-Tip+Middle-Tip+Ring-Tip": 78
+        },
+        "dates": [
+          "2026-12-28"
+        ]
+      },
+      "2026-12-29": {
+        "n_episodes": 912,
+        "unique_specimens": 908,
+        "n_classes": 6,
+        "class_counts": {
+          "croissant|verified_fresh": 200,
+          "croissant|verified_stale": 200,
+          "soft_bun|verified_fresh": 200,
+          "soft_bun|verified_stale": 57,
+          "white_sandwich_bread|verified_fresh": 45,
+          "white_sandwich_bread|verified_stale": 210
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Little-Tip": 134,
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 778
+        },
+        "dates": [
+          "2026-12-29"
+        ]
+      },
+      "2026-12-30": {
+        "n_episodes": 1111,
+        "unique_specimens": 1107,
+        "n_classes": 6,
+        "class_counts": {
+          "croissant|verified_fresh": 200,
+          "croissant|verified_stale": 200,
+          "soft_bun|verified_fresh": 117,
+          "soft_bun|verified_stale": 193,
+          "white_sandwich_bread|verified_fresh": 200,
+          "white_sandwich_bread|verified_stale": 201
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 1111
+        },
+        "dates": [
+          "2026-12-30"
+        ]
+      },
+      "2026-12-31": {
+        "n_episodes": 83,
+        "unique_specimens": 83,
+        "n_classes": 1,
+        "class_counts": {
+          "soft_bun|verified_fresh": 83
+        },
+        "finger_configs": {
+          "Index-Tip+Middle-Tip+Ring-Tip+Little-Tip": 83
+        },
+        "dates": [
+          "2026-12-31"
+        ]
+      }
+    }
+  },
+  "leave_one_device_out": {
+    "feasible": true,
+    "split_status": "PROVISIONAL",
+    "group_field": "device_id",
+    "n_groups": 3,
+    "by_view": {
+      "4f": {
+        "classical_hist_gbdt": {
+          "pooled_n": 76,
+          "pooled_joint_6class_acc": 0.0921,
+          "pooled_joint_6class_macro_f1": 0.0679,
+          "unweighted_group_mean_acc": 0.2352,
+          "min_group_acc": 0.0704,
+          "max_group_acc": 0.4,
+          "per_group": [
+            {
+              "held_out_group": "glove_win_01",
+              "n_test": 71,
+              "n_train": 1967,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.0704,
+              "joint_6class_macro_f1": 0.053,
+              "blind_freshness_acc": 0.7183,
+              "known_sku_freshness_acc": 0.507
+            },
+            {
+              "held_out_group": "glove_win_03",
+              "n_test": 5,
+              "n_train": 2090,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4,
+              "joint_6class_macro_f1": 0.5714,
+              "blind_freshness_acc": 0.8,
+              "known_sku_freshness_acc": 0.8
+            }
+          ]
+        },
+        "classical_random_forest": {
+          "pooled_n": 76,
+          "pooled_joint_6class_acc": 0.1447,
+          "pooled_joint_6class_macro_f1": 0.1099,
+          "unweighted_group_mean_acc": 0.3564,
+          "min_group_acc": 0.1127,
+          "max_group_acc": 0.6,
+          "per_group": [
+            {
+              "held_out_group": "glove_win_01",
+              "n_test": 71,
+              "n_train": 1967,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1127,
+              "joint_6class_macro_f1": 0.0841,
+              "blind_freshness_acc": 0.662,
+              "known_sku_freshness_acc": 0.507
+            },
+            {
+              "held_out_group": "glove_win_03",
+              "n_test": 5,
+              "n_train": 2090,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.6,
+              "joint_6class_macro_f1": 0.75,
+              "blind_freshness_acc": 0.8,
+              "known_sku_freshness_acc": 1.0
+            }
+          ]
+        },
+        "classical_logreg_l2": {
+          "pooled_n": 76,
+          "pooled_joint_6class_acc": 0.1711,
+          "pooled_joint_6class_macro_f1": 0.2218,
+          "unweighted_group_mean_acc": 0.1845,
+          "min_group_acc": 0.169,
+          "max_group_acc": 0.2,
+          "per_group": [
+            {
+              "held_out_group": "glove_win_01",
+              "n_test": 71,
+              "n_train": 1967,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.169,
+              "joint_6class_macro_f1": 0.2261,
+              "blind_freshness_acc": 0.6197,
+              "known_sku_freshness_acc": 0.6056
+            },
+            {
+              "held_out_group": "glove_win_03",
+              "n_test": 5,
+              "n_train": 2090,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.2,
+              "joint_6class_macro_f1": 0.3333,
+              "blind_freshness_acc": 0.4,
+              "known_sku_freshness_acc": 0.2
+            }
+          ]
+        },
+        "frozen_gen5_tacnet_v2": {
+          "pooled_n": 76,
+          "pooled_joint_6class_acc": 1.0,
+          "pooled_joint_6class_macro_f1": 1.0,
+          "unweighted_group_mean_acc": 1.0,
+          "min_group_acc": 1.0,
+          "max_group_acc": 1.0,
+          "per_group": [
+            {
+              "held_out_group": "glove_win_01",
+              "n_test": 71,
+              "n_train": 0,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 1.0,
+              "joint_6class_macro_f1": 1.0,
+              "known_sku_freshness_acc": 1.0,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "glove_win_03",
+              "n_test": 5,
+              "n_train": 0,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 1.0,
+              "joint_6class_macro_f1": 1.0,
+              "known_sku_freshness_acc": 1.0,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            }
+          ]
+        }
+      },
+      "sim_2f_index_middle": {
+        "classical_hist_gbdt": {
+          "pooled_n": 76,
+          "pooled_joint_6class_acc": 0.1316,
+          "pooled_joint_6class_macro_f1": 0.138,
+          "unweighted_group_mean_acc": 0.1634,
+          "min_group_acc": 0.1268,
+          "max_group_acc": 0.2,
+          "per_group": [
+            {
+              "held_out_group": "glove_win_01",
+              "n_test": 71,
+              "n_train": 2101,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1268,
+              "joint_6class_macro_f1": 0.1305,
+              "blind_freshness_acc": 0.5915,
+              "known_sku_freshness_acc": 0.4225
+            },
+            {
+              "held_out_group": "glove_win_03",
+              "n_test": 5,
+              "n_train": 2224,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.2,
+              "joint_6class_macro_f1": 0.3333,
+              "blind_freshness_acc": 0.6,
+              "known_sku_freshness_acc": 0.6
+            }
+          ]
+        },
+        "classical_random_forest": {
+          "pooled_n": 76,
+          "pooled_joint_6class_acc": 0.1316,
+          "pooled_joint_6class_macro_f1": 0.1826,
+          "unweighted_group_mean_acc": 0.1634,
+          "min_group_acc": 0.1268,
+          "max_group_acc": 0.2,
+          "per_group": [
+            {
+              "held_out_group": "glove_win_01",
+              "n_test": 71,
+              "n_train": 2101,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1268,
+              "joint_6class_macro_f1": 0.1751,
+              "blind_freshness_acc": 0.6338,
+              "known_sku_freshness_acc": 0.4085
+            },
+            {
+              "held_out_group": "glove_win_03",
+              "n_test": 5,
+              "n_train": 2224,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.2,
+              "joint_6class_macro_f1": 0.3333,
+              "blind_freshness_acc": 0.6,
+              "known_sku_freshness_acc": 0.8
+            }
+          ]
+        },
+        "classical_logreg_l2": {
+          "pooled_n": 76,
+          "pooled_joint_6class_acc": 0.1579,
+          "pooled_joint_6class_macro_f1": 0.1345,
+          "unweighted_group_mean_acc": 0.0845,
+          "min_group_acc": 0.0,
+          "max_group_acc": 0.169,
+          "per_group": [
+            {
+              "held_out_group": "glove_win_01",
+              "n_test": 71,
+              "n_train": 2101,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.169,
+              "joint_6class_macro_f1": 0.1379,
+              "blind_freshness_acc": 0.6338,
+              "known_sku_freshness_acc": 0.6197
+            },
+            {
+              "held_out_group": "glove_win_03",
+              "n_test": 5,
+              "n_train": 2224,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.0,
+              "joint_6class_macro_f1": 0.0,
+              "blind_freshness_acc": 0.4,
+              "known_sku_freshness_acc": 0.6
+            }
+          ]
+        },
+        "frozen_gen5_tacnet_v2": {
+          "pooled_n": 76,
+          "pooled_joint_6class_acc": 0.7237,
+          "pooled_joint_6class_macro_f1": 0.7383,
+          "unweighted_group_mean_acc": 0.7591,
+          "min_group_acc": 0.7183,
+          "max_group_acc": 0.8,
+          "per_group": [
+            {
+              "held_out_group": "glove_win_01",
+              "n_test": 71,
+              "n_train": 0,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.7183,
+              "joint_6class_macro_f1": 0.7113,
+              "known_sku_freshness_acc": 0.9437,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "glove_win_03",
+              "n_test": 5,
+              "n_train": 0,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.8,
+              "joint_6class_macro_f1": 0.8889,
+              "known_sku_freshness_acc": 1.0,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            }
+          ]
+        }
+      }
+    }
+  },
+  "leave_one_session_out": {
+    "feasible": true,
+    "split_status": "PROVISIONAL",
+    "group_field": "session_id",
+    "n_groups": 6,
+    "by_view": {
+      "4f": {
+        "classical_hist_gbdt": {
+          "pooled_n": 2105,
+          "pooled_joint_6class_acc": 0.1577,
+          "pooled_joint_6class_macro_f1": 0.1206,
+          "unweighted_group_mean_acc": 0.3017,
+          "min_group_acc": 0.0704,
+          "max_group_acc": 0.5904,
+          "per_group": [
+            {
+              "held_out_group": "20261228_glove_win_01",
+              "n_test": 71,
+              "n_train": 1967,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.0704,
+              "joint_6class_macro_f1": 0.053,
+              "blind_freshness_acc": 0.7183,
+              "known_sku_freshness_acc": 0.507
+            },
+            {
+              "held_out_group": "20261228_glove_win_02",
+              "n_test": 57,
+              "n_train": 2031,
+              "n_classes_in_group": 2,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4912,
+              "joint_6class_macro_f1": 0.3922,
+              "blind_freshness_acc": 0.7368,
+              "known_sku_freshness_acc": 0.807
+            },
+            {
+              "held_out_group": "20261228_glove_win_03",
+              "n_test": 5,
+              "n_train": 2090,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4,
+              "joint_6class_macro_f1": 0.5714,
+              "blind_freshness_acc": 0.8,
+              "known_sku_freshness_acc": 0.8
+            },
+            {
+              "held_out_group": "20261229_glove_win_02",
+              "n_test": 778,
+              "n_train": 1279,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1157,
+              "joint_6class_macro_f1": 0.0964,
+              "blind_freshness_acc": 0.5013,
+              "known_sku_freshness_acc": 0.437
+            },
+            {
+              "held_out_group": "20261230_glove_win_02",
+              "n_test": 1111,
+              "n_train": 994,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1422,
+              "joint_6class_macro_f1": 0.1195,
+              "blind_freshness_acc": 0.4194,
+              "known_sku_freshness_acc": 0.4437
+            },
+            {
+              "held_out_group": "20261231_glove_win_02",
+              "n_test": 83,
+              "n_train": 2022,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.5904,
+              "joint_6class_macro_f1": 0.7424,
+              "blind_freshness_acc": 0.7952,
+              "known_sku_freshness_acc": 0.7952
+            }
+          ]
+        },
+        "classical_random_forest": {
+          "pooled_n": 2105,
+          "pooled_joint_6class_acc": 0.1729,
+          "pooled_joint_6class_macro_f1": 0.1234,
+          "unweighted_group_mean_acc": 0.3494,
+          "min_group_acc": 0.1127,
+          "max_group_acc": 0.6386,
+          "per_group": [
+            {
+              "held_out_group": "20261228_glove_win_01",
+              "n_test": 71,
+              "n_train": 1967,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1127,
+              "joint_6class_macro_f1": 0.0841,
+              "blind_freshness_acc": 0.662,
+              "known_sku_freshness_acc": 0.507
+            },
+            {
+              "held_out_group": "20261228_glove_win_02",
+              "n_test": 57,
+              "n_train": 2031,
+              "n_classes_in_group": 2,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4561,
+              "joint_6class_macro_f1": 0.321,
+              "blind_freshness_acc": 0.7193,
+              "known_sku_freshness_acc": 0.807
+            },
+            {
+              "held_out_group": "20261228_glove_win_03",
+              "n_test": 5,
+              "n_train": 2090,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.6,
+              "joint_6class_macro_f1": 0.75,
+              "blind_freshness_acc": 0.8,
+              "known_sku_freshness_acc": 1.0
+            },
+            {
+              "held_out_group": "20261229_glove_win_02",
+              "n_test": 778,
+              "n_train": 1279,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1414,
+              "joint_6class_macro_f1": 0.1118,
+              "blind_freshness_acc": 0.4177,
+              "known_sku_freshness_acc": 0.4203
+            },
+            {
+              "held_out_group": "20261230_glove_win_02",
+              "n_test": 1111,
+              "n_train": 994,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1476,
+              "joint_6class_macro_f1": 0.1074,
+              "blind_freshness_acc": 0.4023,
+              "known_sku_freshness_acc": 0.45
+            },
+            {
+              "held_out_group": "20261231_glove_win_02",
+              "n_test": 83,
+              "n_train": 2022,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.6386,
+              "joint_6class_macro_f1": 0.7794,
+              "blind_freshness_acc": 0.8554,
+              "known_sku_freshness_acc": 0.8313
+            }
+          ]
+        },
+        "classical_logreg_l2": {
+          "pooled_n": 2105,
+          "pooled_joint_6class_acc": 0.1506,
+          "pooled_joint_6class_macro_f1": 0.1426,
+          "unweighted_group_mean_acc": 0.2533,
+          "min_group_acc": 0.0861,
+          "max_group_acc": 0.5783,
+          "per_group": [
+            {
+              "held_out_group": "20261228_glove_win_01",
+              "n_test": 71,
+              "n_train": 1967,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.169,
+              "joint_6class_macro_f1": 0.2261,
+              "blind_freshness_acc": 0.6197,
+              "known_sku_freshness_acc": 0.6056
+            },
+            {
+              "held_out_group": "20261228_glove_win_02",
+              "n_test": 57,
+              "n_train": 2031,
+              "n_classes_in_group": 2,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.3333,
+              "joint_6class_macro_f1": 0.2603,
+              "blind_freshness_acc": 0.614,
+              "known_sku_freshness_acc": 0.7895
+            },
+            {
+              "held_out_group": "20261228_glove_win_03",
+              "n_test": 5,
+              "n_train": 2090,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.2,
+              "joint_6class_macro_f1": 0.3333,
+              "blind_freshness_acc": 0.4,
+              "known_sku_freshness_acc": 0.2
+            },
+            {
+              "held_out_group": "20261229_glove_win_02",
+              "n_test": 778,
+              "n_train": 1279,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.0861,
+              "joint_6class_macro_f1": 0.0784,
+              "blind_freshness_acc": 0.4627,
+              "known_sku_freshness_acc": 0.5039
+            },
+            {
+              "held_out_group": "20261230_glove_win_02",
+              "n_test": 1111,
+              "n_train": 994,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.153,
+              "joint_6class_macro_f1": 0.1521,
+              "blind_freshness_acc": 0.441,
+              "known_sku_freshness_acc": 0.4581
+            },
+            {
+              "held_out_group": "20261231_glove_win_02",
+              "n_test": 83,
+              "n_train": 2022,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.5783,
+              "joint_6class_macro_f1": 0.7328,
+              "blind_freshness_acc": 0.747,
+              "known_sku_freshness_acc": 0.7711
+            }
+          ]
+        },
+        "frozen_gen5_tacnet_v2": {
+          "pooled_n": 2105,
+          "pooled_joint_6class_acc": 0.9368,
+          "pooled_joint_6class_macro_f1": 0.9393,
+          "unweighted_group_mean_acc": 0.9002,
+          "min_group_acc": 0.4819,
+          "max_group_acc": 1.0,
+          "per_group": [
+            {
+              "held_out_group": "20261228_glove_win_01",
+              "n_test": 71,
+              "n_train": 0,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 1.0,
+              "joint_6class_macro_f1": 1.0,
+              "known_sku_freshness_acc": 1.0,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261228_glove_win_02",
+              "n_test": 57,
+              "n_train": 0,
+              "n_classes_in_group": 2,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 1.0,
+              "joint_6class_macro_f1": 1.0,
+              "known_sku_freshness_acc": 1.0,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261228_glove_win_03",
+              "n_test": 5,
+              "n_train": 0,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 1.0,
+              "joint_6class_macro_f1": 1.0,
+              "known_sku_freshness_acc": 1.0,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261229_glove_win_02",
+              "n_test": 778,
+              "n_train": 0,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 1.0,
+              "joint_6class_macro_f1": 1.0,
+              "known_sku_freshness_acc": 1.0,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261230_glove_win_02",
+              "n_test": 1111,
+              "n_train": 0,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.919,
+              "joint_6class_macro_f1": 0.8604,
+              "known_sku_freshness_acc": 0.9703,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261231_glove_win_02",
+              "n_test": 83,
+              "n_train": 0,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4819,
+              "joint_6class_macro_f1": 0.6504,
+              "known_sku_freshness_acc": 0.759,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            }
+          ]
+        }
+      },
+      "sim_2f_index_middle": {
+        "classical_hist_gbdt": {
+          "pooled_n": 2239,
+          "pooled_joint_6class_acc": 0.1996,
+          "pooled_joint_6class_macro_f1": 0.182,
+          "unweighted_group_mean_acc": 0.2634,
+          "min_group_acc": 0.1268,
+          "max_group_acc": 0.4737,
+          "per_group": [
+            {
+              "held_out_group": "20261228_glove_win_01",
+              "n_test": 71,
+              "n_train": 2101,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1268,
+              "joint_6class_macro_f1": 0.1305,
+              "blind_freshness_acc": 0.5915,
+              "known_sku_freshness_acc": 0.4225
+            },
+            {
+              "held_out_group": "20261228_glove_win_02",
+              "n_test": 57,
+              "n_train": 2165,
+              "n_classes_in_group": 2,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4737,
+              "joint_6class_macro_f1": 0.3375,
+              "blind_freshness_acc": 0.7193,
+              "known_sku_freshness_acc": 0.8947
+            },
+            {
+              "held_out_group": "20261228_glove_win_03",
+              "n_test": 5,
+              "n_train": 2224,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.2,
+              "joint_6class_macro_f1": 0.3333,
+              "blind_freshness_acc": 0.6,
+              "known_sku_freshness_acc": 0.6
+            },
+            {
+              "held_out_group": "20261229_glove_win_02",
+              "n_test": 912,
+              "n_train": 1279,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1787,
+              "joint_6class_macro_f1": 0.1654,
+              "blind_freshness_acc": 0.4232,
+              "known_sku_freshness_acc": 0.523
+            },
+            {
+              "held_out_group": "20261230_glove_win_02",
+              "n_test": 1111,
+              "n_train": 1128,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1917,
+              "joint_6class_macro_f1": 0.1785,
+              "blind_freshness_acc": 0.5023,
+              "known_sku_freshness_acc": 0.514
+            },
+            {
+              "held_out_group": "20261231_glove_win_02",
+              "n_test": 83,
+              "n_train": 2156,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4096,
+              "joint_6class_macro_f1": 0.5812,
+              "blind_freshness_acc": 0.6627,
+              "known_sku_freshness_acc": 0.8434
+            }
+          ]
+        },
+        "classical_random_forest": {
+          "pooled_n": 2239,
+          "pooled_joint_6class_acc": 0.2166,
+          "pooled_joint_6class_macro_f1": 0.1909,
+          "unweighted_group_mean_acc": 0.2973,
+          "min_group_acc": 0.1268,
+          "max_group_acc": 0.5542,
+          "per_group": [
+            {
+              "held_out_group": "20261228_glove_win_01",
+              "n_test": 71,
+              "n_train": 2101,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1268,
+              "joint_6class_macro_f1": 0.1751,
+              "blind_freshness_acc": 0.6338,
+              "known_sku_freshness_acc": 0.4085
+            },
+            {
+              "held_out_group": "20261228_glove_win_02",
+              "n_test": 57,
+              "n_train": 2165,
+              "n_classes_in_group": 2,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.5088,
+              "joint_6class_macro_f1": 0.3494,
+              "blind_freshness_acc": 0.8421,
+              "known_sku_freshness_acc": 0.8947
+            },
+            {
+              "held_out_group": "20261228_glove_win_03",
+              "n_test": 5,
+              "n_train": 2224,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.2,
+              "joint_6class_macro_f1": 0.3333,
+              "blind_freshness_acc": 0.6,
+              "known_sku_freshness_acc": 0.8
+            },
+            {
+              "held_out_group": "20261229_glove_win_02",
+              "n_test": 912,
+              "n_train": 1279,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1897,
+              "joint_6class_macro_f1": 0.1829,
+              "blind_freshness_acc": 0.4276,
+              "known_sku_freshness_acc": 0.5296
+            },
+            {
+              "held_out_group": "20261230_glove_win_02",
+              "n_test": 1111,
+              "n_train": 1128,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.2043,
+              "joint_6class_macro_f1": 0.178,
+              "blind_freshness_acc": 0.5059,
+              "known_sku_freshness_acc": 0.486
+            },
+            {
+              "held_out_group": "20261231_glove_win_02",
+              "n_test": 83,
+              "n_train": 2156,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.5542,
+              "joint_6class_macro_f1": 0.7132,
+              "blind_freshness_acc": 0.8193,
+              "known_sku_freshness_acc": 0.9036
+            }
+          ]
+        },
+        "classical_logreg_l2": {
+          "pooled_n": 2239,
+          "pooled_joint_6class_acc": 0.1845,
+          "pooled_joint_6class_macro_f1": 0.1889,
+          "unweighted_group_mean_acc": 0.2249,
+          "min_group_acc": 0.0,
+          "max_group_acc": 0.4386,
+          "per_group": [
+            {
+              "held_out_group": "20261228_glove_win_01",
+              "n_test": 71,
+              "n_train": 2101,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.169,
+              "joint_6class_macro_f1": 0.1379,
+              "blind_freshness_acc": 0.6338,
+              "known_sku_freshness_acc": 0.6197
+            },
+            {
+              "held_out_group": "20261228_glove_win_02",
+              "n_test": 57,
+              "n_train": 2165,
+              "n_classes_in_group": 2,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4386,
+              "joint_6class_macro_f1": 0.3531,
+              "blind_freshness_acc": 0.7544,
+              "known_sku_freshness_acc": 0.9298
+            },
+            {
+              "held_out_group": "20261228_glove_win_03",
+              "n_test": 5,
+              "n_train": 2224,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.0,
+              "joint_6class_macro_f1": 0.0,
+              "blind_freshness_acc": 0.4,
+              "known_sku_freshness_acc": 0.6
+            },
+            {
+              "held_out_group": "20261229_glove_win_02",
+              "n_test": 912,
+              "n_train": 1279,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1349,
+              "joint_6class_macro_f1": 0.1388,
+              "blind_freshness_acc": 0.3893,
+              "known_sku_freshness_acc": 0.5581
+            },
+            {
+              "held_out_group": "20261230_glove_win_02",
+              "n_test": 1111,
+              "n_train": 1128,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.1971,
+              "joint_6class_macro_f1": 0.1942,
+              "blind_freshness_acc": 0.5302,
+              "known_sku_freshness_acc": 0.5509
+            },
+            {
+              "held_out_group": "20261231_glove_win_02",
+              "n_test": 83,
+              "n_train": 2156,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4096,
+              "joint_6class_macro_f1": 0.5812,
+              "blind_freshness_acc": 0.6386,
+              "known_sku_freshness_acc": 0.8313
+            }
+          ]
+        },
+        "frozen_gen5_tacnet_v2": {
+          "pooled_n": 2239,
+          "pooled_joint_6class_acc": 0.8133,
+          "pooled_joint_6class_macro_f1": 0.8125,
+          "unweighted_group_mean_acc": 0.7161,
+          "min_group_acc": 0.4096,
+          "max_group_acc": 0.8969,
+          "per_group": [
+            {
+              "held_out_group": "20261228_glove_win_01",
+              "n_test": 71,
+              "n_train": 0,
+              "n_classes_in_group": 4,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.7183,
+              "joint_6class_macro_f1": 0.7113,
+              "known_sku_freshness_acc": 0.9437,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261228_glove_win_02",
+              "n_test": 57,
+              "n_train": 0,
+              "n_classes_in_group": 2,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.6842,
+              "joint_6class_macro_f1": 0.6736,
+              "known_sku_freshness_acc": 0.8947,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261228_glove_win_03",
+              "n_test": 5,
+              "n_train": 0,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.8,
+              "joint_6class_macro_f1": 0.8889,
+              "known_sku_freshness_acc": 1.0,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261229_glove_win_02",
+              "n_test": 912,
+              "n_train": 0,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.8969,
+              "joint_6class_macro_f1": 0.8798,
+              "known_sku_freshness_acc": 0.9529,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261230_glove_win_02",
+              "n_test": 1111,
+              "n_train": 0,
+              "n_classes_in_group": 6,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.7876,
+              "joint_6class_macro_f1": 0.7453,
+              "known_sku_freshness_acc": 0.9208,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            },
+            {
+              "held_out_group": "20261231_glove_win_02",
+              "n_test": 83,
+              "n_train": 0,
+              "n_classes_in_group": 1,
+              "unseen_classes_in_train": [],
+              "joint_6class_acc": 0.4096,
+              "joint_6class_macro_f1": 0.5812,
+              "known_sku_freshness_acc": 0.6627,
+              "note": "Frozen Gen 5 checkpoint (partially in-sample on historical shifts)."
+            }
+          ]
+        }
+      }
+    }
+  },
+  "cross_device_feature_shift": {
+    "feasible": true,
+    "group_field": "device_id",
+    "view": "4f",
+    "groups_analyzed": {
+      "glove_win_01": 71,
+      "glove_win_02": 2029,
+      "glove_win_03": 5
+    },
+    "top_shifted_features": [
+      {
+        "feature": "spatial_crackle_map_mean",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.7286,
+        "group_z_means": {
+          "glove_win_01": 0.0215,
+          "glove_win_02": -0.005,
+          "glove_win_03": 1.7236
+        }
+      },
+      {
+        "feature": "spatial_crackle_map_max",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.3066,
+        "group_z_means": {
+          "glove_win_01": -0.0732,
+          "glove_win_02": -0.0005,
+          "glove_win_03": 1.2334
+        }
+      },
+      {
+        "feature": "finger_compliance_cv",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.2497,
+        "group_z_means": {
+          "glove_win_01": 0.5097,
+          "glove_win_02": -0.016,
+          "glove_win_03": -0.74
+        }
+      },
+      {
+        "feature": "crackle_drops_mean",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 0.8896,
+        "group_z_means": {
+          "glove_win_01": 0.8595,
+          "glove_win_02": -0.0301,
+          "glove_win_03": -0.0078
+        }
+      },
+      {
+        "feature": "crackle_drops_max",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 0.8606,
+        "group_z_means": {
+          "glove_win_01": 0.7376,
+          "glove_win_02": -0.0255,
+          "glove_win_03": -0.123
+        }
+      },
+      {
+        "feature": "spatial_shear_map_mean",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.7368,
+        "group_z_means": {
+          "glove_win_01": -0.0846,
+          "glove_win_02": 0.0014,
+          "glove_win_03": 0.6522
+        }
+      },
+      {
+        "feature": "duration_s",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.717,
+        "group_z_means": {
+          "glove_win_01": 0.293,
+          "glove_win_02": -0.0092,
+          "glove_win_03": -0.424
+        }
+      },
+      {
+        "feature": "active_finger_count",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.7077,
+        "group_z_means": {
+          "glove_win_01": -0.2161,
+          "glove_win_02": 0.0093,
+          "glove_win_03": -0.6985
+        }
+      },
+      {
+        "feature": "early_compliance_mm2_per_n",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.6825,
+        "group_z_means": {
+          "glove_win_01": -0.0951,
+          "glove_win_02": 0.005,
+          "glove_win_03": -0.6775
+        }
+      },
+      {
+        "feature": "spatial_cross_finger_disagree",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.6822,
+        "group_z_means": {
+          "glove_win_01": 0.6585,
+          "glove_win_02": -0.0238,
+          "glove_win_03": 0.2946
+        }
+      },
+      {
+        "feature": "rise_time_s",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.6746,
+        "group_z_means": {
+          "glove_win_01": 0.6518,
+          "glove_win_02": -0.0228,
+          "glove_win_03": -0.0115
+        }
+      },
+      {
+        "feature": "hysteresis_pct",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.6694,
+        "group_z_means": {
+          "glove_win_01": 0.2617,
+          "glove_win_02": -0.0082,
+          "glove_win_03": -0.4077
+        }
+      },
+      {
+        "feature": "springback_pct",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.6694,
+        "group_z_means": {
+          "glove_win_01": -0.2617,
+          "glove_win_02": 0.0082,
+          "glove_win_03": 0.4077
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_20",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.6173,
+        "group_z_means": {
+          "glove_win_01": 0.0942,
+          "glove_win_02": -0.002,
+          "glove_win_03": -0.5231
+        }
+      },
+      {
+        "feature": "taxel_cv_mean",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.5833,
+        "group_z_means": {
+          "glove_win_01": -0.3191,
+          "glove_win_02": 0.0126,
+          "glove_win_03": -0.5707
+        }
+      }
+    ],
+    "all_feature_shifts": [
+      {
+        "feature": "spatial_crackle_map_mean",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.7286,
+        "group_z_means": {
+          "glove_win_01": 0.0215,
+          "glove_win_02": -0.005,
+          "glove_win_03": 1.7236
+        }
+      },
+      {
+        "feature": "spatial_crackle_map_max",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.3066,
+        "group_z_means": {
+          "glove_win_01": -0.0732,
+          "glove_win_02": -0.0005,
+          "glove_win_03": 1.2334
+        }
+      },
+      {
+        "feature": "finger_compliance_cv",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.2497,
+        "group_z_means": {
+          "glove_win_01": 0.5097,
+          "glove_win_02": -0.016,
+          "glove_win_03": -0.74
+        }
+      },
+      {
+        "feature": "crackle_drops_mean",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 0.8896,
+        "group_z_means": {
+          "glove_win_01": 0.8595,
+          "glove_win_02": -0.0301,
+          "glove_win_03": -0.0078
+        }
+      },
+      {
+        "feature": "crackle_drops_max",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 0.8606,
+        "group_z_means": {
+          "glove_win_01": 0.7376,
+          "glove_win_02": -0.0255,
+          "glove_win_03": -0.123
+        }
+      },
+      {
+        "feature": "spatial_shear_map_mean",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.7368,
+        "group_z_means": {
+          "glove_win_01": -0.0846,
+          "glove_win_02": 0.0014,
+          "glove_win_03": 0.6522
+        }
+      },
+      {
+        "feature": "duration_s",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.717,
+        "group_z_means": {
+          "glove_win_01": 0.293,
+          "glove_win_02": -0.0092,
+          "glove_win_03": -0.424
+        }
+      },
+      {
+        "feature": "active_finger_count",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.7077,
+        "group_z_means": {
+          "glove_win_01": -0.2161,
+          "glove_win_02": 0.0093,
+          "glove_win_03": -0.6985
+        }
+      },
+      {
+        "feature": "early_compliance_mm2_per_n",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.6825,
+        "group_z_means": {
+          "glove_win_01": -0.0951,
+          "glove_win_02": 0.005,
+          "glove_win_03": -0.6775
+        }
+      },
+      {
+        "feature": "spatial_cross_finger_disagree",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.6822,
+        "group_z_means": {
+          "glove_win_01": 0.6585,
+          "glove_win_02": -0.0238,
+          "glove_win_03": 0.2946
+        }
+      },
+      {
+        "feature": "rise_time_s",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.6746,
+        "group_z_means": {
+          "glove_win_01": 0.6518,
+          "glove_win_02": -0.0228,
+          "glove_win_03": -0.0115
+        }
+      },
+      {
+        "feature": "hysteresis_pct",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.6694,
+        "group_z_means": {
+          "glove_win_01": 0.2617,
+          "glove_win_02": -0.0082,
+          "glove_win_03": -0.4077
+        }
+      },
+      {
+        "feature": "springback_pct",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.6694,
+        "group_z_means": {
+          "glove_win_01": -0.2617,
+          "glove_win_02": 0.0082,
+          "glove_win_03": 0.4077
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_20",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.6173,
+        "group_z_means": {
+          "glove_win_01": 0.0942,
+          "glove_win_02": -0.002,
+          "glove_win_03": -0.5231
+        }
+      },
+      {
+        "feature": "taxel_cv_mean",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.5833,
+        "group_z_means": {
+          "glove_win_01": -0.3191,
+          "glove_win_02": 0.0126,
+          "glove_win_03": -0.5707
+        }
+      },
+      {
+        "feature": "rise_to_dur_ratio",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.5454,
+        "group_z_means": {
+          "glove_win_01": 0.5265,
+          "glove_win_02": -0.0188,
+          "glove_win_03": 0.1706
+        }
+      },
+      {
+        "feature": "spatial_active_frac_release",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.5438,
+        "group_z_means": {
+          "glove_win_01": -0.2114,
+          "glove_win_02": 0.0066,
+          "glove_win_03": 0.3324
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_60",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.5291,
+        "group_z_means": {
+          "glove_win_01": -0.1215,
+          "glove_win_02": 0.0032,
+          "glove_win_03": 0.4077
+        }
+      },
+      {
+        "feature": "spatial_roughness_mean",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.4705,
+        "group_z_means": {
+          "glove_win_01": -0.2868,
+          "glove_win_02": 0.0112,
+          "glove_win_03": -0.4593
+        }
+      },
+      {
+        "feature": "finger_force_cv",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.4568,
+        "group_z_means": {
+          "glove_win_01": 0.1626,
+          "glove_win_02": -0.005,
+          "glove_win_03": -0.2943
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_100",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.4498,
+        "group_z_means": {
+          "glove_win_01": -0.0413,
+          "glove_win_02": 0.0004,
+          "glove_win_03": 0.4085
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_80",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.443,
+        "group_z_means": {
+          "glove_win_01": -0.181,
+          "glove_win_02": 0.0057,
+          "glove_win_03": 0.262
+        }
+      },
+      {
+        "feature": "spatial_active_frac_load",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.3795,
+        "group_z_means": {
+          "glove_win_01": -0.072,
+          "glove_win_02": 0.0018,
+          "glove_win_03": 0.3074
+        }
+      },
+      {
+        "feature": "fz_slope_norm",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.3762,
+        "group_z_means": {
+          "glove_win_01": -0.3632,
+          "glove_win_02": 0.013,
+          "glove_win_03": -0.1082
+        }
+      },
+      {
+        "feature": "spatial_top15_taxel_share",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.3494,
+        "group_z_means": {
+          "glove_win_01": 0.1526,
+          "glove_win_02": -0.0049,
+          "glove_win_03": -0.1968
+        }
+      },
+      {
+        "feature": "peak_compliance_mm2_per_n",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.3433,
+        "group_z_means": {
+          "glove_win_01": 0.0069,
+          "glove_win_02": -0.0011,
+          "glove_win_03": 0.3422
+        }
+      },
+      {
+        "feature": "spatial_active_frac_peak",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.3347,
+        "group_z_means": {
+          "glove_win_01": -0.0993,
+          "glove_win_02": 0.0029,
+          "glove_win_03": 0.2354
+        }
+      },
+      {
+        "feature": "active_taxel_frac_peak",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.2965,
+        "group_z_means": {
+          "glove_win_01": 0.2752,
+          "glove_win_02": -0.0096,
+          "glove_win_03": -0.0213
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_std",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.2958,
+        "group_z_means": {
+          "glove_win_01": 0.0706,
+          "glove_win_02": -0.0019,
+          "glove_win_03": -0.2252
+        }
+      },
+      {
+        "feature": "spatial_hysteresis_l1",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.2714,
+        "group_z_means": {
+          "glove_win_01": 0.2621,
+          "glove_win_02": -0.0093,
+          "glove_win_03": 0.064
+        }
+      },
+      {
+        "feature": "peak_kpa_per_n",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.2688,
+        "group_z_means": {
+          "glove_win_01": -0.2061,
+          "glove_win_02": 0.0071,
+          "glove_win_03": 0.0628
+        }
+      },
+      {
+        "feature": "spatial_top5_taxel_share",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.2562,
+        "group_z_means": {
+          "glove_win_01": 0.1414,
+          "glove_win_02": -0.0047,
+          "glove_win_03": -0.1148
+        }
+      },
+      {
+        "feature": "spatial_pressure_entropy",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 0.2298,
+        "group_z_means": {
+          "glove_win_01": -0.0323,
+          "glove_win_02": 0.0006,
+          "glove_win_03": 0.1975
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_40",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.2221,
+        "group_z_means": {
+          "glove_win_01": 0.0962,
+          "glove_win_02": -0.0039,
+          "glove_win_03": 0.2182
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_mean",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.2163,
+        "group_z_means": {
+          "glove_win_01": -0.0057,
+          "glove_win_02": -0.0003,
+          "glove_win_03": 0.2105
+        }
+      },
+      {
+        "feature": "relax_pct",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.2121,
+        "group_z_means": {
+          "glove_win_01": 0.1556,
+          "glove_win_02": -0.006,
+          "glove_win_03": 0.2062
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_max",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.1999,
+        "group_z_means": {
+          "glove_win_01": -0.1925,
+          "glove_win_02": 0.0067,
+          "glove_win_03": 0.0075
+        }
+      },
+      {
+        "feature": "shear_sign_reversal_rate",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.1899,
+        "group_z_means": {
+          "glove_win_01": 0.1835,
+          "glove_win_02": -0.0065,
+          "glove_win_03": 0.0153
+        }
+      },
+      {
+        "feature": "spatial_finger_force_dominance",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.0999,
+        "group_z_means": {
+          "glove_win_01": -0.0661,
+          "glove_win_02": 0.0026,
+          "glove_win_03": -0.0973
+        }
+      },
+      {
+        "feature": "crackle_fft_bandpower_15_45hz",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 0.0489,
+        "group_z_means": {
+          "glove_win_01": -0.0472,
+          "glove_win_02": 0.0017,
+          "glove_win_03": -0.0329
+        }
+      }
+    ]
+  },
+  "cross_session_feature_shift": {
+    "feasible": true,
+    "group_field": "session_id",
+    "view": "4f",
+    "groups_analyzed": {
+      "20261228_glove_win_01": 71,
+      "20261228_glove_win_02": 57,
+      "20261228_glove_win_03": 5,
+      "20261229_glove_win_02": 778,
+      "20261230_glove_win_02": 1111,
+      "20261231_glove_win_02": 83
+    },
+    "top_shifted_features": [
+      {
+        "feature": "spatial_shear_map_mean",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 2.0137,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0846,
+          "20261228_glove_win_02": 0.7347,
+          "20261228_glove_win_03": 0.6522,
+          "20261229_glove_win_02": -0.0965,
+          "20261230_glove_win_02": -0.1099,
+          "20261231_glove_win_02": 1.9038
+        }
+      },
+      {
+        "feature": "fz_slope_norm",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 1.8957,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.3632,
+          "20261228_glove_win_02": 0.3364,
+          "20261228_glove_win_03": -0.1082,
+          "20261229_glove_win_02": -0.0475,
+          "20261230_glove_win_02": -0.0748,
+          "20261231_glove_win_02": 1.5325
+        }
+      },
+      {
+        "feature": "spatial_crackle_map_mean",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.8569,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.0215,
+          "20261228_glove_win_02": 0.0843,
+          "20261228_glove_win_03": 1.7236,
+          "20261229_glove_win_02": -0.0106,
+          "20261230_glove_win_02": -0.1333,
+          "20261231_glove_win_02": 1.7033
+        }
+      },
+      {
+        "feature": "spatial_hysteresis_l1",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 1.6303,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.2621,
+          "20261228_glove_win_02": 0.4929,
+          "20261228_glove_win_03": 0.064,
+          "20261229_glove_win_02": 0.0255,
+          "20261230_glove_win_02": -0.1693,
+          "20261231_glove_win_02": 1.461
+        }
+      },
+      {
+        "feature": "peak_compliance_mm2_per_n",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 1.5871,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.0069,
+          "20261228_glove_win_02": 0.8451,
+          "20261228_glove_win_03": 0.3422,
+          "20261229_glove_win_02": -0.1857,
+          "20261230_glove_win_02": -0.02,
+          "20261231_glove_win_02": 1.4015
+        }
+      },
+      {
+        "feature": "rise_time_s",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.581,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.6518,
+          "20261228_glove_win_02": 1.2852,
+          "20261228_glove_win_03": -0.0115,
+          "20261229_glove_win_02": -0.0093,
+          "20261230_glove_win_02": -0.0789,
+          "20261231_glove_win_02": -0.2958
+        }
+      },
+      {
+        "feature": "spatial_roughness_mean",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.5146,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.2868,
+          "20261228_glove_win_02": -0.3756,
+          "20261228_glove_win_03": -0.4593,
+          "20261229_glove_win_02": 0.182,
+          "20261230_glove_win_02": 0.0118,
+          "20261231_glove_win_02": -1.3326
+        }
+      },
+      {
+        "feature": "taxel_cv_mean",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.4393,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.3191,
+          "20261228_glove_win_02": -0.5602,
+          "20261228_glove_win_03": -0.5707,
+          "20261229_glove_win_02": 0.2133,
+          "20261230_glove_win_02": -0.006,
+          "20261231_glove_win_02": -1.226
+        }
+      },
+      {
+        "feature": "spatial_active_frac_load",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.4031,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.072,
+          "20261228_glove_win_02": 0.5214,
+          "20261228_glove_win_03": 0.3074,
+          "20261229_glove_win_02": -0.0852,
+          "20261230_glove_win_02": -0.0623,
+          "20261231_glove_win_02": 1.3179
+        }
+      },
+      {
+        "feature": "duration_s",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.3832,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.293,
+          "20261228_glove_win_02": 0.9592,
+          "20261228_glove_win_03": -0.424,
+          "20261229_glove_win_02": 0.0504,
+          "20261230_glove_win_02": -0.1403,
+          "20261231_glove_win_02": 0.5224
+        }
+      },
+      {
+        "feature": "active_taxel_frac_peak",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.3804,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.2752,
+          "20261228_glove_win_02": 0.1729,
+          "20261228_glove_win_03": -0.0213,
+          "20261229_glove_win_02": -0.2094,
+          "20261230_glove_win_02": 0.0328,
+          "20261231_glove_win_02": 1.171
+        }
+      },
+      {
+        "feature": "spatial_crackle_map_max",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.3775,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0732,
+          "20261228_glove_win_02": -0.1442,
+          "20261228_glove_win_03": 1.2334,
+          "20261229_glove_win_02": -0.0579,
+          "20261230_glove_win_02": -0.0261,
+          "20261231_glove_win_02": 0.9797
+        }
+      },
+      {
+        "feature": "finger_compliance_cv",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.3655,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.5097,
+          "20261228_glove_win_02": 0.0168,
+          "20261228_glove_win_03": -0.74,
+          "20261229_glove_win_02": 0.277,
+          "20261230_glove_win_02": -0.1602,
+          "20261231_glove_win_02": -0.8558
+        }
+      },
+      {
+        "feature": "spatial_active_frac_release",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.3634,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.2114,
+          "20261228_glove_win_02": 0.4626,
+          "20261228_glove_win_03": 0.3324,
+          "20261229_glove_win_02": -0.0692,
+          "20261230_glove_win_02": -0.0493,
+          "20261231_glove_win_02": 1.1521
+        }
+      },
+      {
+        "feature": "spatial_active_frac_peak",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.3371,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0993,
+          "20261228_glove_win_02": 0.4991,
+          "20261228_glove_win_03": 0.2354,
+          "20261229_glove_win_02": -0.0779,
+          "20261230_glove_win_02": -0.0582,
+          "20261231_glove_win_02": 1.2378
+        }
+      }
+    ],
+    "all_feature_shifts": [
+      {
+        "feature": "spatial_shear_map_mean",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 2.0137,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0846,
+          "20261228_glove_win_02": 0.7347,
+          "20261228_glove_win_03": 0.6522,
+          "20261229_glove_win_02": -0.0965,
+          "20261230_glove_win_02": -0.1099,
+          "20261231_glove_win_02": 1.9038
+        }
+      },
+      {
+        "feature": "fz_slope_norm",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 1.8957,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.3632,
+          "20261228_glove_win_02": 0.3364,
+          "20261228_glove_win_03": -0.1082,
+          "20261229_glove_win_02": -0.0475,
+          "20261230_glove_win_02": -0.0748,
+          "20261231_glove_win_02": 1.5325
+        }
+      },
+      {
+        "feature": "spatial_crackle_map_mean",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.8569,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.0215,
+          "20261228_glove_win_02": 0.0843,
+          "20261228_glove_win_03": 1.7236,
+          "20261229_glove_win_02": -0.0106,
+          "20261230_glove_win_02": -0.1333,
+          "20261231_glove_win_02": 1.7033
+        }
+      },
+      {
+        "feature": "spatial_hysteresis_l1",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 1.6303,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.2621,
+          "20261228_glove_win_02": 0.4929,
+          "20261228_glove_win_03": 0.064,
+          "20261229_glove_win_02": 0.0255,
+          "20261230_glove_win_02": -0.1693,
+          "20261231_glove_win_02": 1.461
+        }
+      },
+      {
+        "feature": "peak_compliance_mm2_per_n",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 1.5871,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.0069,
+          "20261228_glove_win_02": 0.8451,
+          "20261228_glove_win_03": 0.3422,
+          "20261229_glove_win_02": -0.1857,
+          "20261230_glove_win_02": -0.02,
+          "20261231_glove_win_02": 1.4015
+        }
+      },
+      {
+        "feature": "rise_time_s",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.581,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.6518,
+          "20261228_glove_win_02": 1.2852,
+          "20261228_glove_win_03": -0.0115,
+          "20261229_glove_win_02": -0.0093,
+          "20261230_glove_win_02": -0.0789,
+          "20261231_glove_win_02": -0.2958
+        }
+      },
+      {
+        "feature": "spatial_roughness_mean",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.5146,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.2868,
+          "20261228_glove_win_02": -0.3756,
+          "20261228_glove_win_03": -0.4593,
+          "20261229_glove_win_02": 0.182,
+          "20261230_glove_win_02": 0.0118,
+          "20261231_glove_win_02": -1.3326
+        }
+      },
+      {
+        "feature": "taxel_cv_mean",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.4393,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.3191,
+          "20261228_glove_win_02": -0.5602,
+          "20261228_glove_win_03": -0.5707,
+          "20261229_glove_win_02": 0.2133,
+          "20261230_glove_win_02": -0.006,
+          "20261231_glove_win_02": -1.226
+        }
+      },
+      {
+        "feature": "spatial_active_frac_load",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.4031,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.072,
+          "20261228_glove_win_02": 0.5214,
+          "20261228_glove_win_03": 0.3074,
+          "20261229_glove_win_02": -0.0852,
+          "20261230_glove_win_02": -0.0623,
+          "20261231_glove_win_02": 1.3179
+        }
+      },
+      {
+        "feature": "duration_s",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.3832,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.293,
+          "20261228_glove_win_02": 0.9592,
+          "20261228_glove_win_03": -0.424,
+          "20261229_glove_win_02": 0.0504,
+          "20261230_glove_win_02": -0.1403,
+          "20261231_glove_win_02": 0.5224
+        }
+      },
+      {
+        "feature": "active_taxel_frac_peak",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.3804,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.2752,
+          "20261228_glove_win_02": 0.1729,
+          "20261228_glove_win_03": -0.0213,
+          "20261229_glove_win_02": -0.2094,
+          "20261230_glove_win_02": 0.0328,
+          "20261231_glove_win_02": 1.171
+        }
+      },
+      {
+        "feature": "spatial_crackle_map_max",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.3775,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0732,
+          "20261228_glove_win_02": -0.1442,
+          "20261228_glove_win_03": 1.2334,
+          "20261229_glove_win_02": -0.0579,
+          "20261230_glove_win_02": -0.0261,
+          "20261231_glove_win_02": 0.9797
+        }
+      },
+      {
+        "feature": "finger_compliance_cv",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.3655,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.5097,
+          "20261228_glove_win_02": 0.0168,
+          "20261228_glove_win_03": -0.74,
+          "20261229_glove_win_02": 0.277,
+          "20261230_glove_win_02": -0.1602,
+          "20261231_glove_win_02": -0.8558
+        }
+      },
+      {
+        "feature": "spatial_active_frac_release",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.3634,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.2114,
+          "20261228_glove_win_02": 0.4626,
+          "20261228_glove_win_03": 0.3324,
+          "20261229_glove_win_02": -0.0692,
+          "20261230_glove_win_02": -0.0493,
+          "20261231_glove_win_02": 1.1521
+        }
+      },
+      {
+        "feature": "spatial_active_frac_peak",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.3371,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0993,
+          "20261228_glove_win_02": 0.4991,
+          "20261228_glove_win_03": 0.2354,
+          "20261229_glove_win_02": -0.0779,
+          "20261230_glove_win_02": -0.0582,
+          "20261231_glove_win_02": 1.2378
+        }
+      },
+      {
+        "feature": "rise_to_dur_ratio",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.3059,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.5265,
+          "20261228_glove_win_02": 0.8788,
+          "20261228_glove_win_03": 0.1706,
+          "20261229_glove_win_02": -0.0225,
+          "20261230_glove_win_02": -0.0318,
+          "20261231_glove_win_02": -0.4271
+        }
+      },
+      {
+        "feature": "peak_kpa_per_n",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 1.2554,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.2061,
+          "20261228_glove_win_02": -0.1845,
+          "20261228_glove_win_03": 0.0628,
+          "20261229_glove_win_02": 0.3216,
+          "20261230_glove_win_02": -0.1331,
+          "20261231_glove_win_02": -0.9338
+        }
+      },
+      {
+        "feature": "spatial_top15_taxel_share",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.2291,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.1526,
+          "20261228_glove_win_02": -0.4016,
+          "20261228_glove_win_03": -0.1968,
+          "20261229_glove_win_02": 0.0925,
+          "20261230_glove_win_02": 0.0273,
+          "20261231_glove_win_02": -1.0764
+        }
+      },
+      {
+        "feature": "spatial_top5_taxel_share",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.2281,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.1414,
+          "20261228_glove_win_02": -0.2981,
+          "20261228_glove_win_03": -0.1148,
+          "20261229_glove_win_02": 0.1378,
+          "20261230_glove_win_02": -0.0086,
+          "20261231_glove_win_02": -1.0867
+        }
+      },
+      {
+        "feature": "spatial_finger_force_dominance",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 1.1863,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0661,
+          "20261228_glove_win_02": -0.5714,
+          "20261228_glove_win_03": -0.0973,
+          "20261229_glove_win_02": -0.1387,
+          "20261230_glove_win_02": 0.2045,
+          "20261231_glove_win_02": -0.9819
+        }
+      },
+      {
+        "feature": "early_compliance_mm2_per_n",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 1.1811,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0951,
+          "20261228_glove_win_02": 0.343,
+          "20261228_glove_win_03": -0.6775,
+          "20261229_glove_win_02": 0.1185,
+          "20261230_glove_win_02": -0.129,
+          "20261231_glove_win_02": 0.5036
+        }
+      },
+      {
+        "feature": "spatial_pressure_entropy",
+        "family": "contact_area_spatial_dome",
+        "max_cross_group_z_gap": 1.1589,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0323,
+          "20261228_glove_win_02": 0.4324,
+          "20261228_glove_win_03": 0.1975,
+          "20261229_glove_win_02": -0.1057,
+          "20261230_glove_win_02": -0.0257,
+          "20261231_glove_win_02": 1.0532
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_100",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 1.0604,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0413,
+          "20261228_glove_win_02": 0.0169,
+          "20261228_glove_win_03": 0.4085,
+          "20261229_glove_win_02": -0.1681,
+          "20261230_glove_win_02": 0.051,
+          "20261231_glove_win_02": 0.8923
+        }
+      },
+      {
+        "feature": "crackle_drops_mean",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 1.0051,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.8595,
+          "20261228_glove_win_02": 0.5699,
+          "20261228_glove_win_03": -0.0078,
+          "20261229_glove_win_02": 0.0786,
+          "20261230_glove_win_02": -0.1456,
+          "20261231_glove_win_02": 0.0859
+        }
+      },
+      {
+        "feature": "shear_sign_reversal_rate",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.9628,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.1835,
+          "20261228_glove_win_02": -0.7793,
+          "20261228_glove_win_03": 0.0153,
+          "20261229_glove_win_02": 0.0299,
+          "20261230_glove_win_02": 0.0264,
+          "20261231_glove_win_02": -0.2556
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_80",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.8943,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.181,
+          "20261228_glove_win_02": 0.1561,
+          "20261228_glove_win_03": 0.262,
+          "20261229_glove_win_02": -0.1796,
+          "20261230_glove_win_02": 0.0749,
+          "20261231_glove_win_02": 0.7133
+        }
+      },
+      {
+        "feature": "crackle_drops_max",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 0.8788,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.7376,
+          "20261228_glove_win_02": 0.5881,
+          "20261228_glove_win_03": -0.123,
+          "20261229_glove_win_02": 0.0849,
+          "20261230_glove_win_02": -0.1412,
+          "20261231_glove_win_02": 0.0674
+        }
+      },
+      {
+        "feature": "active_finger_count",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.8211,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.2161,
+          "20261228_glove_win_02": -0.5589,
+          "20261228_glove_win_03": -0.6985,
+          "20261229_glove_win_02": 0.0695,
+          "20261230_glove_win_02": -0.0122,
+          "20261231_glove_win_02": 0.1226
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_20",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.7327,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.0942,
+          "20261228_glove_win_02": -0.059,
+          "20261228_glove_win_03": -0.5231,
+          "20261229_glove_win_02": 0.1351,
+          "20261230_glove_win_02": -0.0506,
+          "20261231_glove_win_02": -0.5976
+        }
+      },
+      {
+        "feature": "spatial_cross_finger_disagree",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.7273,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.6585,
+          "20261228_glove_win_02": 0.3156,
+          "20261228_glove_win_03": 0.2946,
+          "20261229_glove_win_02": -0.0173,
+          "20261230_glove_win_02": -0.0689,
+          "20261231_glove_win_02": 0.2865
+        }
+      },
+      {
+        "feature": "finger_force_cv",
+        "family": "multifinger_temporal_dynamics",
+        "max_cross_group_z_gap": 0.6998,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.1626,
+          "20261228_glove_win_02": -0.1948,
+          "20261228_glove_win_03": -0.2943,
+          "20261229_glove_win_02": 0.192,
+          "20261230_glove_win_02": -0.0956,
+          "20261231_glove_win_02": -0.5078
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_std",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.6972,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.0706,
+          "20261228_glove_win_02": -0.6265,
+          "20261228_glove_win_03": -0.2252,
+          "20261229_glove_win_02": 0.0404,
+          "20261230_glove_win_02": 0.0452,
+          "20261231_glove_win_02": -0.6012
+        }
+      },
+      {
+        "feature": "hysteresis_pct",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.6694,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.2617,
+          "20261228_glove_win_02": 0.2329,
+          "20261228_glove_win_03": -0.4077,
+          "20261229_glove_win_02": 0.0479,
+          "20261230_glove_win_02": -0.0675,
+          "20261231_glove_win_02": 0.0949
+        }
+      },
+      {
+        "feature": "springback_pct",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.6694,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.2617,
+          "20261228_glove_win_02": -0.2329,
+          "20261228_glove_win_03": 0.4077,
+          "20261229_glove_win_02": -0.0479,
+          "20261230_glove_win_02": 0.0675,
+          "20261231_glove_win_02": -0.0949
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_40",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.6063,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.0962,
+          "20261228_glove_win_02": -0.0571,
+          "20261228_glove_win_03": 0.2182,
+          "20261229_glove_win_02": 0.075,
+          "20261230_glove_win_02": -0.0278,
+          "20261231_glove_win_02": -0.388
+        }
+      },
+      {
+        "feature": "yuan_comp_ratio_60",
+        "family": "stiffness_compliance",
+        "max_cross_group_z_gap": 0.5291,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.1215,
+          "20261228_glove_win_02": 0.0389,
+          "20261228_glove_win_03": 0.4077,
+          "20261229_glove_win_02": -0.0773,
+          "20261230_glove_win_02": 0.0328,
+          "20261231_glove_win_02": 0.3379
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_max",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.5248,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.1925,
+          "20261228_glove_win_02": -0.0865,
+          "20261228_glove_win_03": 0.0075,
+          "20261229_glove_win_02": -0.0822,
+          "20261230_glove_win_02": 0.1056,
+          "20261231_glove_win_02": -0.4192
+        }
+      },
+      {
+        "feature": "shear_ratio_mu_mean",
+        "family": "tangential_shear_friction",
+        "max_cross_group_z_gap": 0.4463,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0057,
+          "20261228_glove_win_02": 0.1445,
+          "20261228_glove_win_03": 0.2105,
+          "20261229_glove_win_02": -0.2358,
+          "20261230_glove_win_02": 0.1665,
+          "20261231_glove_win_02": -0.1258
+        }
+      },
+      {
+        "feature": "relax_pct",
+        "family": "hysteresis_relaxation",
+        "max_cross_group_z_gap": 0.4303,
+        "group_z_means": {
+          "20261228_glove_win_01": 0.1556,
+          "20261228_glove_win_02": -0.1114,
+          "20261228_glove_win_03": 0.2062,
+          "20261229_glove_win_02": 0.0054,
+          "20261230_glove_win_02": -0.0328,
+          "20261231_glove_win_02": 0.3189
+        }
+      },
+      {
+        "feature": "crackle_fft_bandpower_15_45hz",
+        "family": "crust_crackle",
+        "max_cross_group_z_gap": 0.3947,
+        "group_z_means": {
+          "20261228_glove_win_01": -0.0472,
+          "20261228_glove_win_02": 0.2577,
+          "20261228_glove_win_03": -0.0329,
+          "20261229_glove_win_02": -0.0122,
+          "20261230_glove_win_02": 0.0087,
+          "20261231_glove_win_02": -0.137
+        }
+      }
+    ]
+  }
+}

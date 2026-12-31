@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import zipfile
 
 import numpy as np
@@ -40,6 +40,87 @@ from paxini_grip.tacnet_v2 import (
     extract_spatial_from_taxels,
 )
 from paxini_grip.task_training import load_task_samples_from_dataset_dirs
+
+INDEX_MIDDLE_SENSOR_NAMES: Tuple[str, str] = ("Index-Tip", "Middle-Tip")
+
+
+def select_top2_force_indices(f_peaks: np.ndarray) -> List[int]:
+    """Return sorted indices of the top-2 highest-peak-force sensors."""
+    peaks = np.asarray(f_peaks, dtype=np.float64).reshape(-1)
+    if peaks.size < 2:
+        raise ValueError(f"Expected at least 2 fingers, got {peaks.size}")
+    return sorted(int(i) for i in np.argsort(peaks)[-2:])
+
+
+def select_index_middle_or_top2(
+    f_peaks: np.ndarray,
+    finger_names: Optional[Sequence[str]] = None,
+) -> List[int]:
+    """Select `Index-Tip` + `Middle-Tip` strictly by name when present; else top-2 peak force.
+
+    Never falls back to hardcoded positional indices `[0, 1]`, which silently mis-selects
+    `Thumb-Tip` on manifests where `Thumb-Tip` is at index 0 or where `Index-Tip` is absent.
+    """
+    peaks = np.asarray(f_peaks, dtype=np.float64).reshape(-1)
+    if peaks.size < 2:
+        raise ValueError(f"Expected at least 2 fingers, got {peaks.size}")
+    if finger_names is not None and len(finger_names) == int(peaks.size):
+        name_to_idx = {str(name).strip(): i for i, name in enumerate(finger_names)}
+        idx_name, mid_name = INDEX_MIDDLE_SENSOR_NAMES
+        if idx_name in name_to_idx and mid_name in name_to_idx:
+            return [name_to_idx[idx_name], name_to_idx[mid_name]]
+    return select_top2_force_indices(peaks)
+
+
+def select_alt2_indices(
+    f_peaks: np.ndarray,
+    finger_names: Optional[Sequence[str]] = None,
+) -> List[int]:
+    """Select secondary 2-finger training view without any hardcoded `[0, 1]` fallback.
+
+    For >=3 fingers whose 3rd-strongest tip carries >10% of peak normal force, uses the
+    `(strongest, 3rd-strongest)` opposing pair; otherwise selects `(Index-Tip, Middle-Tip)`
+    strictly by sensor name when both are present, falling back to top-2 peak force indices.
+    """
+    peaks = np.asarray(f_peaks, dtype=np.float64).reshape(-1)
+    if peaks.size < 2:
+        raise ValueError(f"Expected at least 2 fingers, got {peaks.size}")
+    if peaks.size >= 3:
+        order = np.argsort(peaks)
+        if float(peaks[order[-3]]) > 0.1 * float(peaks[order[-1]]):
+            return sorted([int(order[-1]), int(order[-3])])
+    return select_index_middle_or_top2(peaks, finger_names=finger_names)
+
+
+def index_manifest_episodes(
+    ds_dirs_sorted: Sequence[Path],
+    needed_shas: set[str],
+) -> Dict[str, Tuple[Path, Tuple[str, ...]]]:
+    """Map `raw_tactile_sha256` -> `(npz_path, finger_names)` preserving top-level manifest `finger_names`."""
+    sha_to_npz: Dict[str, Tuple[Path, Tuple[str, ...]]] = {}
+    for d in ds_dirs_sorted:
+        if needed_shas and len(sha_to_npz) >= len(needed_shas):
+            break
+        man_path = d / "manifest.json"
+        if not man_path.exists():
+            continue
+        try:
+            man = json.loads(man_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        manifest_fingers = tuple(str(x).strip() for x in (man.get("finger_names") or ()) if str(x).strip())
+        for ep in man.get("episodes", []):
+            if not isinstance(ep, dict):
+                continue
+            sha = str(ep.get("raw_tactile_sha256") or "").strip().lower()
+            if (not needed_shas or sha in needed_shas) and sha and sha not in sha_to_npz:
+                rel = str(ep.get("npz_file") or "")
+                if rel and (d / rel).exists():
+                    ep_fnames = tuple(
+                        str(x).strip() for x in (ep.get("finger_names") or ()) if str(x).strip()
+                    ) or manifest_fingers
+                    sha_to_npz[sha] = (d / rel, ep_fnames)
+    return sha_to_npz
 
 
 def _fit_temperature(logits: np.ndarray, y: np.ndarray) -> float:
@@ -299,22 +380,7 @@ def main() -> int:
                     if sha:
                         needed.add(sha)
 
-        sha_to_npz: Dict[str, Path] = {}
-        for d in ds_dirs_sorted:
-            if len(sha_to_npz) >= len(needed):
-                break
-            try:
-                man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            for ep in man.get("episodes", []):
-                if not isinstance(ep, dict):
-                    continue
-                sha = str(ep.get("raw_tactile_sha256") or "").strip().lower()
-                if sha in needed and sha not in sha_to_npz:
-                    rel = str(ep.get("npz_file") or "")
-                    if rel and (d / rel).exists():
-                        sha_to_npz[sha] = d / rel
+        sha_to_npz = index_manifest_episodes(ds_dirs_sorted, needed)
 
         Xp_4f, Xs_4f, Xsp_4f = [], [], []
         Xp_2f, Xs_2f, Xsp_2f = [], [], []
@@ -327,9 +393,10 @@ def main() -> int:
                 continue
             key = f"{r.get('product_identity')}|{r.get('freshness')}"
             sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
-            npz_p = sha_to_npz.get(sha)
-            if key not in classes or npz_p is None:
+            entry = sha_to_npz.get(sha)
+            if key not in classes or entry is None:
                 continue
+            npz_p, ep_fnames = entry
             with np.load(npz_p) as d:
                 ts = np.array(d["timestamps_s"])
                 tax = np.array(d["tactile_taxels"])
@@ -338,24 +405,36 @@ def main() -> int:
             if tax.ndim != 4 or tax.shape[1] < 2:
                 continue
 
+            valid_fnames = ep_fnames if len(ep_fnames) == int(tax.shape[1]) else None
+
             sp4, ex4 = extract_spatial_from_taxels(tax, wr)
             Xp_4f.append(np.concatenate([np.asarray(s.tensors.x_phys, dtype=np.float32), ex4], axis=0))
             Xs_4f.append(np.asarray(s.tensors.x_seq, dtype=np.float32))
             Xsp_4f.append(sp4)
 
             f_peaks = np.maximum(tax[:, :, :, 2], 0.0).sum(axis=2).max(axis=0)
-            top2 = sorted(np.argsort(f_peaks)[-2:].tolist())
-            ep2 = extract_episode_tensors(ts, tax[:, top2], wr[:, top2], met[:, top2] if met is not None and met.ndim == 3 else None)
+            top2 = select_top2_force_indices(f_peaks)
+            top2_names = tuple(valid_fnames[i] for i in top2) if valid_fnames is not None else None
+            ep2 = extract_episode_tensors(
+                ts,
+                tax[:, top2],
+                wr[:, top2],
+                met[:, top2] if met is not None and met.ndim == 3 else None,
+                finger_names=top2_names,
+            )
             Xp_2f.append(np.concatenate([ep2.x_phys, ep2.x_extra_phys], axis=0))
             Xs_2f.append(ep2.x_seq)
             Xsp_2f.append(ep2.x_spatial)
 
-            if tax.shape[1] >= 3:
-                order = np.argsort(f_peaks)
-                alt2 = sorted([int(order[-1]), int(order[-3])]) if f_peaks[order[-3]] > 0.1 * f_peaks[order[-1]] else [0, 1]
-            else:
-                alt2 = [0, 1]
-            ep2b = extract_episode_tensors(ts, tax[:, alt2], wr[:, alt2], met[:, alt2] if met is not None and met.ndim == 3 else None)
+            alt2 = select_alt2_indices(f_peaks, finger_names=valid_fnames)
+            alt2_names = tuple(valid_fnames[i] for i in alt2) if valid_fnames is not None else None
+            ep2b = extract_episode_tensors(
+                ts,
+                tax[:, alt2],
+                wr[:, alt2],
+                met[:, alt2] if met is not None and met.ndim == 3 else None,
+                finger_names=alt2_names,
+            )
             Xp_2fb.append(np.concatenate([ep2b.x_phys, ep2b.x_extra_phys], axis=0))
             Xs_2fb.append(ep2b.x_seq)
             Xsp_2fb.append(ep2b.x_spatial)

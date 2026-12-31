@@ -1,0 +1,58 @@
+{
+  "schema": "paxini_collection_wave_tracker_v1",
+  "split_status": "PROVISIONAL",
+  "validation_split_manifest_id": "provisional_specimen_seed42_5add710ff1",
+  "validation_split_name": "val",
+  "frozen_gen5_baseline": {
+    "checkpoint_path": "models/bakery_tacnet_v2.npz",
+    "dataset_sha256": "926103f722b5b7ff99b33a25d997d961df558a07ee8f9026c49b1e84eafd38b1",
+    "split_manifest_id": "provisional_specimen_seed42_5add710ff1",
+    "split_status": "PROVISIONAL",
+    "validation_split_name": "val",
+    "recorded_at_utc": "2026-12-31T08:34:06+00:00",
+    "scalars": {
+      "4f": {
+        "joint_6class_acc": 0.9325,
+        "joint_6class_macro_f1": 0.9365,
+        "joint_6class_ece": 0.07108,
+        "joint_6class_nll": 0.23438,
+        "joint_6class_brier": 0.08824,
+        "blind_3sku_acc": 0.9444,
+        "blind_freshness_acc": 0.9722,
+        "known_sku_freshness_acc": 0.9762
+      },
+      "sim_2f_strongest": {
+        "joint_6class_acc": 0.9368,
+        "joint_6class_macro_f1": 0.9386,
+        "joint_6class_ece": 0.06592,
+        "joint_6class_nll": 0.21752,
+        "joint_6class_brier": 0.0848,
+        "blind_3sku_acc": 0.9405,
+        "blind_freshness_acc": 0.9665,
+        "known_sku_freshness_acc": 0.9777
+      },
+      "sim_2f_index_middle": {
+        "joint_6class_acc": 0.8327,
+        "joint_6class_macro_f1": 0.8338,
+        "joint_6class_ece": 0.07777,
+        "joint_6class_nll": 0.54041,
+        "joint_6class_brier": 0.2443,
+        "blind_3sku_acc": 0.881,
+        "blind_freshness_acc": 0.8959,
+        "known_sku_freshness_acc": 0.9442
+      },
+      "real_2f": {
+        "joint_6class_acc": null,
+        "joint_6class_macro_f1": null,
+        "joint_6class_ece": null,
+        "joint_6class_nll": null,
+        "joint_6class_brier": null,
+        "blind_3sku_acc": null,
+        "blind_freshness_acc": null,
+        "known_sku_freshness_acc": null
+      }
+    },
+    "notes": "PROVISIONAL val baseline for frozen Gen 5 models/bakery_tacnet_v2.npz."
+  },
+  "waves": []
+}

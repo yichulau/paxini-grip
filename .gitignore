@@ -19,6 +19,7 @@ Thumbs.db
 *.rrd
 runs/
 *.jsonl
+!reports/ws_d/*.jsonl
 
 # PlatformIO
 firmware/.pio/

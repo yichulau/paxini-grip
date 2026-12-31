@@ -83,6 +83,8 @@ def _load_episodes_and_fingerprint(
     snapshot_dir: Optional[Path],
     hf_dataset: str,
     allow_download: bool,
+    cache_dir: Optional[Path] = None,
+    revision: Optional[str] = None,
     save_manifest_path: Optional[Path] = None,
     include_ood_probes: bool = True,
 ) -> tuple[List[EpisodeRecord], DatasetFingerprint, List[EpisodeRecord], Optional[Path]]:
@@ -95,7 +97,7 @@ def _load_episodes_and_fingerprint(
         if include_ood_probes:
             try:
                 resolved_snap = snapshot_dir or resolve_hf_dataset_cache(
-                    hf_dataset, allow_download=False
+                    hf_dataset, cache_dir=cache_dir, revision=revision, allow_download=False
                 )
                 ood_eps = discover_ood_episodes_from_snapshot(resolved_snap)
             except FileNotFoundError:
@@ -105,7 +107,9 @@ def _load_episodes_and_fingerprint(
     resolved_snap = (
         Path(snapshot_dir)
         if snapshot_dir is not None
-        else resolve_hf_dataset_cache(hf_dataset, allow_download=allow_download)
+        else resolve_hf_dataset_cache(
+            hf_dataset, cache_dir=cache_dir, revision=revision, allow_download=allow_download
+        )
     )
     episodes, fp = discover_shift_episodes_from_snapshot(resolved_snap)
     if include_ood_probes:
@@ -291,6 +295,8 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         snapshot_dir=args.snapshot_dir,
         hf_dataset=args.hf_dataset,
         allow_download=bool(args.allow_download),
+        cache_dir=args.cache_dir,
+        revision=args.revision,
         save_manifest_path=manifest_save_path,
         include_ood_probes=not bool(args.no_ood_probes),
     )
@@ -541,6 +547,8 @@ def _cmd_fingerprint(args: argparse.Namespace) -> int:
         snapshot_dir=args.snapshot_dir,
         hf_dataset=args.hf_dataset,
         allow_download=bool(args.allow_download),
+        cache_dir=args.cache_dir,
+        revision=args.revision,
         save_manifest_path=args.out_manifest,
         include_ood_probes=True,
     )
@@ -563,6 +571,8 @@ def build_parser() -> argparse.ArgumentParser:
     ev = sub.add_parser("evaluate", help="Run standardised multi-view evaluation and log to JSONL registry.")
     ev.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT, help="Model .npz checkpoint path.")
     ev.add_argument("--hf-dataset", default=DEFAULT_HF_DATASET_REPO, help="Hugging Face dataset repo ID.")
+    ev.add_argument("--cache-dir", type=Path, default=None, help="Shared Hugging Face cache root.")
+    ev.add_argument("--revision", default=None, help="Pinned HF dataset revision SHA or prefix.")
     ev.add_argument("--snapshot-dir", type=Path, default=None, help="Explicit local HF snapshot directory.")
     ev.add_argument("--dataset-manifest", type=Path, default=None, help="Existing dataset manifest JSON.")
     ev.add_argument("--allow-download", action="store_true", help="Allow HF download if local cache missing.")
@@ -636,6 +646,8 @@ def build_parser() -> argparse.ArgumentParser:
     # fingerprint
     fp_cmd = sub.add_parser("fingerprint", help="Compute deterministic SHA-256 dataset fingerprint from cache.")
     fp_cmd.add_argument("--hf-dataset", default=DEFAULT_HF_DATASET_REPO)
+    fp_cmd.add_argument("--cache-dir", type=Path, default=None)
+    fp_cmd.add_argument("--revision", default=None)
     fp_cmd.add_argument("--snapshot-dir", type=Path, default=None)
     fp_cmd.add_argument("--allow-download", action="store_true")
     fp_cmd.add_argument("--out-manifest", type=Path, default=None)

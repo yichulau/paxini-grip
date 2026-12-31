@@ -31,21 +31,34 @@ from paxini_grip.experiments import (
     CollectionWaveTracker,
     EpisodePredictionSample,
     EpisodeRecord,
+    EpisodeTensorCache,
     ExperimentRegistry,
     ExperimentRunRecord,
+    FEATURE_SET_PHYS_40,
+    FEATURE_SET_PHYS_40_PLUS_SEQ,
     FINAL_HOLDOUT_SPLIT_NAME,
     FINGER_VIEW_4F,
     FINGER_VIEW_REAL_2F,
     FINGER_VIEW_SIM_2F_INDEX_MIDDLE,
     FINGER_VIEW_SIM_2F_STRONGEST,
     HoldoutAccessError,
+    MODEL_FAMILY_HGBDT,
+    MODEL_FAMILY_LOGREG,
+    PHYS_40_FEATURE_NAMES,
+    PHYSICAL_FEATURE_FAMILIES,
+    REGIME_TRAIN_4F_ONLY,
+    REGIME_TRAIN_MULTIVIEW,
     SPLIT_STATUS_PROVISIONAL,
     SPLIT_STATUS_WS_B_FINAL,
     SplitManifest,
     assert_holdout_access_allowed,
+    audit_checkpoint_integrity,
+    audit_group_metadata,
     build_provisional_group_split,
     build_provisional_specimen_split,
+    compute_4f_to_2f_feature_stability,
     compute_classification_metrics,
+    compute_cross_device_feature_shift,
     compute_dataset_fingerprint,
     compute_ood_metrics,
     compute_view_metrics,
@@ -56,15 +69,20 @@ from paxini_grip.experiments import (
     format_registry_table,
     load_dataset_manifest,
     load_external_split_manifest,
+    reference_forward_f64,
     render_weaknesses_markdown,
     resolve_hf_dataset_cache,
+    run_leave_one_group_out_study,
     save_dataset_manifest,
     select_split_episodes,
     slice_episode_for_finger_view,
     summarize_dataset_waves,
+    train_and_evaluate_classical_model,
     validate_experiment_record,
+    verify_bn_folding_math,
 )
-from paxini_grip.tacnet_v2 import DEFAULT_BAKERY_JOINT_CLASSES
+from paxini_grip.blind_classifier import extract_episode_tensors
+from paxini_grip.tacnet_v2 import DEFAULT_BAKERY_JOINT_CLASSES, TacNetV2
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -836,3 +854,152 @@ def test_weakness_exporter_and_cli_parser_and_holdout_block(tmp_path: Path):
 
     with pytest.raises(HoldoutAccessError):
         mod.main(["evaluate", "--split-name", FINAL_HOLDOUT_SPLIT_NAME])
+
+
+# ---------------------------------------------------------------------------
+# 6. WS-D1 Parity, WS-D3 Classical Baselines, WS-D4 Feature & LODO Study Tests
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_hf_dataset_cache_supports_revision_prefix(tmp_path: Path):
+    repo = "YiChuLau/paxini-paper-bag-tactile-91hz"
+    repo_dir = tmp_path / "datasets--YiChuLau--paxini-paper-bag-tactile-91hz"
+    snap_old = repo_dir / "snapshots" / "11111111aaaa"
+    snap_pin = repo_dir / "snapshots" / "f5e872b406ffda029930e7fd7c828658adadd386"
+    snap_old.mkdir(parents=True)
+    snap_pin.mkdir(parents=True)
+
+    resolved = resolve_hf_dataset_cache(
+        repo, cache_dir=tmp_path, revision="f5e872b4", allow_download=False
+    )
+    assert resolved == snap_pin
+
+    with pytest.raises(FileNotFoundError):
+        resolve_hf_dataset_cache(
+            repo, cache_dir=tmp_path, revision="deadbeef", allow_download=False
+        )
+
+
+def test_gen5_parity_float64_reference_and_bn_folding():
+    bn_res = verify_bn_folding_math(seed=42)
+    assert bn_res["passed"] is True
+    assert bn_res["conv1d_bn_max_abs_diff"] < 1e-5
+    assert bn_res["linear_bn_max_abs_diff"] < 1e-5
+
+    ckpt = REPO_ROOT / "models" / "bakery_tacnet_v2.npz"
+    if not ckpt.exists():
+        pytest.skip("models/bakery_tacnet_v2.npz not present")
+
+    integ = audit_checkpoint_integrity(ckpt)
+    assert integ["passed"] is True
+    assert integ["ood_inv_cov_spd"] is True
+
+    model = TacNetV2.load(ckpt)
+    ts, tax, wr, met = _synthetic_pinch_arrays(n_fingers=4, seed=17)
+    ep_t = extract_episode_tensors(
+        ts, tax, wr, met, finger_names=("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
+    )
+    np_l, np_p, np_z, np_ood, np_flag = model.forward_episode(ep_t)
+    r_l, r_p, r_z, r_ood, r_flag = reference_forward_f64(model, ep_t)
+
+    assert float(np.max(np.abs(np_l.astype(np.float64) - r_l))) < 1e-4
+    assert float(np.max(np.abs(np_p.astype(np.float64) - r_p))) < 1e-4
+    assert float(np.max(np.abs(np_z.astype(np.float64) - r_z))) < 1e-4
+    assert abs(float(np_ood) - float(r_ood)) < 1e-3
+    assert int(np.argmax(np_l)) == int(np.argmax(r_l))
+    assert bool(np_flag) == bool(r_flag)
+
+
+def test_classical_mechanical_baselines_and_feature_lodo_study():
+    # Verify physical feature taxonomy covers all 40 canonical physics features cleanly
+    covered = [fn for cols in PHYSICAL_FEATURE_FAMILIES.values() for fn in cols]
+    assert set(covered) == set(PHYS_40_FEATURE_NAMES)
+    assert len(covered) == len(PHYS_40_FEATURE_NAMES) == 40
+
+    # Build small deterministic synthetic 2-device dataset spanning all 6 joint classes
+    eps: List[EpisodeRecord] = []
+    tensors_by_key: Dict[Tuple[str, str], object] = {}
+    idx = 0
+    for dev_i, dev in enumerate(("glove_win_01", "glove_win_02")):
+        for cls_i, joint in enumerate(DEFAULT_BAKERY_JOINT_CLASSES):
+            sku, fr = joint.split("|", 1)
+            for rep in range(3):
+                ep = _make_episode(
+                    idx,
+                    sku=sku,
+                    freshness=fr,
+                    specimen=f"{dev}_{sku}_{fr}_S{rep}",
+                    session=f"20261228_{dev}",
+                    device=dev,
+                    finger_names=("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"),
+                )
+                eps.append(ep)
+                base_f = 1.5 + 0.6 * cls_i + 0.1 * dev_i
+                ts, tax, wr, met = _synthetic_pinch_arrays(
+                    n_fingers=4,
+                    finger_forces=(base_f, base_f * 1.1, base_f * 0.9, base_f * 0.8),
+                    seed=100 + idx,
+                )
+                for view in (FINGER_VIEW_4F, FINGER_VIEW_SIM_2F_STRONGEST, FINGER_VIEW_SIM_2F_INDEX_MIDDLE):
+                    sl = slice_episode_for_finger_view(ts, tax, wr, met, ep.finger_names, view)
+                    assert sl is not None
+                    tensors_by_key[(ep.episode_id, view)] = extract_episode_tensors(
+                        sl[0], sl[1], sl[2], sl[3], finger_names=sl[4]
+                    )
+                idx += 1
+
+    cache = EpisodeTensorCache(
+        tensors_by_key=tensors_by_key,  # type: ignore[arg-type]
+        episodes_by_id={e.episode_id: e for e in eps},
+    )
+    train_eps = [e for i, e in enumerate(eps) if i % 3 != 0]
+    test_eps = [e for i, e in enumerate(eps) if i % 3 == 0]
+
+    _, ev_4f = train_and_evaluate_classical_model(
+        model_family=MODEL_FAMILY_LOGREG,
+        train_episodes=train_eps,
+        val_episodes=test_eps,
+        test_episodes=test_eps,
+        cache=cache,
+        training_regime=REGIME_TRAIN_4F_ONLY,
+        feature_set=FEATURE_SET_PHYS_40,
+        split_manifest_id="provisional_unit_test",
+        split_status=SPLIT_STATUS_PROVISIONAL,
+        seed=42,
+    )
+    assert ev_4f["metric_label"] == "PROVISIONAL"
+    assert ev_4f["finger_views"][FINGER_VIEW_4F]["available"] is True
+    assert ev_4f["finger_views"][FINGER_VIEW_SIM_2F_INDEX_MIDDLE]["available"] is True
+    assert ev_4f["finger_views"][FINGER_VIEW_REAL_2F]["available"] is False
+
+    _, ev_mv = train_and_evaluate_classical_model(
+        model_family=MODEL_FAMILY_HGBDT,
+        train_episodes=train_eps,
+        val_episodes=test_eps,
+        test_episodes=test_eps,
+        cache=cache,
+        training_regime=REGIME_TRAIN_MULTIVIEW,
+        feature_set=FEATURE_SET_PHYS_40_PLUS_SEQ,
+        split_manifest_id="provisional_unit_test",
+        split_status=SPLIT_STATUS_PROVISIONAL,
+        seed=42,
+    )
+    assert ev_mv["finger_views"][FINGER_VIEW_SIM_2F_STRONGEST]["available"] is True
+
+    stab = compute_4f_to_2f_feature_stability(eps, cache)
+    assert len(stab) == 40
+    meta = audit_group_metadata(eps)
+    assert set(meta["device_id"].keys()) == {"glove_win_01", "glove_win_02"}
+    shift = compute_cross_device_feature_shift(eps, cache, group_field="device_id")
+    assert shift["feasible"] is True
+    lodo = run_leave_one_group_out_study(
+        eps,
+        cache,
+        group_field="device_id",
+        model_families=(MODEL_FAMILY_LOGREG,),
+        views=(FINGER_VIEW_4F,),
+        seed=42,
+    )
+    assert lodo["feasible"] is True
+    assert lodo["split_status"] == SPLIT_STATUS_PROVISIONAL
+    assert lodo["by_view"][FINGER_VIEW_4F][MODEL_FAMILY_LOGREG]["pooled_n"] == len(eps)

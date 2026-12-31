@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import zipfile
@@ -28,6 +29,8 @@ from paxini_grip.worker_collection_schema import (
 )
 
 DEFAULT_HF_DATASET_REPO = "YiChuLau/paxini-paper-bag-tactile-91hz"
+DEFAULT_HF_DATASET_REVISION = "f5e872b406ffda029930e7fd7c828658adadd386"
+DEFAULT_SHARED_HF_CACHE = Path.home() / ".cache" / "paxini-hf-shared"
 DATASET_MANIFEST_SCHEMA = "paxini_experiment_dataset_manifest_v1"
 
 # Non-bakery / decoy classes in paper_bag_joint_391.zip useful as true OOD probes for 6-class bakery models
@@ -199,57 +202,116 @@ def _extract_npz_arrays(
     return ts, tax, wr, met
 
 
+def _resolve_snapshot_in_hub(repo_cache: Path, revision: Optional[str] = None) -> Optional[Path]:
+    if not repo_cache.exists():
+        return None
+    snaps_dir = repo_cache / "snapshots"
+    if revision:
+        rev_norm = str(revision).strip().lower()
+        exact = snaps_dir / rev_norm
+        if exact.exists():
+            return exact
+        if snaps_dir.exists():
+            matches = sorted(
+                (p for p in snaps_dir.iterdir() if p.is_dir() and p.name.lower().startswith(rev_norm)),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if matches:
+                return matches[0]
+        return None
+
+    ref_main = repo_cache / "refs" / "main"
+    if ref_main.exists():
+        rev = ref_main.read_text(encoding="utf-8").strip()
+        snap = snaps_dir / rev
+        if snap.exists():
+            return snap
+    if snaps_dir.exists():
+        candidates = sorted(
+            (p for p in snaps_dir.iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0]
+    return None
+
+
 def resolve_hf_dataset_cache(
     repo_id: str = DEFAULT_HF_DATASET_REPO,
     *,
     cache_dir: Optional[Path] = None,
+    revision: Optional[str] = None,
     allow_download: bool = False,
 ) -> Path:
     """Resolve the local Hugging Face dataset snapshot directory without redundant downloads.
 
-    Checks `<hf_hub_cache>/datasets--<org>--<name>/refs/main` -> `snapshots/<rev>` first.
-    Falls back to newest local snapshot directory if `refs/main` is absent.
-    Only calls `huggingface_hub.snapshot_download` when `allow_download=True` and no cache exists.
+    Resolution order when `cache_dir` is omitted:
+      1. `$PAXINI_HF_SHARED_CACHE` (if set)
+      2. `$HF_HUB_CACHE` (if set)
+      3. `~/.cache/paxini-hf-shared` (shared multi-workstream cache)
+      4. `~/.cache/huggingface/hub` (standard HF Hub cache)
+
+    When `revision` is supplied (full commit SHA or prefix such as `f5e872b4`), matches
+    `snapshots/<revision*>` strictly. When `allow_download=True`, acquires
+    `<cache_dir>/.download.lock` via `filelock.FileLock` so parallel workstreams never
+    duplicate downloads.
     """
-    hub_root = (
-        Path(cache_dir)
-        if cache_dir is not None
-        else Path.home() / ".cache" / "huggingface" / "hub"
-    )
     repo_folder = f"datasets--{repo_id.replace('/', '--')}"
-    repo_cache = hub_root / repo_folder
-    if repo_cache.exists():
-        ref_main = repo_cache / "refs" / "main"
-        if ref_main.exists():
-            rev = ref_main.read_text(encoding="utf-8").strip()
-            snap = repo_cache / "snapshots" / rev
-            if snap.exists():
-                return snap
-        snaps_dir = repo_cache / "snapshots"
-        if snaps_dir.exists():
-            candidates = sorted(
-                (p for p in snaps_dir.iterdir() if p.is_dir()),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if candidates:
-                return candidates[0]
+    candidate_roots: List[Path] = []
+    if cache_dir is not None:
+        candidate_roots.append(Path(cache_dir))
+    else:
+        for env_key in ("PAXINI_HF_SHARED_CACHE", "HF_HUB_CACHE"):
+            env_val = os.environ.get(env_key, "").strip()
+            if env_val:
+                candidate_roots.append(Path(env_val))
+        candidate_roots.append(DEFAULT_SHARED_HF_CACHE)
+        candidate_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+
+    seen: set[Path] = set()
+    ordered_roots: List[Path] = []
+    for root in candidate_roots:
+        r_res = root.expanduser()
+        if r_res not in seen:
+            seen.add(r_res)
+            ordered_roots.append(r_res)
+
+    for hub_root in ordered_roots:
+        snap = _resolve_snapshot_in_hub(hub_root / repo_folder, revision=revision)
+        if snap is not None:
+            return snap
 
     if not allow_download:
+        searched = ", ".join(str(r / repo_folder) for r in ordered_roots)
         raise FileNotFoundError(
-            f"Local Hugging Face cache not found for {repo_id!r} under {repo_cache}. "
+            f"Local Hugging Face cache not found for {repo_id!r}"
+            f"{f' (revision={revision!r})' if revision else ''} under [{searched}]. "
             "Pass allow_download=True or provide an explicit dataset path."
         )
 
+    target_root = ordered_roots[0]
+    target_root.mkdir(parents=True, exist_ok=True)
+    lock_path = target_root / ".download.lock"
+
+    from filelock import FileLock
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            repo_id=repo_id,
-            repo_type="dataset",
-            allow_patterns=["shifts/*.zip", "shifts/*/*.zip", "paper_bag_joint_391.zip"],
+    with FileLock(str(lock_path)):
+        # Re-check after acquiring lock in case a sibling process finished downloading
+        snap = _resolve_snapshot_in_hub(target_root / repo_folder, revision=revision)
+        if snap is not None:
+            return snap
+        return Path(
+            snapshot_download(
+                repo_id=repo_id,
+                repo_type="dataset",
+                revision=revision,
+                cache_dir=str(target_root),
+                allow_patterns=["shifts/*.zip", "shifts/*/*.zip", "paper_bag_joint_391.zip"],
+            )
         )
-    )
 
 
 def compute_file_sha256(path: Path) -> str:
