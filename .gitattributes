@@ -1,0 +1,5 @@
+# Preserve exact LF line endings for SHA-256-pinned JSON manifests & metadata across Windows/macOS/Linux
+reports/ws_d/round2_verified/splits/*.json text eol=lf
+models/*.json text eol=lf
+models/**/*.json text eol=lf
+scripts/gen5_bread_envelopes.json text eol=lf
