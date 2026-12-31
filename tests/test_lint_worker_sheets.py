@@ -186,19 +186,25 @@ def test_fixing_legacy_violation_passes_and_reports_baseline_burndown(tmp_path):
     repo = _stage_repo_fixture(tmp_path)
     sheet = repo / ID_SHEET_REL
     src = sheet.read_text(encoding="utf-8")
-    # Fix `.lang` contrast from #1d9e55 (3.46:1) to declared #1d7a43 (5.36:1)
-    fixed = src.replace(
-        ".lang { margin-left: auto; background: #1d9e55;",
-        ".lang { margin-left: auto; background: #1d7a43;",
-    )
+    # Fix `.lang` contrast from #1d9e55 (3.46:1) to declared AA token #17864a (4.62:1)
+    # and retry button fill from #e65100 (3.79:1) to declared AA token #c84500 (4.88:1)
+    fixed = src.replace("#1d9e55", "#17864a").replace("#e65100", "#c84500")
     sheet.write_text(fixed, encoding="utf-8")
+
+    en_sheet = repo / "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html"
+    en_src = en_sheet.read_text(encoding="utf-8")
+    en_sheet.write_text(
+        en_src.replace("#1d9e55", "#17864a").replace("#e65100", "#c84500").replace("#888", "#666"),
+        encoding="utf-8",
+    )
+
     report = lint_worker_sheets.run_lint(repo_root=repo)
     assert report["ok"] is True, report
     assert report["new_violations"] == []
-    assert any(
-        rv["rule"] == "low-contrast-text" and rv["selector"] == ".lang"
-        for rv in report["resolved_violations"]
-    ), report["resolved_violations"]
+    resolved_rules = {(rv["selector"], rv["rule"]) for rv in report["resolved_violations"]}
+    assert (".lang", "low-contrast-text") in resolved_rules
+    assert ("header .sub .sep", "low-contrast-text") in resolved_rules
+    assert ("header .sub .sep", "undeclared-color") in resolved_rules
 
 
 def test_missing_baseline_and_write_baseline_bypass_are_rejected(tmp_path):

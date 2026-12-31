@@ -116,6 +116,12 @@
         "description": "Footer build/version metadata line (.meta color: #444; 9.74:1 on #ffffff).",
         "min_contrast_ratio": 4.5
       },
+      "text.separator": {
+        "value": "#666666",
+        "role": "text",
+        "description": "Contrast-corrected header subtitle separator introduced by PR #25 (header .sub .sep color: #666 in Paxini-Grip-Worker-Quick-Start.html, replacing #888; 5.74:1 on #ffffff).",
+        "min_contrast_ratio": 4.5
+      },
       "text.positive": {
         "value": "#1d7a43",
         "role": "status_positive",
@@ -126,6 +132,18 @@
         "value": "#c62828",
         "role": "status_destructive",
         "description": "Prohibited charge-only cable icon/text (svg text[fill], circle/path[stroke]) and close-window callout ring (5.62:1 on #ffffff, 5.03:1 on #e6f6f0).",
+        "min_contrast_ratio": 4.5
+      },
+      "status.positive_aa": {
+        "value": "#17864a",
+        "role": "status_positive",
+        "description": "Contrast-corrected WCAG AA positive badge/border/stroke/text green introduced by PR #25 (.lang background, .voice border, and SVG badges/checkmarks/arcs/labels in ID and EN/ZH/BM sheets, replacing #1d9e55; 4.62:1 vs #ffffff).",
+        "min_contrast_ratio": 4.5
+      },
+      "status.warning_aa": {
+        "value": "#c84500",
+        "role": "status_warning",
+        "description": "Contrast-corrected WCAG AA retry-action orange introduced by PR #25 (Step 3/Step 6 SVG retry button rect[fill] and icon g[fill] in ID and EN/ZH/BM sheets, replacing #e65100; 4.88:1 with #ffffff text).",
         "min_contrast_ratio": 4.5
       },
       "status.positive_graphic": {
