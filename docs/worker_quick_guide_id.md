@@ -5,7 +5,7 @@
 > Versi cetak 1 halaman A4: [`quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf`](quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf)
 
 Anda tidak perlu mengetik apa pun. Ikuti **satu instruksi besar** di layar dan **suara** dari komputer.
-**Hijau = berhasil.** **Kuning = periksa.** **Merah = coba lagi / tanya supervisor.**
+**Hijau = berhasil.** **Kuning = periksa.** **Merah = berhenti dan tanya supervisor saat uji coba.**
 
 ## 1. Hari pertama: pilih bahasa
 
@@ -28,7 +28,7 @@ supervisor dipakai otomatis setelah 45 detik. Ganti bahasa kapan saja dengan tom
 | 8 | **Sampel berhasil direkam.** | Layar hijau. Selesai untuk roti ini. |
 | 9 | **Lanjutkan ke roti berikutnya.** | Ambil roti berikutnya dan ulangi dari langkah 5. |
 
-Jika Anda mendengar **Silakan coba lagi.** (layar merah), ulangi cubitan pada roti yang sama.
+Jika Anda mendengar **Silakan coba lagi.** (layar merah) saat uji coba: berhenti segera dan panggil supervisor. Jangan kalibrasi ulang.
 Saat batch penuh: **Batch selesai!** Saat semua tugas hari ini beres: **Pekerjaan hari ini selesai.**
 
 ## 3. Tombol di layar
