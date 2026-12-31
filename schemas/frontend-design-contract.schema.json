@@ -1,0 +1,469 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aevo.internal/schemas/frontend-design-contract.schema.json",
+  "title": "Aevo Frontend Design Contract",
+  "description": "Repo-agnostic machine-readable design contract schema that each consuming frontend repository populates with its own design tokens, canonical component contracts, rendered geometry expectations, and baseline-backed linting policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repo",
+    "contract_version",
+    "tokens",
+    "components",
+    "geometry_rules",
+    "lint_policy"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "SemVer version of the frontend design contract schema (currently 1.0.0)."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$",
+      "description": "Consuming repository slug (owner/repo)."
+    },
+    "contract_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "SemVer version of the consuming repository's own design contract."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "frontend_path_patterns": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional repository-specific POSIX glob patterns classifying changed paths as frontend-applicable for commit-bound verification."
+    },
+    "tokens": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "colors",
+        "spacing",
+        "typography",
+        "breakpoints"
+      ],
+      "properties": {
+        "colors": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/color_token" },
+          "description": "Repository-supplied semantic colour tokens (never hardcoded brand values in shared standards)."
+        },
+        "spacing": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/spacing_token" },
+          "description": "Repository-supplied spacing scale tokens."
+        },
+        "typography": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/typography_token" },
+          "description": "Repository-supplied typography role tokens."
+        },
+        "breakpoints": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Repository-supplied responsive breakpoint widths in CSS pixels."
+        },
+        "radii": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Optional repository-supplied border-radius tokens."
+        },
+        "elevation": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Optional repository-supplied elevation/shadow tokens."
+        },
+        "z_index": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "description": "Optional repository-supplied stacking layer scale."
+        },
+        "motion": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Optional repository-supplied motion duration and easing tokens."
+        }
+      }
+    },
+    "components": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": { "$ref": "#/$defs/component_contract" },
+      "description": "Canonical component contracts defining spacing ownership, anatomy slots (e.g., header/body/footer/actions for dialogs), action layout rules, and required interactive states."
+    },
+    "geometry_rules": {
+      "$ref": "#/$defs/geometry_rules"
+    },
+    "lint_policy": {
+      "$ref": "#/$defs/lint_policy"
+    }
+  },
+  "$defs": {
+    "color_token": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "role"],
+      "properties": {
+        "value": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "surface",
+            "text",
+            "border",
+            "accent",
+            "interactive",
+            "status_positive",
+            "status_warning",
+            "status_destructive",
+            "status_info",
+            "overlay",
+            "focus_ring",
+            "other"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "min_contrast_ratio": {
+          "type": "number",
+          "minimum": 1
+        }
+      }
+    },
+    "spacing_token": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value_px", "css_value"],
+      "properties": {
+        "value_px": {
+          "type": "number",
+          "minimum": 0
+        },
+        "css_value": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "typography_token": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["font_family", "font_size_px", "line_height", "font_weight"],
+      "properties": {
+        "font_family": {
+          "type": "string",
+          "minLength": 1
+        },
+        "font_size_px": {
+          "type": "number",
+          "minimum": 1
+        },
+        "line_height": {
+          "type": ["number", "string"]
+        },
+        "font_weight": {
+          "type": ["integer", "string"]
+        },
+        "letter_spacing": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tabular_nums": {
+          "type": "boolean"
+        }
+      }
+    },
+    "action_layout_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allow_asymmetric_wrap"],
+      "properties": {
+        "direction": {
+          "type": "string",
+          "enum": ["row", "column", "responsive_row_to_column"]
+        },
+        "alignment": {
+          "type": "string",
+          "enum": ["start", "center", "end", "space_between", "stretch"]
+        },
+        "allow_asymmetric_wrap": {
+          "type": "boolean",
+          "const": false,
+          "description": "Intentional action layouts only; accidental asymmetric wrapping is forbidden."
+        },
+        "equal_height_controls": {
+          "type": "boolean"
+        },
+        "min_gap_px": {
+          "type": "number",
+          "minimum": 0
+        },
+        "destructive_action_separation": {
+          "type": "boolean"
+        }
+      }
+    },
+    "component_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owns_internal_spacing"],
+      "properties": {
+        "owns_internal_spacing": {
+          "type": "boolean",
+          "description": "Canonical components own their internal padding and slot spacing; callers must not bolt on ad-hoc internal spacing overrides."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "dialog",
+            "confirm_dialog",
+            "drawer",
+            "button",
+            "input",
+            "select",
+            "menu",
+            "tooltip",
+            "card",
+            "table",
+            "navigation",
+            "banner",
+            "form",
+            "financial_display",
+            "other"
+          ]
+        },
+        "required_slots": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Canonical anatomy slots (e.g., ['header', 'body', 'footer', 'actions'] for dialogs and confirm dialogs)."
+        },
+        "action_layout": {
+          "$ref": "#/$defs/action_layout_contract"
+        },
+        "padding_tokens": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "min_body_to_footer_gap_px": {
+          "type": "number",
+          "minimum": 0
+        },
+        "min_touch_target_px": {
+          "type": "number",
+          "minimum": 1
+        },
+        "forbidden_overrides": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required_interactive_states": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "viewport_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height"],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "mobile",
+            "tablet",
+            "desktop",
+            "short_height",
+            "breakpoint_boundary",
+            "stress",
+            "other"
+          ]
+        }
+      }
+    },
+    "geometry_rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subpixel_tolerance_px",
+        "min_touch_target_px",
+        "min_body_to_footer_separation_px",
+        "forbid_horizontal_overflow",
+        "forbid_text_clipping",
+        "forbid_element_overlap",
+        "require_financial_number_visibility"
+      ],
+      "properties": {
+        "subpixel_tolerance_px": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "min_touch_target_px": {
+          "type": "number",
+          "minimum": 24
+        },
+        "min_body_to_footer_separation_px": {
+          "type": "number",
+          "minimum": 0
+        },
+        "forbid_horizontal_overflow": {
+          "type": "boolean",
+          "const": true
+        },
+        "forbid_text_clipping": {
+          "type": "boolean",
+          "const": true
+        },
+        "forbid_element_overlap": {
+          "type": "boolean",
+          "const": true
+        },
+        "require_financial_number_visibility": {
+          "type": "boolean",
+          "const": true
+        },
+        "sticky_clearance_min_px": {
+          "type": "number",
+          "minimum": 0
+        },
+        "viewport_matrix": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/viewport_spec" }
+        }
+      }
+    },
+    "lint_exception": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "rule", "scope", "justification", "owner"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rule": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Narrowly scoped file path, selector, or symbol covered by this exception."
+        },
+        "justification": {
+          "type": "string",
+          "minLength": 10
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review_by_utc": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+        }
+      }
+    },
+    "lint_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "baseline_backed",
+        "baseline_file",
+        "block_new_violations",
+        "enforcement_strategy",
+        "exceptions"
+      ],
+      "properties": {
+        "baseline_backed": {
+          "type": "boolean",
+          "const": true,
+          "description": "Existing violations are captured in a committed baseline while all new violations are blocked."
+        },
+        "baseline_file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "block_new_violations": {
+          "type": "boolean",
+          "const": true
+        },
+        "enforcement_strategy": {
+          "type": "string",
+          "enum": [
+            "ast_or_semantic",
+            "eslint_and_stylelint_ast",
+            "css_and_ts_parser"
+          ],
+          "description": "Must use AST or semantic CSS/TS analysis rather than simplistic regex scans prone to false positives."
+        },
+        "exceptions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/lint_exception" }
+        }
+      }
+    }
+  }
+}

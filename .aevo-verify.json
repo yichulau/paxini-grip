@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.1.0",
+  "repo": "yichulau/paxini-grip",
+  "backend": "python_stdlib",
+  "gates": {
+    "G0": [
+      {
+        "name": "paxini-g0-manifest-and-schemas",
+        "command": "python scripts/verify_paxini_gates.py --mode g0",
+        "timeout_seconds": 60
+      }
+    ],
+    "G1": [
+      {
+        "name": "paxini-syntax-packaging-and-cli-help",
+        "command": "python scripts/verify_paxini_gates.py --mode g1",
+        "timeout_seconds": 120
+      }
+    ],
+    "G2": [
+      {
+        "name": "paxini-full-verify-repo-and-pytest",
+        "command": "python scripts/verify_repo.py",
+        "timeout_seconds": 600
+      }
+    ],
+    "G3": [],
+    "G4": [],
+    "G5": []
+  },
+  "feature_acceptance": [
+    {
+      "name": "windows-standalone-installer-build",
+      "command": "python packaging/windows/build_standalone_windows.py --out dist/windows-standalone",
+      "gate": "G3",
+      "timeout_seconds": 900
+    },
+    {
+      "name": "windows-standalone-installer-clean-env-verify",
+      "command": "python packaging/windows/verify_windows_installer.py --dist-dir dist/windows-standalone",
+      "gate": "G3",
+      "timeout_seconds": 600
+    },
+    {
+      "name": "windows-standalone-sha256sums-verify",
+      "command": "python scripts/verify_paxini_gates.py --mode g3-checksums --dist-dir dist/windows-standalone",
+      "gate": "G3",
+      "timeout_seconds": 60
+    }
+  ],
+  "mandatory_invariants": [
+    {
+      "name": "paxini-policy-and-verification-invariants",
+      "command": "python scripts/verify_paxini_gates.py --mode g4",
+      "gate": "G4",
+      "timeout_seconds": 120
+    }
+  ],
+  "invariants": [
+    {
+      "name": "paxini-policy-and-verification-invariants",
+      "command": "python scripts/verify_paxini_gates.py --mode g4",
+      "gate": "G4",
+      "timeout_seconds": 120
+    }
+  ],
+  "cleanup": []
+}

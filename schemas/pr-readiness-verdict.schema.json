@@ -1,0 +1,210 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aevo.internal/schemas/pr-readiness-verdict.schema.json",
+  "title": "Aevo PR Readiness Verdict",
+  "description": "Machine-readable, fail-closed PR merge-readiness verdict evaluating all 10 mandatory CI, verification-receipt, coverage, independent-review, and multi-reviewer dimensions on an exact head_sha.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "head_sha",
+    "readiness_status",
+    "blocking_reasons",
+    "dimensions"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "SemVer version of the PR readiness verdict schema (currently 1.1.0)."
+    },
+    "head_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Exact 40-character lowercase git commit SHA evaluated for PR readiness."
+    },
+    "readiness_status": {
+      "type": "string",
+      "enum": ["READY", "BLOCKED", "INCOMPLETE"],
+      "description": "Fail-closed PR merge-readiness verdict. READY requires all 10 mandatory dimensions to PASS."
+    },
+    "blocking_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Explicit list of blocking or incomplete reasons. Empty if and only if readiness_status is READY."
+    },
+    "dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "standard_ci",
+        "mandatory_gates",
+        "automated_status",
+        "candidate_status",
+        "feature_acceptance_status",
+        "behaviour_equivalence_status",
+        "full_platform_coverage",
+        "independent_review_status",
+        "overall_status",
+        "reviewer_findings"
+      ],
+      "properties": {
+        "standard_ci": { "$ref": "#/$defs/dimension_result" },
+        "mandatory_gates": { "$ref": "#/$defs/dimension_result" },
+        "automated_status": { "$ref": "#/$defs/dimension_result" },
+        "candidate_status": { "$ref": "#/$defs/dimension_result" },
+        "feature_acceptance_status": { "$ref": "#/$defs/dimension_result" },
+        "behaviour_equivalence_status": { "$ref": "#/$defs/dimension_result" },
+        "full_platform_coverage": { "$ref": "#/$defs/dimension_result" },
+        "independent_review_status": { "$ref": "#/$defs/dimension_result" },
+        "overall_status": { "$ref": "#/$defs/dimension_result" },
+        "reviewer_findings": { "$ref": "#/$defs/dimension_result" },
+        "frontend_verification": { "$ref": "#/$defs/dimension_result" }
+      }
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "evaluated_receipts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/receipt_summary" }
+    },
+    "evaluated_frontend_receipts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/frontend_receipt_summary" }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required_gates",
+        "require_behaviour_equivalence",
+        "require_ci_full"
+      ],
+      "properties": {
+        "required_gates": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["G0", "G1", "G2", "G3", "G4", "G5", "G6"]
+          }
+        },
+        "require_behaviour_equivalence": {
+          "type": "string",
+          "enum": ["auto", "true", "false"]
+        },
+        "require_ci_full": {
+          "type": "boolean"
+        },
+        "require_frontend_verification": {
+          "type": "string",
+          "enum": ["auto", "true", "false"]
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "readiness_status": { "const": "READY" }
+        },
+        "required": ["readiness_status"]
+      },
+      "then": {
+        "properties": {
+          "blocking_reasons": {
+            "type": "array",
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "readiness_status": { "enum": ["BLOCKED", "INCOMPLETE"] }
+        },
+        "required": ["readiness_status"]
+      },
+      "then": {
+        "properties": {
+          "blocking_reasons": {
+            "type": "array",
+            "minItems": 1
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "dimension_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "summary", "details"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAILED", "INCOMPLETE"]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "details": {
+          "type": "object"
+        }
+      }
+    },
+    "receipt_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "valid_json"],
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "valid_json": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": ["string", "null"]
+        },
+        "candidate_sha": {
+          "type": ["string", "null"]
+        },
+        "overall_status": {
+          "type": ["string", "null"]
+        },
+        "schema_valid": {
+          "type": "boolean"
+        }
+      }
+    },
+    "frontend_receipt_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "valid_json"],
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "valid_json": {
+          "type": "boolean"
+        },
+        "candidate_sha": {
+          "type": ["string", "null"]
+        },
+        "schema_valid": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
