@@ -20,6 +20,9 @@ jobs:
   aevo-verify:
     name: Aevo Verification (Windows x64 Fail-Closed)
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
 
     steps:
       - name: Enable git symlinks globally before checkout
