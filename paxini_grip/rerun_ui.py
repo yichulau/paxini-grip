@@ -1531,6 +1531,20 @@ def format_worker_instruction_markdown(s: WorkerHudSnapshot) -> str:
     return "\n\n".join(lines)
 
 
+COLLECTION_ROTATION_GLOVES = "glove_win_01, glove_win_02, glove_win_03"
+
+
+def format_worker_protocol_markdown(lang: str) -> str:
+    """Anti-shortcut-leakage collection protocol reminder (interleaving + glove/operator/bakery rotation)."""
+    from .i18n import t
+
+    return "\n".join([
+        f"> **🧭 {t('hud_collection_protocol', lang)}**",
+        f"> - {t('protocol_interleave_prompt', lang)}",
+        f"> - {t('protocol_rotation_prompt', lang, gloves=COLLECTION_ROTATION_GLOVES)}",
+    ])
+
+
 def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
     """Primary worker status card: glove, calibration, product, batch, task, counts, sync.
 
@@ -1594,6 +1608,7 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
     banner = format_worker_pilot_banner_markdown(s)
     if banner:
         out += ["", banner, ""]
+    out += ["", format_worker_protocol_markdown(lang), ""]
     if s.paused:
         out.append(f"### ⏸️ {t('status_paused', lang)}")
     out += ["", "| | | |", "| :---: | :--- | :--- |"]

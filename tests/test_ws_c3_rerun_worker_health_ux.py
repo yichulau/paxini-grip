@@ -5,8 +5,10 @@ from pathlib import Path
 import pytest
 
 from paxini_grip.batch_collection import BatchCollectionSession, BatchTask
+from paxini_grip.episode_qc import QCConfig
 from paxini_grip.i18n import t
 from paxini_grip.rerun_ui import (
+    COLLECTION_ROTATION_GLOVES,
     WorkerHudSnapshot,
     WorkerRerunHud,
     format_worker_admin_markdown,
@@ -17,7 +19,7 @@ from paxini_grip.rerun_ui import (
 from paxini_grip.sensor_health import SensorHealthConfig, SensorHealthMonitor
 from paxini_grip.specimen_identity import HierarchicalCollectionStateMachine
 from paxini_grip.worker_hardware import HardwareFrameSample, SafeCalibrationManager
-from paxini_grip.worker_mode import WorkerModeController
+from paxini_grip.worker_mode import WorkerDatasetSink, WorkerModeController, WorkerQualityConfig
 
 
 class _FakeRR:
@@ -218,3 +220,163 @@ def test_worker_controller_surfaces_stuck_baseline_health_to_rerun_hud(tmp_path:
     admin_doc = rr.logged["admin/diagnostics"].text
     assert "Sensor Health Diagnostics (`degraded`)" in admin_doc
     assert "Little-Tip" in admin_doc
+
+
+@pytest.mark.parametrize("lang", ["en", "id", "zh"])
+def test_anti_shortcut_protocol_prompts_rendered_in_en_id_and_zh(lang: str):
+    """WS-B bcf34fa6 anti-shortcut prompts must appear in Rerun Worker HUD in EN, ID, and ZH."""
+    snap = WorkerHudSnapshot(
+        lang=lang,
+        instruction_key="pinch_bread",
+        guidance_key="protocol_interleave_prompt",
+        glove_status="connected",
+        calibration_status="ready",
+        product_name="Baguette",
+        batch_id="B20261231-ANTI",
+        verified_condition="verified_fresh",
+        task_done=1,
+        task_target=10,
+        next_specimen_id="toko01-BKG01-L01-P01",
+    )
+    rr = _FakeRR()
+    hud = WorkerRerunHud(rr, lang=lang, admin_diagnostics=False, controls=False, banner=True)
+    hud.render(snap)
+
+    status_md = rr.logged["worker/status"].text
+    instr_md = rr.logged["worker/instruction"].text
+    assert t("hud_collection_protocol", lang) in status_md
+    assert t("protocol_interleave_prompt", lang) in status_md
+    assert t("protocol_rotation_prompt", lang, gloves=COLLECTION_ROTATION_GLOVES) in status_md
+    for glove_id in ("glove_win_01", "glove_win_02", "glove_win_03"):
+        assert glove_id in status_md
+    assert t("protocol_interleave_prompt", lang) in instr_md
+    assert render_worker_banner(snap).shape == (230, 1600, 3)
+
+
+@pytest.mark.parametrize("lang", ["en", "id", "zh"])
+def test_worker_controller_calibration_interleave_prompt_three_touch_limit_and_pinned_specimen_id(
+    tmp_path: Path, lang: str
+):
+    """Verify anti-shortcut-leakage workflow on WorkerModeController:
+    - Calibration completion surfaces the interleaving prompt.
+    - physical_specimen_id (toko-bungkus-loaf-potong) NEVER auto-increments per pinch.
+    - 3-touch session limit per piece accepts touches 1..3, refuses touch 4 while keeping
+      physical_specimen_id pinned, and records again only after explicit piece switch.
+    - Single-class streak (>=3) surfaces single_class_interleave_warning and clears once
+      a different bread class / freshness state is interleaved.
+    - QC thresholds remain unchanged.
+    """
+    fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Ring-Tip")
+    session = BatchCollectionSession(tmp_path / f"batch_{lang}", worker_id="op_anti")
+    hierarchy = HierarchicalCollectionStateMachine(tmp_path / f"hier_{lang}", worker_id="op_anti")
+    sink = WorkerDatasetSink(tmp_path / f"shift_{lang}", device_id="glove_win_01", run_qc=True)
+    cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05)
+    ctrl = WorkerModeController(
+        session,
+        lang=lang,
+        calibration=cal,
+        quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05),
+        episode_sink=sink,
+        hierarchy=hierarchy,
+        expected_fingers=fingers,
+    )
+    ctrl.on_glove_connected(fingers, now=0.0)
+
+    zero_pts = [(0, 0, 0)] * 85
+
+    def _pts(lsb: int) -> list[tuple[int, int, int]]:
+        return [(0, 0, lsb)] * 10 + [(0, 0, 0)] * 75
+
+    # Calibrate -> immediately surfaces protocol_interleave_prompt
+    now = 0.02
+    for _ in range(10):
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=now,
+                forces_n={f: (0.0, 0.0, 0.01) for f in fingers},
+                distributed_lsb={f: zero_pts for f in fingers},
+            ),
+            now=now,
+        )
+        now += 0.02
+    assert ctrl.guidance_key == "protocol_interleave_prompt"
+    assert t("protocol_interleave_prompt", lang) in format_worker_instruction_markdown(ctrl.hud_snapshot())
+    ctrl.tick(now + 0.1)
+    now += 0.12
+
+    bag_p1 = "toko_jkt-BKG02-L01-P01"
+    ctrl.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-MIX1|COND=verified_fresh|TARGET=20", now=now)
+    ctrl.select_physical_bag(bag_p1, now=now)
+    ctrl.tick(now + 0.1)
+    now += 0.12
+
+    def _pinch(start_t: float, scale: float) -> float:
+        cur_t = start_t
+        for fz in [x * scale for x in (0.7, 1.3, 2.0, 2.5, 2.6, 2.4, 2.1, 1.6, 1.0, 0.5)] + [0.01] * 10:
+            pts = _pts(int(round(10 * scale))) if fz >= 0.4 else zero_pts
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=cur_t,
+                    forces_n={f: (0.05, 0.0, fz) for f in fingers},
+                    distributed_lsb={f: pts for f in fingers},
+                ),
+                now=cur_t,
+            )
+            cur_t += 0.03
+        ctrl.tick(cur_t + 0.1)
+        return cur_t + 0.12
+
+    # 3 accepted touches on the SAME physical piece — physical_specimen_id NEVER auto-increments!
+    recorded_ids = []
+    for idx, sc in enumerate((1.0, 1.15, 1.3), start=1):
+        now = _pinch(now, sc)
+        assert sink.last_saved_meta is not None
+        recorded_ids.append((sink.last_saved_meta["physical_specimen_id"], sink.last_saved_meta["pinch_index"]))
+        assert hierarchy.active_identity().physical_specimen_id == bag_p1
+    assert recorded_ids == [(bag_p1, 1), (bag_p1, 2), (bag_p1, 3)]
+    assert ctrl.guidance_key == "piece_touch_limit_detail"
+
+    # 4th pinch on the same piece in this session MUST be refused without auto-incrementing the ID!
+    cur_t = now
+    for fz in [x * 1.45 for x in (0.7, 1.3, 2.0, 2.5, 2.6, 2.4, 2.1, 1.6, 1.0, 0.5)] + [0.01] * 10:
+        pts = _pts(15) if fz >= 0.4 else zero_pts
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=cur_t,
+                forces_n={f: (0.05, 0.0, fz) for f in fingers},
+                distributed_lsb={f: pts for f in fingers},
+            ),
+            now=cur_t,
+        )
+        cur_t += 0.03
+    assert ctrl.instruction_key == "piece_touch_limit_reached"
+    assert ctrl.guidance_key == "piece_touch_limit_detail"
+    assert session.progress().accepted == 3
+    assert hierarchy.summary()["total_accepted_touches"] == 3
+    assert hierarchy.active_identity().physical_specimen_id == bag_p1
+    ctrl.tick(cur_t + 0.1)
+    now = cur_t + 0.12
+
+    # Explicitly switch to piece P02 on the SAME class -> surfaces single_class_interleave_warning
+    bag_p2 = "toko_jkt-BKG02-L01-P02"
+    ctrl.select_physical_bag(bag_p2, now=now)
+    assert ctrl.guidance_key == "single_class_interleave_warning"
+    assert t("single_class_interleave_warning", lang, count=3) in format_worker_instruction_markdown(ctrl.hud_snapshot())
+
+    # Interleave a different freshness state (verified_stale) -> records cleanly and clears streak warning!
+    bag_stale = "toko_jkt-BKG02-L02-P01"
+    ctrl.handle_scan("PROD=baguette|BATCH=B20261231-MIX2|COND=verified_stale|TARGET=20", now=now)
+    ctrl.select_physical_bag(bag_stale, now=now)
+    ctrl.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(now, 1.2)
+    assert sink.last_saved_meta["physical_specimen_id"] == bag_stale
+    assert sink.last_saved_meta["pinch_index"] == 1
+    assert ctrl.guidance_key is None
+
+    # Sanity check: default QC thresholds remain untouched
+    default_qcfg = WorkerQualityConfig()
+    default_eqc = QCConfig()
+    assert default_qcfg.min_pinch_s == 0.25 and default_qcfg.min_peak_n == 0.60
+    assert default_eqc.min_contact_duration_s == 0.25 and default_eqc.incomplete_release_min_n == 0.35
+

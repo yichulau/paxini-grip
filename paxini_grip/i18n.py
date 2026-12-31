@@ -119,6 +119,7 @@ _EN: Dict[str, str] = {
     "hud_last_result": "Last result",
     "hud_sensor_health": "Sensor health",
     "hud_piece_progress": "Piece & touch",
+    "hud_collection_protocol": "Collection protocol",
     "hud_shortcuts": "Shortcuts",
     "hud_language": "Language",
     "value_none": "—",
@@ -149,6 +150,19 @@ _EN: Dict[str, str] = {
     "alert_stuck_baseline": "Sensor not at zero — open hand and recalibrate",
     "pre_shift_sensor_blocked": "Sensor missing: {sensors}.",
     "pre_shift_sensor_blocked_detail": "Recording blocked until all sensors respond ({sensors}). Check glove cables.",
+    "protocol_interleave_prompt": (
+        "Mix bread types and freshness within each calibration and batch — do not record only one class."
+    ),
+    "protocol_rotation_prompt": (
+        "Rotate gloves ({gloves}), operators, and bakeries across sessions."
+    ),
+    "single_class_interleave_warning": (
+        "Same class repeated ({count}x). Interleave a different bread type or freshness next."
+    ),
+    "piece_touch_limit_reached": "Piece limit reached ({limit}/{limit}). Switch piece.",
+    "piece_touch_limit_detail": (
+        "Piece {piece} reached {limit} touches this session. Scan the next bag ID to continue."
+    ),
     "alert_recalibration_refused_under_load": (
         "Recalibration refused: the glove is under pressure. Open your hand and release the bread first."
     ),
@@ -278,6 +292,7 @@ _ZH: Dict[str, str] = {
     "hud_last_result": "上次结果",
     "hud_sensor_health": "传感器状态",
     "hud_piece_progress": "样品与触碰",
+    "hud_collection_protocol": "采集规范",
     "hud_shortcuts": "快捷键",
     "hud_language": "语言",
     "value_none": "—",
@@ -307,6 +322,11 @@ _ZH: Dict[str, str] = {
     "alert_stuck_baseline": "传感器未归零——请张开手重新校准",
     "pre_shift_sensor_blocked": "缺少传感器：{sensors}。",
     "pre_shift_sensor_blocked_detail": "所有预期传感器响应前已阻止录制（{sensors}）。请检查手套线缆。",
+    "protocol_interleave_prompt": "每次校准和每个批次请穿插不同面包种类与新鲜度，不要整批只录同一类别。",
+    "protocol_rotation_prompt": "请在不同场次间轮换手套（{gloves}）、操作员和面包店。",
+    "single_class_interleave_warning": "同一类别已连续录制 {count} 次。请穿插其他面包种类或新鲜度。",
+    "piece_touch_limit_reached": "该样品已达 {limit}/{limit} 次上限，请更换样品。",
+    "piece_touch_limit_detail": "样品 {piece} 本场已达 {limit} 次触碰上限。请扫描下一个袋号继续。",
     "alert_recalibration_refused_under_load": "已拒绝重新校准：手套正在受压。请先张开手并松开面包。",
     "batch_none_selected": "尚未选择批次。",
     "batch_scan_prompt": "请扫描批次二维码或条形码以开始。",
@@ -429,6 +449,7 @@ _MS: Dict[str, str] = {
     "hud_last_result": "Keputusan terakhir",
     "hud_sensor_health": "Kesihatan sensor",
     "hud_piece_progress": "Kepingan & sentuhan",
+    "hud_collection_protocol": "Protokol kutipan",
     "hud_shortcuts": "Pintasan",
     "hud_language": "Bahasa",
     "value_none": "—",
@@ -458,6 +479,19 @@ _MS: Dict[str, str] = {
     "alert_stuck_baseline": "Sensor tidak sifar — buka tangan dan kalibrasi semula",
     "pre_shift_sensor_blocked": "Sensor tiada: {sensors}.",
     "pre_shift_sensor_blocked_detail": "Rakaman disekat sehingga semua sensor bertindak balas ({sensors}). Periksa kabel sarung tangan.",
+    "protocol_interleave_prompt": (
+        "Selang-selikan jenis roti dan kesegaran dalam setiap kalibrasi dan kelompok — jangan rekod satu kelas sahaja."
+    ),
+    "protocol_rotation_prompt": (
+        "Gilirkan sarung tangan ({gloves}), pengendali dan kedai roti antara sesi."
+    ),
+    "single_class_interleave_warning": (
+        "Kelas sama berulang ({count}x). Selang-selikan jenis roti atau kesegaran lain."
+    ),
+    "piece_touch_limit_reached": "Had kepingan dicapai ({limit}/{limit}). Tukar kepingan.",
+    "piece_touch_limit_detail": (
+        "Kepingan {piece} telah mencapai had {limit} sentuhan sesi ini. Imbas ID beg seterusnya."
+    ),
     "alert_recalibration_refused_under_load": (
         "Kalibrasi semula ditolak: sarung tangan sedang ditekan. Buka tangan dan lepaskan roti dahulu."
     ),
@@ -589,6 +623,7 @@ _ID: Dict[str, str] = {
     "hud_last_result": "Hasil terakhir",
     "hud_sensor_health": "Kondisi sensor",
     "hud_piece_progress": "Roti & sentuhan",
+    "hud_collection_protocol": "Aturan pengumpulan",
     "hud_shortcuts": "Tombol pintas",
     "hud_language": "Bahasa",
     "value_none": "—",
@@ -619,6 +654,19 @@ _ID: Dict[str, str] = {
     "alert_stuck_baseline": "Sensor tidak nol — buka tangan, kalibrasi ulang",
     "pre_shift_sensor_blocked": "Sensor tidak terbaca: {sensors}.",
     "pre_shift_sensor_blocked_detail": "Rekaman diblokir sampai semua sensor merespons ({sensors}). Periksa kabel sarung tangan.",
+    "protocol_interleave_prompt": (
+        "Campur jenis roti dan tingkat kesegaran di tiap kalibrasi serta sesi — jangan satu jenis saja."
+    ),
+    "protocol_rotation_prompt": (
+        "Gilir sarung tangan ({gloves}), operator, dan toko roti di tiap sesi."
+    ),
+    "single_class_interleave_warning": (
+        "Kelas sama berulang ({count}x). Campur jenis roti atau kesegaran lain sekarang."
+    ),
+    "piece_touch_limit_reached": "Batas {limit}/{limit} tercapai. Ganti roti.",
+    "piece_touch_limit_detail": (
+        "Potongan {piece} sudah {limit} sentuhan di sesi ini. Pindai ID bungkus lain untuk lanjut."
+    ),
     "alert_recalibration_refused_under_load": (
         "Kalibrasi ulang belum bisa: sarung tangan tertekan. Buka tangan, lepaskan roti dulu."
     ),

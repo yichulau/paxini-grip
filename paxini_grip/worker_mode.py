@@ -870,6 +870,8 @@ class WorkerModeController:
         self.hierarchy = hierarchy
         self.negative_session = negative_session
         self.active_negative_label: Optional[str] = None
+        self._session_last_class: Optional[Tuple[str, str]] = None
+        self._session_class_streak: int = 0
         self.expected_fingers: Optional[Tuple[str, ...]] = (
             tuple(str(f).strip() for f in expected_fingers if str(f).strip())
             if expected_fingers is not None
@@ -1059,10 +1061,21 @@ class WorkerModeController:
         self.phase = phase
         if phase == WorkerPhase.READY:
             self.calibration.prompt_pinch_bread()
-            self._set_instruction("pinch_bread", "action")
             if self.active_negative_label is not None:
+                self._set_instruction("pinch_bread", "action")
                 self._set_feedback("info", None)
             else:
+                if self.hierarchy is not None:
+                    hier_sum = self.hierarchy.summary()
+                    t_lim = int(hier_sum.get("touches_per_piece") or 0)
+                    t_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
+                    phys_id = hier_sum.get("physical_specimen_id")
+                    if t_lim > 0 and t_done >= t_lim and phys_id:
+                        self._set_instruction("piece_touch_limit_reached", "warning", limit=t_lim)
+                        self._set_guidance("piece_touch_limit_detail", piece=str(phys_id), limit=t_lim)
+                        self._set_feedback("info", None)
+                        return
+                self._set_instruction("pinch_bread", "action")
                 prog = self.session.progress()
                 self._set_feedback("info", "next_specimen", index=prog.next_specimen_index, target=prog.target)
         elif phase == WorkerPhase.NEEDS_BATCH:
@@ -1370,8 +1383,10 @@ class WorkerModeController:
             self.alerts.discard("alert_recalibration_refused_under_load")
             if out.calibration is not None:
                 self.sensor_health.on_calibrated(out.calibration.baseline_forces_n)
+            self._session_last_class = None
+            self._session_class_streak = 0
             self.sensor_health_status = SensorHealthLevel.HEALTHY.value
-            self._set_guidance(None)
+            self._set_guidance("protocol_interleave_prompt")
             self.audio.play("calibrated")
             self._event(f"calibration complete {out.calibration.calibration_id if out.calibration else ''}")
             if self.on_calibrated is not None and out.calibration is not None:
@@ -1529,7 +1544,7 @@ class WorkerModeController:
 
         # When specimen hierarchy is active (always true on live worker path), NEVER fall back to
         # auto-incrementing progress.next_specimen_id: require an explicit toko-bungkus-loaf-potong
-        # physical identity before recording.
+        # physical identity before recording, and enforce the per-piece per-session touch limit (3).
         active_ident: Optional[SpecimenIdentity] = None
         if self.hierarchy is not None:
             active_ident = self.hierarchy.active_identity()
@@ -1538,6 +1553,22 @@ class WorkerModeController:
                 self._set_guidance(None)
                 self._show_feedback("warning", "batch_not_ready_no_record", t_now)
                 self._event("pinch ignored (no active physical_specimen_id selected)")
+                return
+            hier_sum = self.hierarchy.summary()
+            touches_limit = int(hier_sum.get("touches_per_piece") or 0)
+            touches_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
+            if touches_limit > 0 and touches_done >= touches_limit:
+                self.audio.play("error")
+                self._set_guidance(
+                    "piece_touch_limit_detail",
+                    piece=active_ident.physical_specimen_id,
+                    limit=touches_limit,
+                )
+                self._show_feedback("warning", "piece_touch_limit_reached", t_now, limit=touches_limit)
+                self._event(
+                    f"pinch refused (piece {active_ident.physical_specimen_id} reached "
+                    f"{touches_done}/{touches_limit} session touch limit; awaiting operator piece switch)"
+                )
                 return
 
         accepted, reason, summary = assess_pinch_quality(pinch, self.cfg)
@@ -1737,7 +1768,34 @@ class WorkerModeController:
             self.calibration.mark_sample_recorded()
             self.sync.mark_new_data(1)
             self.audio.play("sample_accepted")
-            self._set_guidance(None)
+            # Anti-shortcut-leakage tracking: warn if a calibration/session stays single-class
+            if self.session.active_task is not None:
+                cls_key = (
+                    self.session.active_task.product.product_id,
+                    self.session.active_task.verified_condition.value,
+                )
+                if cls_key == self._session_last_class:
+                    self._session_class_streak += 1
+                else:
+                    self._session_last_class = cls_key
+                    self._session_class_streak = 1
+            hit_piece_limit = False
+            if self.hierarchy is not None and active_ident is not None:
+                post_sum = self.hierarchy.summary()
+                t_lim = int(post_sum.get("touches_per_piece") or 0)
+                t_done = int(post_sum.get("accepted_touches_on_checkpoint") or 0)
+                if t_lim > 0 and t_done >= t_lim:
+                    hit_piece_limit = True
+                    self._set_guidance(
+                        "piece_touch_limit_detail",
+                        piece=active_ident.physical_specimen_id,
+                        limit=t_lim,
+                    )
+            if not hit_piece_limit:
+                if self._session_class_streak >= 3:
+                    self._set_guidance("single_class_interleave_warning", count=self._session_class_streak)
+                else:
+                    self._set_guidance(None)
             self._event(f"accepted {rec.specimen_id} peak={summary['peak_fz_n']}N")
             prog = self.session.progress()
             if prog.complete:
@@ -1848,6 +1906,15 @@ class WorkerModeController:
         )
         if exploration_action is not None:
             self.set_exploration_action(exploration_action)
+        if self.phase == WorkerPhase.READY:
+            self._enter_idle()
+        if self._session_class_streak >= 3 and self._session_last_class == (
+            task.product.product_id,
+            task.verified_condition.value,
+        ):
+            self._set_guidance("single_class_interleave_warning", count=self._session_class_streak)
+        elif self.instruction_key != "piece_touch_limit_reached":
+            self._set_guidance(None)
         self.audio.play("scan")
         self._event(f"physical specimen selected: {ident.physical_specimen_id} ({ident.age_tag})")
         return ident
