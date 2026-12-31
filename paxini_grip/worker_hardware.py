@@ -69,7 +69,7 @@ PROMPT_KEYS: Dict[str, str] = {
         "A fingertip sensor is missing. Check the glove cables and please try again."
     ),
     "baseline_drift": (
-        "Sensor baseline has drifted. Open your hand with no bread and recalibrate."
+        "Sensor baseline has drifted. Stop immediately and call the supervisor. Do not recalibrate."
     ),
     "reconnecting_glove": "Glove disconnected. Reconnecting — please connect your glove.",
     "sampling_rate_warning": (
