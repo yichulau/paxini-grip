@@ -799,9 +799,15 @@ def cmd_worker(a):
     from .worker_mode import run_worker_mode
 
     lang = validate_language(a.lang) if a.lang else None
+    exp_fingers = (
+        [f.strip() for f in str(a.expected_fingers).split(",") if f.strip()]
+        if getattr(a, "expected_fingers", None)
+        else None
+    )
     rc = run_worker_mode(
         lang=lang,
         batch_qr=a.batch_qr,
+        expected_fingers=exp_fingers,
         task_id=a.task_id,
         task_schedule=a.task_schedule,
         admin_diagnostics=a.admin_diagnostics,
@@ -1551,6 +1557,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--batch-qr", default=None, help="pre-select a batch from a QR/barcode payload, e.g. 'PROD=white_sandwich_bread|BATCH=B20261225-01|COND=verified_fresh|TARGET=50'")
+    p.add_argument(
+        "--expected-fingers",
+        default=None,
+        help="comma-separated expected fingertip sensor names for the pre-shift health gate (e.g. 'Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip')",
+    )
     p.add_argument("--task-id", default=None, help="pre-select a preassigned task ID from the task schedule")
     p.add_argument("--task-schedule", type=Path, default=None, help="preassigned batch task JSON (default: <worker-home>/config/batch_tasks.json)")
     p.add_argument("--admin-diagnostics", action="store_true", help="add the Administrator / Diagnostic Rerun tab (ports, Hz, drift, model SHA, sync log)")

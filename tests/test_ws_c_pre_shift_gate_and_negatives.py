@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from paxini_grip.batch_collection import BatchCollectionSession, BatchTask, ProductIdentity
+from paxini_grip.cli import build_parser
 from paxini_grip.i18n import t as tr
 from paxini_grip.negative_collection import (
     KNOWN_NEGATIVE_LABELS,
@@ -30,6 +31,8 @@ from paxini_grip.rerun_ui import (
 )
 from paxini_grip.sensor_health import (
     DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+    TWO_FINGER_PINCH_GLOVE_FINGERS,
     SensorHealthLevel,
     evaluate_pre_shift_sensor_gate,
 )
@@ -40,7 +43,9 @@ from paxini_grip.specimen_identity import (
     parse_physical_bag_id,
 )
 from paxini_grip.worker_hardware import HardwareFrameSample, SafeCalibrationManager
+from paxini_grip.worker_lifecycle import WorkerPaths, provision_worker
 from paxini_grip.worker_mode import (
+    ScannerKeyBuffer,
     WorkerDatasetSink,
     WorkerModeController,
     WorkerPhase,
@@ -443,7 +448,7 @@ def test_negative_recording_cannot_get_bread_specimen_id_and_cannot_increment_br
     assert bread_hierarchy.active_identity().pinch_index == 2  # next bread pinch is still 2!
     assert bread_sink.last_saved_meta == bread_meta_before
 
-    # Negative session captured all 3 under NEG-* IDs with physical_specimen_id=None
+    # Negative session captured all 3 under NEG-* IDs with physical_specimen_id=None AND saved raw 91 Hz NPZs!
     assert neg_session.total_recordings == 3
     assert neg_session.counts_by_label() == {
         "negative|table": 1,
@@ -452,7 +457,387 @@ def test_negative_recording_cannot_get_bread_specimen_id_and_cannot_increment_br
     }
     for rec in neg_session.recordings():
         assert is_negative_recording_id(rec.negative_recording_id)
-        d = rec.to_dict()
-        assert d["is_bread"] is False and d["is_negative_control"] is True
-        assert d["physical_specimen_id"] is None
-        assert d["product_identity"] is None and d["verified_condition"] is None
+        assert rec.data_ref is not None
+        npz_p = Path(rec.data_ref)
+        assert npz_p.is_file()
+        assert npz_p.name.startswith("NEG-") and npz_p.suffix == ".npz"
+        assert tmp_path / "bread_shift" not in npz_p.parents
+        with np.load(npz_p) as d:
+            assert d["tactile_taxels"].shape[1:] == (4, 85, 3)
+            assert d["resultant_wrench"].shape[1:] == (4, 3)
+            assert d["timestamps_s"].ndim == 1 and len(d["timestamps_s"]) >= 5
+            assert d["contact_metrics"].shape[1:] == (4, 3)
+        meta_p = npz_p.with_name(f"{npz_p.stem}_meta.json")
+        assert meta_p.is_file()
+        meta_doc = json.loads(meta_p.read_text(encoding="utf-8"))
+        assert meta_doc["physical_specimen_id"] is None
+        assert meta_doc["is_bread"] is False and meta_doc["is_negative_control"] is True
+        assert meta_doc["raw_tactile_sha256"] == rec.raw_tactile_sha256
+        d_rec = rec.to_dict()
+        assert d_rec["is_bread"] is False and d_rec["is_negative_control"] is True
+        assert d_rec["physical_specimen_id"] is None
+        assert d_rec["product_identity"] is None and d_rec["verified_condition"] is None
+
+
+# ---------------------------------------------------------------------------
+# 3. D1 / D2 / Negative-Entry Regression Tests (Opus Re-Review)
+# ---------------------------------------------------------------------------
+
+
+def _run_live_worker_fixture(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    case_name: str,
+    finger_names: tuple[str, ...],
+    leading_empty_polls: int = 0,
+    zero_stuck_finger: str | None = None,
+    expected_fingers: tuple[str, ...] | None = None,
+    provision_expected_fingers: tuple[str, ...] | None = None,
+    batch_qr: str | None = "PROD=white_sandwich_bread|BATCH=B20261231-D12|COND=verified_fresh|TARGET=10",
+    physical_bag_id: str | None = "toko_d12-BKG01-L01-P01",
+    duration: float = 20.0,
+):
+    import paxini_grip.rerun_ui as ui
+    import paxini_grip.tactile_mapper as tm
+    import paxini_grip.worker_hardware as wh
+    import paxini_grip.worker_mode as wm
+
+    def headless(rr, app_id, *, spawn, no_viewer):
+        rr.init(app_id, spawn=False)
+        rr.memory_recording()
+
+    zero_pts = [(0, 0, 0)] * 85
+    idle_pts = _pts(1, 2)
+    hot_pts = _pts(12, 10)
+
+    def _mk_frame(fz: float, pts):
+        forces = {}
+        dist = {}
+        for f in finger_names:
+            if f == zero_stuck_finger:
+                forces[f] = (0.0, 0.0, 0.0)
+                dist[f] = zero_pts
+            else:
+                forces[f] = (0.05 if fz >= 0.4 else 0.0, 0.0, fz)
+                dist[f] = pts
+        return forces, dist
+
+    scripted = []
+    for _ in range(35):
+        scripted.append(_mk_frame(0.01, idle_pts))
+    for _ in range(25):
+        scripted.append(_mk_frame(0.01, zero_pts))
+    for fz in (0.7, 1.4, 2.2, 2.6, 2.5, 2.4, 2.2, 1.8, 1.2, 0.7, 0.45):
+        scripted.append(_mk_frame(fz, hot_pts))
+    for _ in range(15):
+        scripted.append(_mk_frame(0.01, zero_pts))
+
+    class _FakeWorker:
+        port = "/dev/fake_d12"
+        firmware = "ADAPTER_FW02.40"
+        error = None
+
+        def __init__(self) -> None:
+            self._polls = 0
+            self._seq = 0
+
+        def snapshot(self):
+            self._polls += 1
+            if self._polls <= leading_empty_polls:
+                return (0, {}, {})
+            idx = min(self._seq, len(scripted) - 1)
+            forces, dist = scripted[idx]
+            if self._seq < len(scripted):
+                self._seq += 1
+            return (self._seq, forces, dist)
+
+        def snapshot_faults(self):
+            return ()
+
+        def close(self) -> None:
+            pass
+
+    fw = _FakeWorker()
+    orig_init = wm.WorkerModeController.__init__
+    ctrls = []
+
+    def _cap_init(self, *a, **kw):
+        orig_init(self, *a, **kw)
+        self.calibration.min_samples = 5
+        self.calibration.min_duration_s = 0.05
+        self.cfg = WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05)
+        ctrls.append(self)
+
+    clk = {"t": 0.0}
+
+    def _mono() -> float:
+        clk["t"] += 0.03
+        return clk["t"]
+
+    monkeypatch.setattr(ui, "_connect_or_spawn_rerun", headless)
+    monkeypatch.setattr(tm, "detect_paxini_ports", lambda: ["/dev/fake_d12"])
+    monkeypatch.setattr(
+        tm,
+        "_open_boards",
+        lambda ports, baud, cal: (
+            [fw],
+            [(f, f.lower().replace("-", "_")) for f in finger_names],
+            {f: (fw, f) for f in finger_names},
+            {f: 85 for f in finger_names},
+        ),
+    )
+    monkeypatch.setattr(wh, "list_ports", lambda: [])
+    monkeypatch.setattr(wm.WorkerModeController, "__init__", _cap_init)
+    monkeypatch.setattr(wm.time, "monotonic", _mono)
+    monkeypatch.setattr(wm.time, "sleep", lambda _s: None)
+
+    home = tmp_path / case_name
+    if provision_expected_fingers is not None:
+        provision_worker(
+            WorkerPaths.resolve(home),
+            device_id="glove_prov_01",
+            site_id="bakery_jkt",
+            expected_fingers=provision_expected_fingers,
+        )
+
+    rc = wm.run_worker_mode(
+        worker_home=home,
+        no_sync=True,
+        audio=False,
+        controls=False,
+        language_selector=False,
+        lang="id",
+        batch_qr=batch_qr,
+        physical_bag_id=physical_bag_id,
+        expected_fingers=expected_fingers,
+        duration=duration,
+    )
+    assert rc == 0
+    shifts = WorkerPaths.resolve(home).shifts_dir
+    npzs = sorted(shifts.rglob("*.npz"))
+    return ctrls[0], npzs, home
+
+
+def test_d1_run_worker_mode_verified_layouts_and_provisioned_precedence(tmp_path: Path, monkeypatch):
+    """D1 end-to-end through run_worker_mode:
+    - Thumb/Index/Middle/Ring (healthy glove_win_01/02/03 layout) PASSES without --expected-fingers.
+    - Thumb/Middle/Ring/Little (missing Index-Tip) FAILS and records 0 episodes.
+    - Index/Middle/Little (missing Ring-Tip) FAILS and records 0 episodes.
+    - Thumb/Index (2-finger glove, no 4-finger saved set) PASSES.
+    - Provisioned per-glove expected set takes precedence over auto layout matching.
+    """
+    # 1. Healthy Thumb/Index/Middle/Ring glove PASSES
+    ctrl_thumb4, npzs_thumb4, _ = _run_live_worker_fixture(
+        tmp_path, monkeypatch, case_name="d1_thumb4", finger_names=THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    )
+    assert ctrl_thumb4.pre_shift_blocked is False
+    assert ctrl_thumb4.pre_shift_gate is not None and ctrl_thumb4.pre_shift_gate.passed is True
+    assert len(npzs_thumb4) == 1
+    with np.load(npzs_thumb4[0]) as d:
+        assert d["tactile_taxels"].shape[1:] == (4, 85, 3)
+
+    # 2. Broken Thumb/Middle/Ring/Little (missing Index-Tip) FAILS
+    ctrl_no_idx, npzs_no_idx, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="d1_no_index",
+        finger_names=("Thumb-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"),
+    )
+    assert ctrl_no_idx.pre_shift_blocked is True
+    assert ctrl_no_idx.pre_shift_gate is not None
+    assert "Index-Tip" in ctrl_no_idx.pre_shift_gate.missing_fingers
+    assert len(npzs_no_idx) == 0
+
+    # 3. Broken Index/Middle/Little (missing Ring-Tip) FAILS
+    ctrl_no_ring, npzs_no_ring, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="d1_no_ring",
+        finger_names=("Index-Tip", "Middle-Tip", "Little-Tip"),
+    )
+    assert ctrl_no_ring.pre_shift_blocked is True
+    assert ctrl_no_ring.pre_shift_gate is not None
+    assert "Ring-Tip" in ctrl_no_ring.pre_shift_gate.missing_fingers
+    assert len(npzs_no_ring) == 0
+
+    # 4. Two-finger Thumb/Index glove PASSES when no 4-finger saved set exists
+    ctrl_2f, npzs_2f, _ = _run_live_worker_fixture(
+        tmp_path, monkeypatch, case_name="d1_two_finger", finger_names=TWO_FINGER_PINCH_GLOVE_FINGERS
+    )
+    assert ctrl_2f.pre_shift_blocked is False
+    assert len(npzs_2f) == 1
+
+    # 5. Provisioned per-glove expected set takes precedence (e.g. provisioned Index/Middle/Ring/Little
+    # refuses a Thumb/Index/Middle/Ring glove for missing Little-Tip)
+    ctrl_prov, npzs_prov, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="d1_provisioned_pref",
+        finger_names=THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+        provision_expected_fingers=DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    )
+    assert ctrl_prov.pre_shift_blocked is True
+    assert ctrl_prov.pre_shift_gate is not None
+    assert "Little-Tip" in ctrl_prov.pre_shift_gate.missing_fingers
+    assert len(npzs_prov) == 0
+
+
+def test_d1_cli_worker_accepts_expected_fingers_flag():
+    parser = build_parser()
+    ns = parser.parse_args(
+        ["worker", "--expected-fingers", "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip", "--no-sync"]
+    )
+    assert ns.expected_fingers == "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip"
+
+
+def test_d2_empty_initial_snapshots_do_not_permanently_block_healthy_glove_and_missing_sensor_still_refuses(
+    tmp_path: Path, monkeypatch
+):
+    """D2 end-to-end through run_worker_mode:
+    - Case A: Empty initial snapshots (seq==0, {} forces) before first real frame within wait_s
+      pass once real advancing frames arrive.
+    - Case B: Empty initial snapshots lasting LONGER than the 1.5s initial wait initially block
+      (no silent pass on 0 frames), then recover automatically WITHOUT a USB replug when real
+      advancing frames arrive!
+    - Case C: Truly silent/zero-stuck Ring-Tip stays REFUSED even across advancing frames.
+    """
+    # Case A: 5 empty polls (~0.15s < 1.5s wait), then real advancing frames -> passes immediately!
+    ctrl_a, npzs_a, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="d2_empty_within_wait",
+        finger_names=THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+        leading_empty_polls=5,
+    )
+    assert ctrl_a.pre_shift_blocked is False
+    assert ctrl_a.pre_shift_gate is not None and ctrl_a.pre_shift_gate.passed is True
+    assert len(npzs_a) == 1
+
+    # Case B: 80 empty polls (~2.4s > 1.5s initial wait) -> initial block -> recovers live via
+    # reevaluate_pre_shift_gate WITHOUT replugging once real frames arrive!
+    ctrl_b, npzs_b, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="d2_empty_recover_no_replug",
+        finger_names=THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+        leading_empty_polls=80,
+        duration=25.0,
+    )
+    assert ctrl_b.pre_shift_blocked is False
+    assert ctrl_b.pre_shift_gate is not None and ctrl_b.pre_shift_gate.passed is True
+    assert any("PASSED on re-evaluation" in ev for ev in ctrl_b.events)
+    assert len(npzs_b) == 1
+
+    # Case C: Truly zero-stuck named sensor (Ring-Tip) stays REFUSED even after re-evaluation
+    ctrl_c, npzs_c, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="d2_stuck_ring_still_refused",
+        finger_names=THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+        leading_empty_polls=5,
+        zero_stuck_finger="Ring-Tip",
+    )
+    assert ctrl_c.pre_shift_blocked is True
+    assert ctrl_c.pre_shift_gate is not None
+    assert "Ring-Tip" in ctrl_c.pre_shift_gate.silent_or_zero_fingers
+    assert len(npzs_c) == 0
+
+
+def test_worker_reachable_negative_scan_entry_saves_npz_and_exits_cleanly_without_mixing_bread_ids(
+    tmp_path: Path,
+):
+    """Verify the worker-reachable scan path (`negative|table`, `NEG=negative|mouse_pad`, `NEG_EXIT`)
+    through ScannerKeyBuffer -> WorkerModeController.handle_scan():
+    - Works even before any bread batch is selected.
+    - Persists raw 91 Hz NPZ + _meta.json strictly under the negative directory (`NEG-*.npz`).
+    - Never touches bread counts or bread physical_specimen_id, and exits cleanly on `NEG_EXIT`
+      or any subsequent bread scan.
+    """
+    fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    bread_session = BatchCollectionSession(tmp_path / "bread_batch", worker_id="op_scan_neg")
+    bread_hierarchy = HierarchicalCollectionStateMachine(tmp_path / "bread_hier", worker_id="op_scan_neg")
+    neg_session = NegativeCollectionSession(
+        tmp_path / "neg_data", session_id="sess_scan_01", operator_id="op_scan_neg", glove_id="glove_win_03"
+    )
+    bread_sink = WorkerDatasetSink(tmp_path / "bread_shifts", device_id="glove_win_03", run_qc=True)
+
+    cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05)
+    ctrl = WorkerModeController(
+        bread_session,
+        lang="id",
+        calibration=cal,
+        quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05),
+        episode_sink=bread_sink,
+        hierarchy=bread_hierarchy,
+        expected_fingers=fingers,
+        negative_session=neg_session,
+    )
+    ctrl.on_glove_connected(fingers, now=0.0)
+    t = 0.02
+    for _ in range(10):
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={f: (0.0, 0.0, 0.01) for f in fingers},
+                distributed_lsb={f: [(0, 0, 0)] * 85 for f in fingers},
+            ),
+            now=t,
+        )
+        t += 0.02
+    ctrl.tick(t + 0.1)
+    t += 0.12
+
+    # Simulate USB barcode scanner burst through ScannerKeyBuffer for "negative|table"
+    keybuf = ScannerKeyBuffer()
+    events = []
+    for ch in "negative|table\n":
+        events.extend(keybuf.feed(ch, t))
+    assert events == [("scan", "negative|table")]
+    ctrl.handle_scan(events[0][1], now=t)
+    assert ctrl.active_negative_label == "negative|table"
+    assert ctrl.phase == WorkerPhase.FEEDBACK or ctrl.phase == WorkerPhase.READY
+    ctrl.tick(t + 0.1)
+    t += 0.12
+    assert ctrl.phase == WorkerPhase.READY
+
+    def _pinch(start_t: float, scale: float) -> float:
+        cur_t = start_t
+        for fz in [x * scale for x in (0.7, 1.3, 2.0, 2.5, 2.6, 2.4, 2.1, 1.6, 1.0, 0.5)] + [0.01] * 10:
+            pts = _pts(int(round(10 * scale)), 10) if fz >= 0.4 else [(0, 0, 0)] * 85
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=cur_t,
+                    forces_n={f: (0.05, 0.0, fz) for f in fingers},
+                    distributed_lsb={f: pts for f in fingers},
+                ),
+                now=cur_t,
+            )
+            cur_t += 0.03
+        ctrl.tick(cur_t + 0.1)
+        return cur_t + 0.12
+
+    t = _pinch(t, 1.0)
+    # Also scan "NEG=negative|mouse_pad"
+    ctrl.handle_scan("NEG=negative|mouse_pad", now=t)
+    ctrl.tick(t + 0.1)
+    t += 0.12
+    assert ctrl.active_negative_label == "negative|mouse_pad"
+    t = _pinch(t, 1.15)
+
+    # Exit via "NEG_EXIT"
+    ctrl.handle_scan("NEG_EXIT", now=t)
+    assert ctrl.active_negative_label is None
+
+    # Verify 2 raw 91 Hz NEG-*.npz files saved strictly outside bread_shifts; bread counts still 0!
+    assert neg_session.total_recordings == 2
+    assert bread_session.progress().accepted == 0
+    assert bread_hierarchy.summary()["total_accepted_touches"] == 0
+    assert list((tmp_path / "bread_shifts").rglob("*.npz")) == []
+    neg_npzs = sorted((tmp_path / "neg_data" / "episodes").glob("NEG-*.npz"))
+    assert len(neg_npzs) == 2
+    for npz_p in neg_npzs:
+        with np.load(npz_p) as d:
+            assert d["tactile_taxels"].shape[1:] == (4, 85, 3)
+            assert d["resultant_wrench"].shape[1:] == (4, 3)
+

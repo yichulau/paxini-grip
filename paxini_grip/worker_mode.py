@@ -60,7 +60,9 @@ from .episode_qc import SourceProvenance, normalize_source_provenance
 from .features import count_drops
 from .i18n import DEFAULT_LANGUAGE, next_language, normalize_language, prompt_overrides_for, t
 from .negative_collection import (
+    NegativeCollectionError,
     NegativeCollectionSession,
+    is_negative_label,
     validate_negative_label,
 )
 from .rerun_ui import WORKER_LANGUAGE_CHOICES, WorkerHudSnapshot
@@ -70,6 +72,7 @@ from .sensor_health import (
     SensorHealthLevel,
     SensorHealthMonitor,
     evaluate_pre_shift_sensor_gate,
+    is_verified_glove_layout,
 )
 from .specimen_identity import (
     HierarchicalCollectionStateMachine,
@@ -833,6 +836,7 @@ class WorkerModeController:
         hierarchy: Optional[HierarchicalCollectionStateMachine] = None,
         exploration_action: Optional[str] = None,
         expected_fingers: Optional[Sequence[str]] = None,
+        enforce_pre_shift_gate: bool = False,
         negative_session: Optional[NegativeCollectionSession] = None,
     ) -> None:
         self.session = session
@@ -871,8 +875,11 @@ class WorkerModeController:
             if expected_fingers is not None
             else None
         )
+        self.enforce_pre_shift_gate: bool = bool(enforce_pre_shift_gate or self.expected_fingers is not None)
         self.pre_shift_gate: Optional[PreShiftSensorGateResult] = None
         self.pre_shift_blocked: bool = False
+        self._connect_glove_config_id: str = ""
+        self._connect_ports: Tuple[str, ...] = ()
         self.exploration_action: Optional[str] = (
             validate_exploration_action(exploration_action)
             if exploration_action is not None and str(exploration_action).strip()
@@ -1035,10 +1042,12 @@ class WorkerModeController:
         return cal is not None and cal.is_valid
 
     def _idle_phase(self) -> WorkerPhase:
-        if self.glove_status != "connected":
+        if self.pre_shift_blocked or self.glove_status != "connected":
             return WorkerPhase.DISCONNECTED
         if not self._calibrated():
             return WorkerPhase.CALIBRATING
+        if self.active_negative_label is not None:
+            return WorkerPhase.READY
         if self.session.active_task is None:
             return WorkerPhase.NEEDS_BATCH
         if self.session.progress().complete:
@@ -1050,9 +1059,12 @@ class WorkerModeController:
         self.phase = phase
         if phase == WorkerPhase.READY:
             self.calibration.prompt_pinch_bread()
-            prog = self.session.progress()
             self._set_instruction("pinch_bread", "action")
-            self._set_feedback("info", "next_specimen", index=prog.next_specimen_index, target=prog.target)
+            if self.active_negative_label is not None:
+                self._set_feedback("info", None)
+            else:
+                prog = self.session.progress()
+                self._set_feedback("info", "next_specimen", index=prog.next_specimen_index, target=prog.target)
         elif phase == WorkerPhase.NEEDS_BATCH:
             self._set_instruction("batch_select_prompt" if self.schedule else "batch_scan_prompt", "warning")
         elif phase == WorkerPhase.BATCH_COMPLETE:
@@ -1063,7 +1075,12 @@ class WorkerModeController:
         elif phase == WorkerPhase.CALIBRATING:
             self._set_instruction("hold_hand_open", "action")
         elif phase == WorkerPhase.DISCONNECTED:
-            self._set_instruction("connect_glove", "error")
+            if self.pre_shift_blocked and self.pre_shift_gate is not None:
+                missing_str = ", ".join(self.pre_shift_gate.unresponsive_fingers)
+                self._set_instruction("pre_shift_sensor_blocked", "error", sensors=missing_str)
+                self._set_guidance("pre_shift_sensor_blocked_detail", sensors=missing_str)
+            else:
+                self._set_instruction("connect_glove", "error")
 
     @property
     def calibration_status(self) -> str:
@@ -1076,6 +1093,28 @@ class WorkerModeController:
         return "ready"
 
     # ---- glove connection lifecycle -----------------------------------------
+    def _activate_connected_glove(self, now: float) -> None:
+        self.calibration.on_connected(
+            fingers=self.fingers,
+            glove_config_id=self._connect_glove_config_id,
+            ports=self._connect_ports,
+        )
+        self.sensor_health.set_fingers(self.fingers)
+        self.sensor_health_status = SensorHealthLevel.HEALTHY.value
+        self.glove_status = "connected"
+        self._contact = {n: False for n in self.fingers}
+        self.alerts.discard("alert_baseline_drift")
+        self.alerts.discard("alert_missing_finger")
+        self.alerts.discard("alert_stuck_baseline")
+        self.alerts.discard("alert_dead_taxel")
+        self.phase = WorkerPhase.CALIBRATING
+        self._cal_retry_after = now
+        self._set_feedback("success", "glove_connected")
+        self._set_guidance(None)
+        self._set_instruction("hold_hand_open", "action")
+        self.audio.play("connected")
+        self._event(f"glove connected fingers={list(self.fingers)} ports={list(self._connect_ports)}")
+
     def on_glove_connected(
         self,
         fingers: Sequence[str],
@@ -1084,20 +1123,24 @@ class WorkerModeController:
         ports: Sequence[str] = (),
         now: float = 0.0,
         probe_frames: Sequence[HardwareFrameSample] = (),
+        require_probe_frames: bool = False,
     ) -> None:
         """Glove (re)connected: enforce pre-shift named-sensor gate before calibration & recording."""
         self._last_t = now
         self.fingers = tuple(fingers)
+        self._connect_glove_config_id = str(glove_config_id or "")
+        self._connect_ports = tuple(ports)
         self._pinch = None
         self._drift = False
         self.pre_shift_gate = None
         self.pre_shift_blocked = False
 
-        if self.expected_fingers:
+        if self.enforce_pre_shift_gate:
             gate = evaluate_pre_shift_sensor_gate(
                 self.fingers,
                 expected_fingers=self.expected_fingers,
                 probe_frames=probe_frames,
+                require_probe_frames=require_probe_frames,
             )
             self.pre_shift_gate = gate
             self.diagnostics["pre_shift_sensor_gate"] = gate.to_dict()
@@ -1115,22 +1158,43 @@ class WorkerModeController:
                 self._event(f"pre-shift sensor gate REFUSED: {gate.message_en} | {gate.message_id}")
                 return
 
-        self.calibration.on_connected(fingers=self.fingers, glove_config_id=glove_config_id, ports=ports)
-        self.sensor_health.set_fingers(self.fingers)
-        self.sensor_health_status = SensorHealthLevel.HEALTHY.value
-        self.glove_status = "connected"
-        self._contact = {n: False for n in self.fingers}
-        self.alerts.discard("alert_baseline_drift")
-        self.alerts.discard("alert_missing_finger")
-        self.alerts.discard("alert_stuck_baseline")
-        self.alerts.discard("alert_dead_taxel")
-        self.phase = WorkerPhase.CALIBRATING
-        self._cal_retry_after = now
-        self._set_feedback("success", "glove_connected")
-        self._set_guidance(None)
-        self._set_instruction("hold_hand_open", "action")
-        self.audio.play("connected")
-        self._event(f"glove connected fingers={list(self.fingers)} ports={list(ports)}")
+        self._activate_connected_glove(now)
+
+    def reevaluate_pre_shift_gate(
+        self,
+        probe_frames: Sequence[HardwareFrameSample],
+        *,
+        now: Optional[float] = None,
+        require_probe_frames: bool = True,
+    ) -> PreShiftSensorGateResult:
+        """Re-evaluate the pre-shift named-sensor gate without requiring a USB replug.
+
+        Clears ``pre_shift_blocked`` ONLY after a fresh passing evaluation on real frames.
+        """
+        t_now = self._last_t if now is None else float(now)
+        self._last_t = t_now
+        gate = evaluate_pre_shift_sensor_gate(
+            self.fingers,
+            expected_fingers=self.expected_fingers,
+            probe_frames=probe_frames,
+            require_probe_frames=require_probe_frames,
+        )
+        self.pre_shift_gate = gate
+        self.diagnostics["pre_shift_sensor_gate"] = gate.to_dict()
+        if gate.passed:
+            was_blocked = self.pre_shift_blocked
+            self.pre_shift_blocked = False
+            if was_blocked:
+                self._event(f"pre-shift sensor gate PASSED on re-evaluation ({list(gate.expected_fingers)})")
+                self._activate_connected_glove(t_now)
+        else:
+            self.pre_shift_blocked = True
+            self.sensor_health_status = SensorHealthLevel.FAULT.value
+            self.phase = WorkerPhase.DISCONNECTED
+            missing_str = ", ".join(gate.unresponsive_fingers)
+            self._set_instruction("pre_shift_sensor_blocked", "error", sensors=missing_str)
+            self._set_guidance("pre_shift_sensor_blocked_detail", sensors=missing_str)
+        return gate
 
     def on_glove_disconnected(self, *, reconnecting: bool = True, now: float = 0.0) -> None:
         self._last_t = now
@@ -1421,14 +1485,20 @@ class WorkerModeController:
             self._event("pinch refused (pre-shift named-sensor gate blocked)")
             return
 
-        # Isolated non-bread negative-class path: NEVER mixes with bread physical_specimen_id
-        # and NEVER increments bread specimen counts in BatchCollectionSession or hierarchy.
+        # Isolated non-bread negative-class path: saves raw 91 Hz tactile NPZ under NEG-* ID,
+        # NEVER mixes with bread physical_specimen_id and NEVER increments bread specimen counts.
         if self.active_negative_label is not None:
             accepted_neg, reason_neg, _summary_neg = assess_pinch_quality(pinch, self.cfg)
             if accepted_neg and self.negative_session is not None:
                 eff_neg_action = validate_exploration_action(self.exploration_action)
-                neg_rec = self.negative_session.record_negative(
+                names = list(pinch.finger_names)
+                neg_rec = self.negative_session.record_negative_episode(
                     self.active_negative_label,
+                    timestamps_s=pinch.timestamps_s,
+                    finger_names=names,
+                    raw_taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
+                    raw_wrench_seq=[[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces],
+                    metrics_seq=[[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics],
                     operator_id=self.session.worker_id or self.negative_session.operator_id,
                     calibration_id=str(pinch.calibration_id or self.negative_session.calibration_id),
                     exploration_action=eff_neg_action,
@@ -1438,7 +1508,7 @@ class WorkerModeController:
                 self._set_guidance(None)
                 self._show_feedback("success", "sample_recorded", t_now)
                 self._event(
-                    f"negative control recorded {neg_rec.negative_recording_id} ({neg_rec.negative_label})"
+                    f"negative control recorded {neg_rec.negative_recording_id} ({neg_rec.negative_label}) -> {neg_rec.data_ref}"
                 )
             else:
                 self.calibration.mark_try_again(reason_neg)
@@ -1698,12 +1768,16 @@ class WorkerModeController:
             raise RuntimeError("No NegativeCollectionSession configured on WorkerModeController.")
         canon = validate_negative_label(negative_label)
         self.active_negative_label = canon
+        if self.phase in (WorkerPhase.NEEDS_BATCH, WorkerPhase.BATCH_COMPLETE, WorkerPhase.READY):
+            self._enter_idle()
         self._event(f"negative collection active: {canon}")
         return canon
 
     def stop_negative_collection(self) -> None:
         """Exit isolated negative-class mode and return to normal bread workflow."""
         self.active_negative_label = None
+        if self.phase in (WorkerPhase.READY, WorkerPhase.NEEDS_BATCH, WorkerPhase.BATCH_COMPLETE):
+            self._enter_idle()
         self._event("negative collection stopped")
 
     def set_exploration_action(self, action: Optional[str]) -> Optional[str]:
@@ -1784,6 +1858,40 @@ class WorkerModeController:
             self._pinch = None  # never mix two batches inside one episode
             self.phase = self._idle_phase()
         raw_text = str(code or "").strip()
+        raw_lower = raw_text.lower()
+        # Worker-reachable isolated negative-control scan codes:
+        # e.g. "negative|table", "NEG=negative|laptop", or "NEG_EXIT" / "negative|stop" to return to bread.
+        if raw_lower in ("neg_exit", "exit_negative", "negative|stop", "negative|exit"):
+            self.stop_negative_collection()
+            self.audio.play("scan")
+            self._show_feedback("info", "resumed", t_now)
+            return None
+        neg_candidate: Optional[str] = None
+        if is_negative_label(raw_text):
+            neg_candidate = raw_text
+        elif raw_lower.startswith("neg="):
+            neg_candidate = raw_text.split("=", 1)[1].strip()
+        if neg_candidate is not None:
+            if self.negative_session is None:
+                self.audio.play("error")
+                self._show_feedback("error", "batch_invalid_code", t_now)
+                return None
+            try:
+                canon = self.start_negative_collection(neg_candidate)
+            except NegativeCollectionError as exc:
+                self.audio.play("error")
+                self._event(f"invalid negative scan code: {exc}")
+                self._show_feedback("error", "batch_invalid_code", t_now)
+                return None
+            self.audio.play("scan")
+            self._show_feedback("success", "batch_ready", t_now)
+            self._event(f"scanned negative control {canon}")
+            return None
+
+        # Any bread bag/batch scan automatically exits negative-control mode so IDs never mix.
+        if self.active_negative_label is not None:
+            self.stop_negative_collection()
+
         # Support direct physical bag QR scans (toko-bungkus-loaf-potong or BAG=toko-bungkus-loaf-potong|...)
         if self.hierarchy is not None and raw_text:
             bag_candidate: Optional[str] = None
@@ -3103,14 +3211,36 @@ def run_worker_mode(
         glove_id=worker_id,
     )
     negative_session = NegativeCollectionSession(
-        paths.state_dir / "negative_collection",
+        paths.shifts_dir.parent / "negatives" / shift_id,
         session_id=shift_id,
         operator_id=worker_id,
         glove_id=worker_id,
     )
+    # Precedence for pre-shift expected fingertips:
+    #   1. Explicit --expected-fingers / expected_fingers arg
+    #   2. PAXINI_EXPECTED_FINGERS environment variable
+    #   3. Saved / provisioned per-glove expected set (only if it is itself a verified layout)
+    #   4. None -> evaluate_pre_shift_sensor_gate accepts exact match to verified layouts
+    #      (Index/Middle/Ring/Little, Thumb/Index/Middle/Ring, or 2-finger Thumb/Index)
+    #      and refuses broken layouts (missing Index-Tip or Ring-Tip).
     env_expected = os.environ.get("PAXINI_EXPECTED_FINGERS", "").strip()
+    saved_expected: Optional[Tuple[str, ...]] = None
+    if cfg is not None and getattr(cfg, "expected_fingers", None):
+        cand_cfg = tuple(str(f).strip() for f in getattr(cfg, "expected_fingers") if str(f).strip())
+        if cand_cfg:
+            saved_expected = cand_cfg
+    if saved_expected is None:
+        persisted_hw = supervisor._persisted
+        if (
+            persisted_hw is not None
+            and persisted_hw.last_discovery is not None
+            and persisted_hw.last_discovery.available_fingers
+            and is_verified_glove_layout(persisted_hw.last_discovery.available_fingers)
+        ):
+            saved_expected = tuple(persisted_hw.last_discovery.available_fingers)
+
     if expected_fingers is not None:
-        resolved_expected_fingers: Tuple[str, ...] = tuple(
+        resolved_expected_fingers: Optional[Tuple[str, ...]] = tuple(
             str(f).strip() for f in expected_fingers if str(f).strip()
         )
     elif env_expected:
@@ -3118,7 +3248,7 @@ def run_worker_mode(
             f.strip() for f in env_expected.split(",") if f.strip()
         )
     else:
-        resolved_expected_fingers = DEFAULT_FOUR_SENSOR_GLOVE_FINGERS
+        resolved_expected_fingers = saved_expected
 
     # Local Tier-1 non-blocking online learning worker (strictly reconciled against active backbone).
     # Disabled cleanly when --disable-online-learning is set while keeping collection & read-only
@@ -3232,6 +3362,7 @@ def run_worker_mode(
         hierarchy=hierarchy,
         exploration_action=exploration_action,
         expected_fingers=resolved_expected_fingers,
+        enforce_pre_shift_gate=True,
         negative_session=negative_session,
     )
     controller.diagnostics.update(
@@ -3315,6 +3446,41 @@ def run_worker_mode(
     last_viz_t = -1.0
     frames_seen = 0
     rate_t0 = 0.0
+    reprobe_frames: List[HardwareFrameSample] = []
+
+    def _collect_distinct_probe_frames(
+        target_count: int = 3,
+        wait_s: float = 1.5,
+    ) -> Tuple[List[HardwareFrameSample], List[int]]:
+        """Wait up to ``wait_s`` until each board delivers a real frame (frame_seq > 0)
+        and collect up to ``target_count`` distinct frames ONLY when ``frame_seq`` advances.
+        """
+        deadline = time.monotonic() + float(wait_s)
+        prev_seqs: List[int] = [0] * len(workers)
+        collected: List[HardwareFrameSample] = []
+        last_partial: Optional[HardwareFrameSample] = None
+        while len(collected) < target_count and time.monotonic() < deadline:
+            if any(w.error is not None for w in workers):
+                break
+            p_snaps = [(w, w.snapshot()) for w in workers]
+            p_seqs = [int(s[0]) for _, s in p_snaps]
+            if all(seq > 0 for seq in p_seqs) and p_seqs != prev_seqs:
+                prev_seqs = p_seqs
+                p_faults = {id(w): w.snapshot_faults() for w in workers}
+                t_sample = time.monotonic() - t0
+                collected.append(
+                    _frame_from_workers(p_snaps, finger_binding, t_sample, faults_by_worker=p_faults)
+                )
+            else:
+                if any(seq > 0 for seq in p_seqs):
+                    p_faults = {id(w): w.snapshot_faults() for w in workers}
+                    last_partial = _frame_from_workers(
+                        p_snaps, finger_binding, time.monotonic() - t0, faults_by_worker=p_faults
+                    )
+                time.sleep(0.005)
+        if not collected and last_partial is not None:
+            return [last_partial], prev_seqs
+        return collected, prev_seqs
 
     def _close_workers() -> None:
         for w in workers:
@@ -3381,20 +3547,17 @@ def run_worker_mode(
                             coords_by_name[name] = coords
                             normals_by_name[name] = compute_dome_normals(coords)
                         hud.set_fingers(finger_specs, coords_by_name)
-                        last_seqs = [-1] * len(workers)
-                        # Sample initial snapshots for the pre-shift named-sensor health gate
-                        probe_frames: List[HardwareFrameSample] = []
-                        for _probe_i in range(3):
-                            p_snaps = [(w, w.snapshot()) for w in workers]
-                            p_faults = {id(w): w.snapshot_faults() for w in workers}
-                            probe_frames.append(
-                                _frame_from_workers(p_snaps, finger_binding, now, faults_by_worker=p_faults)
-                            )
+                        # Wait up to ~1.5 s until each board delivers real frames (frame_seq > 0)
+                        # and collect distinct snapshots only as frame_seq advances.
+                        probe_frames, probe_seqs = _collect_distinct_probe_frames(target_count=3, wait_s=1.5)
+                        last_seqs = probe_seqs if probe_frames else [0] * len(workers)
+                        reprobe_frames.clear()
                         controller.on_glove_connected(
                             [n for n, _ in finger_specs],
                             ports=[w.port for w in workers],
-                            now=now,
+                            now=time.monotonic() - t0,
                             probe_frames=probe_frames,
+                            require_probe_frames=True,
                         )
                         if controller.pre_shift_blocked and controller.pre_shift_gate is not None:
                             print(f"[worker] PRE-SHIFT SENSOR GATE BLOCKED (EN): {controller.pre_shift_gate.message_en}", flush=True)
@@ -3418,13 +3581,24 @@ def run_worker_mode(
                     else:
                         snaps = [(w, w.snapshot()) for w in workers]
                         faults_by_worker = {id(w): w.snapshot_faults() for w in workers}
-                        seqs = [s[0] for _, s in snaps]
-                        if seqs != last_seqs:
+                        seqs = [int(s[0]) for _, s in snaps]
+                        if seqs != last_seqs and all(seq > 0 for seq in seqs):
                             last_seqs = seqs
                             new_data = True
                             frames_seen += 1
                             frame = _frame_from_workers(snaps, finger_binding, now, faults_by_worker=faults_by_worker)
-                            reading = controller.process_frame(frame, now)
+                            # Allow live pre-shift gate re-evaluation without requiring a USB replug,
+                            # clearing pre_shift_blocked ONLY after a fresh passing evaluation.
+                            if controller.pre_shift_blocked:
+                                reprobe_frames.append(frame)
+                                if len(reprobe_frames) >= 3:
+                                    gate_re = controller.reevaluate_pre_shift_gate(reprobe_frames, now=now)
+                                    reprobe_frames.clear()
+                                    if gate_re.passed:
+                                        print(f"[worker] PRE-SHIFT SENSOR GATE PASSED: {gate_re.message_en}", flush=True)
+                                reading = None
+                            else:
+                                reading = controller.process_frame(frame, now)
                             if reading is not None and now - last_viz_t >= 1.0 / viz_hz:
                                 last_viz_t = now
                                 for name, slug in finger_specs:

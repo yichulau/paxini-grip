@@ -35,13 +35,77 @@ import numpy as np
 
 from .voxel_map import is_fingertip_contact
 
-# Canonical four-sensor Indonesian bakery glove expected fingertip names (checked by NAME, never index).
+# Canonical four-sensor Indonesian bakery glove expected fingertip layouts (checked by NAME, never index).
 DEFAULT_FOUR_SENSOR_GLOVE_FINGERS: Tuple[str, ...] = (
     "Index-Tip",
     "Middle-Tip",
     "Ring-Tip",
     "Little-Tip",
 )
+THUMB_FOUR_SENSOR_GLOVE_FINGERS: Tuple[str, ...] = (
+    "Thumb-Tip",
+    "Index-Tip",
+    "Middle-Tip",
+    "Ring-Tip",
+)
+TWO_FINGER_PINCH_GLOVE_FINGERS: Tuple[str, ...] = (
+    "Thumb-Tip",
+    "Index-Tip",
+)
+VERIFIED_FOUR_SENSOR_LAYOUTS: Tuple[Tuple[str, ...], ...] = (
+    DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+)
+VERIFIED_GLOVE_LAYOUTS: Tuple[Tuple[str, ...], ...] = (
+    DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+    TWO_FINGER_PINCH_GLOVE_FINGERS,
+)
+
+
+def is_verified_glove_layout(fingers: Sequence[str]) -> bool:
+    """Return True iff ``fingers`` is an exact set match to a verified 4-sensor or 2-sensor layout."""
+    fset = {str(f).strip() for f in fingers if str(f).strip()}
+    if len(fset) != len(fingers):
+        return False
+    return any(fset == set(layout) for layout in VERIFIED_GLOVE_LAYOUTS)
+
+
+def resolve_expected_fingers_for_glove(
+    discovered_fingers: Sequence[str],
+    *,
+    configured_expected: Optional[Sequence[str]] = None,
+) -> Tuple[str, ...]:
+    """Resolve the expected named fingertip set for pre-shift gating.
+
+    Precedence:
+      1. Explicit / provisioned / saved per-glove ``configured_expected`` when provided.
+      2. Exact match to a verified 4-sensor layout (``Index/Middle/Ring/Little`` OR
+         ``Thumb/Index/Middle/Ring``) or 2-finger pinch layout (``Thumb/Index``).
+      3. Closest verified 4-sensor layout (always requiring ``Index-Tip``, ``Middle-Tip``,
+         and ``Ring-Tip``) so broken layouts like ``Thumb/Middle/Ring/Little`` (missing
+         ``Index-Tip``) or 3-sensor ``Index/Middle/Little`` (missing ``Ring-Tip``) are
+         explicitly refused with the exact missing sensor name.
+    """
+    if configured_expected:
+        return tuple(str(f).strip() for f in configured_expected if str(f).strip())
+
+    present = tuple(str(f).strip() for f in discovered_fingers if str(f).strip())
+    present_set = set(present)
+    for layout in VERIFIED_GLOVE_LAYOUTS:
+        if present_set == set(layout) and len(present) == len(layout):
+            return layout
+
+    # Choose the closest verified 4-sensor layout (tie-break to DEFAULT_FOUR_SENSOR_GLOVE_FINGERS)
+    # so the refusal message names the exact missing sensor (e.g. Index-Tip or Ring-Tip).
+    if "Thumb-Tip" in present_set and "Little-Tip" not in present_set:
+        return THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    if "Little-Tip" in present_set and "Thumb-Tip" not in present_set:
+        return DEFAULT_FOUR_SENSOR_GLOVE_FINGERS
+    # Both Thumb-Tip and Little-Tip (e.g. Thumb/Middle/Ring/Little missing Index-Tip)
+    if "Thumb-Tip" in present_set and "Little-Tip" in present_set:
+        return DEFAULT_FOUR_SENSOR_GLOVE_FINGERS
+    return DEFAULT_FOUR_SENSOR_GLOVE_FINGERS
 
 
 @dataclass(frozen=True)
@@ -75,26 +139,46 @@ class PreShiftSensorGateResult:
 def evaluate_pre_shift_sensor_gate(
     discovered_fingers: Sequence[str],
     *,
-    expected_fingers: Sequence[str] = DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    expected_fingers: Optional[Sequence[str]] = None,
     probe_frames: Sequence[Any] = (),
     saturation_fz_n: float = 24.5,
     require_nonzero_response: bool = False,
+    require_probe_frames: bool = False,
 ) -> PreShiftSensorGateResult:
     """Refuse to start recording unless EVERY expected named fingertip sensor is present and responding.
 
     Checks strictly by sensor NAME (never array index or finger count):
+      - When ``expected_fingers`` is omitted, accepts ONLY an exact match to a verified layout:
+        ``(Index-Tip, Middle-Tip, Ring-Tip, Little-Tip)``, ``(Thumb-Tip, Index-Tip, Middle-Tip, Ring-Tip)``,
+        or 2-finger ``(Thumb-Tip, Index-Tip)``.
       - Missing ``Index-Tip`` in ``(Thumb-Tip, Middle-Tip, Ring-Tip, Little-Tip)`` -> REFUSED.
       - Missing ``Ring-Tip`` in 3-sensor ``(Index-Tip, Middle-Tip, Little-Tip)`` -> REFUSED.
       - Silent, 0-taxel, faulted, NaN/Inf, saturated, or zero-stuck expected sensor -> REFUSED.
+      - When ``require_probe_frames=True``, zero live probe frames (e.g. board never delivered
+        ``frame_seq > 0``) also refuses until real frames arrive and pass re-evaluation.
     """
-    exp = tuple(str(f).strip() for f in expected_fingers if str(f).strip())
+    exp = resolve_expected_fingers_for_glove(
+        discovered_fingers,
+        configured_expected=expected_fingers,
+    )
     present = tuple(str(f).strip() for f in discovered_fingers if str(f).strip())
     present_set = set(present)
 
     missing: List[str] = [name for name in exp if name not in present_set]
+    # For any 3+ sensor layout, Index-Tip and Middle-Tip are ALWAYS required even if custom-configured
+    if len(exp) >= 3 or len(present_set) >= 3:
+        for req_name in ("Index-Tip", "Middle-Tip"):
+            if req_name not in present_set and req_name not in missing:
+                missing.append(req_name)
+                if req_name not in exp:
+                    exp = exp + (req_name,)
     silent_or_zero: List[str] = []
 
-    if probe_frames:
+    if require_probe_frames and not probe_frames:
+        for name in exp:
+            if name not in missing:
+                silent_or_zero.append(name)
+    elif probe_frames:
         # Inspect probe frames per expected sensor by name
         any_peer_nonzero = False
         per_finger_all_zero: Dict[str, bool] = {}
@@ -1377,9 +1461,15 @@ __all__ = [
     "SensorHealthConfig",
     "SensorHealthLevel",
     "SensorHealthMonitor",
+    "THUMB_FOUR_SENSOR_GLOVE_FINGERS",
+    "TWO_FINGER_PINCH_GLOVE_FINGERS",
+    "VERIFIED_FOUR_SENSOR_LAYOUTS",
+    "VERIFIED_GLOVE_LAYOUTS",
     "analyze_episode_sensor_health",
     "analyze_incomplete_release_trace",
     "audit_shifts_incomplete_release",
     "build_pipeline_parity_audit",
     "evaluate_pre_shift_sensor_gate",
+    "is_verified_glove_layout",
+    "resolve_expected_fingers_for_glove",
 ]

@@ -21,10 +21,14 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from uuid import uuid4
 
+import numpy as np
+
 from .batch_collection import _atomic_write_json
+from .dataset_recorder import _atomic_savez_compressed, _atomic_write_text
+from .episode_qc import SourceProvenance, compute_raw_tactile_sha256
 from .specimen_identity import (
     SpecimenIdentityError,
     parse_physical_bag_id,
@@ -384,6 +388,106 @@ class NegativeCollectionSession:
         self._append_journal(event)
         self._apply(event)
         self._write_snapshot()
+        return rec
+
+    def record_negative_episode(
+        self,
+        negative_label: str,
+        *,
+        timestamps_s: Sequence[float],
+        finger_names: Sequence[str],
+        raw_taxels_seq: Sequence[Sequence[Sequence[Tuple[int, int, int]]]],
+        raw_wrench_seq: Sequence[Sequence[Tuple[float, float, float]]],
+        metrics_seq: Optional[Sequence[Sequence[Tuple[float, float, float]]]] = None,
+        physical_specimen_id: Optional[str] = None,
+        operator_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        glove_id: Optional[str] = None,
+        calibration_id: Optional[str] = None,
+        exploration_action: Optional[str] = None,
+        split_tag: str = "train",
+        qc_status: str = "GOLD",
+    ) -> NegativeRecording:
+        """Persist raw 91 Hz tactile arrays under the ``NEG-`` ID (separate from bread files) and journal it."""
+        if physical_specimen_id is not None and str(physical_specimen_id).strip():
+            raise NegativeCollectionError(
+                f"Cannot assign physical_specimen_id={physical_specimen_id!r} to negative recording "
+                f"{negative_label!r}; negative controls use their own NEG-* namespace."
+            )
+        t_len = len(timestamps_s)
+        names = [str(n) for n in finger_names]
+        n_f = len(names)
+        if t_len == 0 or n_f == 0:
+            raise NegativeCollectionError("Cannot save an empty negative tactile episode.")
+
+        canon_lbl = validate_negative_label(negative_label)
+        eff_sess = str(session_id or self.session_id)
+        seq = int(self._state.get("seq", 0)) + 1
+        neg_id = format_negative_recording_id(canon_lbl, eff_sess, seq)
+
+        ts_arr = np.asarray(timestamps_s, dtype=np.float64)
+        ts_rel = ts_arr - ts_arr[0]
+        n_tax = max(
+            (len(row[fi]) for row in raw_taxels_seq for fi in range(min(n_f, len(row)))),
+            default=85,
+        ) or 85
+        tax_arr = np.zeros((t_len, n_f, n_tax, 3), dtype=np.int16)
+        for ti in range(t_len):
+            row = raw_taxels_seq[ti]
+            for fi in range(min(n_f, len(row))):
+                pts = row[fi]
+                m = min(n_tax, len(pts))
+                if m > 0:
+                    tax_arr[ti, fi, :m, :] = np.asarray(pts[:m], dtype=np.int16)
+        wr_arr = np.asarray(raw_wrench_seq, dtype=np.float32)
+        if metrics_seq is not None and len(metrics_seq) == t_len:
+            met_arr = np.asarray(metrics_seq, dtype=np.float32)
+        else:
+            met_arr = np.zeros((t_len, n_f, 3), dtype=np.float32)
+
+        raw_sha = compute_raw_tactile_sha256(tax_arr, wr_arr)
+        episodes_dir = self.root_dir / "episodes"
+        episodes_dir.mkdir(parents=True, exist_ok=True)
+        npz_path = episodes_dir / f"{neg_id}.npz"
+        meta_path = episodes_dir / f"{neg_id}_meta.json"
+        _atomic_savez_compressed(
+            npz_path,
+            timestamps_s=ts_rel,
+            tactile_taxels=tax_arr,
+            resultant_wrench=wr_arr,
+            contact_metrics=met_arr,
+        )
+
+        rec = self.record_negative(
+            canon_lbl,
+            episode_id=neg_id,
+            operator_id=operator_id,
+            session_id=eff_sess,
+            glove_id=glove_id,
+            calibration_id=calibration_id,
+            exploration_action=exploration_action,
+            split_tag=split_tag,
+            raw_tactile_sha256=raw_sha,
+            qc_status=qc_status,
+            data_ref=str(npz_path),
+        )
+        dur_s = float(ts_rel[-1]) if t_len >= 2 else 0.0
+        hz = float((t_len - 1) / dur_s) if dur_s > 1e-4 else 0.0
+        meta_payload = {
+            **rec.to_dict(),
+            "finger_names": names,
+            "n_taxels_per_finger": int(n_tax),
+            "n_frames": int(t_len),
+            "duration_s": round(dur_s, 4),
+            "sample_rate_hz": round(hz, 2),
+            "npz_file": f"episodes/{neg_id}.npz",
+            "meta_file": f"episodes/{neg_id}_meta.json",
+            "source_provenance": SourceProvenance.ORIGINAL_PHYSICAL.value,
+            "original_source_provenance": SourceProvenance.ORIGINAL_PHYSICAL.value,
+            "raw_tactile_sha256": raw_sha,
+            "content_sha256": raw_sha,
+        }
+        _atomic_write_text(meta_path, json.dumps(meta_payload, indent=2, default=str))
         return rec
 
     @property

@@ -277,6 +277,7 @@ class AdminProvisioningConfig:
     site_id: str
     default_language: str = "en"
     product_catalog: Tuple[str, ...] = DEFAULT_PRODUCT_CATALOG
+    expected_fingers: Tuple[str, ...] = ()
     hf_model_repo: str = ""
     hf_dataset_repo: str = ""
     update_manifest_url: str = ""
@@ -293,6 +294,7 @@ class AdminProvisioningConfig:
             "site_id": self.site_id,
             "default_language": self.default_language,
             "product_catalog": list(self.product_catalog),
+            "expected_fingers": list(self.expected_fingers),
             "hf_model_repo": self.hf_model_repo,
             "hf_dataset_repo": self.hf_dataset_repo,
             "update_manifest_url": self.update_manifest_url,
@@ -306,11 +308,17 @@ class AdminProvisioningConfig:
     def from_dict(cls, raw: Mapping[str, Any]) -> "AdminProvisioningConfig":
         lang = str(raw.get("default_language", "en")).strip() or "en"
         catalog = tuple(str(x) for x in raw.get("product_catalog", DEFAULT_PRODUCT_CATALOG))
+        raw_exp = raw.get("expected_fingers") or ()
+        if isinstance(raw_exp, str):
+            exp_f = tuple(x.strip() for x in raw_exp.split(",") if x.strip())
+        else:
+            exp_f = tuple(str(x).strip() for x in raw_exp if str(x).strip())
         return cls(
             device_id=str(raw.get("device_id", "")),
             site_id=str(raw.get("site_id", "")),
             default_language=lang,
             product_catalog=catalog or DEFAULT_PRODUCT_CATALOG,
+            expected_fingers=exp_f,
             hf_model_repo=str(raw.get("hf_model_repo", "")),
             hf_dataset_repo=str(raw.get("hf_dataset_repo", "")),
             update_manifest_url=str(raw.get("update_manifest_url", "")),
@@ -383,6 +391,7 @@ def provision_worker(
     worker_mode: str = "worker",
     seed_model_path: Optional[Path] = None,
     provisioned_by: str = "admin",
+    expected_fingers: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Administrative provisioning entry point (strictly separated from worker operation).
 
@@ -425,6 +434,11 @@ def provision_worker(
         site_id=clean_site,
         default_language=_normalize_provisioned_language(default_language),
         product_catalog=tuple(product_catalog) if product_catalog else DEFAULT_PRODUCT_CATALOG,
+        expected_fingers=(
+            tuple(str(f).strip() for f in expected_fingers if str(f).strip())
+            if expected_fingers is not None
+            else (existing_cfg.expected_fingers if existing_cfg is not None else ())
+        ),
         hf_model_repo=str(hf_model_repo or "").strip(),
         hf_dataset_repo=str(hf_dataset_repo or "").strip(),
         update_manifest_url=str(update_manifest_url or "").strip(),
