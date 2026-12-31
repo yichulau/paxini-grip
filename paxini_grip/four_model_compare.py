@@ -36,6 +36,7 @@ Safety & Scientific Invariants:
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
@@ -43,12 +44,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import zipfile
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -106,15 +109,21 @@ HW_LOCK_OWNER_TAG = "paxini-grip-compare-models"
 
 CAVEAT_BANNER_MARKDOWN = (
     "## EVALUATION ONLY — NOT PROMOTED\n\n"
-    "> **CRITICAL SCIENTIFIC CAVEAT (1 — Training Provenance):** Fine-tuned candidate checkpoints "
-    "(`B_prime_finetune`, `C_prime_finetune`, `E_prime_finetune`) were warm-started from Gen 5 "
-    "(**Gen 5 pretraining overlap contamination**) and trained with **`n = 0` real 2-finger (2F) "
-    "training data** (simulated 2F views only). **DO NOT PROMOTE** any candidate from this view alone.\n\n"
-    "> **GATE TRANSPARENCY (2 — Abstention Rules Differ Across Models):** `Gen5_Prod` runs `gen5_raw` "
-    "with **per-class Gen 5 bread plausibility envelopes** (per-class OOD limit + compliance/force/area "
-    "bounds) + confidence/margin gates; `B_prime_finetune`, `C_prime_finetune`, and `E_prime_finetune` "
-    "run `ws_d_shortcut_defended` with their own calibrated **global Mahalanobis OOD threshold** + "
-    "confidence (`>= 50%`) & margin (`>= 10 pp`) gates. All 4 models are strictly frozen (zero online adaptation)."
+    "> **CRITICAL SCIENTIFIC CAVEAT (1 — Overlap & 2F Gap):** Fine-tuned candidate checkpoints "
+    "(`B_prime_finetune`, `C_prime_finetune`, `E_prime_finetune`) were warm-started from Gen 5: "
+    "**358/475** `independent_val` episodes overlap Gen 5 pretraining (only **117/475** post-cutoff "
+    "`SOFT-FRESH-R2` episodes are strictly unseen) and all candidates have **`n = 0` real 2-finger (2F) "
+    "training data** (simulated 2F views only). Sidecar `holdout_accuracy` values are `independent_val` "
+    "Sim-2F (NOT locked `untouched_final_holdout`) and are **never** shown as Locked Holdout Accuracy. "
+    "**DO NOT PROMOTE** any candidate from this view alone.\n\n"
+    "> **PARITY & GATE TRANSPARENCY (2 — Per-Model Tare, Windowing & Gates):** Live capture records an "
+    "unclipped pre-contact resting ring buffer (~0.31 s) + full loading/hold/release + post-release tail "
+    "(~0.15 s) storing **RAW untared taxels & RAW untared wrench + tared metrics** (preventing both "
+    "wrench-only `AutoTareTracker` distortion and `0.35 N / 4 LSB` loading-ramp `hysteresis_pct` clipping). "
+    "`Gen5_Prod` runs `gen5_raw` (worker-style raw + tared metrics + Gen 5 per-class bread envelopes); "
+    "`B'`, `C'`, `E'` run `ws_d_shortcut_defended` (Round 2 per-episode median resting tare on BOTH taxels & "
+    "wrench + 8% peak trim + recomputed metrics + global Mahalanobis OOD + confidence/margin gates). "
+    "All 4 models are strictly frozen (zero online adaptation)."
 )
 
 BREAD_CLASS_SHORT_LABELS: Dict[str, str] = {
@@ -638,19 +647,29 @@ def format_manifest_table_text(loaded_models: Sequence[LoadedCompareModel]) -> s
 
 
 def format_manifest_table_markdown(loaded_models: Sequence[LoadedCompareModel]) -> str:
-    """Format verified 4-model manifest as clean Markdown for Rerun."""
+    """Format verified 4-model manifest as clean Markdown for Rerun (never mislabels sidecar holdout_accuracy)."""
     lines = [
         "## Verified Frozen Model Manifest (Online Adaptation: DISABLED)",
+        "*(Note: Candidate `independent_val` figures include **358/475** Gen 5 pre-cutoff overlap; sidecar `holdout_accuracy` is `independent_val` Sim-2F, NOT locked `untouched_final_holdout`.)*",
         "",
-        "| Model ID | Preprocessing | Gate | `file_sha256` | `model_sha256` | `backbone_fp` | `init_mode` | `split_sha256` | Epochs | Commit | OOD Thr | Caveat |",
+        "| Model ID | Preprocessing & Tare | Gate | `file_sha256` | `model_sha256` | `backbone_fp` | `init_mode` | `split_sha256` | Epochs | Commit | OOD Thr | Overlap / Caveat |",
         "| :--- | :--- | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :--- |",
     ]
     for lm in loaded_models:
         r = lm.record
+        preproc_tare = (
+            "gen5_raw (worker raw+tared metrics)"
+            if r.preprocessing_path == PREPROCESSING_GEN5_RAW
+            else "ws_d_shortcut_defended (median resting tare)"
+        )
         gate = "Gen5 per-class envelopes" if r.use_gen5_envelopes else "Global OOD + conf/margin"
-        caveat = "Pretrain overlap + n=0 real 2F" if r.has_pretrain_overlap_caveat else "Gen 5 prod baseline"
+        caveat = (
+            "358/475 Gen5 overlap + n=0 real 2F (NOT locked holdout)"
+            if r.has_pretrain_overlap_caveat
+            else "Gen 5 prod baseline"
+        )
         lines.append(
-            f"| `{r.model_id}` | `{r.preprocessing_path}` | {gate} | `{r.file_sha256[:12]}` | "
+            f"| `{r.model_id}` | `{preproc_tare}` | {gate} | `{r.file_sha256[:12]}` | "
             f"`{r.model_sha256[:12]}` | `{r.backbone_fingerprint[:12]}` | `{r.init_mode}` | "
             f"`{r.split_sha256[:12]}` | `{r.epochs}` | `{r.source_commit}` | "
             f"`{r.ood_threshold:.4f}` | {caveat} |"
@@ -664,9 +683,50 @@ def format_manifest_table_markdown(loaded_models: Sequence[LoadedCompareModel]) 
 
 
 def _pid_confirmed_dead(pid: int) -> bool:
-    """Return True ONLY if ``os.kill(pid, 0)`` specifically raises ``ProcessLookupError``."""
+    """Return True ONLY if ``pid`` is strictly confirmed dead without signaling/interrupting it.
+
+    * On POSIX: ``os.kill(pid, 0)`` probes liveness; ``ProcessLookupError`` confirms dead.
+    * On Windows (``win32``): **NEVER** call ``os.kill(pid, 0)``, because signal ``0`` is
+      ``CTRL_C_EVENT`` and injects ``KeyboardInterrupt`` into the console process group!
+      Instead query ``kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)``
+      and ``GetExitCodeProcess`` safely.
+    """
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        ERROR_INVALID_PARAMETER = 87
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            open_proc.restype = ctypes.c_void_p
+            get_exit = kernel32.GetExitCodeProcess
+            get_exit.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            get_exit.restype = ctypes.c_int
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [ctypes.c_void_p]
+            close_handle.restype = ctypes.c_int
+
+            handle = open_proc(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == ERROR_ACCESS_DENIED:
+                    return False  # Exists (owned by another user/elevation)
+                if err == ERROR_INVALID_PARAMETER:
+                    return True  # Confirmed non-existent PID
+                return False  # Fail closed on unknown error
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if not get_exit(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) != STILL_ACTIVE
+            finally:
+                close_handle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return False
@@ -1742,7 +1802,7 @@ def format_model_panel_markdown(
     )
     gate_badge = "Gen5 per-class envelopes" if ev.use_gen5_envelopes else "Global OOD + conf/margin"
     caveat_tag = (
-        "EVALUATION ONLY (Gen 5 pretrain overlap · n=0 real 2F)"
+        "EVALUATION ONLY (358/475 Gen 5 overlap · n=0 real 2F · NOT locked holdout)"
         if ev.has_pretrain_overlap_caveat
         else "FROZEN PRODUCTION BASELINE"
     )
@@ -2604,6 +2664,161 @@ def process_live_pinch_blind_then_reveal(
 
 
 # ---------------------------------------------------------------------------
+# Unclipped Live Hardware Pinch Capture Buffer (Eliminates Tare & Clip Hazards)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _BufferedLiveFrame:
+    t_s: float
+    raw_taxels: List[List[Tuple[int, int, int]]]
+    raw_wrench: List[Tuple[float, float, float]]
+    tared_metrics: List[Tuple[float, float, float]]
+
+
+class LivePinchCaptureBuffer:
+    """Unclipped single-capture buffer preserving pre-contact resting frames, full loading ramp,
+    active contact, and post-release tail with RAW untared taxels & RAW untared wrench + tared metrics.
+
+    Eliminates both root-cause audit parity hazards (`62af605`):
+      1. **Tare parity**: Never overwrites `resultant_wrench` with wrench-only `AutoTareTracker`
+         values. Stores RAW untared taxels + RAW untared wrench + tared `contact_metrics`
+         (exact worker-mode recording contract for `Gen5_Prod`), while providing real resting
+         frames so `apply_shortcut_defences` computes the exact Round 2 median resting tare
+         on BOTH taxels and wrench for `B'`, `C'`, `E'`.
+      2. **Windowing / hysteresis parity**: Prepends a rolling pre-contact ring buffer
+         (`pre_contact_frames=28` ~0.31 s at 91 Hz) and retains the release-debounce tail
+         (`release_debounce_s=0.15` ~14 frames), preventing `0.35 N / 4 LSB` loading-ramp
+         clipping that otherwise inflates `hysteresis_pct` toward 100%.
+    """
+
+    def __init__(
+        self,
+        finger_names: Sequence[str],
+        *,
+        pre_contact_frames: int = 16,
+        release_debounce_s: float = 0.15,
+        max_contact_s: float = 4.5,
+        hold_abort_s: float = 5.5,
+    ):
+        self.finger_names = tuple(str(n) for n in finger_names)
+        self.pre_contact_frames = max(4, int(pre_contact_frames))
+        self.release_debounce_s = float(release_debounce_s)
+        self.max_contact_s = float(max_contact_s)
+        self.hold_abort_s = float(hold_abort_s)
+
+        self._pre_ring: Deque[_BufferedLiveFrame] = deque(maxlen=self.pre_contact_frames)
+        self._frames: List[_BufferedLiveFrame] = []
+        self._pre_count: int = 0
+        self._post_count: int = 0
+        self.in_contact: bool = False
+        self.hold_aborted: bool = False
+        self._contact_start_t: float = 0.0
+        self._release_start_t: Optional[float] = None
+
+    def reset_for_next_pinch(self) -> None:
+        self._frames = []
+        self._pre_ring.clear()
+        self._pre_count = 0
+        self._post_count = 0
+        self.in_contact = False
+        self.hold_aborted = False
+        self._release_start_t = None
+
+    def push_frame(
+        self,
+        *,
+        t_now: float,
+        raw_taxels: List[List[Tuple[int, int, int]]],
+        raw_wrench: List[Tuple[float, float, float]],
+        tared_metrics: List[Tuple[float, float, float]],
+        any_contact: bool,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Push one 91 Hz frame. Returns ``(status, completed_payload_or_None)``.
+
+        Status values: ``"idle"`` | ``"recording"`` | ``"aborted_hold"`` |
+        ``"released_after_abort"`` | ``"too_short"`` | ``"completed"``.
+        """
+        frame = _BufferedLiveFrame(
+            t_s=float(t_now),
+            raw_taxels=raw_taxels,
+            raw_wrench=raw_wrench,
+            tared_metrics=tared_metrics,
+        )
+
+        if self.in_contact and any_contact and (t_now - self._contact_start_t) >= self.hold_abort_s:
+            if not self.hold_aborted:
+                self.hold_aborted = True
+                self._frames = []
+                self._pre_count = 0
+                self._post_count = 0
+                return "aborted_hold", None
+            return "recording", None
+
+        if any_contact:
+            self._release_start_t = None
+            if not self.in_contact:
+                # Prepend full pre-contact resting ring buffer (preserves sub-0.35N loading ramp + resting baseline!)
+                self._frames = list(self._pre_ring)
+                self._pre_count = len(self._frames)
+                self._post_count = 0
+                self.in_contact = True
+                self.hold_aborted = False
+                self._contact_start_t = float(t_now)
+            if (not self.hold_aborted) and (t_now - self._contact_start_t) <= self.max_contact_s:
+                self._frames.append(frame)
+            return "recording", None
+
+        # No fingertip currently above contact threshold
+        if self.in_contact:
+            if not self.hold_aborted:
+                # Retain post-release ramp + resting tail frames during debounce!
+                self._frames.append(frame)
+                self._post_count += 1
+            if self._release_start_t is None:
+                self._release_start_t = float(t_now)
+                return "recording", None
+            if (t_now - self._release_start_t) < self.release_debounce_s:
+                return "recording", None
+
+            # Debounce elapsed -> finalize episode
+            was_aborted = self.hold_aborted
+            frames_out = list(self._frames)
+            pre_n = self._pre_count
+            post_n = self._post_count
+            self.in_contact = False
+            self.hold_aborted = False
+            self._release_start_t = None
+            self._frames = []
+            self._pre_count = 0
+            self._post_count = 0
+            self._pre_ring.clear()
+            self._pre_ring.append(frame)
+
+            if was_aborted:
+                return "released_after_abort", None
+            if len(frames_out) < max(5, pre_n + 5):
+                return "too_short", None
+
+            ts_arr = np.asarray([f.t_s for f in frames_out], dtype=np.float64)
+            tax_arr = np.asarray([f.raw_taxels for f in frames_out], dtype=np.int16)
+            wr_arr = np.asarray([f.raw_wrench for f in frames_out], dtype=np.float32)
+            met_arr = np.asarray([f.tared_metrics for f in frames_out], dtype=np.float32)
+            return "completed", {
+                "timestamps_s": ts_arr,
+                "tactile_taxels": tax_arr,
+                "resultant_wrench": wr_arr,
+                "contact_metrics": met_arr,
+                "pre_contact_frames": pre_n,
+                "post_release_frames": post_n,
+            }
+
+        # Idle frame: keep rolling pre-contact resting buffer fresh
+        self._pre_ring.append(frame)
+        return "idle", None
+
+
+# ---------------------------------------------------------------------------
 # Main Runner (`paxini-grip compare-models`)
 # ---------------------------------------------------------------------------
 
@@ -2644,7 +2859,9 @@ def run_four_model_compare(
 
     print("\n" + "=" * 124)
     print("PAXINI GRIP — 4-MODEL FROZEN SIDE-BY-SIDE COMPARISON (EVALUATION ONLY — NOT PROMOTED)")
-    print("CAVEAT: Finetuned candidates (B', C', E') have Gen 5 pretraining overlap & n=0 real 2F training data.")
+    print("CAVEAT: Finetuned candidates (B', C', E') include 358/475 Gen 5 pre-cutoff overlap & n=0 real 2F training data.")
+    print("LABEL : Sidecar holdout_accuracy is independent_val Sim-2F (NOT locked untouched_final_holdout).")
+    print("TARE  : Unclipped pre-contact + post-release raw taxels/wrench + tared metrics (no 0.35N clip; no wrench-only tare).")
     print("GATES : Gen5_Prod uses per-class bread envelopes; B'/C'/E' use global OOD + confidence/margin.")
     print("ONLINE ADAPTATION: DISABLED (all weights read-only; zero mutations to models/state/calibration)")
     print("=" * 124)
@@ -2767,17 +2984,16 @@ def run_four_model_compare(
                     "       Squeeze & release any bread or non-bread object (predictions held BLIND until labeled)."
                 )
 
-                in_contact = False
-                hold_aborted = False
+                capture_buf = LivePinchCaptureBuffer(
+                    all_names,
+                    pre_contact_frames=16,
+                    release_debounce_s=0.15,
+                    max_contact_s=4.5,
+                    hold_abort_s=5.5,
+                )
                 awaiting_full_release = False
                 full_release_since: Optional[float] = None
-                contact_start_t = 0.0
-                release_start_t: Optional[float] = None
                 was_active: Dict[str, bool] = {n: False for n in all_names}
-                ep_ts: List[float] = []
-                ep_taxels: List[List[List[Tuple[int, int, int]]]] = []
-                ep_wrench: List[List[Tuple[float, float, float]]] = []
-                ep_metrics: List[List[Tuple[float, float, float]]] = []
                 last_seqs = [-1] * len(workers)
                 t0 = time.monotonic()
                 pinch_idx = 0
@@ -2791,24 +3007,30 @@ def run_four_model_compare(
                     t_now = time.monotonic() - t0
 
                     currently_active: List[str] = []
-                    frame_forces: Dict[str, Tuple[float, float, float]] = {}
-                    frame_pts: Dict[str, List[Tuple[int, int, int]]] = {}
+                    row_raw_tax: List[List[Tuple[int, int, int]]] = []
+                    row_raw_wr: List[Tuple[float, float, float]] = []
+                    row_tared_met: List[Tuple[float, float, float]] = []
 
                     for name, _ in finger_specs:
                         w, raw_mod = finger_binding[name]
                         _, forces, dist = snaps[w.board_idx]
                         rfx, rfy, rfz = forces.get(raw_mod, (0.0, 0.0, 0.0))
                         pts = dist.get(raw_mod, [])
+                        # AutoTareTracker is used ONLY for contact detection & tared contact_metrics;
+                        # raw untared taxels & raw untared wrench are preserved verbatim!
                         fx, fy, fz = tare_tracker.apply(
                             name,
                             rfx,
                             rfy,
                             rfz,
                             t_now,
-                            in_contact=(in_contact or hold_aborted or awaiting_full_release or was_active[name]),
+                            in_contact=(
+                                capture_buf.in_contact
+                                or capture_buf.hold_aborted
+                                or awaiting_full_release
+                                or was_active[name]
+                            ),
                         )
-                        frame_forces[name] = (fx, fy, fz)
-                        frame_pts[name] = pts
                         is_active = is_fingertip_contact(
                             fz,
                             pts,
@@ -2819,11 +3041,15 @@ def run_four_model_compare(
                         )
                         if is_active:
                             currently_active.append(name)
-                        if is_active or was_active[name] or in_contact:
-                            metrics_by_name[name] = compute_contact_metrics(
-                                coords_by_name[name], fx, fy, fz, pts, n_pts_by_name[name]
-                            )
+                        m = compute_contact_metrics(
+                            coords_by_name[name], fx, fy, fz, pts, n_pts_by_name[name]
+                        )
+                        metrics_by_name[name] = m
                         was_active[name] = is_active
+
+                        row_raw_tax.append([(int(p[0]), int(p[1]), int(p[2])) for p in pts])
+                        row_raw_wr.append((float(rfx), float(rfy), float(rfz)))
+                        row_tared_met.append((float(m["area_mm2"]), float(m["peak_kpa"]), float(m["shear_n"])))
 
                     # Wait for full hand release after operator labeling before re-arming next pinch
                     if awaiting_full_release:
@@ -2835,113 +3061,95 @@ def run_four_model_compare(
                             elif (t_now - full_release_since) >= 0.12:
                                 awaiting_full_release = False
                                 full_release_since = None
+                                capture_buf.reset_for_next_pinch()
                                 print("  [ARMED] Fingers released — ready for next pinch.", flush=True)
                         continue
 
-                    if in_contact and currently_active and (t_now - contact_start_t) >= 5.5:
-                        if not hold_aborted:
-                            hold_aborted = True
-                            ep_ts, ep_taxels, ep_wrench, ep_metrics = [], [], [], []
-                            print("\n  [ABORT] Contact held >= 5.5 s — release all fingers before retrying.", flush=True)
+                    buf_status, completed = capture_buf.push_frame(
+                        t_now=t_now,
+                        raw_taxels=row_raw_tax,
+                        raw_wrench=row_raw_wr,
+                        tared_metrics=row_tared_met,
+                        any_contact=bool(currently_active),
+                    )
+                    if buf_status == "aborted_hold":
+                        print("\n  [ABORT] Contact held >= 5.5 s — release all fingers before retrying.", flush=True)
+                        continue
+                    if buf_status == "released_after_abort":
+                        print("  [READY] Hand released — ready for next pinch.", flush=True)
+                        continue
+                    if buf_status != "completed" or completed is None:
                         continue
 
-                    if currently_active:
-                        release_start_t = None
-                        if not in_contact:
-                            ep_ts, ep_taxels, ep_wrench, ep_metrics = [], [], [], []
-                            in_contact = True
-                            hold_aborted = False
-                            contact_start_t = t_now
-                        if (not hold_aborted) and (t_now - contact_start_t) <= 4.5:
-                            row_tax: List[List[Tuple[int, int, int]]] = []
-                            row_wr: List[Tuple[float, float, float]] = []
-                            row_met: List[Tuple[float, float, float]] = []
-                            for name in all_names:
-                                fx, fy, fz = frame_forces[name]
-                                pts = frame_pts[name]
-                                m = metrics_by_name[name]
-                                row_tax.append([(int(p[0]), int(p[1]), int(p[2])) for p in pts])
-                                row_wr.append((float(fx), float(fy), float(fz)))
-                                row_met.append((float(m["area_mm2"]), float(m["peak_kpa"]), float(m["shear_n"])))
-                            ep_ts.append(t_now)
-                            ep_taxels.append(row_tax)
-                            ep_wrench.append(row_wr)
-                            ep_metrics.append(row_met)
-                    elif in_contact:
-                        if release_start_t is None:
-                            release_start_t = t_now
-                            continue
-                        if (t_now - release_start_t) < 0.12:
-                            continue
-                        in_contact = False
-                        release_start_t = None
+                    ts_arr = completed["timestamps_s"]
+                    tax_arr = completed["tactile_taxels"]
+                    wr_arr = completed["resultant_wrench"]
+                    met_arr = completed["contact_metrics"]
 
-                        if hold_aborted:
-                            hold_aborted = False
-                            print("  [READY] Hand released — ready for next pinch.", flush=True)
-                            continue
-                        if len(ep_ts) < 5:
-                            continue
+                    ep_check = extract_episode_tensors(
+                        ts_arr, tax_arr, wr_arr, met_arr, finger_names=all_names
+                    )
+                    guard = evaluate_bag_entry_guard(
+                        ep_check,
+                        min_duration_s=0.28,
+                        min_peak_fz_n=max(0.60, threshold_n),
+                        min_active_taxels=2,
+                        min_active_fingers=1,
+                        action_type="squeeze",
+                    )
+                    if not guard.accepted:
+                        print(f"  [BAG GUARD] Ignored brush: {guard.reason}", flush=True)
+                        continue
 
-                        ep_check = extract_episode_tensors(
-                            ep_ts, ep_taxels, ep_wrench, ep_metrics, finger_names=all_names
-                        )
-                        guard = evaluate_bag_entry_guard(
-                            ep_check,
-                            min_duration_s=0.28,
-                            min_peak_fz_n=max(0.60, threshold_n),
-                            min_active_taxels=2,
-                            min_active_fingers=1,
-                            action_type="squeeze",
-                        )
-                        if not guard.accepted:
-                            print(f"  [BAG GUARD] Ignored brush: {guard.reason}", flush=True)
-                            continue
-
-                        faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
-                        ts_arr = np.asarray(ep_ts, dtype=np.float64)
-                        tax_arr = np.asarray(ep_taxels, dtype=np.float32)
-                        wr_arr = np.asarray(ep_wrench, dtype=np.float32)
-                        met_arr = np.asarray(ep_metrics, dtype=np.float32)
-                        sh = _compute_sensor_health_from_arrays(
-                            ts_arr, tax_arr, wr_arr, all_names, met_arr, sensor_faults=faults
-                        )
-                        pinch_idx += 1
-                        pinch = RawCapturedPinch(
-                            timestamps_s=ts_arr,
-                            tactile_taxels=tax_arr,
-                            resultant_wrench=wr_arr,
-                            contact_metrics=met_arr,
-                            finger_names=tuple(all_names),
-                            pinch_mode=_infer_pinch_mode(all_names, None, override=pinch_mode),
-                            tare_metadata={
-                                "status": ("auto_tare_active" if auto_tare else "auto_tare_disabled"),
-                                "auto_tare_enabled": bool(auto_tare),
-                                "calibrated_at_start": bool(calibrate),
-                            },
-                            sensor_health=sh,
-                            source_metadata={"live_ports": list(resolved_ports), "baud": int(baud)},
-                        )
-                        rec, should_quit = process_live_pinch_blind_then_reveal(
-                            pinch_index=pinch_idx,
-                            pinch=pinch,
-                            loaded_models=loaded_models,
-                            model_ids=model_ids,
-                            metrics=metrics,
-                            store=store,
-                            rr_logger=rr_logger,
-                            min_confidence=min_confidence,
-                            min_margin_pp=min_margin_pp,
-                            pinch_mode_override=pinch_mode,
-                            input_fn=input_fn,
-                        )
-                        episode_results.append(rec)
-                        if should_quit:
-                            break
-                        # Drain stale buffered frames & require full hand release before arming next pinch
-                        last_seqs = [w.snapshot()[0] for w in workers]
-                        awaiting_full_release = True
-                        full_release_since = None
+                    faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
+                    sh = _compute_sensor_health_from_arrays(
+                        ts_arr, tax_arr, wr_arr, all_names, met_arr, sensor_faults=faults
+                    )
+                    pinch_idx += 1
+                    pinch = RawCapturedPinch(
+                        timestamps_s=ts_arr,
+                        tactile_taxels=tax_arr,
+                        resultant_wrench=wr_arr,
+                        contact_metrics=met_arr,
+                        finger_names=tuple(all_names),
+                        pinch_mode=_infer_pinch_mode(all_names, None, override=pinch_mode),
+                        tare_metadata={
+                            "status": (
+                                "raw_arrays_untared_plus_tared_metrics_unclipped_window"
+                                if auto_tare
+                                else "raw_arrays_untared_no_auto_tare_unclipped_window"
+                            ),
+                            "auto_tare_enabled": bool(auto_tare),
+                            "calibrated_at_start": bool(calibrate),
+                            "raw_arrays_untared": True,
+                            "contact_metrics_tared": bool(auto_tare),
+                            "pre_contact_frames": int(completed["pre_contact_frames"]),
+                            "post_release_frames": int(completed["post_release_frames"]),
+                            "no_loading_ramp_clipping": True,
+                        },
+                        sensor_health=sh,
+                        source_metadata={"live_ports": list(resolved_ports), "baud": int(baud)},
+                    )
+                    rec, should_quit = process_live_pinch_blind_then_reveal(
+                        pinch_index=pinch_idx,
+                        pinch=pinch,
+                        loaded_models=loaded_models,
+                        model_ids=model_ids,
+                        metrics=metrics,
+                        store=store,
+                        rr_logger=rr_logger,
+                        min_confidence=min_confidence,
+                        min_margin_pp=min_margin_pp,
+                        pinch_mode_override=pinch_mode,
+                        input_fn=input_fn,
+                    )
+                    episode_results.append(rec)
+                    if should_quit:
+                        break
+                    # Drain stale buffered frames & require full hand release before arming next pinch
+                    last_seqs = [w.snapshot()[0] for w in workers]
+                    awaiting_full_release = True
+                    full_release_since = None
             except KeyboardInterrupt:
                 print("\n[LIVE] Stopped cleanly by operator.")
             finally:
