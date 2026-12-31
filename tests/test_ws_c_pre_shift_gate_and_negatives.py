@@ -841,3 +841,168 @@ def test_worker_reachable_negative_scan_entry_saves_npz_and_exits_cleanly_withou
             assert d["tactile_taxels"].shape[1:] == (4, 85, 3)
             assert d["resultant_wrench"].shape[1:] == (4, 3)
 
+
+# ---------------------------------------------------------------------------
+# 4. B1 / B2 / B3 Regression Tests (Opus Re-Review of ec24735)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_unverified_explicit_expected_fingers_rejected_everywhere(tmp_path: Path, monkeypatch):
+    """B1: --expected-fingers, PAXINI_EXPECTED_FINGERS, and provisioned expected_fingers MUST each
+    be an exact verified layout (Index/Middle/Ring/Little, Thumb/Index/Middle/Ring, or Thumb/Index).
+    Reproduced Opus failures must all be REFUSED with 0 recordings:
+      - env Index-Tip,Middle-Tip,Little-Tip on Index/Middle/Little glove
+      - env Thumb-Tip,Middle-Tip on Thumb/Middle glove
+      - explicit --expected-fingers Index-Tip,Middle-Tip,Little-Tip
+      - provisioned Thumb-Tip,Middle-Tip
+      - env Thumb-Tip,Index-Tip on broken 3-finger Thumb/Index/Middle glove (dead Ring-Tip)
+    """
+    # 1. Reproduced failure: env Index-Tip,Middle-Tip,Little-Tip on Index/Middle/Little glove
+    monkeypatch.setenv("PAXINI_EXPECTED_FINGERS", "Index-Tip,Middle-Tip,Little-Tip")
+    ctrl1, npzs1, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b1_env_3f_no_ring",
+        finger_names=("Index-Tip", "Middle-Tip", "Little-Tip"),
+    )
+    assert ctrl1.pre_shift_blocked is True
+    assert ctrl1.pre_shift_gate is not None and ctrl1.pre_shift_gate.passed is False
+    assert "Ring-Tip" in ctrl1.pre_shift_gate.missing_fingers
+    assert len(npzs1) == 0
+
+    # 2. Reproduced failure: env Thumb-Tip,Middle-Tip on Thumb/Middle glove (2 sensors, no Index-Tip)
+    monkeypatch.setenv("PAXINI_EXPECTED_FINGERS", "Thumb-Tip,Middle-Tip")
+    ctrl2, npzs2, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b1_env_2f_thumb_middle",
+        finger_names=("Thumb-Tip", "Middle-Tip"),
+    )
+    assert ctrl2.pre_shift_blocked is True
+    assert ctrl2.pre_shift_gate is not None and ctrl2.pre_shift_gate.passed is False
+    assert "Index-Tip" in ctrl2.pre_shift_gate.missing_fingers
+    assert len(npzs2) == 0
+
+    # 3. Explicit CLI --expected-fingers with unverified 3-finger layout -> REFUSED
+    monkeypatch.delenv("PAXINI_EXPECTED_FINGERS", raising=False)
+    ctrl3, npzs3, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b1_cli_unverified",
+        finger_names=("Index-Tip", "Middle-Tip", "Little-Tip"),
+        expected_fingers=("Index-Tip", "Middle-Tip", "Little-Tip"),
+    )
+    assert ctrl3.pre_shift_blocked is True
+    assert len(npzs3) == 0
+
+    # 4. Provisioned unverified 2-finger layout (Thumb/Middle) -> REFUSED
+    ctrl4, npzs4, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b1_prov_unverified",
+        finger_names=("Thumb-Tip", "Middle-Tip"),
+        provision_expected_fingers=("Thumb-Tip", "Middle-Tip"),
+    )
+    assert ctrl4.pre_shift_blocked is True
+    assert len(npzs4) == 0
+
+    # 5. Valid env Thumb-Tip,Index-Tip MUST NOT allow a broken 3-finger glove missing Ring-Tip
+    monkeypatch.setenv("PAXINI_EXPECTED_FINGERS", "Thumb-Tip,Index-Tip")
+    ctrl5, npzs5, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b1_env_2f_on_broken_3f",
+        finger_names=("Thumb-Tip", "Index-Tip", "Middle-Tip"),
+    )
+    assert ctrl5.pre_shift_blocked is True
+    assert "Ring-Tip" in ctrl5.pre_shift_gate.missing_fingers
+    assert len(npzs5) == 0
+    monkeypatch.delenv("PAXINI_EXPECTED_FINGERS", raising=False)
+
+
+def test_b2_provisioned_per_glove_expected_set_wins_over_global_env_var(tmp_path: Path, monkeypatch):
+    """B2: A provisioned per-glove expected set must win over global PAXINI_EXPECTED_FINGERS."""
+    # Case 1: Provisioned Index/Middle/Ring/Little vs env Index/Middle/Little on Index/Middle/Little glove
+    monkeypatch.setenv("PAXINI_EXPECTED_FINGERS", "Index-Tip,Middle-Tip,Little-Tip")
+    ctrl1, npzs1, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b2_prov_beats_bad_env",
+        finger_names=("Index-Tip", "Middle-Tip", "Little-Tip"),
+        provision_expected_fingers=DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    )
+    assert ctrl1.pre_shift_blocked is True
+    assert ctrl1.expected_fingers == DEFAULT_FOUR_SENSOR_GLOVE_FINGERS
+    assert "Ring-Tip" in ctrl1.pre_shift_gate.missing_fingers
+    assert len(npzs1) == 0
+
+    # Case 2: Provisioned Index/Middle/Ring/Little vs valid env Thumb/Index/Middle/Ring
+    # Provisioned per-glove layout MUST still win -> Thumb/Index/Middle/Ring blocked for missing Little-Tip!
+    monkeypatch.setenv("PAXINI_EXPECTED_FINGERS", "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip")
+    ctrl2, npzs2, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b2_prov_beats_valid_env",
+        finger_names=THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+        provision_expected_fingers=DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    )
+    assert ctrl2.pre_shift_blocked is True
+    assert ctrl2.expected_fingers == DEFAULT_FOUR_SENSOR_GLOVE_FINGERS
+    assert "Little-Tip" in ctrl2.pre_shift_gate.missing_fingers
+    assert len(npzs2) == 0
+    monkeypatch.delenv("PAXINI_EXPECTED_FINGERS", raising=False)
+
+
+def test_b3_stale_hardware_state_layout_ignored_across_rotated_gloves(tmp_path: Path, monkeypatch):
+    """B3: Stale machine-level hardware_state.json layout from a previous rotated glove must NEVER
+    override the live glove's expected layout:
+      - Stale Thumb/Index in hardware_state.json must NOT let a later glove with dead Ring-Tip record.
+      - Stale Index/Middle/Ring/Little in hardware_state.json must NOT block a healthy Thumb/Index/Middle/Ring glove.
+    """
+    monkeypatch.delenv("PAXINI_EXPECTED_FINGERS", raising=False)
+
+    def _seed_stale_hw_state(home: Path, fingers: list[str]) -> None:
+        paths = WorkerPaths.resolve(home)
+        paths.ensure_dirs()
+        paths.hardware_state_path.write_text(
+            json.dumps({
+                "schema_version": "paxini_worker_hardware_v1",
+                "last_discovery": {
+                    "ports": ["/dev/cu.usbmodem_old"],
+                    "available_fingers": fingers,
+                    "glove_config_id": "old_glove",
+                },
+            }),
+            encoding="utf-8",
+        )
+
+    # 1. Stale Thumb/Index in hardware_state.json + rotated glove with dead Ring-Tip -> REFUSED!
+    _seed_stale_hw_state(tmp_path / "b3_stale_2f_dead_ring", ["Thumb-Tip", "Index-Tip"])
+    ctrl1, npzs1, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b3_stale_2f_dead_ring",
+        finger_names=("Thumb-Tip", "Index-Tip", "Middle-Tip"),
+    )
+    assert ctrl1.pre_shift_blocked is True
+    assert ctrl1.expected_fingers is None
+    assert "Ring-Tip" in ctrl1.pre_shift_gate.missing_fingers
+    assert len(npzs1) == 0
+
+    # 2. Stale Index/Middle/Ring/Little in hardware_state.json + healthy rotated Thumb/Index/Middle/Ring -> PASSES!
+    _seed_stale_hw_state(
+        tmp_path / "b3_stale_imrl_healthy_timr",
+        ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+    )
+    ctrl2, npzs2, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="b3_stale_imrl_healthy_timr",
+        finger_names=THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+    )
+    assert ctrl2.pre_shift_blocked is False
+    assert ctrl2.expected_fingers is None
+    assert ctrl2.pre_shift_gate is not None and ctrl2.pre_shift_gate.passed is True
+    assert len(npzs2) == 1
+
+

@@ -148,24 +148,81 @@ def evaluate_pre_shift_sensor_gate(
     """Refuse to start recording unless EVERY expected named fingertip sensor is present and responding.
 
     Checks strictly by sensor NAME (never array index or finger count):
-      - When ``expected_fingers`` is omitted, accepts ONLY an exact match to a verified layout:
-        ``(Index-Tip, Middle-Tip, Ring-Tip, Little-Tip)``, ``(Thumb-Tip, Index-Tip, Middle-Tip, Ring-Tip)``,
-        or 2-finger ``(Thumb-Tip, Index-Tip)``.
+      - Any explicit ``expected_fingers`` (CLI ``--expected-fingers``, ``PAXINI_EXPECTED_FINGERS``,
+        or provisioned per-glove set) MUST itself be an exact match to a verified layout:
+        ``(Index-Tip, Middle-Tip, Ring-Tip, Little-Tip)``,
+        ``(Thumb-Tip, Index-Tip, Middle-Tip, Ring-Tip)``, or 2-finger ``(Thumb-Tip, Index-Tip)``.
+        Unverified configured sets (e.g. ``Index/Middle/Little`` or ``Thumb/Middle``) are REFUSED.
+      - The live ``discovered_fingers`` must match the verified expected set exactly (no missing
+        sensors, no broken 3-finger glove masquerading under a 2-finger config, no duplicates).
       - Missing ``Index-Tip`` in ``(Thumb-Tip, Middle-Tip, Ring-Tip, Little-Tip)`` -> REFUSED.
       - Missing ``Ring-Tip`` in 3-sensor ``(Index-Tip, Middle-Tip, Little-Tip)`` -> REFUSED.
       - Silent, 0-taxel, faulted, NaN/Inf, saturated, or zero-stuck expected sensor -> REFUSED.
       - When ``require_probe_frames=True``, zero live probe frames (e.g. board never delivered
         ``frame_seq > 0``) also refuses until real frames arrive and pass re-evaluation.
     """
-    exp = resolve_expected_fingers_for_glove(
-        discovered_fingers,
-        configured_expected=expected_fingers,
-    )
     present = tuple(str(f).strip() for f in discovered_fingers if str(f).strip())
     present_set = set(present)
 
+    # B1: An explicit expected-finger set must ITSELF be an exact verified layout.
+    if expected_fingers is not None:
+        cfg_exp = tuple(str(f).strip() for f in expected_fingers if str(f).strip())
+        if not cfg_exp or not is_verified_glove_layout(cfg_exp):
+            closest_exp = resolve_expected_fingers_for_glove(
+                cfg_exp or present,
+                configured_expected=None,
+            )
+            cfg_set = set(cfg_exp)
+            bad_missing: List[str] = [
+                name for name in closest_exp if name not in present_set or name not in cfg_set
+            ]
+            for req_name in ("Index-Tip", "Middle-Tip"):
+                if (req_name not in present_set or req_name not in cfg_set) and req_name not in bad_missing:
+                    bad_missing.append(req_name)
+            if not bad_missing:
+                bad_missing = list(closest_exp)
+            missing_t = tuple(dict.fromkeys(bad_missing))
+            names_str = ", ".join(missing_t)
+            return PreShiftSensorGateResult(
+                passed=False,
+                expected_fingers=closest_exp,
+                present_fingers=present,
+                missing_fingers=missing_t,
+                silent_or_zero_fingers=(),
+                unresponsive_fingers=missing_t,
+                message_en=(
+                    f"Recording blocked: unverified expected sensor layout ({names_str} required). "
+                    "Use a verified layout and check glove cables."
+                ),
+                message_id=(
+                    f"Rekaman diblokir: konfigurasi sensor tidak valid ({names_str} wajib ada). "
+                    "Gunakan susunan sensor resmi dan periksa kabel sarung tangan."
+                ),
+                detail=(
+                    f"Pre-shift gate REFUSED: unverified expected_fingers={list(cfg_exp)}; "
+                    f"missing={list(missing_t)}; present={list(present)}."
+                ),
+            )
+        exp = cfg_exp
+    else:
+        exp = resolve_expected_fingers_for_glove(
+            present,
+            configured_expected=None,
+        )
+
     missing: List[str] = [name for name in exp if name not in present_set]
-    # For any 3+ sensor layout, Index-Tip and Middle-Tip are ALWAYS required even if custom-configured
+    # Live discovered sensors must match a verified layout exactly (prevents a broken 3-finger glove
+    # with a dead Ring-Tip from recording under a 2-finger Thumb/Index expected set).
+    if len(present) != len(present_set) or present_set != set(exp) or not is_verified_glove_layout(present):
+        fallback_exp = resolve_expected_fingers_for_glove(present, configured_expected=None)
+        for name in fallback_exp:
+            if name not in present_set and name not in missing:
+                missing.append(name)
+        if not missing:
+            for extra_name in present:
+                if extra_name not in set(exp) and extra_name not in missing:
+                    missing.append(extra_name)
+    # For any 3+ sensor layout, Index-Tip and Middle-Tip are ALWAYS required
     if len(exp) >= 3 or len(present_set) >= 3:
         for req_name in ("Index-Tip", "Middle-Tip"):
             if req_name not in present_set and req_name not in missing:
@@ -239,7 +296,7 @@ def evaluate_pre_shift_sensor_gate(
 
     missing_t = tuple(dict.fromkeys(missing))
     silent_t = tuple(dict.fromkeys(silent_or_zero))
-    unresponsive_t = tuple(n for n in exp if n in missing_t or n in silent_t)
+    unresponsive_t = tuple(dict.fromkeys([*missing_t, *silent_t]))
     passed = len(unresponsive_t) == 0
 
     if passed:

@@ -1154,7 +1154,11 @@ class HierarchicalCollectionStateMachine:
             )
 
         elif etype == "touch_started":
-            if st.get("state") not in (CollectionState.PIECE_ACTIVE.value, CollectionState.CHECKPOINT_COMPLETE.value):
+            if st.get("state") not in (
+                CollectionState.PIECE_ACTIVE.value,
+                CollectionState.CHECKPOINT_COMPLETE.value,
+                CollectionState.BATCH_COMPLETE.value,
+            ):
                 raise CollectionStateError(
                     f"Cannot begin touch in state {st.get('state')!r} (expected 'piece_active' or 'checkpoint_complete')."
                 )
@@ -1308,12 +1312,32 @@ class HierarchicalCollectionStateMachine:
             raise KeyError(f"Unknown physical_specimen_id {physical_specimen_id!r}")
         return copy.deepcopy(raw)
 
+    def accepted_touches_for_piece_in_session(
+        self,
+        physical_specimen_id: str,
+        age_hours: float,
+        *,
+        session_id: Optional[str] = None,
+    ) -> int:
+        """Count accepted (non-undone) touches for one piece at one age tag inside ONE session."""
+        target_sess = str(session_id if session_id is not None else self.session_id)
+        target_age = format_age_tag(age_hours)
+        return sum(
+            1
+            for t in self._state.get("touches", [])
+            if t.get("status") == "accepted"
+            and str(t.get("session_id", "")) == target_sess
+            and str((t.get("identity") or {}).get("physical_specimen_id", "")) == str(physical_specimen_id)
+            and str((t.get("identity") or {}).get("age_tag", "")) == target_age
+        )
+
     def summary(self) -> Dict[str, Any]:
         b = self.active_batch()
         ident = self.active_identity()
         age_h = float(self._state.get("active_age_hours", 0.0))
         age_tag = format_age_tag(age_h)
         accepted_on_ckpt = 0
+        accepted_in_session = 0
         touches_target = int(b["touches_per_piece"]) if b else 0
         completed_pieces = int(b.get("completed_pieces_by_age", {}).get(age_tag, 0)) if b else 0
         target_pieces = int(b["target_pieces"]) if b else 0
@@ -1323,8 +1347,12 @@ class HierarchicalCollectionStateMachine:
                 ck = piece.get("checkpoints", {}).get(ident.age_tag)
                 if ck:
                     accepted_on_ckpt = int(ck["accepted_touches"])
+            accepted_in_session = self.accepted_touches_for_piece_in_session(
+                ident.physical_specimen_id, ident.age_hours
+            )
         return {
             "state": self.state.value,
+            "session_id": self.session_id,
             "bakery_id": self._state.get("active_bakery_id"),
             "batch_id": self._state.get("active_batch_id"),
             "production_batch_id": self._state.get("active_batch_id"),
@@ -1339,6 +1367,7 @@ class HierarchicalCollectionStateMachine:
             "next_pinch_index": ident.pinch_index if ident else None,
             "next_touch_index": ident.touch_index if ident else None,
             "accepted_touches_on_checkpoint": accepted_on_ckpt,
+            "accepted_touches_in_session": accepted_in_session,
             "touches_per_piece": touches_target,
             "completed_pieces_at_age": completed_pieces,
             "target_pieces": target_pieces,
@@ -1547,8 +1576,12 @@ class HierarchicalCollectionStateMachine:
         )
 
     def begin_touch(self) -> SpecimenIdentity:
-        """Begin a pinch on the active physical specimen (repeat pinches allowed even after target touches)."""
-        if self.state not in (CollectionState.PIECE_ACTIVE, CollectionState.CHECKPOINT_COMPLETE):
+        """Begin a pinch on the active physical specimen (repeat pinches allowed across sessions)."""
+        if self.state not in (
+            CollectionState.PIECE_ACTIVE,
+            CollectionState.CHECKPOINT_COMPLETE,
+            CollectionState.BATCH_COMPLETE,
+        ):
             raise CollectionStateError(
                 f"Cannot begin touch in state {self.state.value!r}; select a physical specimen first."
             )
@@ -1591,7 +1624,11 @@ class HierarchicalCollectionStateMachine:
         different operators touching the same piece keep the exact same ``physical_specimen_id``
         and increment ``pinch_index`` only when accepted.
         """
-        if self.state in (CollectionState.PIECE_ACTIVE, CollectionState.CHECKPOINT_COMPLETE):
+        if self.state in (
+            CollectionState.PIECE_ACTIVE,
+            CollectionState.CHECKPOINT_COMPLETE,
+            CollectionState.BATCH_COMPLETE,
+        ):
             self.begin_touch()
         if self.state != CollectionState.CAPTURING_TOUCH:
             raise CollectionStateError(

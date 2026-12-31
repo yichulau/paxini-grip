@@ -380,3 +380,150 @@ def test_worker_controller_calibration_interleave_prompt_three_touch_limit_and_p
     assert default_qcfg.min_pinch_s == 0.25 and default_qcfg.min_peak_n == 0.60
     assert default_eqc.min_contact_duration_s == 0.25 and default_eqc.incomplete_release_min_n == 0.35
 
+
+def test_b4_three_touch_limit_is_per_piece_per_session_allows_later_session_and_paired_ageing(
+    tmp_path: Path,
+):
+    """B4: Three-touch limit is strictly per piece per session (NOT per piece per age tag across sessions).
+    - Session 1: accepts 3 touches on piece P01 at 0h, refuses 4th touch, keeps physical_specimen_id pinned.
+    - Session 2 (later session on the SAME hierarchy state dir): revisits the SAME piece P01 at the
+      SAME age 0h for P1/P2/P3 -> all 3 accepted with same physical_specimen_id (pinch_index 4,5,6);
+      4th touch in Session 2 is refused.
+    - Paired-ageing revisit (24h) on the SAME piece P01: accepts 3 touches at 24h under the same
+      physical_specimen_id, refuses 4th touch at 24h in that session.
+    """
+    fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Ring-Tip")
+    hier_dir = tmp_path / "shared_hier"
+    batch_dir = tmp_path / "shared_batch"
+    bag_id = "toko_jkt-BKG01-L01-P01"
+    zero_pts = [(0, 0, 0)] * 85
+
+    def _pts(lsb: int) -> list[tuple[int, int, int]]:
+        return [(0, 0, lsb)] * 10 + [(0, 0, 0)] * 75
+
+    def _make_session_controller(session_id: str, op_id: str, glove_id: str):
+        bs = BatchCollectionSession(batch_dir, worker_id=op_id)
+        hi = HierarchicalCollectionStateMachine(
+            hier_dir, worker_id=op_id, session_id=session_id, glove_id=glove_id
+        )
+        sink = WorkerDatasetSink(tmp_path / f"shift_{session_id}", device_id=glove_id, run_qc=True)
+        cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05)
+        ctrl = WorkerModeController(
+            bs,
+            lang="id",
+            calibration=cal,
+            quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05),
+            episode_sink=sink,
+            hierarchy=hi,
+            expected_fingers=fingers,
+        )
+        ctrl.on_glove_connected(fingers, now=0.0)
+        now = 0.02
+        for _ in range(10):
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=now,
+                    forces_n={f: (0.0, 0.0, 0.01) for f in fingers},
+                    distributed_lsb={f: zero_pts for f in fingers},
+                ),
+                now=now,
+            )
+            now += 0.02
+        ctrl.tick(now + 0.1)
+        now += 0.12
+        return ctrl, hi, sink, now
+
+    def _pinch(ctrl: WorkerModeController, start_t: float, scale: float) -> float:
+        cur_t = start_t
+        for fz in [x * scale for x in (0.7, 1.3, 2.0, 2.5, 2.6, 2.4, 2.1, 1.6, 1.0, 0.5)] + [0.01] * 10:
+            pts = _pts(int(round(10 * scale))) if fz >= 0.4 else zero_pts
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=cur_t,
+                    forces_n={f: (0.05, 0.0, fz) for f in fingers},
+                    distributed_lsb={f: pts for f in fingers},
+                ),
+                now=cur_t,
+            )
+            cur_t += 0.03
+        ctrl.tick(cur_t + 0.1)
+        return cur_t + 0.12
+
+    # --- Session 1 (0h): P1, P2, P3 accepted; 4th refused ---
+    ctrl1, hi1, sink1, now1 = _make_session_controller("sess_morning_01", "op_a", "glove_win_01")
+    ctrl1.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-B4|COND=verified_fresh|TARGET=30", now=now1)
+    ctrl1.select_physical_bag(bag_id, storage_duration_hours=0.0, now=now1)
+    ctrl1.tick(now1 + 0.1)
+    now1 += 0.12
+
+    s1_records = []
+    for act, sc in (("P1", 1.0), ("P2", 1.15), ("P3", 1.3)):
+        ctrl1.set_exploration_action(act)
+        now1 = _pinch(ctrl1, now1, sc)
+        s1_records.append((
+            sink1.last_saved_meta["physical_specimen_id"],
+            sink1.last_saved_meta["pinch_index"],
+            sink1.last_saved_meta["exploration_action"],
+            sink1.last_saved_meta["session_id"],
+        ))
+    assert s1_records == [
+        (bag_id, 1, "P1", "sess_morning_01"),
+        (bag_id, 2, "P2", "sess_morning_01"),
+        (bag_id, 3, "P3", "sess_morning_01"),
+    ]
+    # 4th touch in Session 1 MUST be refused, and physical_specimen_id MUST stay pinned!
+    now1 = _pinch(ctrl1, now1, 1.45)
+    assert ctrl1.instruction_key == "piece_touch_limit_reached"
+    assert hi1.summary()["accepted_touches_in_session"] == 3
+    assert hi1.active_identity().physical_specimen_id == bag_id
+
+    # --- Session 2 (LATER session, SAME piece, SAME 0h age): P1, P2, P3 MUST be allowed! ---
+    ctrl2, hi2, sink2, now2 = _make_session_controller("sess_afternoon_02", "op_b", "glove_win_02")
+    ctrl2.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-B4|COND=verified_fresh|TARGET=30", now=now2)
+    ctrl2.select_physical_bag(bag_id, storage_duration_hours=0.0, now=now2)
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    assert hi2.summary()["accepted_touches_in_session"] == 0
+    assert hi2.summary()["accepted_touches_on_checkpoint"] == 3
+
+    s2_records = []
+    for act, sc in (("P1", 1.05), ("P2", 1.2), ("P3", 1.35)):
+        ctrl2.set_exploration_action(act)
+        now2 = _pinch(ctrl2, now2, sc)
+        s2_records.append((
+            sink2.last_saved_meta["physical_specimen_id"],
+            sink2.last_saved_meta["pinch_index"],
+            sink2.last_saved_meta["exploration_action"],
+            sink2.last_saved_meta["session_id"],
+            sink2.last_saved_meta["storage_duration_hours"],
+        ))
+    assert s2_records == [
+        (bag_id, 4, "P1", "sess_afternoon_02", 0.0),
+        (bag_id, 5, "P2", "sess_afternoon_02", 0.0),
+        (bag_id, 6, "P3", "sess_afternoon_02", 0.0),
+    ]
+    # 4th touch in Session 2 MUST be refused, physical_specimen_id stays pinned!
+    now2 = _pinch(ctrl2, now2, 1.5)
+    assert ctrl2.instruction_key == "piece_touch_limit_reached"
+    assert hi2.summary()["accepted_touches_in_session"] == 3
+    assert hi2.summary()["accepted_touches_on_checkpoint"] == 6
+    assert hi2.active_identity().physical_specimen_id == bag_id
+
+    # --- Paired-ageing revisit (24h) on SAME piece P01: 3 touches allowed, 4th refused ---
+    ctrl3, hi3, sink3, now3 = _make_session_controller("sess_day2_24h", "op_c", "glove_win_03")
+    ctrl3.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-B4|COND=verified_fresh|TARGET=30", now=now3)
+    ctrl3.select_physical_bag(bag_id, storage_duration_hours=24.0, now=now3)
+    ctrl3.tick(now3 + 0.1)
+    now3 += 0.12
+    assert hi3.summary()["accepted_touches_in_session"] == 0
+    for idx, sc in enumerate((1.02, 1.18, 1.32), start=1):
+        now3 = _pinch(ctrl3, now3, sc)
+        assert sink3.last_saved_meta["physical_specimen_id"] == bag_id
+        assert sink3.last_saved_meta["storage_duration_hours"] == 24.0
+        assert sink3.last_saved_meta["pinch_index"] == idx
+    now3 = _pinch(ctrl3, now3, 1.48)
+    assert ctrl3.instruction_key == "piece_touch_limit_reached"
+    assert hi3.summary()["accepted_touches_in_session"] == 3
+    assert hi3.active_identity().physical_specimen_id == bag_id
+
+

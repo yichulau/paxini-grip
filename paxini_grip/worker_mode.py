@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from uuid import uuid4
 
 import numpy as np
 
@@ -72,7 +73,6 @@ from .sensor_health import (
     SensorHealthLevel,
     SensorHealthMonitor,
     evaluate_pre_shift_sensor_gate,
-    is_verified_glove_layout,
 )
 from .specimen_identity import (
     HierarchicalCollectionStateMachine,
@@ -1068,7 +1068,7 @@ class WorkerModeController:
                 if self.hierarchy is not None:
                     hier_sum = self.hierarchy.summary()
                     t_lim = int(hier_sum.get("touches_per_piece") or 0)
-                    t_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
+                    t_done = int(hier_sum.get("accepted_touches_in_session") or 0)
                     phys_id = hier_sum.get("physical_specimen_id")
                     if t_lim > 0 and t_done >= t_lim and phys_id:
                         self._set_instruction("piece_touch_limit_reached", "warning", limit=t_lim)
@@ -1556,7 +1556,7 @@ class WorkerModeController:
                 return
             hier_sum = self.hierarchy.summary()
             touches_limit = int(hier_sum.get("touches_per_piece") or 0)
-            touches_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
+            touches_done = int(hier_sum.get("accepted_touches_in_session") or 0)
             if touches_limit > 0 and touches_done >= touches_limit:
                 self.audio.play("error")
                 self._set_guidance(
@@ -1783,7 +1783,7 @@ class WorkerModeController:
             if self.hierarchy is not None and active_ident is not None:
                 post_sum = self.hierarchy.summary()
                 t_lim = int(post_sum.get("touches_per_piece") or 0)
-                t_done = int(post_sum.get("accepted_touches_on_checkpoint") or 0)
+                t_done = int(post_sum.get("accepted_touches_in_session") or 0)
                 if t_lim > 0 and t_done >= t_lim:
                     hit_piece_limit = True
                     self._set_guidance(
@@ -3153,6 +3153,7 @@ def run_worker_mode(
     physical_bag_id: Optional[str] = None,
     exploration_action: Optional[str] = None,
     expected_fingers: Optional[Sequence[str]] = None,
+    session_id: Optional[str] = None,
     task_id: Optional[str] = None,
     task_schedule: Optional[Path] = None,
     admin_diagnostics: bool = False,
@@ -3271,51 +3272,51 @@ def run_worker_mode(
     except OSError as exc:
         print(f"[worker] Could not write session policy metadata: {exc}")
     session = BatchCollectionSession(paths.state_dir / "batch_collection", worker_id=worker_id)
+    hierarchy_session_id = (
+        str(session_id).strip()
+        if session_id is not None and str(session_id).strip()
+        else f"{shift_id}_{datetime.now().strftime('%H%M%S')}_{uuid4().hex[:6]}"
+    )
     hierarchy = HierarchicalCollectionStateMachine(
         paths.state_dir / "specimen_hierarchy",
         worker_id=worker_id,
-        session_id=shift_id,
+        session_id=hierarchy_session_id,
         glove_id=worker_id,
     )
     negative_session = NegativeCollectionSession(
         paths.shifts_dir.parent / "negatives" / shift_id,
-        session_id=shift_id,
+        session_id=hierarchy_session_id,
         operator_id=worker_id,
         glove_id=worker_id,
     )
-    # Precedence for pre-shift expected fingertips:
-    #   1. Explicit --expected-fingers / expected_fingers arg
-    #   2. PAXINI_EXPECTED_FINGERS environment variable
-    #   3. Saved / provisioned per-glove expected set (only if it is itself a verified layout)
-    #   4. None -> evaluate_pre_shift_sensor_gate accepts exact match to verified layouts
-    #      (Index/Middle/Ring/Little, Thumb/Index/Middle/Ring, or 2-finger Thumb/Index)
-    #      and refuses broken layouts (missing Index-Tip or Ring-Tip).
+    # Precedence for pre-shift expected fingertips (B1/B2/B3):
+    #   1. Explicit CLI --expected-fingers / expected_fingers arg
+    #   2. Saved / provisioned per-glove expected set (worker_config.json) — MUST win over global env var!
+    #   3. Global PAXINI_EXPECTED_FINGERS environment variable
+    #   4. None -> evaluate live connected glove's named sensors against verified layouts
+    #      (Index/Middle/Ring/Little, Thumb/Index/Middle/Ring, or 2-finger Thumb/Index).
+    # NEVER read stale machine-level hardware_state.json as expected_fingers because gloves rotate
+    # across glove_win_01 / glove_win_02 / glove_win_03.
+    # Note: evaluate_pre_shift_sensor_gate strictly validates that any explicit set is itself a verified layout.
     env_expected = os.environ.get("PAXINI_EXPECTED_FINGERS", "").strip()
-    saved_expected: Optional[Tuple[str, ...]] = None
+    provisioned_expected: Optional[Tuple[str, ...]] = None
     if cfg is not None and getattr(cfg, "expected_fingers", None):
         cand_cfg = tuple(str(f).strip() for f in getattr(cfg, "expected_fingers") if str(f).strip())
         if cand_cfg:
-            saved_expected = cand_cfg
-    if saved_expected is None:
-        persisted_hw = supervisor._persisted
-        if (
-            persisted_hw is not None
-            and persisted_hw.last_discovery is not None
-            and persisted_hw.last_discovery.available_fingers
-            and is_verified_glove_layout(persisted_hw.last_discovery.available_fingers)
-        ):
-            saved_expected = tuple(persisted_hw.last_discovery.available_fingers)
+            provisioned_expected = cand_cfg
 
     if expected_fingers is not None:
         resolved_expected_fingers: Optional[Tuple[str, ...]] = tuple(
             str(f).strip() for f in expected_fingers if str(f).strip()
         )
+    elif provisioned_expected is not None:
+        resolved_expected_fingers = provisioned_expected
     elif env_expected:
         resolved_expected_fingers = tuple(
             f.strip() for f in env_expected.split(",") if f.strip()
         )
     else:
-        resolved_expected_fingers = saved_expected
+        resolved_expected_fingers = None
 
     # Local Tier-1 non-blocking online learning worker (strictly reconciled against active backbone).
     # Disabled cleanly when --disable-online-learning is set while keeping collection & read-only
