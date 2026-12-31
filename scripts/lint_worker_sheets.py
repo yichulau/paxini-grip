@@ -522,6 +522,16 @@ ALLOWED_CSS_PROPERTIES = frozenset(
     }
 )
 
+# Modelled `display` property values (only those used & modelled on worker sheets)
+ALLOWED_DISPLAY_VALUES = frozenset({"block", "flex", "grid", "inline-block"})
+
+# Browser UA default font-size multipliers for tags that shrink text when no explicit font-size is set
+UA_SHRUNK_FONT_TAGS: Dict[str, float] = {
+    "small": 5.0 / 6.0,
+    "h5": 0.83,
+    "h6": 0.67,
+}
+
 # Unified fail-closed allowlist of supported HTML tags & attributes (outside <svg>)
 ALLOWED_HTML_TAGS = frozenset(
     {
@@ -2196,6 +2206,7 @@ def _compute_node_styles(
             "mask_indeterminate": False,
             "inset_shadow_indeterminate": False,
             "font_size_px": None,
+            "ua_scaled_font": False,
             "font_weight": None,
             "zoom": 1.0,
             "css_scale": 1.0,
@@ -2352,6 +2363,10 @@ def _compute_node_styles(
                 p_h = parse_length_px(decl.tokens[0], parent_font_size_px=parent_fs)
                 if p_h is not None:
                     st["height_px"] = p_h[0]
+
+        if st["font_size_px"] is None and node.tag in UA_SHRUNK_FONT_TAGS:
+            st["font_size_px"] = parent_fs * UA_SHRUNK_FONT_TAGS[node.tag]
+            st["ua_scaled_font"] = True
 
         st["background_indeterminate"] = (
             st["background_color_indeterminate"]
@@ -2991,6 +3006,18 @@ def _lint_declarations(
                     line=dline,
                 )
             )
+        elif decl.prop == "display":
+            low_disp = decl.value.strip().lower()
+            if low_disp not in ALLOWED_DISPLAY_VALUES:
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="unsupported-css-construct",
+                        selector=selector,
+                        detail=f"unsupported display value not on allowlist: {decl.value}",
+                        line=dline,
+                    )
+                )
 
         if decl.prop in CONTRAST_AFFECTING_PROPERTIES:
             has_contrast_affecting_decl = True
@@ -3560,11 +3587,42 @@ def _lint_inherited_html_text_contrast(
     reported_contrast_nodes: set[Tuple[int, str, str]],
     violations: List[Violation],
 ) -> None:
-    """Re-check contrast on every visible HTML text node using cascaded fg, bg, opacity, and filters."""
+    """Re-check contrast and UA default font-size floor on every visible HTML text node."""
     def _walk(node: DOMNode, in_svg: bool) -> None:
         now_svg = in_svg or node.tag == "svg"
         if not now_svg and node.tag not in NON_VISIBLE_HTML_TAGS:
             if node.text.strip():
+                # Check if effective font-size comes from an unstyled <small>/<h5>/<h6> UA default
+                ua_source: Optional[DOMNode] = None
+                anc_f: Optional[DOMNode] = node
+                while anc_f is not None and anc_f.tag != "#document":
+                    st_f = node_styles.get(id(anc_f))
+                    if st_f and st_f["font_size_px"] is not None:
+                        if st_f.get("ua_scaled_font"):
+                            ua_source = anc_f
+                        break
+                    anc_f = anc_f.parent
+                if ua_source is not None:
+                    ua_size, _ = _resolve_inherited_font(node, node_styles)
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="undeclared-font-size",
+                            selector=ua_source.selector_label(),
+                            detail=f"<{ua_source.tag}> relies on browser default font-size (~{ua_size:.2f}px) without explicit font-size",
+                            line=ua_source.line,
+                        )
+                    )
+                    if ua_size < MIN_CSS_FONT_SIZE_PX - 1e-6:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="min-font-size",
+                                selector=ua_source.selector_label(),
+                                detail=f"<{ua_source.tag}> default font-size (~{ua_size:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px / 8pt)",
+                                line=ua_source.line,
+                            )
+                        )
                 fg_rgba, fg_indet = _resolve_inherited_color(node, node_styles)
                 eff_bg, bg_indet = _resolve_inherited_background(node, node_styles)
                 eff_op, op_indet = _resolve_effective_opacity(node, node_styles)
@@ -3694,7 +3752,18 @@ def _lint_svg_subtree(
         inherited_transform_err: Optional[str],
         text_anchor_pos: Optional[Tuple[float, float]],
     ) -> None:
-        # 1. Unified fail-closed SVG element & attribute allowlist
+        # 1. Unified fail-closed SVG element & attribute allowlist (also reject nested <svg>)
+        if node is not svg_node and node.tag == "svg":
+            violations.append(
+                Violation(
+                    file=rel_file,
+                    rule="unsupported-svg-construct",
+                    selector=f"svg[{svg_index}] svg",
+                    detail="nested <svg> element inside <svg> is not supported",
+                    line=node.line,
+                )
+            )
+            return
         if node.tag not in ALLOWED_SVG_TAGS:
             violations.append(
                 Violation(
@@ -3930,19 +3999,50 @@ def _lint_svg_subtree(
         if local_fill is not None:
             f_hex, f_alpha = local_fill
             eff_shape_alpha = _clamp_alpha(f_alpha * local_op * local_fill_op)
-            if node.tag == "rect":
+            if node.tag == "rect" and mat_inv is not None:
                 x = _float_attr(node, "x")
                 y = _float_attr(node, "y")
                 w = _float_attr(node, "width")
                 h = _float_attr(node, "height")
-                if w > 0 and h > 0:
-                    corners = [
-                        _mat_apply(mat, x, y),
-                        _mat_apply(mat, x + w, y),
-                        _mat_apply(mat, x + w, y + h),
-                        _mat_apply(mat, x, y + h),
-                    ]
-                    backdrops.append(("poly", corners, f_hex, eff_shape_alpha))
+                rx_raw = node.attrs.get("rx", "").strip()
+                ry_raw = node.attrs.get("ry", "").strip()
+                r_err = False
+                rx_val: Optional[float] = None
+                ry_val: Optional[float] = None
+                if rx_raw:
+                    if _NUM_RE.match(rx_raw):
+                        rx_val = float(rx_raw)
+                    else:
+                        r_err = True
+                if ry_raw:
+                    if _NUM_RE.match(ry_raw):
+                        ry_val = float(ry_raw)
+                    else:
+                        r_err = True
+                if r_err:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="unsupported-svg-construct",
+                            selector=f"svg[{svg_index}] rect[rx/ry]",
+                            detail=f"unparseable SVG rect corner radius rx={rx_raw!r} ry={ry_raw!r}",
+                            line=node.line,
+                        )
+                    )
+                elif w > 0 and h > 0:
+                    if rx_val is None and ry_val is None:
+                        rx_eff, ry_eff = 0.0, 0.0
+                    elif rx_val is not None and ry_val is None:
+                        rx_eff = ry_eff = rx_val
+                    elif rx_val is None and ry_val is not None:
+                        rx_eff = ry_eff = ry_val
+                    else:
+                        rx_eff, ry_eff = rx_val, ry_val
+                    rx_eff = min(max(0.0, rx_eff), w / 2.0)
+                    ry_eff = min(max(0.0, ry_eff), h / 2.0)
+                    backdrops.append(
+                        ("affine_rounded_rect", (mat_inv, x, y, w, h, rx_eff, ry_eff), f_hex, eff_shape_alpha)
+                    )
             elif node.tag == "circle" and mat_inv is not None:
                 cx = _float_attr(node, "cx")
                 cy = _float_attr(node, "cy")
@@ -4070,8 +4170,18 @@ def _lint_svg_subtree(
             dx_dy_indet = False
             for coord_attr in ("x", "y"):
                 if coord_attr in node.attrs and node.attrs[coord_attr].strip():
-                    if not _NUM_RE.match(node.attrs[coord_attr].strip()):
+                    raw_coord = node.attrs[coord_attr].strip()
+                    if not _NUM_RE.match(raw_coord):
                         dx_dy_indet = True
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="unsupported-svg-construct",
+                                selector=f"svg[{svg_index}] {node.tag}[{coord_attr}]",
+                                detail=f"multi-value or unparseable SVG {coord_attr}={raw_coord!r} is not supported",
+                                line=node.line,
+                            )
+                        )
             if "x" in node.attrs or "y" in node.attrs or cur_anchor is None:
                 if cur_anchor is not None and mat_inv is not None:
                     def_lx, def_ly = _mat_apply(mat_inv, cur_anchor[0], cur_anchor[1])
@@ -4084,7 +4194,21 @@ def _lint_svg_subtree(
             dy_local = 0.0
             for off_attr in ("dx", "dy"):
                 if off_attr in node.attrs and node.attrs[off_attr].strip():
-                    raw_off = node.attrs[off_attr].strip().split()[0]
+                    raw_attr_val = node.attrs[off_attr].strip()
+                    parts = [p for p in re.split(r"[\s,]+", raw_attr_val) if p]
+                    if len(parts) != 1:
+                        dx_dy_indet = True
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="unsupported-svg-construct",
+                                selector=f"svg[{svg_index}] {node.tag}[{off_attr}]",
+                                detail=f"multi-value SVG {off_attr}={raw_attr_val!r} is not supported",
+                                line=node.line,
+                            )
+                        )
+                        continue
+                    raw_off = parts[0]
                     if _NUM_RE.match(raw_off):
                         val = float(raw_off)
                     else:
@@ -4187,7 +4311,29 @@ def _lint_svg_subtree(
                     covered_by_opaque_svg = False
                     backdrop_unmodelled_reason: Optional[str] = None
                     for kind, geom, fill_hex, b_alpha in backdrops:
-                        if kind == "poly":
+                        if kind == "affine_rounded_rect":
+                            r_inv, rx0, ry0, rw, rh, rrx, rry = geom
+                            rlx, rly = _mat_apply(r_inv, tx_pos, probe_y)
+                            inside_rr = False
+                            if rx0 <= rlx <= rx0 + rw and ry0 <= rly <= ry0 + rh:
+                                if rrx <= 0.0 or rry <= 0.0:
+                                    inside_rr = True
+                                elif rlx < rx0 + rrx and rly < ry0 + rry:
+                                    inside_rr = ((rlx - (rx0 + rrx)) / rrx) ** 2 + ((rly - (ry0 + rry)) / rry) ** 2 <= 1.0
+                                elif rlx > rx0 + rw - rrx and rly < ry0 + rry:
+                                    inside_rr = ((rlx - (rx0 + rw - rrx)) / rrx) ** 2 + ((rly - (ry0 + rry)) / rry) ** 2 <= 1.0
+                                elif rlx < rx0 + rrx and rly > ry0 + rh - rry:
+                                    inside_rr = ((rlx - (rx0 + rrx)) / rrx) ** 2 + ((rly - (ry0 + rh - rry)) / rry) ** 2 <= 1.0
+                                elif rlx > rx0 + rw - rrx and rly > ry0 + rh - rry:
+                                    inside_rr = ((rlx - (rx0 + rw - rrx)) / rrx) ** 2 + ((rly - (ry0 + rh - rry)) / rry) ** 2 <= 1.0
+                                else:
+                                    inside_rr = True
+                            if inside_rr:
+                                bg = composite_over(fill_hex, b_alpha, bg)
+                                if b_alpha >= 1.0 - 1e-6:
+                                    covered_by_opaque_svg = True
+                                backdrop_unmodelled_reason = None
+                        elif kind == "poly":
                             if _point_in_polygon(tx_pos, probe_y, geom):
                                 bg = composite_over(fill_hex, b_alpha, bg)
                                 if b_alpha >= 1.0 - 1e-6:
@@ -4631,10 +4777,10 @@ def lint_html_file(
         violations=violations,
     )
 
-    # 5. Lint SVG subtrees (colors, alpha/opacity, currentColor, <text>/<tspan>, viewBox, path/polygon backdrops)
+    # 5. Lint top-level SVG subtrees (nested <svg> is explicitly rejected inside _lint_svg_subtree)
     svg_index = 0
     for node in all_nodes:
-        if node.tag == "svg":
+        if node.tag == "svg" and not _is_inside_svg(node):
             svg_index += 1
             _lint_svg_subtree(
                 rel_file=rel_file,

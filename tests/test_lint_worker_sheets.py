@@ -1441,6 +1441,94 @@ def test_allowlist_finding4_css_overlays_and_svg_textlength_fail_closed(tmp_path
     ), rep_svg_st["new_violations"]
 
 
+def test_allowlist_rereview_nested_svg_multivalue_dx_dy_display_rounded_rect_and_ua_fonts(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1. Nested <svg> inside <svg> fails closed
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 120"><svg width="40" height="20" viewBox="0 0 240 120">'
+            '<text x="10" y="30" font-size="12" fill="#111">nestedsvg</text></svg></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_nested = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_nested["ok"] is False
+    assert any(
+        nv["rule"] == "unsupported-svg-construct" and "nested <svg>" in nv["detail"]
+        for nv in rep_nested["new_violations"]
+    ), rep_nested["new_violations"]
+
+    # 2. Multi-value dx and dy on <text> fail closed
+    for attr_frag in ('dx="0 10"', 'dy="0 20"', 'dy="0,20"'):
+        sheet.write_text(
+            src.replace(
+                '<div class="meta">',
+                f'<svg viewBox="0 0 240 60"><text x="10" y="30" {attr_frag} font-size="12" fill="#111">multid</text></svg><div class="meta">',
+            ),
+            encoding="utf-8",
+        )
+        rep_md = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_md["ok"] is False, attr_frag
+        assert any(
+            nv["rule"] == "unsupported-svg-construct" and "multi-value SVG" in nv["detail"]
+            for nv in rep_md["new_violations"]
+        ), (attr_frag, rep_md["new_violations"])
+
+    # 3. Unsupported display values (`display: contents`, `display: none`, `display: table`) fail closed
+    for bad_disp in ("contents", "none", "table"):
+        sheet.write_text(
+            src.replace("</style>", f"  .notice {{ display: {bad_disp}; }}\n</style>"),
+            encoding="utf-8",
+        )
+        rep_disp = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_disp["ok"] is False, bad_disp
+        assert any(
+            nv["rule"] == "unsupported-css-construct" and "display" in nv["detail"]
+            for nv in rep_disp["new_violations"]
+        ), (bad_disp, rep_disp["new_violations"])
+
+    # 4. Exact rounded-rect corner cut-out: white text at (5, 10) inside bbox [0..100, 0..100]
+    #    but OUTSIDE the rx=45 corner arc sits on #ffffff -> FAILS contrast!
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 100 100"><rect x="0" y="0" width="100" height="100" rx="45" fill="#10262c"/>'
+            '<text x="5" y="10" font-size="10" fill="#ffffff">rrcorner</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_rr = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_rr["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "rrcorner" in nv["selector"] and "#ffffff on #ffffff" in nv["detail"]
+        for nv in rep_rr["new_violations"]
+    ), rep_rr["new_violations"]
+
+    # 5. Default UA font sizes of <small>, <h5>, <h6> without explicit font-size fail closed
+    for frag, sel_expected, expect_min_floor in (
+        ("<small>tiny default</small>", "small", False),           # .box 9.6pt -> 8.0pt, browser-dependent -> undeclared-font-size
+        ("<small><small>very tiny</small></small>", "small", True), # nested <small> -> 6.67pt < 8pt -> min-font-size + undeclared-font-size
+        ("<h5>tiny heading</h5>", "h5", True),                     # .box 9.6pt * 0.83 = 7.97pt < 8pt
+        ("<h6>tiny heading</h6>", "h6", True),                     # .box 9.6pt * 0.67 = 6.43pt < 8pt
+        ("<h5><span>wrapped</span></h5>", "h5", True),             # descendant span inherits UA-scaled <h5>
+    ):
+        sheet.write_text(
+            src.replace("<h3>Warna di layar</h3>", f"<h3>Warna di layar</h3>{frag}", 1),
+            encoding="utf-8",
+        )
+        rep_ua = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_ua["ok"] is False, frag
+        rules_hit = {nv["rule"] for nv in rep_ua["new_violations"] if nv["selector"] == sel_expected}
+        assert "undeclared-font-size" in rules_hit, (frag, rep_ua["new_violations"])
+        if expect_min_floor:
+            assert "min-font-size" in rules_hit, (frag, rep_ua["new_violations"])
+
+
+
 
 
 
