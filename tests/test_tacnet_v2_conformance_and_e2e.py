@@ -412,23 +412,30 @@ def _build_recorded_replay_frames(
     n_pinches: int = 2,
     seed: int = 77,
 ) -> List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]]:
-    """Generate realistic 91 Hz multi-pinch + release frame streams (2F or 4F)."""
+    """Build deterministic 91 Hz multi-pinch + release streams from real recorded GEN4 bread fixtures (2F or 4F)."""
+    _ = seed
+    manifest = json.loads((RECORDED_FIXTURE_DIR / "manifest.json").read_text(encoding="utf-8"))
+    croissant_entries = [e for e in manifest["fixtures"] if e["file"].startswith("croissant_")]
     zero_pts = [(0, 0, 0)] * 85
     idle_forces = {n: (0.0, 0.0, 0.0) for n in finger_names}
     idle_dist = {n: zero_pts for n in finger_names}
-    frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
-
-    # Short idle lead-in
-    for _ in range(3):
-        frames.append((idle_forces, idle_dist))
+    frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = [
+        (idle_forces, idle_dist)
+        for _ in range(3)
+    ]
 
     for p_idx in range(n_pinches):
-        _, taxels, wrench = _synthetic_pinch_arrays(
-            n_fingers=len(finger_names),
-            n_frames=36,
-            peak_fz=2.4 + 0.3 * p_idx,
-            seed=seed + p_idx,
-        )
+        entry = croissant_entries[p_idx % len(croissant_entries)]
+        with np.load(RECORDED_FIXTURE_DIR / entry["file"], allow_pickle=False) as d:
+            taxels = np.asarray(d["tactile_taxels"])
+            wrench = np.asarray(d["resultant_wrench"], dtype=np.float32)
+        if len(finger_names) == 2:
+            idx = list(entry["top2_indices"])
+            taxels = taxels[:, idx, :, :]
+            wrench = wrench[:, idx, :]
+        else:
+            taxels = taxels[:, : len(finger_names), :, :]
+            wrench = wrench[:, : len(finger_names), :]
         for t in range(taxels.shape[0]):
             f_map: Dict[str, Tuple[float, float, float]] = {}
             d_map: Dict[str, List[Tuple[int, int, int]]] = {}
@@ -439,11 +446,10 @@ def _build_recorded_replay_frames(
                     float(wrench[t, fi, 2]),
                 )
                 d_map[name] = [
-                    (int(round(taxels[t, fi, tid, 0])), int(round(taxels[t, fi, tid, 1])), int(round(taxels[t, fi, tid, 2])))
+                    (int(taxels[t, fi, tid, 0]), int(taxels[t, fi, tid, 1]), int(taxels[t, fi, tid, 2]))
                     for tid in range(85)
                 ]
             frames.append((f_map, d_map))
-        # Idle release frames between pinches (> 0.12s release debounce)
         for _ in range(25):
             frames.append((idle_forces, idle_dist))
     return frames
@@ -559,11 +565,11 @@ def test_e2e_shipped_bakery_tacnet_v2_replay_rerun_telemetry_save_reload_and_rel
         assert worker.closed is True
         return capsys.readouterr().out
 
-    # Run 1: Live learn mode, 2 pinches (first prediction + confirm GOLD -> second prediction), save & exit
+    # Run 1: Live learn mode, 2 real recorded bread pinches (first prediction + confirm GOLD -> second prediction + correct), save & exit
     out1 = _run_session(
         n_pinches=2,
         votes=1,
-        key_schedule={60: "y", 120: "1"},
+        key_schedule={248: "y", 470: "1"},
         telem_path=telem_1,
         mode="learn",
     )
@@ -603,7 +609,7 @@ def test_e2e_shipped_bakery_tacnet_v2_replay_rerun_telemetry_save_reload_and_rel
     out3 = _run_session(
         n_pinches=1,
         votes=1,
-        key_schedule={60: "1"},
+        key_schedule={248: "1"},
         telem_path=telem_eval,
         frozen_eval=True,
         seed=99,
@@ -1296,12 +1302,12 @@ def test_repeated_pinch_cycles_recorded_replay_with_normal_releases(
 
 
 def test_bread_abstention_gate_envelopes_display_and_telemetry(tmp_path: Path):
-    """Verify per-class OOD + physical plausibility abstention gate (NOT_BREAD / UNCERTAIN):
-    - Hard-surface rigid press, per-class OOD, extreme hysteresis, and small-area poke -> NOT_BREAD
+    """Verify per-class predicted-centroid OOD + force-normalized compliance plausibility gate:
+    - Rigid synthetic press (non-held-out), predicted-class OOD mismatch, and tiny-area poke -> NOT_BREAD
       even when closed-set softmax confidence is high (e.g. 88%) and global OOD < 21.33.
-    - Stale bread inside the training envelope -> BREAD (preserving qa_status='REJECT' for stale loaf).
+    - Stale bread inside the training envelope -> BREAD with distinct STALE_REJECT display (never NOT BREAD).
     - Low-confidence / narrow-margin touch inside envelope -> UNCERTAIN.
-    - Rerun reveal markdown and JSONL telemetry surface NOT_BREAD cleanly.
+    - Rerun reveal markdown and JSONL telemetry clearly distinguish NOT BREAD from STALE BREAD QA REJECT.
     """
     from paxini_grip.blind_classifier import BlindPrediction
 
@@ -1312,6 +1318,7 @@ def test_bread_abstention_gate_envelopes_display_and_telemetry(tmp_path: Path):
         second_cls: str = "white_sandwich_bread|verified_fresh",
         second_conf: float = 0.05,
         ood_d: float = 5.0,
+        pred_ood_d: Optional[float] = None,
         ood_thr: float = 21.334,
         is_ood: bool = False,
         comp: float = 12.0,
@@ -1323,6 +1330,14 @@ def test_bread_abstention_gate_envelopes_display_and_telemetry(tmp_path: Path):
         probs[second_cls] = second_conf
         tot = sum(probs.values())
         probs = {k: v / tot for k, v in probs.items()}
+        summary: Dict[str, float] = {
+            "compliance_mm2_per_n": comp,
+            "peak_fz_n": peak_fz,
+            "hysteresis_pct": hyst,
+            "springback_pct": 100.0 - hyst,
+        }
+        if pred_ood_d is not None:
+            summary["predicted_class_ood_distance"] = pred_ood_d
         return BlindPrediction(
             predicted_class=cls,
             display_name=cls,
@@ -1334,52 +1349,79 @@ def test_bread_abstention_gate_envelopes_display_and_telemetry(tmp_path: Path):
             qa_status="UNKNOWN" if is_ood else ("REJECT" if "stale" in cls else "PASS"),
             spoken_text="test",
             embedding=np.zeros((EMBED_DIM,), dtype=np.float32),
-            summary={
-                "compliance_mm2_per_n": comp,
-                "peak_fz_n": peak_fz,
-                "hysteresis_pct": hyst,
-                "springback_pct": 100.0 - hyst,
-            },
+            summary=summary,
             source="tacnet_v2_spatial",
         )
 
-    # 1. Valid stale white bread inside envelope -> accepted as BREAD (qa_status remains REJECT for stale loaf)
-    stale_ok = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.88, ood_d=4.8, comp=10.5, peak_fz=4.5, hyst=38.0)
+    # 1. Valid stale white bread inside envelope -> BREAD (distinct STALE BREAD QA REJECT display)
+    stale_ok = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.88, ood_d=4.8, pred_ood_d=4.8, comp=10.5, peak_fz=4.5)
     res_ok = challenge_runner.evaluate_bread_abstention(stale_ok, peak_area_mm2=72.0)
     assert res_ok.verdict == "BREAD" and not res_ok.is_not_bread and not res_ok.is_uncertain and res_ok.reasons == ()
+    md_stale = challenge_runner._format_reveal_markdown(
+        stale_ok,
+        list(DEFAULT_BAKERY_JOINT_CLASSES),
+        {c: c for c in DEFAULT_BAKERY_JOINT_CLASSES},
+        is_blind=True,
+        is_not_bread=False,
+        effective_ood_threshold=res_ok.effective_ood_threshold,
+        mode="eval",
+    )
+    assert "STALE BREAD (QA REJECT)" in md_stale
+    assert "STALE_REJECT" in md_stale
+    assert "NOT BREAD" not in md_stale
 
-    # 2. Hard-surface press (rigid compliance + excessive force) -> NOT_BREAD despite 88% conf and ood_d < 21.334
-    rigid_hard = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.88, ood_d=7.7, comp=2.92, peak_fz=12.3, hyst=19.5)
-    res_rigid = challenge_runner.evaluate_bread_abstention(rigid_hard, peak_area_mm2=60.0)
+    # 2. Synthetic rigid non-bread press (NOT from held-out session): low force-normalized compliance + excessive force
+    rigid_synth = _mk_v2_pred(
+        "white_sandwich_bread|verified_stale",
+        conf=0.88,
+        ood_d=6.5,
+        pred_ood_d=6.5,
+        comp=3.0,
+        peak_fz=13.5,
+        hyst=15.0,
+    )
+    res_rigid = challenge_runner.evaluate_bread_abstention(rigid_synth, peak_area_mm2=60.0)
     assert res_rigid.verdict == "NOT_BREAD" and res_rigid.is_not_bread is True
     assert any("rigid_compliance" in r for r in res_rigid.reasons)
     assert any("excessive_force" in r for r in res_rigid.reasons)
 
-    # 3. Per-class OOD rejection (ood_d=12.3 > class limit 8.15, even though < global 21.334) -> NOT_BREAD
-    class_ood = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.82, ood_d=12.3, comp=11.0, peak_fz=4.5, hyst=40.0)
+    # 3. Predicted-class OOD consistency (Finding #5): nearest centroid is close (ood_d=6.0)
+    #    but predicted class centroid is far (pred_ood_d=12.5 > 9.42) -> NOT_BREAD!
+    class_ood = _mk_v2_pred(
+        "white_sandwich_bread|verified_stale",
+        conf=0.82,
+        ood_d=6.0,
+        pred_ood_d=12.5,
+        comp=11.0,
+        peak_fz=4.5,
+    )
     res_ood = challenge_runner.evaluate_bread_abstention(class_ood, peak_area_mm2=70.0)
     assert res_ood.verdict == "NOT_BREAD" and res_ood.is_not_bread is True
-    assert res_ood.effective_ood_threshold == pytest.approx(8.15, abs=0.05)
-    assert any("class_ood" in r for r in res_ood.reasons)
+    assert res_ood.effective_ood_threshold == pytest.approx(9.42, abs=1e-6)
+    assert any("class_ood(12.50>9.42)" in r for r in res_ood.reasons)
 
-    # 4. Extreme hysteresis (99.9%) -> NOT_BREAD
-    hi_hyst = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.80, ood_d=6.0, comp=15.0, peak_fz=3.0, hyst=99.9)
-    res_hyst = challenge_runner.evaluate_bread_abstention(hi_hyst, peak_area_mm2=70.0)
-    assert res_hyst.verdict == "NOT_BREAD" and any("extreme_hysteresis" in r for r in res_hyst.reasons)
-
-    # 5. Tiny contact area poke (< 20 mm²) -> NOT_BREAD
-    tiny_poke = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.80, ood_d=5.5, comp=12.0, peak_fz=2.0, hyst=30.0)
+    # 4. Tiny contact area poke (< 20 mm²) -> NOT_BREAD
+    tiny_poke = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.80, ood_d=5.5, pred_ood_d=5.5, comp=12.0, peak_fz=2.0)
     res_poke = challenge_runner.evaluate_bread_abstention(tiny_poke, peak_area_mm2=10.4)
     assert res_poke.verdict == "NOT_BREAD" and any("small_contact_area" in r for r in res_poke.reasons)
 
-    # 6. Ambiguous touch inside physical envelope -> UNCERTAIN
-    ambig = _mk_v2_pred("soft_bun|verified_fresh", conf=0.42, second_cls="soft_bun|verified_stale", second_conf=0.38, ood_d=6.0, comp=22.0, peak_fz=2.5, hyst=30.0)
+    # 5. Ambiguous touch inside physical envelope -> UNCERTAIN
+    ambig = _mk_v2_pred(
+        "soft_bun|verified_fresh",
+        conf=0.42,
+        second_cls="soft_bun|verified_stale",
+        second_conf=0.38,
+        ood_d=6.0,
+        pred_ood_d=6.0,
+        comp=22.0,
+        peak_fz=2.5,
+    )
     res_unc = challenge_runner.evaluate_bread_abstention(ambig, peak_area_mm2=70.0)
     assert res_unc.verdict == "UNCERTAIN" and res_unc.is_uncertain is True and not res_unc.is_not_bread
 
-    # 7. Rerun reveal markdown & telemetry JSONL explicitly surface NOT_BREAD
-    md = challenge_runner._format_reveal_markdown(
-        rigid_hard,
+    # 6. Rerun reveal markdown & telemetry JSONL clearly distinguish NOT BREAD from STALE QA REJECT
+    md_nb = challenge_runner._format_reveal_markdown(
+        rigid_synth,
         list(DEFAULT_BAKERY_JOINT_CLASSES),
         {c: c for c in DEFAULT_BAKERY_JOINT_CLASSES},
         is_blind=True,
@@ -1390,13 +1432,14 @@ def test_bread_abstention_gate_envelopes_display_and_telemetry(tmp_path: Path):
         gap_pp=res_rigid.gap_pp,
         mode="eval",
     )
-    assert "NOT_BREAD" in md and "rigid_compliance" in md and "class limit `8.15`" in md
+    assert "NOT BREAD" in md_nb and "NOT_BREAD" in md_nb and "rigid_compliance" in md_nb and "predicted-class limit `9.42`" in md_nb
+    assert "STALE_REJECT" not in md_nb
 
     telem = tmp_path / "not_bread_telem.jsonl"
     row = challenge_runner._append_challenge_telemetry_jsonl(
         telem,
         session_s=12.3,
-        pred=rigid_hard,
+        pred=rigid_synth,
         is_uncertain=res_rigid.is_uncertain,
         is_not_bread=res_rigid.is_not_bread,
         abstention_reasons=res_rigid.reasons,
@@ -1404,15 +1447,76 @@ def test_bread_abstention_gate_envelopes_display_and_telemetry(tmp_path: Path):
         runner_up=res_rigid.runner_up,
         gap_pp=res_rigid.gap_pp,
         finger_names=["Index-Tip", "Middle-Tip"],
-        ep_wrench=[[(0.2, 0.1, 12.3), (0.1, 0.0, 10.9)]],
+        ep_wrench=[[(0.2, 0.1, 13.5), (0.1, 0.0, 11.0)]],
         ep_metrics=[[(58.0, 200.0, 0.3), (64.0, 180.0, 0.2)]],
         sensor_faults=[],
     )
     assert row["decision"] == "not_bread"
     assert row["qa_status"] == "NOT_BREAD"
     assert row["is_not_bread"] is True
-    assert row["class_ood_threshold"] == pytest.approx(8.15, abs=0.05)
+    assert row["class_ood_threshold"] == pytest.approx(9.42, abs=1e-6)
     assert len(row["abstention_reasons"]) >= 2
+
+
+def test_learn_mode_blocks_confirming_not_bread_as_gold_bread(monkeypatch, tmp_path: Path, capsys):
+    """Finding #6 guard: pressing Enter/y on a NOT_BREAD reveal MUST NOT save it as GOLD bread."""
+    assert SHIPPED_V2_PATH.exists()
+    finger_names = ["Index-Tip", "Middle-Tip"]
+    zero_pts = [(0, 0, 0)] * 85
+    idle_frame = ({n: (0.0, 0.0, 0.0) for n in finger_names}, {n: zero_pts for n in finger_names})
+
+    # Synthetic rigid press (high force 13.0 N, small compliance -> NOT_BREAD)
+    n_t = 75
+    t_norm = np.linspace(0.0, 1.0, n_t)
+    prof = np.clip(np.sin(t_norm * np.pi) * 2.2, 0.0, 1.0)
+    frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = [idle_frame] * 10
+    for ti in range(n_t):
+        p = float(prof[ti])
+        pts = [(0, 0, int(round(p * 95))) if (12 <= i < 24) else (0, 0, 0) for i in range(85)]
+        frames.append(({n: (0.0, 0.0, p * 13.0) for n in finger_names}, {n: pts for n in finger_names}))
+    frames.extend([idle_frame] * 40)
+
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_connect_or_spawn_rerun",
+        lambda rr_mod, app_id, *, spawn, no_viewer: rr_mod.init(app_id, spawn=False),
+    )
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([worker], specs, {n: (worker, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    # Press 'y' right after the rigid touch releases (frame ~105)
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({110: "y"}, worker))
+
+    state_p = tmp_path / "learn_block_state.npz"
+    live_dir = tmp_path / "learn_block_live"
+    telem_p = tmp_path / "learn_block_telem.jsonl"
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=state_p,
+        live_dataset_dir=live_dir,
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        votes=1,
+        telemetry_log_path=telem_p,
+        mode="learn",
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[ABSTAIN · NOT BREAD" in out
+    assert "[BLOCKED]" in out
+    assert "[GOLD CONFIRM" not in out
+    assert not state_p.exists()
+    rows = [json.loads(line) for line in telem_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1 and rows[0]["decision"] == "not_bread"
 
 
 def test_e2e_challenge_runner_rejects_non_bread_proxies_and_accepts_recorded_stale_and_fresh_bread(
@@ -1537,3 +1641,141 @@ def test_e2e_challenge_runner_rejects_non_bread_proxies_and_accepts_recorded_sta
     for idx, kind in ((2, "rigid"), (3, "finger"), (4, "air")):
         assert rows[idx]["decision"] in ("not_bread", "uncertain"), f"Non-bread proxy {kind} leaked as {rows[idx]}"
         assert rows[idx]["qa_status"] in ("NOT_BREAD", "UNCERTAIN")
+
+
+def test_eval_mode_records_not_bread_as_ood_and_blocks_y_confirm(monkeypatch, tmp_path: Path, capsys):
+    """Finding #6 guard in --frozen-eval mode:
+    - Pressing 'y' on NOT_BREAD is blocked (does not record a false CORRECT bread verdict).
+    - Pressing '1' records predicted_label='not_bread' with is_ood=True (MISS), not a bread class.
+    """
+    assert SHIPPED_V2_PATH.exists()
+    finger_names = ["Index-Tip", "Middle-Tip"]
+    zero_pts = [(0, 0, 0)] * 85
+    idle_frame = ({n: (0.0, 0.0, 0.0) for n in finger_names}, {n: zero_pts for n in finger_names})
+
+    n_t = 75
+    t_norm = np.linspace(0.0, 1.0, n_t)
+    prof = np.clip(np.sin(t_norm * np.pi) * 2.2, 0.0, 1.0)
+    frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = [idle_frame] * 10
+    for ti in range(n_t):
+        p = float(prof[ti])
+        pts = [(0, 0, int(round(p * 95))) if (12 <= i < 24) else (0, 0, 0) for i in range(85)]
+        frames.append(({n: (0.0, 0.0, p * 13.0) for n in finger_names}, {n: pts for n in finger_names}))
+    frames.extend([idle_frame] * 45)
+
+    recorded_trials: List[Dict[str, object]] = []
+    orig_record = challenge_runner.EvaluationSessionTracker.record
+
+    def _spy_record(self, **kwargs):
+        recorded_trials.append(dict(kwargs))
+        return orig_record(self, **kwargs)
+
+    monkeypatch.setattr(challenge_runner.EvaluationSessionTracker, "record", _spy_record)
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_connect_or_spawn_rerun",
+        lambda rr_mod, app_id, *, spawn, no_viewer: rr_mod.init(app_id, spawn=False),
+    )
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([worker], specs, {n: (worker, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    # Press 'y' first (must be blocked), then press '1' (must log pred='not_bread', is_ood=True)
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({108: "y", 116: "1"}, worker))
+
+    telem_p = tmp_path / "eval_block_telem.jsonl"
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "eval_block_state.npz",
+        live_dataset_dir=tmp_path / "eval_block_live",
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        votes=1,
+        telemetry_log_path=telem_p,
+        frozen_eval=True,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[BLOCKED]" in out
+    assert "[EVAL MISS] true=croissant|verified_fresh pred=not_bread" in out
+    assert len(recorded_trials) == 1
+    assert recorded_trials[0]["predicted_label"] == "not_bread"
+    assert recorded_trials[0]["is_ood"] is True
+
+
+def test_multitouch_votes_aggregates_ep_max_area_across_all_squeezes(monkeypatch, tmp_path: Path):
+    """Finding #8 guard: with --votes 2, peak_area_mm2 passed to evaluate_bread_abstention
+    is the mean across ALL squeezes in the vote buffer, not only the last squeeze.
+    """
+    assert SHIPPED_V2_PATH.exists()
+    manifest = _load_recorded_fixture_manifest()
+    entry = next(e for e in manifest["fixtures"] if e["file"] == "croissant_fresh_4f.npz")
+    finger_names, ep1_frames = _recorded_npz_to_replay_frames(
+        RECORDED_FIXTURE_DIR / entry["file"],
+        entry["finger_names"],
+        finger_indices=entry["top2_indices"],
+        lead_idle=10,
+        tail_idle=25,
+    )
+    # Second squeeze: keep only a small contact patch (6 active taxels -> ~12.5 mm^2 < 20 mm^2),
+    # while squeeze 1 has full real bread contact area (~70+ mm^2). Mean across both > 20 mm^2!
+    ep2_frames = []
+    for f_map, d_map in ep1_frames:
+        d_small = {}
+        for fn, pts in d_map.items():
+            # Keep only top 6 active taxels by |z|
+            ranked = sorted(range(len(pts)), key=lambda i: abs(pts[i][2]), reverse=True)
+            keep = set(ranked[:6])
+            d_small[fn] = [pts[i] if i in keep else (0, 0, 0) for i in range(len(pts))]
+        ep2_frames.append((f_map, d_small))
+
+    seen_areas: List[Optional[float]] = []
+    orig_eval = challenge_runner.evaluate_bread_abstention
+
+    def _spy_eval(*args, **kwargs):
+        seen_areas.append(kwargs.get("peak_area_mm2"))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(challenge_runner, "evaluate_bread_abstention", _spy_eval)
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_connect_or_spawn_rerun",
+        lambda rr_mod, app_id, *, spawn, no_viewer: rr_mod.init(app_id, spawn=False),
+    )
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=ep1_frames + ep2_frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([worker], specs, {n: (worker, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({}, worker))
+
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "vote_area_state.npz",
+        live_dataset_dir=tmp_path / "vote_area_live",
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        votes=2,
+        telemetry_log_path=tmp_path / "vote_area_telem.jsonl",
+        frozen_eval=True,
+    )
+    assert rc == 0
+    assert len(seen_areas) == 1
+    assert seen_areas[0] is not None
+    # Squeeze 2 alone has <= 6 * 2.08 = 12.5 mm^2, so mean across both squeezes MUST exceed 25 mm^2
+    assert seen_areas[0] > 25.0

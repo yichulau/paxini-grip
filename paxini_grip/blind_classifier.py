@@ -2106,6 +2106,12 @@ class OnlineRecursiveAdapter:
             )
             prob_map = {c: float(probs[i]) for i, c in enumerate(all_cls)}
             summary = dict(ep.summary)
+            if best_idx < n_base and hasattr(self.backbone, "class_centroids"):
+                pred_ood = self.backbone.mahalanobis_distance(
+                    z,
+                    centroids=self.backbone.class_centroids[best_idx : best_idx + 1],
+                )
+                summary["predicted_class_ood_distance"] = round(float(pred_ood), 4)
             marg_fn = getattr(self.backbone, "marginal_freshness_probs", None)
             if callable(marg_fn):
                 marg_fr = marg_fn(prob_map)

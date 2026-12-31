@@ -55,13 +55,15 @@ class GameSession:
                 self.message = ""
         return self.phase == "playing"
 
-    def reveal(self, pred, eid, touches, elapsed, retry, uncertain):
+    def reveal(self, pred, eid, touches, elapsed, retry, uncertain, is_not_bread=False):
         if self.phase != "playing" or self.dev:
             return
-        self.pending = dict(exploration_id=eid, predicted_label=pred.predicted_class,
+        is_ood_eff = bool(pred.is_ood or is_not_bread)
+        pred_label = "not_bread" if is_not_bread else pred.predicted_class
+        self.pending = dict(exploration_id=eid, predicted_label=pred_label,
                             confidence=float(pred.confidence), n_touches=int(touches),
                             recognition_time_s=float(elapsed), used_retry=bool(retry),
-                            is_uncertain=bool(uncertain), is_ood=bool(pred.is_ood))
+                            is_uncertain=bool(uncertain), is_ood=is_ood_eff)
         self.touch_count = touches
         self.phase = "result"
 

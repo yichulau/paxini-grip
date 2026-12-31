@@ -96,3 +96,13 @@ def test_zero_offset_and_movement():
         result = zero.sample(i/20, {"Thumb": sample(1. + i/10)})
     assert "moved" in result
     assert zero.apply("Thumb", *sample(3.6))[0][2] == pytest.approx(1.)
+
+
+def test_not_bread_result_uses_choose_and_skip_not_yes_no(game):
+    play(game)
+    pred = SimpleNamespace(predicted_class=game.classes[0], confidence=0.82, is_ood=False)
+    game.reveal(pred, "exp_nb", 1, 1.2, False, True, is_not_bread=True)
+    assert game.phase == "result"
+    assert game.pending["is_ood"] is True
+    assert game.pending["predicted_label"] == "not_bread"
+    assert game.actions() == ["choose", "skip"]
