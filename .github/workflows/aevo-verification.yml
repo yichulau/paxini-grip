@@ -172,6 +172,15 @@ jobs:
           foreach ($r in $receipts) {
             Write-Host "Validating receipt: $($r.FullName)"
             python scripts/validate_artifacts.py receipt $r.FullName --repo-dir . --base "$env:BASE_REF" --json
+            $doc = Get-Content $r.FullName -Raw | ConvertFrom-Json
+            if ($doc.overall_status -in @("BLOCKED", "FAILED")) {
+              throw "Receipt $($r.Name) has failing overall_status=$($doc.overall_status)"
+            }
+            foreach ($prop in $doc.gates.PSObject.Properties) {
+              if ($prop.Value.status -eq "FAILED") {
+                throw "Receipt $($r.Name) has FAILED gate $($prop.Name)"
+              }
+            }
           }
           $dirty = git status --porcelain
           if ($dirty) {

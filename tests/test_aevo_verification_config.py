@@ -90,3 +90,106 @@ def test_verification_config_invariant_catches_bypasses(tmp_path):
     assert any("continue-on-error" in e for e in errs), errs
     assert any("windows-latest" in e for e in errs), errs
     assert any("must not filter paths" in e for e in errs), errs
+
+
+def test_g0_rejects_unpinned_runner_sha256(tmp_path):
+    (tmp_path / ".aevo-verify.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "schemas").mkdir()
+    (tmp_path / "schemas" / "verification-receipt.schema.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "aevo-verify").write_text("# tampered\n", encoding="utf-8")
+    (tmp_path / "scripts" / "aevo_verify_core.py").write_text("# tampered\n", encoding="utf-8")
+    (tmp_path / "scripts" / "validate_artifacts.py").write_text("# tampered\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "aevo-verify-vendor.md").write_text(
+        verify_paxini_gates.PINNED_AEVO_VERIFY_SHA256, encoding="utf-8"
+    )
+
+    errs = verify_paxini_gates.check_g0(tmp_path)
+    assert any("scripts/aevo-verify SHA-256 mismatch" in e for e in errs), errs
+    assert any("scripts/aevo_verify_core.py SHA-256 mismatch" in e for e in errs), errs
+    assert any("scripts/validate_artifacts.py SHA-256 mismatch" in e for e in errs), errs
+
+
+def _make_symlink_repo(tmp_path: Path) -> Path:
+    (tmp_path / ".agents" / "skills").mkdir(parents=True)
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+    os.symlink("AGENTS.md", tmp_path / "CLAUDE.md")
+    os.symlink("../.agents/skills", tmp_path / ".claude" / "skills")
+    return tmp_path
+
+
+def test_check_symlinks_posix_and_simulated_windows(tmp_path, monkeypatch):
+    from scripts import aevo_verify_core
+
+    # 1. POSIX behaviour on real symlinked repo is unchanged
+    if sys.platform != "win32" or (REPO_ROOT / ".claude" / "skills").is_symlink():
+        assert aevo_verify_core.check_symlinks(REPO_ROOT) == []
+
+    # 2. Simulated Windows: Git for Windows stores '..\\.agents\\skills' in NTFS symlink
+    if sys.platform == "win32":
+        # Windows unit test runners without core.symlinks may lack SeCreateSymbolicLinkPrivilege;
+        # mock both Path.is_symlink and os.readlink cleanly.
+        repo = tmp_path / "win_repo"
+        (repo / ".agents" / "skills").mkdir(parents=True)
+        (repo / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+        (repo / "CLAUDE.md").write_text("# Rules\n", encoding="utf-8")
+        (repo / ".claude" / "skills").mkdir(parents=True)
+        orig_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self in (repo / "CLAUDE.md", repo / ".claude" / "skills") else orig_is_symlink(self),
+        )
+    else:
+        repo = _make_symlink_repo(tmp_path / "win_repo")
+        assert aevo_verify_core.check_symlinks(repo) == []
+
+    claude_md = repo / "CLAUDE.md"
+    claude_skills = repo / ".claude" / "skills"
+    orig_readlink = os.readlink
+
+    def fake_win_readlink(path):
+        p = Path(path)
+        if p == claude_md:
+            return "AGENTS.md"
+        if p == claude_skills:
+            return r"..\.agents\skills"
+        return orig_readlink(path)
+
+    monkeypatch.setattr(os, "readlink", fake_win_readlink)
+    assert aevo_verify_core.check_symlinks(repo) == []
+
+    # 3. Wrong targets MUST still fail (wrong relative dir, Windows absolute, POSIX absolute)
+    for bad_target in (
+        r"..\.agents\other",
+        "../.agents/other",
+        r"C:\repo\.agents\skills",
+        "/abs/path/.agents/skills",
+    ):
+        def fake_bad_readlink(path, _bad=bad_target):
+            p = Path(path)
+            if p == claude_md:
+                return "AGENTS.md"
+            if p == claude_skills:
+                return _bad
+            return orig_readlink(path)
+
+        monkeypatch.setattr(os, "readlink", fake_bad_readlink)
+        issues = aevo_verify_core.check_symlinks(repo)
+        assert any(".claude/skills symlink target invalid" in m for m in issues), (bad_target, issues)
+
+
+def test_check_symlinks_rejects_regular_directory(tmp_path):
+    from scripts import aevo_verify_core
+
+    repo = tmp_path / "non_symlink_repo"
+    (repo / ".agents" / "skills").mkdir(parents=True)
+    (repo / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    (repo / "CLAUDE.md").write_text("AGENTS.md\n", encoding="utf-8")
+
+    issues = aevo_verify_core.check_symlinks(repo)
+    assert any("CLAUDE.md must be a git symlink" in m for m in issues), issues
+    assert any(".claude/skills must be a git symlink" in m for m in issues), issues

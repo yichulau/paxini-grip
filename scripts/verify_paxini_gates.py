@@ -31,6 +31,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts import verify_repo  # noqa: E402
 
+# Pinned SHA-256 checksums for vendored Aevo verification tools (see docs/aevo-verify-vendor.md).
+# Upstream: ribbon-finance/aevo-engineering@32dd2a4c18fc3c5c7ef99d227f64456e263754f9
+#   - scripts/aevo-verify & scripts/aevo_verify_core.py: 1-line Windows symlink separator patch
+#   - scripts/validate_artifacts.py: verbatim upstream copy
+PINNED_AEVO_VERIFY_SHA256 = "3cf0a8ddea9d3acb578cf5ab75dd17a094132f78c7c466afb473ddde91f3c758"
+PINNED_VALIDATE_ARTIFACTS_SHA256 = "65681892faa84c5820888210af66ef4cbe4872f9313f86906ff2320d3cb107b4"
+
 FORBIDDEN_COMMAND_PATTERNS: Sequence[tuple[str, re.Pattern[str]]] = (
     ("--skip-pytest", re.compile(r"--skip-pytest\b", re.IGNORECASE)),
     ("--skip flag", re.compile(r"(?:^|\s)--skip(?:[=\s-]|$)", re.IGNORECASE)),
@@ -83,9 +90,32 @@ def check_g0(root: Path = REPO_ROOT) -> List[str]:
     for p in (runner, core, validator):
         if not p.is_file():
             errors.append(f"Missing vendored verification tool: {p.relative_to(root)}")
-    if runner.is_file() and core.is_file():
-        if _sha256_file(runner) != _sha256_file(core):
-            errors.append("scripts/aevo-verify and scripts/aevo_verify_core.py SHA-256 mismatch")
+    if runner.is_file():
+        runner_sha = _sha256_file(runner)
+        if runner_sha != PINNED_AEVO_VERIFY_SHA256:
+            errors.append(
+                f"scripts/aevo-verify SHA-256 mismatch: got {runner_sha}, expected pinned {PINNED_AEVO_VERIFY_SHA256}"
+            )
+    if core.is_file():
+        core_sha = _sha256_file(core)
+        if core_sha != PINNED_AEVO_VERIFY_SHA256:
+            errors.append(
+                f"scripts/aevo_verify_core.py SHA-256 mismatch: got {core_sha}, expected pinned {PINNED_AEVO_VERIFY_SHA256}"
+            )
+    if validator.is_file():
+        val_sha = _sha256_file(validator)
+        if val_sha != PINNED_VALIDATE_ARTIFACTS_SHA256:
+            errors.append(
+                f"scripts/validate_artifacts.py SHA-256 mismatch: got {val_sha}, expected pinned {PINNED_VALIDATE_ARTIFACTS_SHA256}"
+            )
+
+    vendor_doc = root / "docs" / "aevo-verify-vendor.md"
+    if not vendor_doc.is_file():
+        errors.append("Missing provenance document: docs/aevo-verify-vendor.md")
+    elif PINNED_AEVO_VERIFY_SHA256 not in vendor_doc.read_text(encoding="utf-8"):
+        errors.append(
+            f"docs/aevo-verify-vendor.md must record pinned runner SHA-256 {PINNED_AEVO_VERIFY_SHA256}"
+        )
 
     return errors
 

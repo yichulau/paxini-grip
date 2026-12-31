@@ -817,7 +817,7 @@ def check_symlinks(repo_dir: Path) -> List[str]:
             issues.append("Forbidden .agents/skills.json detected; use flat .agents/skills/aevo-*")
         if not claude_skills.is_symlink():
             issues.append(".claude/skills must be a git symlink pointing to ../.agents/skills")
-        elif os.readlink(claude_skills) != "../.agents/skills" or not claude_skills.exists():
+        elif os.readlink(claude_skills).replace("\\", "/") != "../.agents/skills" or not claude_skills.exists():
             issues.append(f".claude/skills symlink target invalid: {os.readlink(claude_skills)}")
 
     return issues
