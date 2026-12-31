@@ -327,10 +327,7 @@ def format_spoken_reveal(
         "duration_s": float(summary.get("duration_s", 0.0)),
     }
     if is_ood:
-        return (
-            f"Unknown mystery material! Closest match is {display_name} "
-            f"at {conf_pct:.0f} percent — press N to teach me in 3 touches."
-        )
+        return "Not bread. Contact outside the bread tactile envelope — press N to teach me in 3 touches."
     try:
         return template.format(**ctx)
     except Exception:
@@ -2985,7 +2982,7 @@ class ActiveExplorationSession:
 
         emb = np.average(np.stack([o.prediction.embedding for o in obs], axis=0), axis=0, weights=w_arr).astype(np.float32)
         spoken = (
-            f"Unknown mystery material after {len(obs)} touches! Closest match is {disp} at {best_conf * 100:.0f} percent."
+            f"Not bread after {len(obs)} touches. Contact outside the bread tactile envelope."
             if is_ood
             else f"{disp}! {best_conf * 100:.0f} percent sure after {len(obs)} exploration touches."
         )

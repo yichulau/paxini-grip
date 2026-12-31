@@ -104,5 +104,28 @@ def test_not_bread_result_uses_choose_and_skip_not_yes_no(game):
     game.reveal(pred, "exp_nb", 1, 1.2, False, True, is_not_bread=True)
     assert game.phase == "result"
     assert game.pending["is_ood"] is True
+    assert game.pending["is_not_bread"] is True
+    assert game.pending["is_uncertain"] is False
+    assert game.pending["predicted_label"] == "not_bread"
+    assert game.actions() == ["choose", "skip"]
+
+
+def test_uncertain_and_global_ood_results_use_choose_and_skip(game):
+    play(game)
+    pred_unc = SimpleNamespace(predicted_class=game.classes[0], confidence=0.44, is_ood=False)
+    game.reveal(pred_unc, "exp_unc", 1, 1.1, False, True, is_not_bread=False)
+    assert game.phase == "result"
+    assert game.pending["is_uncertain"] is True
+    assert game.pending["is_not_bread"] is False
+    assert game.pending["predicted_label"] == "uncertain"
+    assert game.actions() == ["choose", "skip"]
+    game.act("skip")
+
+    play(game)
+    pred_ood = SimpleNamespace(predicted_class=game.classes[0], confidence=0.44, is_ood=True)
+    game.reveal(pred_ood, "exp_ood", 1, 1.1, False, False, is_not_bread=False)
+    assert game.phase == "result"
+    assert game.pending["is_ood"] is True
+    assert game.pending["is_not_bread"] is True
     assert game.pending["predicted_label"] == "not_bread"
     assert game.actions() == ["choose", "skip"]
