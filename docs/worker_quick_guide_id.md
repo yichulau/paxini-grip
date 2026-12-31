@@ -1,3 +1,5 @@
+> Saat uji coba sebelum shift, protokol uji coba yang berlaku didahulukan. Jika ada peringatan, berhenti segera dan panggil supervisor. Jangan kalibrasi ulang.
+
 # Paxini Grip — Panduan Cepat Pekerja (Bahasa Indonesia)
 
 > Versi cetak 1 halaman A4: [`quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf`](quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf)
@@ -50,8 +52,8 @@ Saat internet kembali, data dikirim otomatis dan Anda mendengar **Semua data ber
 | Masalah | Periksa |
 | :--- | :--- |
 | **Sarung tangan terlepas.** | Periksa kabel USB-C. Colokkan lagi. Aplikasi menghubungkan ulang sendiri. |
-| Kalibrasi tidak berhasil | Buka tangan, jangan menyentuh roti atau meja, lalu tekan **Kalibrasi ulang**. |
-| Sering **Silakan coba lagi.** | Cubit lebih pelan dan tahan sampai mendengar **Lepaskan roti.** |
+| Kalibrasi tidak berhasil | Berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
+| Sering **Silakan coba lagi.** | Saat uji coba: berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
 | Tidak ada suara | Periksa volume komputer. Instruksi tetap tampil besar di layar. |
 | Layar kuning / pesan aneh | Hentikan dan tanya supervisor. |
 
