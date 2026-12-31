@@ -60,6 +60,8 @@ from .episode_qc import SourceProvenance, normalize_source_provenance
 from .features import count_drops
 from .i18n import DEFAULT_LANGUAGE, next_language, normalize_language, prompt_overrides_for, t
 from .rerun_ui import WORKER_LANGUAGE_CHOICES, WorkerHudSnapshot
+from .sensor_health import SensorHealthLevel, SensorHealthMonitor
+from .specimen_identity import HierarchicalCollectionStateMachine
 from .voice_guidance import VOICE_CUE_KEYS, SpokenGuidance
 from .voxel_map import is_fingertip_contact
 from .worker_hardware import (
@@ -557,6 +559,7 @@ class CapturedPinch:
     raw_forces: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
     raw_taxels: List[Dict[str, Tuple[Tuple[int, int, int], ...]]] = field(default_factory=list)
     cal_forces: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
+    cal_taxels: List[Dict[str, Tuple[Tuple[int, int, int], ...]]] = field(default_factory=list)
     metrics: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
     contact_fingers: Set[str] = field(default_factory=set)
     sensor_faults: Set[str] = field(default_factory=set)
@@ -810,6 +813,8 @@ class WorkerModeController:
         language_selection_timeout_s: float = 45.0,
         on_language_change: Optional[Callable[[str, str], None]] = None,
         on_hardware_rezero: Optional[Callable[[], bool]] = None,
+        sensor_health: Optional[SensorHealthMonitor] = None,
+        hierarchy: Optional[HierarchicalCollectionStateMachine] = None,
     ) -> None:
         self.session = session
         self.lang = normalize_language(lang)
@@ -838,6 +843,9 @@ class WorkerModeController:
         self.on_undo = on_undo
         self.validate_undo = validate_undo
         self.on_hardware_rezero = on_hardware_rezero
+        self.sensor_health = sensor_health or SensorHealthMonitor()
+        self.hierarchy = hierarchy
+        self.sensor_health_status: str = SensorHealthLevel.HEALTHY.value
         self.admin_diagnostics = bool(admin_diagnostics)
         self.replay_mode = bool(replay_mode)
         self.allow_replay_online_learning = bool(allow_replay_online_learning)
@@ -887,19 +895,23 @@ class WorkerModeController:
         names = list(pinch.finger_names)
         t_len = len(pinch.timestamps_s)
         n_f = len(names)
-        n_tax = max((len(fr.get(n, ())) for fr in pinch.raw_taxels for n in names), default=85) or 85
+        # Feature parity with Challenge Mode: use calibrated forces/taxels when present
+        # (matching tare-corrected ep_wrench & calibrated metrics) while raw stays immutable on disk.
+        use_taxels = pinch.cal_taxels if len(pinch.cal_taxels) == t_len else pinch.raw_taxels
+        use_forces = pinch.cal_forces if len(pinch.cal_forces) == t_len else pinch.raw_forces
+        n_tax = max((len(fr.get(n, ())) for fr in use_taxels for n in names), default=85) or 85
         ts_arr = np.asarray(pinch.timestamps_s, dtype=np.float64)
         if t_len:
             ts_arr = ts_arr - ts_arr[0]
         tax_arr = np.zeros((t_len, n_f, n_tax, 3), dtype=np.int16)
-        for ti, row in enumerate(pinch.raw_taxels):
+        for ti, row in enumerate(use_taxels):
             for fi, name in enumerate(names):
                 pts = row.get(name, ())
                 m = min(n_tax, len(pts))
                 if m > 0:
                     tax_arr[ti, fi, :m, :] = np.asarray(pts[:m], dtype=np.int16)
         wr_arr = np.asarray(
-            [[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces],
+            [[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in use_forces],
             dtype=np.float32,
         )
         met_arr = np.asarray(
@@ -1045,12 +1057,16 @@ class WorkerModeController:
         self._last_t = now
         self.fingers = tuple(fingers)
         self.calibration.on_connected(fingers=self.fingers, glove_config_id=glove_config_id, ports=ports)
+        self.sensor_health.set_fingers(self.fingers)
+        self.sensor_health_status = SensorHealthLevel.HEALTHY.value
         self.glove_status = "connected"
         self._contact = {n: False for n in self.fingers}
         self._pinch = None
         self._drift = False
         self.alerts.discard("alert_baseline_drift")
         self.alerts.discard("alert_missing_finger")
+        self.alerts.discard("alert_stuck_baseline")
+        self.alerts.discard("alert_dead_taxel")
         self.phase = WorkerPhase.CALIBRATING
         self._cal_retry_after = now
         self._set_feedback("success", "glove_connected")
@@ -1094,8 +1110,21 @@ class WorkerModeController:
             return self.calibration.apply(frame)
 
         reading = self.calibration.apply(frame)
+        health_report = self.sensor_health.update(
+            raw_forces_n=reading.raw_forces_n,
+            raw_taxels_lsb=reading.raw_distributed_lsb,
+            calibrated_forces_n=reading.calibrated_forces_n,
+            calibrated_taxels_lsb=reading.calibrated_distributed_lsb,
+            faulted_fingers=frame.faulted_fingers,
+        )
+        self.sensor_health_status = health_report.status.value
+        for h_key in ("alert_stuck_baseline", "alert_dead_taxel"):
+            if h_key in health_report.alert_keys:
+                self.alerts.add(h_key)
+            else:
+                self.alerts.discard(h_key)
         self._update_diagnostics(frame, reading)
-        if reading.drift_detected and not self._drift:
+        if (reading.drift_detected or health_report.has_drift) and not self._drift:
             self._drift = True
             self.alerts.add("alert_baseline_drift")
             self._set_guidance("baseline_drift")
@@ -1165,6 +1194,9 @@ class WorkerModeController:
             p.raw_forces.append(dict(reading.raw_forces_n))
             p.raw_taxels.append(dict(reading.raw_distributed_lsb))
             p.cal_forces.append(dict(reading.calibrated_forces_n))
+            p.cal_taxels.append(
+                {n: tuple(pts) for n, pts in reading.calibrated_distributed_lsb.items()}
+            )
             p.metrics.append(
                 {
                     n: self.metrics_fn(
@@ -1212,7 +1244,11 @@ class WorkerModeController:
         if out.completed:
             self._drift = False
             self.alerts.discard("alert_baseline_drift")
+            self.alerts.discard("alert_stuck_baseline")
             self.alerts.discard("alert_recalibration_refused_under_load")
+            if out.calibration is not None:
+                self.sensor_health.on_calibrated(out.calibration.baseline_forces_n)
+            self.sensor_health_status = SensorHealthLevel.HEALTHY.value
             self._set_guidance(None)
             self.audio.play("calibrated")
             self._event(f"calibration complete {out.calibration.calibration_id if out.calibration else ''}")
@@ -1277,6 +1313,8 @@ class WorkerModeController:
     @staticmethod
     def _qc_reason_to_guidance(reason_codes: Sequence[str], pinch: CapturedPinch, cfg: WorkerQualityConfig) -> str:
         reasons = set(str(r) for r in reason_codes)
+        if "incomplete_release" in reasons:
+            return "quality_incomplete_release"
         if "insufficient_contact" in reasons or "accidental_touches" in reasons:
             return "quality_too_light"
         if "unusable_contact_duration" in reasons:
@@ -1357,6 +1395,21 @@ class WorkerModeController:
         if accepted and self.episode_sink is not None:
             task = self.session.active_task
             assert task is not None
+            hier_meta: Dict[str, Any] = {}
+            if self.hierarchy is not None:
+                active_ident = self.hierarchy.active_identity()
+                if active_ident is not None:
+                    hier_meta = active_ident.to_episode_metadata(
+                        session_id=self.hierarchy.session_id,
+                        operator_id=self.session.worker_id or self.hierarchy.worker_id,
+                        glove_id=self.hierarchy.glove_id,
+                        product_identity=task.product.product_id,
+                        verified_condition=task.verified_condition.value,
+                        label_source=task.label_provenance.value,
+                        calibration_id=str(pinch.calibration_id or self.hierarchy.calibration_id),
+                        exploration_action="squeeze",
+                        split_tag=str(self.hierarchy.summary().get("split_tag") or "train"),
+                    )
             meta = {
                 **task.to_dict(),
                 "specimen_id": progress.next_specimen_id,
@@ -1370,6 +1423,7 @@ class WorkerModeController:
                 "source_provenance": eff_prov,
                 "original_source_provenance": eff_prov,
                 "source_specimen_id": pinch.source_specimen_id,
+                **hier_meta,
                 **self.decision_policy.to_metadata(),
             }
             try:
@@ -1402,6 +1456,17 @@ class WorkerModeController:
         except BatchNotReadyError:
             self._show_feedback("warning", "batch_not_ready_no_record", t_now)
             return
+        if self.hierarchy is not None and self.hierarchy.active_identity() is not None:
+            try:
+                self.hierarchy.complete_touch(
+                    accepted=accepted,
+                    episode_id=rec.episode_id,
+                    reject_reason=reason,
+                    qc_status=str(summary.get("qc_status") or ""),
+                    metadata={"specimen_id": rec.specimen_id},
+                )
+            except Exception as exc:
+                self._event(f"hierarchy touch sync skipped: {exc}")
         if accepted:
             qc_ok_for_tier1 = (
                 qc_info is None
@@ -1613,6 +1678,11 @@ class WorkerModeController:
         return res.undone
 
     def _undo_hook(self, ep: EpisodeRecord) -> None:
+        if self.hierarchy is not None:
+            try:
+                self.hierarchy.undo_last_touch(reason="worker_undo")
+            except Exception as exc:
+                self._event(f"hierarchy undo skipped: {exc}")
         if ep.status == "undone" and ep.specimen_id:
             self.sync.mark_removed(1)
             if self.online_worker is not None and ep.episode_id not in self._tier1_skipped_episode_ids:
@@ -1831,6 +1901,8 @@ class WorkerModeController:
             }
         self.diagnostics["per_finger"] = per
         self.diagnostics["calibration_id"] = cal.calibration_id if cal else None
+        if self.sensor_health.last_report is not None:
+            self.diagnostics["sensor_health"] = self.sensor_health.last_report.to_dict()
 
     def hud_snapshot(self) -> WorkerHudSnapshot:
         prog = self.session.progress()
@@ -1846,6 +1918,7 @@ class WorkerModeController:
             diag["recovered_events"] = self.session.recovered_events
             diag["fingers"] = list(self.fingers)
             diag.update(self.decision_policy.to_metadata())
+        hier_summary = self.hierarchy.summary() if self.hierarchy is not None else {}
         return WorkerHudSnapshot(
             lang=self.lang,
             instruction_key=self.instruction_key,
@@ -1858,6 +1931,7 @@ class WorkerModeController:
             feedback_kwargs=dict(self.feedback_kwargs),
             glove_status=self.glove_status,
             calibration_status=self.calibration_status,
+            sensor_health_status=self.sensor_health_status,
             product_name=prog.product_name,
             batch_id=prog.batch_id,
             verified_condition=prog.verified_condition,
@@ -1865,6 +1939,10 @@ class WorkerModeController:
             task_done=prog.accepted,
             task_target=prog.target,
             next_specimen_id=prog.next_specimen_id,
+            piece_id=hier_summary.get("physical_piece_id"),
+            age_hours=hier_summary.get("age_hours") if hier_summary.get("physical_piece_id") else None,
+            touch_index=hier_summary.get("next_touch_index"),
+            touches_per_piece=int(hier_summary.get("touches_per_piece") or 0),
             accepted=prog.accepted,
             rejected=prog.rejected,
             today_accepted=prog.today_accepted,
@@ -2151,11 +2229,17 @@ class WorkerDatasetSink:
             or "unlabelled"
         )
 
+        cal_wrench_seq = (
+            [[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.cal_forces]
+            if len(pinch.cal_forces) == len(pinch.timestamps_s)
+            else None
+        )
         saved = rec.save_episode(
             timestamps_s=pinch.timestamps_s,
             taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
             wrench_seq=[[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces],
             metrics_seq=[[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics],
+            qc_wrench_seq=cal_wrench_seq,
             metadata={
                 **meta,
                 "model_prediction_before_update": pred_obj,

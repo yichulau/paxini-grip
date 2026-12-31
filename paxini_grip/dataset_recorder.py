@@ -273,6 +273,7 @@ class VisuoTactileDatasetRecorder:
         episode_id: Optional[str] = None,
         run_qc: bool = False,
         qc_result: Optional[QCResult] = None,
+        qc_wrench_seq: Optional[Sequence[Sequence[Tuple[float, float, float]]]] = None,
         calibration_valid: bool = True,
         sensor_comm_ok: bool = True,
         sensor_faults: Sequence[str] = (),
@@ -321,7 +322,12 @@ class VisuoTactileDatasetRecorder:
         meta_in = dict(metadata or {})
         gt_lbl, gt_src = self._resolve_gt_from_metadata(meta_in)
 
-        seg = segment_six_phases(ts_rel, wrench_arr)
+        qc_wrench_arr = (
+            np.asarray(qc_wrench_seq, dtype=np.float32)
+            if qc_wrench_seq is not None and len(qc_wrench_seq) == t_len
+            else None
+        )
+        seg = segment_six_phases(ts_rel, qc_wrench_arr if qc_wrench_arr is not None else wrench_arr)
         content_sha = compute_raw_tactile_sha256(tax_arr, wrench_arr)
 
         resolved_qc: Optional[QCResult] = qc_result
@@ -331,6 +337,7 @@ class VisuoTactileDatasetRecorder:
                 taxels_seq=tax_arr,
                 wrench_seq=wrench_arr,
                 metrics_seq=metrics_arr,
+                qc_wrench_seq=qc_wrench_arr,
                 ground_truth_label=gt_lbl,
                 ground_truth_source=gt_src,
                 calibration_valid=calibration_valid,
