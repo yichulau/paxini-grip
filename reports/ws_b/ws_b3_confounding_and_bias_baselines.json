@@ -1,0 +1,632 @@
+{
+  "schema": "paxini_ws_b3_confounding_report_v1",
+  "generated_at_utc": "2026-12-31T08:34:22+00:00",
+  "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "device_concentration": {
+    "dec29_to_31_shift_zip_count": 97,
+    "dec29_to_31_shifts_by_device": {
+      "glove_win_02": 97
+    },
+    "dec29_to_31_gold_count": 2106,
+    "dec29_to_31_gold_by_device": {
+      "glove_win_02": 2106
+    },
+    "all_gold_by_device": {
+      "glove_win_01": 71,
+      "glove_win_02": 2163,
+      "glove_win_03": 5
+    },
+    "glove_win_02_share_dec29_31_shifts_pct": 100.0,
+    "glove_win_02_share_all_gold_pct": 96.61
+  },
+  "confounder_associations": {
+    "device_id": {
+      "vs_joint_6class": {
+        "n": 2239,
+        "n_x_levels": 3,
+        "n_y_levels": 6,
+        "cramers_v": 0.2265,
+        "nmi": 0.0713,
+        "conditional_purity": 0.2255
+      },
+      "vs_3sku": {
+        "n": 2239,
+        "n_x_levels": 3,
+        "n_y_levels": 3,
+        "cramers_v": 0.1561,
+        "nmi": 0.0632,
+        "conditional_purity": 0.3868
+      },
+      "vs_freshness": {
+        "n": 2239,
+        "n_x_levels": 3,
+        "n_y_levels": 2,
+        "cramers_v": 0.1035,
+        "nmi": 0.0184,
+        "conditional_purity": 0.519
+      }
+    },
+    "collection_date": {
+      "vs_joint_6class": {
+        "n": 2239,
+        "n_x_levels": 4,
+        "n_y_levels": 6,
+        "cramers_v": 0.3252,
+        "nmi": 0.115,
+        "conditional_purity": 0.2474
+      },
+      "vs_3sku": {
+        "n": 2239,
+        "n_x_levels": 4,
+        "n_y_levels": 3,
+        "cramers_v": 0.2535,
+        "nmi": 0.0731,
+        "conditional_purity": 0.4252
+      },
+      "vs_freshness": {
+        "n": 2239,
+        "n_x_levels": 4,
+        "n_y_levels": 2,
+        "cramers_v": 0.2695,
+        "nmi": 0.0547,
+        "conditional_purity": 0.5632
+      }
+    },
+    "finger_set": {
+      "vs_joint_6class": {
+        "n": 2239,
+        "n_x_levels": 3,
+        "n_y_levels": 6,
+        "cramers_v": 0.4222,
+        "nmi": 0.172,
+        "conditional_purity": 0.2809
+      },
+      "vs_3sku": {
+        "n": 2239,
+        "n_x_levels": 3,
+        "n_y_levels": 3,
+        "cramers_v": 0.2938,
+        "nmi": 0.1483,
+        "conditional_purity": 0.4431
+      },
+      "vs_freshness": {
+        "n": 2239,
+        "n_x_levels": 3,
+        "n_y_levels": 2,
+        "cramers_v": 0.2831,
+        "nmi": 0.1025,
+        "conditional_purity": 0.5788
+      }
+    },
+    "session_id": {
+      "vs_joint_6class": {
+        "n": 2239,
+        "n_x_levels": 6,
+        "n_y_levels": 6,
+        "cramers_v": 0.2851,
+        "nmi": 0.13,
+        "conditional_purity": 0.2675
+      },
+      "vs_3sku": {
+        "n": 2239,
+        "n_x_levels": 6,
+        "n_y_levels": 3,
+        "cramers_v": 0.2999,
+        "nmi": 0.0888,
+        "conditional_purity": 0.4466
+      },
+      "vs_freshness": {
+        "n": 2239,
+        "n_x_levels": 6,
+        "n_y_levels": 2,
+        "cramers_v": 0.275,
+        "nmi": 0.0592,
+        "conditional_purity": 0.5632
+      }
+    },
+    "calibration_id": {
+      "vs_joint_6class": {
+        "n": 2239,
+        "n_x_levels": 110,
+        "n_y_levels": 6,
+        "cramers_v": 0.9836,
+        "nmi": 0.6939,
+        "conditional_purity": 0.9848
+      },
+      "vs_3sku": {
+        "n": 2239,
+        "n_x_levels": 110,
+        "n_y_levels": 3,
+        "cramers_v": 0.9888,
+        "nmi": 0.5494,
+        "conditional_purity": 0.9915
+      },
+      "vs_freshness": {
+        "n": 2239,
+        "n_x_levels": 110,
+        "n_y_levels": 2,
+        "cramers_v": 0.9763,
+        "nmi": 0.4195,
+        "conditional_purity": 0.987
+      }
+    },
+    "batch_id": {
+      "vs_joint_6class": {
+        "n": 2239,
+        "n_x_levels": 14,
+        "n_y_levels": 6,
+        "cramers_v": 1.0,
+        "nmi": 0.8388,
+        "conditional_purity": 1.0
+      },
+      "vs_3sku": {
+        "n": 2239,
+        "n_x_levels": 14,
+        "n_y_levels": 3,
+        "cramers_v": 1.0,
+        "nmi": 0.66,
+        "conditional_purity": 1.0
+      },
+      "vs_freshness": {
+        "n": 2239,
+        "n_x_levels": 14,
+        "n_y_levels": 2,
+        "cramers_v": 1.0,
+        "nmi": 0.5243,
+        "conditional_purity": 1.0
+      }
+    }
+  },
+  "resting_baseline_drift_by_date": {
+    "2026-12-28": {
+      "n_gold": 133,
+      "first3_fz_median_n": 0.45,
+      "first3_fz_p95_n": 0.8633,
+      "min_frame_fz_median_n": 0.15,
+      "last3_fz_median_n": 0.1667,
+      "first3_abs_fxy_median_n": 0.747
+    },
+    "2026-12-29": {
+      "n_gold": 912,
+      "first3_fz_median_n": 0.525,
+      "first3_fz_p95_n": 1.0833,
+      "min_frame_fz_median_n": 0.1,
+      "last3_fz_median_n": 0.125,
+      "first3_abs_fxy_median_n": 0.8169
+    },
+    "2026-12-30": {
+      "n_gold": 1111,
+      "first3_fz_median_n": 0.5,
+      "first3_fz_p95_n": 1.2,
+      "min_frame_fz_median_n": 0.1,
+      "last3_fz_median_n": 0.1167,
+      "first3_abs_fxy_median_n": 0.8263
+    },
+    "2026-12-31": {
+      "n_gold": 83,
+      "first3_fz_median_n": 0.625,
+      "first3_fz_p95_n": 1.2308,
+      "min_frame_fz_median_n": 0.025,
+      "last3_fz_median_n": 0.025,
+      "first3_abs_fxy_median_n": 0.8179
+    }
+  },
+  "shortcut_and_physics_baselines": {
+    "majority_class": {
+      "model_kind": "majority",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.2054,
+        "joint_macro_f1": 0.0568,
+        "sku_acc": 0.3193,
+        "blind_freshness_acc": 0.519
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.2764,
+        "joint_macro_f1": 0.1083,
+        "sku_acc": 0.2764,
+        "blind_freshness_acc": 0.546
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2464,
+        "joint_macro_f1": 0.0989,
+        "sku_acc": 0.4929,
+        "blind_freshness_acc": 0.5058
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -3.0,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.2159,
+        "joint_macro_f1": 0.0592,
+        "sku_acc": 0.4318,
+        "blind_freshness_acc": 0.4864
+      }
+    },
+    "metadata_calibration_id_only": {
+      "model_kind": "logreg",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.9808,
+        "joint_macro_f1": 0.9808,
+        "sku_acc": 0.9879,
+        "blind_freshness_acc": 0.9862
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.9737,
+        "joint_macro_f1": 0.9748,
+        "sku_acc": 0.9841,
+        "blind_freshness_acc": 0.9827
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2464,
+        "joint_macro_f1": 0.0989,
+        "sku_acc": 0.4929,
+        "blind_freshness_acc": 0.5058
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -72.73,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.3795,
+        "joint_macro_f1": 0.4017,
+        "sku_acc": 0.5955,
+        "blind_freshness_acc": 0.5682
+      }
+    },
+    "metadata_timestamp_1nn": {
+      "model_kind": "knn1",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.9996,
+        "joint_macro_f1": 0.9996,
+        "sku_acc": 0.9996,
+        "blind_freshness_acc": 0.9996
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.9993,
+        "joint_macro_f1": 0.9992,
+        "sku_acc": 0.9993,
+        "blind_freshness_acc": 0.9993
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2594,
+        "joint_macro_f1": 0.103,
+        "sku_acc": 0.2594,
+        "blind_freshness_acc": 0.5058
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -73.99,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.0977,
+        "joint_macro_f1": 0.0798,
+        "sku_acc": 0.3136,
+        "blind_freshness_acc": 0.5023
+      }
+    },
+    "metadata_date_device_fingerset": {
+      "model_kind": "logreg",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.3207,
+        "joint_macro_f1": 0.3335,
+        "sku_acc": 0.4658,
+        "blind_freshness_acc": 0.594
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.3276,
+        "joint_macro_f1": 0.3099,
+        "sku_acc": 0.4658,
+        "blind_freshness_acc": 0.5812
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2464,
+        "joint_macro_f1": 0.0989,
+        "sku_acc": 0.4929,
+        "blind_freshness_acc": 0.5058
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -8.12,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.0818,
+        "joint_macro_f1": 0.0305,
+        "sku_acc": 0.4864,
+        "blind_freshness_acc": 0.2977
+      }
+    },
+    "resting_baseline_wrench_12": {
+      "model_kind": "rf",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.6615,
+        "joint_macro_f1": 0.6636,
+        "sku_acc": 0.7182,
+        "blind_freshness_acc": 0.7981
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.7173,
+        "joint_macro_f1": 0.7108,
+        "sku_acc": 0.7567,
+        "blind_freshness_acc": 0.8231
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2296,
+        "joint_macro_f1": 0.2203,
+        "sku_acc": 0.3541,
+        "blind_freshness_acc": 0.4228
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -48.77,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.2341,
+        "joint_macro_f1": 0.2304,
+        "sku_acc": 0.4227,
+        "blind_freshness_acc": 0.4886
+      }
+    },
+    "resting_baseline_taxel_stats_36": {
+      "model_kind": "rf",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.6838,
+        "joint_macro_f1": 0.684,
+        "sku_acc": 0.7445,
+        "blind_freshness_acc": 0.8013
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.7312,
+        "joint_macro_f1": 0.7238,
+        "sku_acc": 0.765,
+        "blind_freshness_acc": 0.8411
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2296,
+        "joint_macro_f1": 0.2225,
+        "sku_acc": 0.3307,
+        "blind_freshness_acc": 0.4371
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -50.16,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.225,
+        "joint_macro_f1": 0.2325,
+        "sku_acc": 0.35,
+        "blind_freshness_acc": 0.5477
+      }
+    },
+    "resting_baseline_taxel_fz_340": {
+      "model_kind": "logreg",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.736,
+        "joint_macro_f1": 0.7449,
+        "sku_acc": 0.7722,
+        "blind_freshness_acc": 0.8356
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.8196,
+        "joint_macro_f1": 0.8173,
+        "sku_acc": 0.8334,
+        "blind_freshness_acc": 0.8735
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.1427,
+        "joint_macro_f1": 0.134,
+        "sku_acc": 0.3152,
+        "blind_freshness_acc": 0.3424
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -67.69,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.1159,
+        "joint_macro_f1": 0.1473,
+        "sku_acc": 0.325,
+        "blind_freshness_acc": 0.4591
+      }
+    },
+    "scalar_peak_fz_only": {
+      "model_kind": "logreg",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.255,
+        "joint_macro_f1": 0.1862,
+        "sku_acc": 0.343,
+        "blind_freshness_acc": 0.5828
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.3455,
+        "joint_macro_f1": 0.286,
+        "sku_acc": 0.4388,
+        "blind_freshness_acc": 0.5543
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.1543,
+        "joint_macro_f1": 0.1268,
+        "sku_acc": 0.2296,
+        "blind_freshness_acc": 0.4073
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -19.12,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.1023,
+        "joint_macro_f1": 0.0748,
+        "sku_acc": 0.2114,
+        "blind_freshness_acc": 0.3977
+      }
+    },
+    "protocol_timing_only": {
+      "model_kind": "rf",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.2224,
+        "joint_macro_f1": 0.217,
+        "sku_acc": 0.3636,
+        "blind_freshness_acc": 0.5252
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.3248,
+        "joint_macro_f1": 0.3155,
+        "sku_acc": 0.452,
+        "blind_freshness_acc": 0.5425
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2127,
+        "joint_macro_f1": 0.2065,
+        "sku_acc": 0.3411,
+        "blind_freshness_acc": 0.4786
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -11.21,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.1727,
+        "joint_macro_f1": 0.1793,
+        "sku_acc": 0.3159,
+        "blind_freshness_acc": 0.4682
+      }
+    },
+    "load_cell_fz_curve_64": {
+      "model_kind": "rf",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.3761,
+        "joint_macro_f1": 0.3661,
+        "sku_acc": 0.5145,
+        "blind_freshness_acc": 0.6056
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.4893,
+        "joint_macro_f1": 0.4767,
+        "sku_acc": 0.6102,
+        "blind_freshness_acc": 0.6462
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2218,
+        "joint_macro_f1": 0.2084,
+        "sku_acc": 0.406,
+        "blind_freshness_acc": 0.4112
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -26.75,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.1659,
+        "joint_macro_f1": 0.1645,
+        "sku_acc": 0.4114,
+        "blind_freshness_acc": 0.4205
+      }
+    },
+    "physics_28_unmasked_rf": {
+      "model_kind": "rf",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.573,
+        "joint_macro_f1": 0.5695,
+        "sku_acc": 0.6807,
+        "blind_freshness_acc": 0.7311
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.6545,
+        "joint_macro_f1": 0.6526,
+        "sku_acc": 0.7457,
+        "blind_freshness_acc": 0.7519
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2296,
+        "joint_macro_f1": 0.1826,
+        "sku_acc": 0.3956,
+        "blind_freshness_acc": 0.3567
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -42.49,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.2477,
+        "joint_macro_f1": 0.1953,
+        "sku_acc": 0.4909,
+        "blind_freshness_acc": 0.4909
+      }
+    },
+    "physics_24_collector_masked_rf": {
+      "model_kind": "rf",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.5431,
+        "joint_macro_f1": 0.5398,
+        "sku_acc": 0.6548,
+        "blind_freshness_acc": 0.7177
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.6275,
+        "joint_macro_f1": 0.6246,
+        "sku_acc": 0.7194,
+        "blind_freshness_acc": 0.7284
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2205,
+        "joint_macro_f1": 0.1772,
+        "sku_acc": 0.3826,
+        "blind_freshness_acc": 0.358
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -40.7,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.2318,
+        "joint_macro_f1": 0.1862,
+        "sku_acc": 0.4727,
+        "blind_freshness_acc": 0.5136
+      }
+    },
+    "physics_36_with_spatial_masked_rf": {
+      "model_kind": "rf",
+      "specimen_id_5fold_all_6class": {
+        "n": 2239,
+        "joint_acc": 0.5744,
+        "joint_macro_f1": 0.5702,
+        "sku_acc": 0.6824,
+        "blind_freshness_acc": 0.7405
+      },
+      "specimen_id_5fold_clean_4class": {
+        "n": 1447,
+        "joint_acc": 0.6655,
+        "joint_macro_f1": 0.6594,
+        "sku_acc": 0.7484,
+        "blind_freshness_acc": 0.756
+      },
+      "strict_batch_disjoint_4class_r1_to_r2": {
+        "n": 771,
+        "joint_acc": 0.2438,
+        "joint_macro_f1": 0.2017,
+        "sku_acc": 0.4137,
+        "blind_freshness_acc": 0.3619
+      },
+      "batch_disjoint_minus_specimen_cv_pp": -42.17,
+      "conservative_6class_train_to_holdout": {
+        "n": 440,
+        "joint_acc": 0.2659,
+        "joint_macro_f1": 0.2216,
+        "sku_acc": 0.5205,
+        "blind_freshness_acc": 0.5432
+      }
+    }
+  }
+}
