@@ -1,0 +1,5 @@
+# Ensure vendored Aevo verification scripts keep exact LF bytes across Windows/macOS/Linux
+# so pinned SHA-256 integrity checks in scripts/verify_paxini_gates.py are byte-exact everywhere.
+scripts/aevo-verify text eol=lf
+scripts/aevo_verify_core.py text eol=lf
+scripts/validate_artifacts.py text eol=lf
