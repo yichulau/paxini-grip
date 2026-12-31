@@ -1024,6 +1024,100 @@ def _game_button(label, width, color, dark=False):
     return image
 
 
+def _game_card_content(game, explorer, pred, names, faults=()):
+    """Build structured text fields for the game-mode Rerun card.
+
+    Guarantees abstaining states (NOT BREAD / OOD / UNCERTAIN) never expose a predicted
+    bread class name or confidence percentage, while accepted bread reveals clearly
+    distinguish STALE BREAD (QA REJECT) from FRESH BREAD (QA PASS).
+    """
+    phase = game.phase
+    reveal = phase in ("result", "choose", "confirm", "scored")
+    out = {
+        "phase": phase,
+        "reveal": reveal,
+        "abstained": False,
+        "is_not_bread": False,
+        "is_uncertain": False,
+        "intro": "",
+        "title": "",
+        "bars": [],
+        "abstain_lines": [],
+        "metrics": [],
+        "hint": "",
+    }
+    if reveal:
+        pending = game.pending or {}
+        is_not_bread = bool(pending.get("is_not_bread") or pending.get("is_ood"))
+        is_uncertain = bool(pending.get("is_uncertain")) and not is_not_bread
+        abstained = is_not_bread or is_uncertain
+        out["abstained"] = abstained
+        out["is_not_bread"] = is_not_bread
+        out["is_uncertain"] = is_uncertain
+        if is_not_bread:
+            title = "NOT BREAD"
+            intro = "ABSTENTION   /   NO BREAD DETECTED"
+            out["abstain_lines"] = [
+                "Contact outside bread tactile envelope.",
+                "Not a bakery loaf QA verdict — no class revealed.",
+            ]
+        elif is_uncertain:
+            title = "UNCERTAIN"
+            intro = "ABSTENTION   /   AMBIGUOUS TOUCH"
+            out["abstain_lines"] = [
+                "Ambiguous touch — squeeze once more.",
+                "No bread class or confidence revealed.",
+            ]
+        else:
+            qa = str(getattr(pred, "qa_status", "") or "").upper()
+            title = names.get(pred.predicted_class, pred.predicted_class)
+            if qa == "REJECT":
+                intro = "STALE BREAD   /   QA REJECT"
+            elif qa == "PASS":
+                intro = "FRESH BREAD   /   QA PASS"
+            else:
+                intro = "AI PREDICTION"
+            for key, p in sorted(pred.probabilities.items(), key=lambda kv: -kv[1])[:3]:
+                out["bars"].append((names.get(key, key), float(p)))
+        if phase == "choose":
+            title, intro = "Select the actual object", "LABEL ACTUAL OBJECT"
+        elif phase == "confirm":
+            title, intro = names.get(game.choice, str(game.choice)), "CONFIRM ACTUAL OBJECT"
+        elif phase == "scored":
+            title = names.get(game.choice, str(game.choice)) if game.choice else "Round skipped"
+            intro = (
+                ("RECORDED   /   CORRECT" if game.records[-1].get("correct") else "RECORDED   /   MISSED")
+                if game.choice
+                else "NOT SCORED"
+            )
+        out["title"] = title
+        out["intro"] = intro
+        s = getattr(pred, "summary", None) or {}
+        rebound_val = (
+            f"{float(s.get('springback_pct', 0)) / 100.0:.2f}"
+            if abstained
+            else f"{float(s.get('springback_pct', 0)):.0f}%"
+        )
+        out["metrics"] = [
+            (38, "TOUCHES", str(game.touch_count)),
+            (224, "REBOUND INDEX" if abstained else "REBOUND", rebound_val),
+            (407, "SHEAR RATIO", f"{float(s.get('shear_ratio_mu', 0)):.2f}"),
+            (621, "AREA / FORCE", f"{float(s.get('compliance_mm2_per_n', 0)):.1f} mm²/N"),
+        ]
+        result_hint = (
+            "Non-bread touch — choose actual object or skip."
+            if is_not_bread
+            else ("Ambiguous touch — choose actual object or skip." if is_uncertain else "Is the prediction correct?")
+        )
+        out["hint"] = {
+            "result": result_hint,
+            "choose": "Choose a class below. You can review before saving.",
+            "confirm": "Submit this label to score the round.",
+            "scored": "Saved locally. Model unchanged. Ready for another object.",
+        }[phase]
+    return out
+
+
 def _game_card(game, explorer, pred, names, faults=()):
     image, d, text = _tile(816, 590, _GAME_INK)
     mint, muted, amber = _GAME_MINT, _GAME_MUTED, _GAME_AMBER
@@ -1033,38 +1127,28 @@ def _game_card(game, explorer, pred, names, faults=()):
     text(775, 43, "FROZEN EVAL    /    CAMERA OFF", 19, muted, True, anchor="rm")
     d.line((38, 78, 777, 78), fill="#355157", width=2)
     if reveal:
-        pending = game.pending
-        uncertain = pending["is_uncertain"] or pending["is_ood"]
-        title = "Unknown material" if pending["is_ood"] else names[pred.predicted_class]
-        intro = "LOW CONFIDENCE   /   BEST MATCH" if uncertain else "AI PREDICTION"
-        if phase == "choose":
-            title, intro = "Select the actual object", "CORRECT THE PREDICTION"
-        if phase == "confirm":
-            title, intro = names[game.choice], "CONFIRM ACTUAL OBJECT"
-        if phase == "scored":
-            title = names[game.choice] if game.choice else "Round skipped"
-            intro = ("RECORDED   /   CORRECT" if game.records[-1].get("correct")
-                     else "RECORDED   /   MISSED") if game.choice else "NOT SCORED"
-        text(38, 115, intro, 22, amber if uncertain else mint, True)
-        text(38, 176, title, 53, bold=True, width=740)
-        for j, (key, p) in enumerate(sorted(pred.probabilities.items(), key=lambda kv: -kv[1])[:3]):
-            y = 245 + j*50
-            text(38, y, names.get(key, key), 24, width=269)
-            d.rounded_rectangle((321, y-7, 670, y+7), 7, fill="#29464A")
-            d.rounded_rectangle((321, y-7, 321+max(2, int(349*p)), y+7), 7,
-                                fill=mint if j == 0 else "#95B4B8")
-            text(777, y, f"{100*p:.1f}%", 24, bold=True, anchor="rm")
-        s = pred.summary
-        for x, lab, val in [(38, "TOUCHES", str(game.touch_count)),
-                            (224, "REBOUND", f"{s.get('springback_pct',0):.0f}%"),
-                            (407, "SHEAR RATIO", f"{s.get('shear_ratio_mu',0):.2f}"),
-                            (621, "AREA / FORCE", f"{s.get('compliance_mm2_per_n',0):.1f} mm²/N")]:
+        content = _game_card_content(game, explorer, pred, names, faults)
+        abstained = content["abstained"]
+        text(38, 115, content["intro"], 22, amber if abstained else mint, True)
+        text(38, 176, content["title"], 53, bold=True, width=740)
+        if abstained:
+            for j, line in enumerate(content["abstain_lines"]):
+                text(38, 255 + j * 48, line, 27, muted if j else "white", width=732)
+        else:
+            for j, (label_txt, p) in enumerate(content["bars"]):
+                y = 245 + j * 50
+                text(38, y, label_txt, 24, width=269)
+                d.rounded_rectangle((321, y - 7, 670, y + 7), 7, fill="#29464A")
+                d.rounded_rectangle(
+                    (321, y - 7, 321 + max(2, int(349 * p)), y + 7),
+                    7,
+                    fill=mint if j == 0 else "#95B4B8",
+                )
+                text(777, y, f"{100 * p:.1f}%", 24, bold=True, anchor="rm")
+        for x, lab, val in content["metrics"]:
             text(x, 416, lab, 18, muted, True)
             text(x, 455, val, 27, bold=True)
-        hint = {"result": "Is the prediction correct?" if not pending['is_ood'] else "Label this object or skip it.",
-                "choose": "Choose a class below. You can review before saving.",
-                "confirm": "Submit this label to score the round.",
-                "scored": "Saved locally. Model unchanged. Ready for another object."}[phase]
+        hint = content["hint"]
     else:
         index = len(explorer.observations)
         region, action, prompt = explorer.planned_step()

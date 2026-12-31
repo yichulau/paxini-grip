@@ -1779,3 +1779,408 @@ def test_multitouch_votes_aggregates_ep_max_area_across_all_squeezes(monkeypatch
     assert seen_areas[0] is not None
     # Squeeze 2 alone has <= 6 * 2.08 = 12.5 mm^2, so mean across both squeezes MUST exceed 25 mm^2
     assert seen_areas[0] > 25.0
+
+
+def test_abstaining_outputs_never_leak_class_or_percentage_across_terminal_voice_rerun_and_game_card(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+):
+    """Abstaining outputs (UNCERTAIN, NOT BREAD, global OOD) MUST NOT reveal any bread class name
+    or percentage/confidence across terminal, voice, Rerun reveal card (including repeated refreshes),
+    Rerun probability bars, abstention reason strings, and game-mode Rerun card.
+    Accepted bread reveals remain intact and distinct from NOT BREAD.
+    """
+    import re
+    from types import SimpleNamespace
+    from paxini_grip.blind_classifier import (
+        EMBED_DIM,
+        ActiveExplorationSession,
+        BlindPrediction,
+        EvaluationSessionTracker,
+        format_spoken_reveal,
+    )
+    from paxini_grip.tacnet_v2 import DEFAULT_BAKERY_JOINT_CLASSES
+    from paxini_grip.game_session import GameSession
+    from paxini_grip.rerun_ui import _game_card, _game_card_content
+
+    display_names = {
+        "croissant|verified_fresh": "Fresh Croissant",
+        "croissant|verified_stale": "Stale Croissant",
+        "soft_bun|verified_fresh": "Fresh Soft Bun",
+        "soft_bun|verified_stale": "Stale Soft Bun",
+        "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread",
+        "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread",
+    }
+    forbidden_tokens = [
+        "croissant",
+        "soft bun",
+        "soft_bun",
+        "white sandwich",
+        "white_sandwich_bread",
+        "verified_fresh",
+        "verified_stale",
+        "closest match",
+        "suppressed closest",
+        "percent",
+        "%",
+    ]
+
+    def _assert_no_leak(text: str, *, context: str) -> None:
+        low = text.lower()
+        for tok in forbidden_tokens:
+            assert tok not in low, f"Leak {tok!r} found in {context}: {text!r}"
+        assert not re.search(r"\b\d+(?:\.\d+)?\s*pp\b", low), f"Margin pp leak found in {context}: {text!r}"
+
+    def _mk_pred(cls: str, *, conf: float, second_cls: str, second_conf: float, ood_d: float, is_ood: bool, comp: float, peak_fz: float) -> BlindPrediction:
+        rem = max(0.0, 1.0 - conf - second_conf)
+        others = [c for c in DEFAULT_BAKERY_JOINT_CLASSES if c not in (cls, second_cls)]
+        probs = {c: rem / len(others) for c in others}
+        probs[cls] = conf
+        probs[second_cls] = second_conf
+        return BlindPrediction(
+            predicted_class=cls,
+            display_name=display_names[cls],
+            confidence=conf,
+            probabilities=probs,
+            is_ood=is_ood,
+            ood_distance=ood_d,
+            ood_threshold=21.334,
+            qa_status="UNKNOWN" if is_ood else ("REJECT" if "stale" in cls else "PASS"),
+            spoken_text=format_spoken_reveal(
+                "{display_name}! {confidence_pct:.0f} percent sure.",
+                display_name=display_names[cls],
+                confidence=conf,
+                summary={"compliance_mm2_per_n": comp, "peak_fz_n": peak_fz},
+                is_ood=is_ood,
+            ),
+            embedding=np.zeros((EMBED_DIM,), dtype=np.float32),
+            summary={
+                "predicted_class_ood_distance": ood_d,
+                "compliance_mm2_per_n": comp,
+                "peak_fz_n": peak_fz,
+                "hysteresis_pct": 42.0,
+                "springback_pct": 58.0,
+                "shear_ratio_mu": 0.45,
+                "crackle_drops": 1.0,
+                "crackle_fft_power": 0.12,
+                "taxel_cv": 0.25,
+            },
+            source="tacnet_v2_spatial",
+        )
+
+    pred_unc = _mk_pred(
+        "white_sandwich_bread|verified_fresh",
+        conf=0.44,
+        second_cls="soft_bun|verified_fresh",
+        second_conf=0.39,
+        ood_d=6.2,
+        is_ood=False,
+        comp=22.0,
+        peak_fz=2.5,
+    )
+    pred_nb = _mk_pred(
+        "white_sandwich_bread|verified_stale",
+        conf=0.88,
+        second_cls="white_sandwich_bread|verified_fresh",
+        second_conf=0.05,
+        ood_d=14.8,
+        is_ood=False,
+        comp=3.0,
+        peak_fz=13.5,
+    )
+    pred_ood = _mk_pred(
+        "white_sandwich_bread|verified_fresh",
+        conf=0.44,
+        second_cls="soft_bun|verified_stale",
+        second_conf=0.36,
+        ood_d=25.4,
+        is_ood=True,
+        comp=35.0,
+        peak_fz=1.5,
+    )
+    pred_stale_ok = _mk_pred(
+        "white_sandwich_bread|verified_stale",
+        conf=0.89,
+        second_cls="white_sandwich_bread|verified_fresh",
+        second_conf=0.06,
+        ood_d=4.8,
+        is_ood=False,
+        comp=11.0,
+        peak_fz=4.5,
+    )
+
+    # 1. Abstention reason strings + format_spoken_reveal + MultiTouchVoter + ActiveExplorationSession
+    res_unc = challenge_runner.evaluate_bread_abstention(pred_unc, peak_area_mm2=70.0)
+    res_nb = challenge_runner.evaluate_bread_abstention(pred_nb, peak_area_mm2=70.0)
+    res_ood = challenge_runner.evaluate_bread_abstention(pred_ood, peak_area_mm2=70.0)
+    assert res_unc.verdict == "UNCERTAIN"
+    assert res_nb.verdict == "NOT_BREAD"
+    assert res_ood.verdict == "NOT_BREAD"
+    for tag, res in (("UNCERTAIN", res_unc), ("NOT_BREAD", res_nb), ("GLOBAL_OOD", res_ood)):
+        _assert_no_leak("; ".join(res.reasons), context=f"{tag} reasons")
+    _assert_no_leak(pred_ood.spoken_text, context="format_spoken_reveal(is_ood=True)")
+
+    voter = challenge_runner.MultiTouchVoter(required_votes=2)
+    voter.push(pred_ood, display_names=display_names, qa_status_map={})
+    voted, _, _ = voter.push(pred_ood, display_names=display_names, qa_status_map={})
+    assert voted is not None and voted.is_ood is True
+    _assert_no_leak(voted.spoken_text, context="MultiTouchVoter OOD spoken_text")
+
+    explorer = ActiveExplorationSession(min_touches=2, max_touches=2)
+    ep_dummy = extract_episode_tensors(
+        np.linspace(0.0, 0.8, 40),
+        np.zeros((40, 2, 85, 3), dtype=np.float32),
+        np.full((40, 2, 3), 2.0, dtype=np.float32),
+    )
+    explorer.add_observation(ep_dummy, pred_ood, timestamp_s=1.0, display_names=display_names)
+    st_exp = explorer.add_observation(ep_dummy, pred_ood, timestamp_s=2.0, display_names=display_names)
+    assert st_exp.fused_prediction.is_ood is True
+    _assert_no_leak(st_exp.fused_prediction.spoken_text, context="ActiveExplorationSession OOD spoken_text")
+
+    def _strip_static_chrome(md_text: str) -> str:
+        # Remove only the constant camera-blind banner ("0% VISION INPUT") and the static
+        # hotkey legend ("### 1-Key Stage Controls" ... "**Class Keys:** [1] ... [6] ...").
+        body = md_text.replace(challenge_runner.BLIND_BANNER_TEXT, "")
+        return body.split("### 1-Key Stage Controls", 1)[0]
+
+    # 2. Rerun reveal markdown card (UNCERTAIN, NOT BREAD, GLOBAL OOD) + accepted STALE BREAD distinctness
+    for tag, pred_x, res_x in (("UNCERTAIN", pred_unc, res_unc), ("NOT_BREAD", pred_nb, res_nb), ("GLOBAL_OOD", pred_ood, res_ood)):
+        md = challenge_runner._format_reveal_markdown(
+            pred_x,
+            list(DEFAULT_BAKERY_JOINT_CLASSES),
+            display_names,
+            is_blind=True,
+            is_uncertain=res_x.is_uncertain,
+            is_not_bread=res_x.is_not_bread,
+            abstention_reasons=res_x.reasons,
+            effective_ood_threshold=res_x.effective_ood_threshold,
+            runner_up=res_x.runner_up,
+            gap_pp=res_x.gap_pp,
+            pending_feedback=True,
+            mode="eval",
+        )
+        _assert_no_leak(_strip_static_chrome(md), context=f"Rerun markdown ({tag})")
+        if tag == "UNCERTAIN":
+            assert "UNCERTAIN" in md and "NOT BREAD" not in md
+        else:
+            assert "NOT BREAD" in md and "STALE_REJECT" not in md
+
+    # 3. Game-mode Rerun card (_game_card_content + _game_card image render)
+    for tag, pred_x, res_x in (("UNCERTAIN", pred_unc, res_unc), ("NOT_BREAD", pred_nb, res_nb), ("GLOBAL_OOD", pred_ood, res_ood)):
+        gs = GameSession(tmp_path / f"game_{tag}", list(DEFAULT_BAKERY_JOINT_CLASSES), EvaluationSessionTracker())
+        gs.act("start")
+        gs.accepts(0.2, False)
+        gs.accepts(0.5, False)
+        gs.reveal(pred_x, f"exp_{tag}", 1, 1.0, False, res_x.is_uncertain, is_not_bread=(res_x.is_not_bread or pred_x.is_ood))
+        content = _game_card_content(gs, explorer, pred_x, display_names)
+        assert content["abstained"] is True
+        assert content["bars"] == []
+        joined = " | ".join([content["intro"], content["title"], *content["abstain_lines"], content["hint"], *(v for _, _, v in content["metrics"])])
+        _assert_no_leak(joined, context=f"Game card ({tag})")
+        if tag == "UNCERTAIN":
+            assert content["title"] == "UNCERTAIN"
+        else:
+            assert content["title"] == "NOT BREAD"
+        img = _game_card(gs, explorer, pred_x, display_names)
+        assert img.size == (816, 590)
+
+    # Accepted stale bread on game card remains intact and clearly labeled STALE BREAD / QA REJECT
+    gs_ok = GameSession(tmp_path / "game_stale", list(DEFAULT_BAKERY_JOINT_CLASSES), EvaluationSessionTracker())
+    gs_ok.act("start")
+    gs_ok.accepts(0.2, False)
+    gs_ok.accepts(0.5, False)
+    gs_ok.reveal(pred_stale_ok, "exp_ok", 1, 1.0, False, False, is_not_bread=False)
+    content_ok = _game_card_content(gs_ok, explorer, pred_stale_ok, display_names)
+    assert content_ok["abstained"] is False
+    assert content_ok["title"] == "Stale White Sandwich Bread"
+    assert "STALE BREAD" in content_ok["intro"] and "QA REJECT" in content_ok["intro"]
+    assert len(content_ok["bars"]) == 3
+
+    # 4. E2E run_paper_bag_challenge across UNCERTAIN, NOT BREAD, GLOBAL OOD + repeated Rerun card refreshes
+    manifest = _load_recorded_fixture_manifest()
+    entry = next(e for e in manifest["fixtures"] if e["file"] == "croissant_fresh_4f.npz")
+    finger_names, one_pinch = _recorded_npz_to_replay_frames(
+        RECORDED_FIXTURE_DIR / entry["file"],
+        entry["finger_names"],
+        finger_indices=entry["top2_indices"],
+        lead_idle=8,
+        tail_idle=28,
+    )
+    all_frames = one_pinch + one_pinch + one_pinch
+    pred_seq = iter([pred_unc, pred_nb, pred_ood])
+    monkeypatch.setattr(challenge_runner.OnlineRecursiveAdapter, "predict_frozen", lambda self, ep: next(pred_seq))
+
+    spoken_calls: List[str] = []
+    monkeypatch.setattr(challenge_runner.SpeechAnnouncer, "speak", lambda self, text: spoken_calls.append(str(text)))
+
+    logged_reveal_docs: List[str] = []
+    logged_bar_vals: List[List[float]] = []
+
+    class _SpyRR:
+        def init(self, *args, **kwargs):
+            return None
+
+        def send_blueprint(self, *args, **kwargs):
+            return None
+
+        def set_time(self, *args, **kwargs):
+            return None
+
+        def SeriesLines(self, *args, **kwargs):
+            return SimpleNamespace()
+
+        def TextDocument(self, text, **kwargs):
+            return SimpleNamespace(_text=str(text))
+
+        def BarChart(self, vals):
+            return SimpleNamespace(_bars=[float(v) for v in vals])
+
+        def Scalars(self, val):
+            return SimpleNamespace(_val=val)
+
+        def Image(self, *args, **kwargs):
+            return SimpleNamespace()
+
+        def Points3D(self, *args, **kwargs):
+            return SimpleNamespace()
+
+        def Arrows3D(self, *args, **kwargs):
+            return SimpleNamespace()
+
+        def log(self, entity, obj, **kwargs):
+            if entity == "challenge/reveal" and hasattr(obj, "_text"):
+                logged_reveal_docs.append(obj._text)
+            elif entity == "challenge/probabilities/bars" and hasattr(obj, "_bars"):
+                logged_bar_vals.append(obj._bars)
+
+    monkeypatch.setattr(challenge_runner, "_import_rerun", lambda: (_SpyRR(), SimpleNamespace()))
+    monkeypatch.setattr(challenge_runner, "_connect_or_spawn_rerun", lambda *a, **kw: None)
+    monkeypatch.setattr(challenge_runner, "build_challenge_blueprint", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(challenge_runner, "log_finger_frame", lambda *a, **kw: None)
+
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=all_frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([worker], specs, {n: (worker, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    # Trigger repeated Rerun card refreshes ('r' / blocked 'y') after reveals!
+    n1 = len(one_pinch)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_TerminalKeyReader",
+        lambda: _ScriptedKeyReader({n1 - 5: "r", 2 * n1 - 6: "y", 2 * n1 - 3: "r", 3 * n1 - 6: "y"}, worker),
+    )
+
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "abstain_e2e_state.npz",
+        live_dataset_dir=tmp_path / "abstain_e2e_live",
+        blind=True,
+        audio=True,
+        spawn=False,
+        no_viewer=False,
+        votes=1,
+        telemetry_log_path=tmp_path / "abstain_e2e_telem.jsonl",
+        frozen_eval=True,
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    # Check all post-startup live reveal/feedback lines (after the static [1]..[6] startup menu)
+    idx_first_abstain = stdout.index("[ABSTAIN")
+    live_section = stdout[idx_first_abstain:]
+    assert "[ABSTAIN · UNCERTAIN" in live_section
+    assert live_section.count("[ABSTAIN · NOT BREAD") == 2
+    _assert_no_leak(live_section, context="live terminal stdout during abstentions")
+
+    assert len(spoken_calls) == 3
+    for idx, line in enumerate(spoken_calls):
+        _assert_no_leak(line, context=f"voice line #{idx}")
+
+    # Every single reveal card logged (initial + repeated refreshes) must be leak-free
+    assert len(logged_reveal_docs) >= 7
+    for idx, doc in enumerate(logged_reveal_docs):
+        _assert_no_leak(_strip_static_chrome(doc), context=f"Rerun challenge/reveal refresh #{idx}")
+
+    # Probability bar chart must log all zeros on every abstaining reveal
+    assert len(logged_bar_vals) == 3
+    for idx, bars in enumerate(logged_bar_vals):
+        assert all(v == 0.0 for v in bars), f"Probability bars leaked non-zero values on abstain #{idx}: {bars}"
+
+
+def test_calibrate_bread_envelopes_ci_consistency_without_external_cache(tmp_path: Path):
+    """CI-safe structural & functional consistency check for scripts/calibrate_bread_envelopes.py
+    and DEFAULT_GEN5_BREAD_ENVELOPES (zero dependency on /Users/yclau/.cache).
+    """
+    import importlib.util
+    import zipfile
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "calibrate_bread_envelopes.py"
+    assert script_path.exists()
+    spec = importlib.util.spec_from_file_location("calibrate_bread_envelopes", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    model = load_tactile_model(SHIPPED_V2_PATH)
+    global_thr = float(model.ood_threshold[0])
+
+    # 1. Shipped DEFAULT_GEN5_BREAD_ENVELOPES matches all 6 shipped TacNetV2 classes & sane bounds
+    shipped = challenge_runner.DEFAULT_GEN5_BREAD_ENVELOPES
+    assert set(shipped.keys()) == set(model.class_names)
+    for cls_name, env in shipped.items():
+        assert 0.0 < env.max_ood_distance <= global_thr + 1e-6, cls_name
+        assert env.min_force_norm_compliance > 0.0, cls_name
+        assert env.max_peak_fz_n > 0.0, cls_name
+        assert env.min_peak_area_mm2 == pytest.approx(mod.DEFAULT_MIN_PEAK_AREA_MM2)
+
+    # 2. Build a tiny local shift zip covering all 6 classes from in-repo recorded fixtures
+    #    (including a duplicate SHA to verify deduplication) and run calibrate_envelopes end-to-end.
+    manifest = _load_recorded_fixture_manifest()
+    fixture_files = {e["ground_truth_class"]: e for e in manifest["fixtures"]}
+    shift_zip = tmp_path / "shifts" / "2026-12-28" / "ci_test_shift.zip"
+    shift_zip.parent.mkdir(parents=True, exist_ok=True)
+    episodes_manifest = []
+    with zipfile.ZipFile(shift_zip, "w") as zf:
+        for idx, cls_name in enumerate(model.class_names):
+            sku, fr = cls_name.split("|", 1)
+            src = fixture_files.get(cls_name) or next(iter(fixture_files.values()))
+            npz_bytes = (RECORDED_FIXTURE_DIR / src["file"]).read_bytes()
+            ep_npz = f"ep_{idx:02d}.npz"
+            ep_meta = f"ep_{idx:02d}.json"
+            sha = f"ci_sha_{idx:02d}"
+            zf.writestr(ep_npz, npz_bytes)
+            zf.writestr(ep_meta, json.dumps({"product_identity": sku, "freshness": fr, "is_replay": False}))
+            episodes_manifest.append(
+                {
+                    "data_quality_status": "GOLD",
+                    "raw_tactile_sha256": sha,
+                    "npz_file": ep_npz,
+                    "meta_file": ep_meta,
+                }
+            )
+            # Duplicate entry with same SHA must be deduplicated cleanly
+            episodes_manifest.append(
+                {
+                    "data_quality_status": "GOLD",
+                    "raw_tactile_sha256": sha,
+                    "npz_file": ep_npz,
+                    "meta_file": ep_meta,
+                }
+            )
+        zf.writestr(
+            "manifest.json",
+            json.dumps({"finger_names": list(src["finger_names"]), "episodes": episodes_manifest}),
+        )
+
+    cal_envs, uniq = mod.calibrate_envelopes(tmp_path, SHIPPED_V2_PATH, dates=("2026-12-28",))
+    assert set(cal_envs.keys()) == set(model.class_names)
+    for cls_name in model.class_names:
+        assert uniq[cls_name] == 1, f"Expected deduplicated count 1 for {cls_name}, got {uniq[cls_name]}"
+        assert cal_envs[cls_name]["n_views"] == 2  # 2F + 4F view
+        assert 0.0 < cal_envs[cls_name]["max_ood_distance"] <= global_thr + 1e-6
