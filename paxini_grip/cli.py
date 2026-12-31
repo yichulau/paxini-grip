@@ -450,38 +450,42 @@ def cmd_challenge(a):
     from . import challenge_runner
 
     ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
-    rc = challenge_runner.run_paper_bag_challenge(
-        model_path=a.model,
-        online_state_path=a.online_state,
-        live_dataset_dir=a.live_dataset,
-        reset_online=a.reset_online,
-        ports=ports,
-        baud=a.baud,
-        calibrate=a.calibrate,
-        camera_index=a.camera,
-        blind=a.blind,
-        audio=a.audio,
-        threshold_n=a.threshold_n,
-        threshold_lsb=a.threshold_lsb,
-        sensor_part=a.sensor_part,
-        auto_tare=not a.no_auto_tare,
-        show_arrows=not a.no_arrows,
-        spawn=a.spawn,
-        no_viewer=a.no_viewer,
-        votes=a.votes,
-        min_confidence=a.min_confidence,
-        min_margin_pp=a.min_margin,
-        telemetry_log_path=a.telemetry_log,
-        mode=a.mode,
-        explore=a.explore,
-        game_mode=a.game,
-        min_touches=a.min_touches,
-        max_touches=a.max_touches,
-        require_both_fingers=a.pinch,
-        fuse_vlm=not a.no_fuse_vlm,
-        record_verified=a.record_verified,
-        operator_id=a.operator,
-    )
+    try:
+        rc = challenge_runner.run_paper_bag_challenge(
+            model_path=a.model,
+            online_state_path=a.online_state,
+            live_dataset_dir=a.live_dataset,
+            reset_online=a.reset_online,
+            ports=ports,
+            baud=a.baud,
+            calibrate=a.calibrate,
+            camera_index=a.camera,
+            blind=a.blind,
+            audio=a.audio,
+            threshold_n=a.threshold_n,
+            threshold_lsb=a.threshold_lsb,
+            sensor_part=a.sensor_part,
+            auto_tare=not a.no_auto_tare,
+            show_arrows=not a.no_arrows,
+            spawn=a.spawn,
+            no_viewer=a.no_viewer,
+            votes=a.votes,
+            min_confidence=a.min_confidence,
+            min_margin_pp=a.min_margin,
+            telemetry_log_path=a.telemetry_log,
+            mode=("eval" if a.frozen_eval else a.mode),
+            frozen_eval=a.frozen_eval,
+            explore=a.explore,
+            game_mode=a.game,
+            min_touches=a.min_touches,
+            max_touches=a.max_touches,
+            require_both_fingers=a.pinch,
+            fuse_vlm=not a.no_fuse_vlm,
+            record_verified=a.record_verified,
+            operator_id=a.operator,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(f"ERROR: {exc}")
     if rc:
         sys.exit(rc)
 
@@ -1388,6 +1392,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-margin", type=float, default=10.0, help="minimum top-1 vs top-2 margin in percentage points before flagging UNCERTAIN (default: 10.0)")
     p.add_argument("--telemetry-log", type=Path, default=None, help="optional JSONL path for automatic per-squeeze telemetry logging")
     p.add_argument("--mode", choices=["learn", "eval"], default="learn", help="learn (live Tier-1 adaptation) or eval (strictly frozen model scoreboard)")
+    p.add_argument(
+        "--frozen-eval",
+        action="store_true",
+        help="isolated frozen-model evaluation mode (no online state load/save, zero adaptation updates; implies --mode eval)",
+    )
     p.add_argument("--game", action="store_true", help="open interactive Game / Dev views in a dedicated Rerun window (frozen, blind exploration)")
     p.add_argument("--explore", action="store_true", help="enable Gen-4 Active Tactile Exploration mode (multi-point + adaptive surface slide)")
     p.add_argument("--min-touches", type=int, default=3, help="minimum touches per exploration in --explore mode (default: 3)")

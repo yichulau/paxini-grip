@@ -2074,6 +2074,7 @@ def run_paper_bag_challenge(
     min_margin_pp: float = 10.0,
     telemetry_log_path: Optional[Path] = None,
     mode: str = "learn",
+    frozen_eval: bool = False,
     explore: bool = False,
     min_touches: int = 3,
     max_touches: int = 5,
@@ -2086,7 +2087,6 @@ def run_paper_bag_challenge(
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
     eval_tracker = None
-    is_eval_mode = False
     game = game_view = None
     if game_mode:
         if no_viewer or camera_index is not None:
@@ -2096,6 +2096,17 @@ def run_paper_bag_challenge(
         from .game_session import GameSession
         from .rerun_ui import GameViewer
         blind, explore, mode = True, True, "eval"
+    if frozen_eval:
+        mode = "eval"
+    run_mode = str(mode or "learn").strip().lower()
+    if run_mode not in ("learn", "eval"):
+        raise ValueError(f"Unsupported challenge mode {mode!r}; expected 'learn' or 'eval'.")
+    is_eval_mode = (run_mode == "eval") or bool(frozen_eval) or bool(game_mode)
+    if is_eval_mode and reset_online:
+        raise ValueError(
+            "Frozen evaluation mode (--mode eval / --frozen-eval) never modifies online state. Omit --reset-online."
+        )
+
     model_p = Path(model_path)
     state_p = Path(online_state_path)
     live_dir = Path(live_dataset_dir)
@@ -2106,28 +2117,45 @@ def run_paper_bag_challenge(
         backbone = load_tactile_model(model_p)
         print(
             f"Loaded {type(backbone).__name__} Gen {backbone.model_generation} from {model_p} "
-            f"({len(backbone.class_names)} classes)"
+            f"({len(backbone.class_names)} classes)",
+            flush=True,
         )
     else:
-        if game_mode:
+        if game_mode or is_eval_mode:
             raise FileNotFoundError(model_p)
         backbone = TacNet91Hz.create_bootstrap_model()
-        print(f"Model {model_p} not found — running physics-calibrated Bootstrap TacNet91Hz (Gen 0)")
+        print(f"Model {model_p} not found — running physics-calibrated Bootstrap TacNet91Hz (Gen 0)", flush=True)
 
     adapter = OnlineRecursiveAdapter(backbone)
-    if reset_online:
+    bb_fp = str(adapter.telemetry().get("backbone_fingerprint") or backbone.backbone_fingerprint())
+    model_banner = getattr(backbone, "model_banner", None)
+    model_sha256 = getattr(backbone, "model_sha256", None)
+    if model_banner:
+        print(f"Model banner         : {model_banner}", flush=True)
+    if model_sha256:
+        verify_note = ""
+        if hasattr(backbone, "canonical_model_sha256"):
+            recomputed_sha = backbone.canonical_model_sha256()
+            verify_note = " [VERIFIED]" if recomputed_sha == model_sha256 else f" [MISMATCH: computed={recomputed_sha}]"
+        print(f"Model SHA-256        : {model_sha256}{verify_note}", flush=True)
+    print(f"Backbone fingerprint : {bb_fp}", flush=True)
+
+    if is_eval_mode:
+        print("Online adaptation    : DISABLED (isolated frozen eval — online state untouched)", flush=True)
+    elif reset_online:
         adapter.reset_online()
         if state_p.exists():
             try:
                 state_p.unlink()
             except OSError:
                 pass
-        print("Reset Tier-1 online state (--reset-online).")
+        print("Reset Tier-1 online state (--reset-online).", flush=True)
     elif not game_mode and state_p.exists():
         if adapter.load_state(state_p):
             print(
                 f"Restored Tier-1 online state from {state_p} "
-                f"({adapter.online_updates} updates, enrolled={adapter.enrolled_classes})"
+                f"({adapter.online_updates} updates, enrolled={adapter.enrolled_classes})",
+                flush=True,
             )
 
     rr = None
@@ -2207,10 +2235,6 @@ def run_paper_bag_challenge(
             if rr is not None:
                 log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, zero_pts, show_arrows=show_arrows)
 
-        run_mode = str(mode or "learn").strip().lower()
-        if run_mode not in ("learn", "eval"):
-            run_mode = "learn"
-        is_eval_mode = (run_mode == "eval")
         is_blind_now = True if (blind or cam_worker is None) else False
         latest_pred: Optional[BlindPrediction] = None
         latest_uncertain = False

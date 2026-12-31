@@ -1,0 +1,632 @@
+{
+  "generated_utc": "2026-12-31T10:18:01.276219+00:00",
+  "host_platform": "macOS-15.6-arm64-arm-64bit",
+  "python_version": "3.12.16",
+  "base_commit_verified": "c7757d69377c2c13584b29666b63a96da607a7d6",
+  "negatives_file": {
+    "path": "/Users/yclau/.cache/paxini-negatives/challenge_eval_20261231_163835.jsonl",
+    "sha256": "b82b8bfcbf270c9c7b890bb6271874f7554cf62f326ec129ade57d0b6fa41aa0",
+    "sha256_prefix_b82b8bfc_verified": true,
+    "size_bytes": 30002,
+    "total_touches": 24,
+    "time_range_utc": [
+      "2026-12-31T08:38:43.694+00:00",
+      "2026-12-31T08:40:18.211+00:00"
+    ],
+    "recorded_source_model": "Frozen Gen 5 (models/bakery_tacnet_v2.npz; logged ood_threshold=21.334 vs checkpoint 21.3335)",
+    "recorded_fingers": [
+      "Index-Tip",
+      "Middle-Tip"
+    ],
+    "schema_top_level_keys": [
+      "confidence_pct",
+      "decision",
+      "gap_pp",
+      "is_ood",
+      "is_uncertain",
+      "ood_distance",
+      "ood_threshold",
+      "per_finger_max_area_mm2",
+      "per_finger_peak_fz_n",
+      "physics_summary",
+      "probabilities_pct",
+      "qa_status",
+      "runner_up",
+      "sensor_faults",
+      "session_s",
+      "source",
+      "top_candidate",
+      "utc",
+      "votes"
+    ],
+    "schema_physics_summary_keys": [
+      "active_fingers",
+      "compliance_mm2_per_n",
+      "crackle_drops",
+      "crackle_fft_power",
+      "duration_s",
+      "finger_area_cv",
+      "finger_onset_lag_s",
+      "finger_shear_cv",
+      "fresh_prob_pct",
+      "hysteresis_pct",
+      "peak_fxy_n",
+      "peak_fz_n",
+      "peak_kpa_per_n",
+      "relax_pct",
+      "shear_ratio_mu",
+      "springback_pct",
+      "stale_prob_pct",
+      "taxel_cv"
+    ],
+    "schema_probabilities_keys": [
+      "croissant|verified_fresh",
+      "croissant|verified_stale",
+      "soft_bun|verified_fresh",
+      "soft_bun|verified_stale",
+      "white_sandwich_bread|verified_fresh",
+      "white_sandwich_bread|verified_stale"
+    ],
+    "contains_raw_91hz_taxels_or_wrench": false,
+    "contains_x_seq_or_x_spatial_or_full_x_phys": false,
+    "shortcut_defended_preprocessing_applicable": false,
+    "shortcut_defended_preprocessing_note": "NOT APPLICABLE to challenge_eval_20261231_163835.jsonl because raw per-frame taxels (T, F, 85, 3), wrench (T, F, 3), timestamps_s (T,), and pre-contact resting frames are not logged in the telemetry JSONL. Shortcut-defended vs raw preprocessing impact IS quantified below on the Studio 20-probe synthetic empty-pinch benchmark.",
+    "physics_summary_distribution": {
+      "peak_fz_n": {
+        "min": 1.1,
+        "median": 3.95,
+        "mean": 4.775,
+        "max": 12.3
+      },
+      "compliance_mm2_per_n": {
+        "min": 2.92,
+        "median": 11.015,
+        "mean": 16.4688,
+        "max": 61.7
+      },
+      "duration_s": {
+        "min": 0.314,
+        "median": 0.823,
+        "mean": 0.8529,
+        "max": 2.524
+      },
+      "shear_ratio_mu": {
+        "min": 0.348,
+        "median": 0.969,
+        "mean": 1.0173,
+        "max": 2.474
+      },
+      "hysteresis_pct": {
+        "min": 1.0,
+        "median": 30.2,
+        "mean": 40.1708,
+        "max": 99.9
+      },
+      "springback_pct": {
+        "min": 0.1,
+        "median": 69.8,
+        "mean": 59.8292,
+        "max": 99.0
+      },
+      "crackle_drops": {
+        "min": 0.0,
+        "median": 0.5,
+        "mean": 1.25,
+        "max": 5.0
+      },
+      "active_fingers": {
+        "min": 1.0,
+        "median": 2.0,
+        "mean": 1.9167,
+        "max": 2.0
+      }
+    }
+  },
+  "hard_surface_real_openset_eval": {
+    "Frozen_Gen5": {
+      "status": "EVALUATED_FROM_LOGGED_GEN5_TELEMETRY",
+      "evaluation_mode": "Direct live Gen 5 forward-pass outputs logged during 2F (Index-Tip + Middle-Tip) hard-surface eval session",
+      "touches_evaluated": 24,
+      "ood_threshold_model": 21.3335,
+      "ood_threshold_logged": [
+        21.334
+      ],
+      "rejected_ood_alone_count": 1,
+      "rejected_ood_alone_rate": 0.0417,
+      "rejected_ood_or_conf80_count": 14,
+      "rejected_ood_or_conf80_rate": 0.5833,
+      "rejected_challenge_certainty_gate_count": 7,
+      "rejected_challenge_certainty_gate_rate": 0.2917,
+      "accepted_false_bread_count": 17,
+      "accepted_false_bread_rate": 0.7083,
+      "mean_confidence": 0.6652,
+      "max_confidence": 0.9449,
+      "mean_margin": 0.5189,
+      "min_margin": 0.0699,
+      "mean_ood_distance": 13.3828,
+      "median_ood_distance": 13.644,
+      "max_ood_distance": 23.369,
+      "decision_counts": {
+        "white_sandwich_bread|verified_stale": 14,
+        "white_sandwich_bread|verified_fresh": 2,
+        "unknown": 1,
+        "uncertain": 6,
+        "soft_bun|verified_fresh": 1
+      },
+      "top_candidate_counts": {
+        "white_sandwich_bread|verified_stale": 17,
+        "white_sandwich_bread|verified_fresh": 3,
+        "croissant|verified_fresh": 1,
+        "croissant|verified_stale": 1,
+        "soft_bun|verified_fresh": 2
+      },
+      "qa_status_counts": {
+        "REJECT": 14,
+        "PASS": 3,
+        "UNKNOWN": 1,
+        "UNCERTAIN": 6
+      }
+    },
+    "A_prime": {
+      "status": "BLOCKED_MISSING_RAW_WAVEFORMS",
+      "touches_evaluated": 0,
+      "source_jsonl_touches": 24,
+      "ood_threshold_model": 10.8508,
+      "reason": "challenge_eval_20261231_163835.jsonl is a post-inference Gen 5 telemetry log containing only 16 scalar physics_summary fields + Gen 5 probabilities/OOD distance. It does NOT store raw 91 Hz taxels (T, F, 85, 3), wrench (T, F, 3), timestamps_s (T,), x_seq (6, 64), x_spatial (10, 85), or full 40-dim x_phys required by TacNetV2.forward() or apply_shortcut_defences(). No companion raw .npz episodes exist under /Users/yclau/.cache/paxini-negatives/."
+    },
+    "B_prime_scratch": {
+      "status": "BLOCKED_MISSING_RAW_WAVEFORMS",
+      "touches_evaluated": 0,
+      "source_jsonl_touches": 24,
+      "ood_threshold_model": 8.8779,
+      "reason": "challenge_eval_20261231_163835.jsonl is a post-inference Gen 5 telemetry log containing only 16 scalar physics_summary fields + Gen 5 probabilities/OOD distance. It does NOT store raw 91 Hz taxels (T, F, 85, 3), wrench (T, F, 3), timestamps_s (T,), x_seq (6, 64), x_spatial (10, 85), or full 40-dim x_phys required by TacNetV2.forward() or apply_shortcut_defences(). No companion raw .npz episodes exist under /Users/yclau/.cache/paxini-negatives/."
+    },
+    "B_prime_finetune": {
+      "status": "BLOCKED_MISSING_RAW_WAVEFORMS",
+      "touches_evaluated": 0,
+      "source_jsonl_touches": 24,
+      "ood_threshold_model": 7.8594,
+      "reason": "challenge_eval_20261231_163835.jsonl is a post-inference Gen 5 telemetry log containing only 16 scalar physics_summary fields + Gen 5 probabilities/OOD distance. It does NOT store raw 91 Hz taxels (T, F, 85, 3), wrench (T, F, 3), timestamps_s (T,), x_seq (6, 64), x_spatial (10, 85), or full 40-dim x_phys required by TacNetV2.forward() or apply_shortcut_defences(). No companion raw .npz episodes exist under /Users/yclau/.cache/paxini-negatives/."
+    },
+    "E_prime_scratch": {
+      "status": "BLOCKED_MISSING_RAW_WAVEFORMS",
+      "touches_evaluated": 0,
+      "source_jsonl_touches": 24,
+      "ood_threshold_model": 23.4995,
+      "reason": "challenge_eval_20261231_163835.jsonl is a post-inference Gen 5 telemetry log containing only 16 scalar physics_summary fields + Gen 5 probabilities/OOD distance. It does NOT store raw 91 Hz taxels (T, F, 85, 3), wrench (T, F, 3), timestamps_s (T,), x_seq (6, 64), x_spatial (10, 85), or full 40-dim x_phys required by TacNetV2.forward() or apply_shortcut_defences(). No companion raw .npz episodes exist under /Users/yclau/.cache/paxini-negatives/."
+    },
+    "E_prime_finetune": {
+      "status": "BLOCKED_MISSING_RAW_WAVEFORMS",
+      "touches_evaluated": 0,
+      "source_jsonl_touches": 24,
+      "ood_threshold_model": 10.5222,
+      "reason": "challenge_eval_20261231_163835.jsonl is a post-inference Gen 5 telemetry log containing only 16 scalar physics_summary fields + Gen 5 probabilities/OOD distance. It does NOT store raw 91 Hz taxels (T, F, 85, 3), wrench (T, F, 3), timestamps_s (T,), x_seq (6, 64), x_spatial (10, 85), or full 40-dim x_phys required by TacNetV2.forward() or apply_shortcut_defences(). No companion raw .npz episodes exist under /Users/yclau/.cache/paxini-negatives/."
+    }
+  },
+  "studio_synthetic_empty_pinch_crosscheck": {
+    "Frozen_Gen5": {
+      "model_path": "models/bakery_tacnet_v2.npz",
+      "defended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 21.3335,
+        "rejected_ood_alone_count": 6,
+        "rejected_ood_alone_rate": 0.3,
+        "rejected_ood_or_conf80_count": 8,
+        "rejected_ood_or_conf80_rate": 0.4,
+        "rejected_challenge_certainty_gate_count": 6,
+        "rejected_challenge_certainty_gate_rate": 0.3,
+        "mean_confidence": 0.85,
+        "max_confidence": 0.9943,
+        "mean_margin": 0.7537,
+        "min_margin": 0.0278,
+        "mean_ood_distance": 18.5454,
+        "max_ood_distance": 24.8967,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 18,
+          "soft_bun|verified_stale": 2
+        }
+      },
+      "raw_undefended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 21.3335,
+        "rejected_ood_alone_count": 1,
+        "rejected_ood_alone_rate": 0.05,
+        "rejected_ood_or_conf80_count": 5,
+        "rejected_ood_or_conf80_rate": 0.25,
+        "rejected_challenge_certainty_gate_count": 1,
+        "rejected_challenge_certainty_gate_rate": 0.05,
+        "mean_confidence": 0.8533,
+        "max_confidence": 0.9536,
+        "mean_margin": 0.765,
+        "min_margin": 0.4156,
+        "mean_ood_distance": 16.0487,
+        "max_ood_distance": 21.406,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 1,
+          "soft_bun|verified_stale": 19
+        }
+      },
+      "colab_l4_defended_reference": {
+        "ood_flag_rate": 0.3,
+        "reject_ood_or_conf80_rate": 0.4,
+        "mean_conf": 0.85,
+        "mean_maha_dist": 18.5453
+      },
+      "matches_colab_l4_exact": true
+    },
+    "A_prime": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_A_prime_f5e872b4.npz",
+      "defended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 10.8508,
+        "rejected_ood_alone_count": 1,
+        "rejected_ood_alone_rate": 0.05,
+        "rejected_ood_or_conf80_count": 7,
+        "rejected_ood_or_conf80_rate": 0.35,
+        "rejected_challenge_certainty_gate_count": 1,
+        "rejected_challenge_certainty_gate_rate": 0.05,
+        "mean_confidence": 0.8221,
+        "max_confidence": 0.9505,
+        "mean_margin": 0.7345,
+        "min_margin": 0.3368,
+        "mean_ood_distance": 8.1302,
+        "max_ood_distance": 12.2437,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 18,
+          "croissant|verified_stale": 2
+        }
+      },
+      "raw_undefended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 10.8508,
+        "rejected_ood_alone_count": 19,
+        "rejected_ood_alone_rate": 0.95,
+        "rejected_ood_or_conf80_count": 20,
+        "rejected_ood_or_conf80_rate": 1.0,
+        "rejected_challenge_certainty_gate_count": 19,
+        "rejected_challenge_certainty_gate_rate": 0.95,
+        "mean_confidence": 0.6456,
+        "max_confidence": 0.8678,
+        "mean_margin": 0.3523,
+        "min_margin": 0.0604,
+        "mean_ood_distance": 14.6957,
+        "max_ood_distance": 17.7126,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 4,
+          "soft_bun|verified_stale": 16
+        }
+      },
+      "colab_l4_defended_reference": {
+        "ood_flag_rate": 0.05,
+        "reject_ood_or_conf80_rate": 0.35,
+        "mean_conf": 0.8221,
+        "mean_maha_dist": 8.1302
+      },
+      "matches_colab_l4_exact": true
+    },
+    "B_prime_scratch": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_best_scratch_B_prime_scratch_f5e872b4.npz",
+      "defended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 8.8779,
+        "rejected_ood_alone_count": 16,
+        "rejected_ood_alone_rate": 0.8,
+        "rejected_ood_or_conf80_count": 18,
+        "rejected_ood_or_conf80_rate": 0.9,
+        "rejected_challenge_certainty_gate_count": 18,
+        "rejected_challenge_certainty_gate_rate": 0.9,
+        "mean_confidence": 0.8915,
+        "max_confidence": 0.9723,
+        "mean_margin": 0.851,
+        "min_margin": 0.2832,
+        "mean_ood_distance": 10.5203,
+        "max_ood_distance": 15.0239,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 18,
+          "croissant|verified_stale": 2
+        }
+      },
+      "raw_undefended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 8.8779,
+        "rejected_ood_alone_count": 18,
+        "rejected_ood_alone_rate": 0.9,
+        "rejected_ood_or_conf80_count": 18,
+        "rejected_ood_or_conf80_rate": 0.9,
+        "rejected_challenge_certainty_gate_count": 18,
+        "rejected_challenge_certainty_gate_rate": 0.9,
+        "mean_confidence": 0.8816,
+        "max_confidence": 0.9423,
+        "mean_margin": 0.823,
+        "min_margin": 0.6047,
+        "mean_ood_distance": 11.5969,
+        "max_ood_distance": 18.121,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 20
+        }
+      },
+      "colab_l4_defended_reference": {
+        "ood_flag_rate": 0.8,
+        "reject_ood_or_conf80_rate": 0.9,
+        "mean_conf": 0.8915,
+        "mean_maha_dist": 10.5203
+      },
+      "matches_colab_l4_exact": true
+    },
+    "B_prime_finetune": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_best_finetune_B_prime_finetune_f5e872b4.npz",
+      "defended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 7.8594,
+        "rejected_ood_alone_count": 18,
+        "rejected_ood_alone_rate": 0.9,
+        "rejected_ood_or_conf80_count": 18,
+        "rejected_ood_or_conf80_rate": 0.9,
+        "rejected_challenge_certainty_gate_count": 18,
+        "rejected_challenge_certainty_gate_rate": 0.9,
+        "mean_confidence": 0.9347,
+        "max_confidence": 0.9996,
+        "mean_margin": 0.8829,
+        "min_margin": 0.1984,
+        "mean_ood_distance": 10.1632,
+        "max_ood_distance": 12.8547,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 17,
+          "soft_bun|verified_stale": 3
+        }
+      },
+      "raw_undefended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 7.8594,
+        "rejected_ood_alone_count": 14,
+        "rejected_ood_alone_rate": 0.7,
+        "rejected_ood_or_conf80_count": 14,
+        "rejected_ood_or_conf80_rate": 0.7,
+        "rejected_challenge_certainty_gate_count": 14,
+        "rejected_challenge_certainty_gate_rate": 0.7,
+        "mean_confidence": 0.9868,
+        "max_confidence": 0.997,
+        "mean_margin": 0.9784,
+        "min_margin": 0.9236,
+        "mean_ood_distance": 8.3148,
+        "max_ood_distance": 12.32,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 1,
+          "soft_bun|verified_stale": 19
+        }
+      },
+      "colab_l4_defended_reference": {
+        "ood_flag_rate": 0.9,
+        "reject_ood_or_conf80_rate": 0.9,
+        "mean_conf": 0.9347,
+        "mean_maha_dist": 10.1632
+      },
+      "matches_colab_l4_exact": true
+    },
+    "E_prime_scratch": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_E_prime_scratch_f5e872b4.npz",
+      "defended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 23.4995,
+        "rejected_ood_alone_count": 0,
+        "rejected_ood_alone_rate": 0.0,
+        "rejected_ood_or_conf80_count": 2,
+        "rejected_ood_or_conf80_rate": 0.1,
+        "rejected_challenge_certainty_gate_count": 2,
+        "rejected_challenge_certainty_gate_rate": 0.1,
+        "mean_confidence": 0.8655,
+        "max_confidence": 0.9522,
+        "mean_margin": 0.7911,
+        "min_margin": 0.1414,
+        "mean_ood_distance": 12.6316,
+        "max_ood_distance": 20.4253,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 20
+        }
+      },
+      "raw_undefended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 23.4995,
+        "rejected_ood_alone_count": 0,
+        "rejected_ood_alone_rate": 0.0,
+        "rejected_ood_or_conf80_count": 0,
+        "rejected_ood_or_conf80_rate": 0.0,
+        "rejected_challenge_certainty_gate_count": 0,
+        "rejected_challenge_certainty_gate_rate": 0.0,
+        "mean_confidence": 0.9034,
+        "max_confidence": 0.9467,
+        "mean_margin": 0.8685,
+        "min_margin": 0.7517,
+        "mean_ood_distance": 12.9356,
+        "max_ood_distance": 17.9615,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 20
+        }
+      },
+      "colab_l4_defended_reference": {
+        "ood_flag_rate": 0.0,
+        "reject_ood_or_conf80_rate": 0.1,
+        "mean_conf": 0.8655,
+        "mean_maha_dist": 12.6316
+      },
+      "matches_colab_l4_exact": true
+    },
+    "E_prime_finetune": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_E_prime_finetune_f5e872b4.npz",
+      "defended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 10.5222,
+        "rejected_ood_alone_count": 6,
+        "rejected_ood_alone_rate": 0.3,
+        "rejected_ood_or_conf80_count": 7,
+        "rejected_ood_or_conf80_rate": 0.35,
+        "rejected_challenge_certainty_gate_count": 6,
+        "rejected_challenge_certainty_gate_rate": 0.3,
+        "mean_confidence": 0.9486,
+        "max_confidence": 0.9998,
+        "mean_margin": 0.9178,
+        "min_margin": 0.4909,
+        "mean_ood_distance": 9.9268,
+        "max_ood_distance": 14.8552,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 19,
+          "white_sandwich_bread|verified_fresh": 1
+        }
+      },
+      "raw_undefended_probes": {
+        "touches_evaluated": 20,
+        "ood_threshold": 10.5222,
+        "rejected_ood_alone_count": 2,
+        "rejected_ood_alone_rate": 0.1,
+        "rejected_ood_or_conf80_count": 4,
+        "rejected_ood_or_conf80_rate": 0.2,
+        "rejected_challenge_certainty_gate_count": 2,
+        "rejected_challenge_certainty_gate_rate": 0.1,
+        "mean_confidence": 0.9266,
+        "max_confidence": 0.9858,
+        "mean_margin": 0.8825,
+        "min_margin": 0.4517,
+        "mean_ood_distance": 8.2648,
+        "max_ood_distance": 13.7199,
+        "top_candidate_counts": {
+          "soft_bun|verified_fresh": 1,
+          "soft_bun|verified_stale": 19
+        }
+      },
+      "colab_l4_defended_reference": {
+        "ood_flag_rate": 0.3,
+        "reject_ood_or_conf80_rate": 0.35,
+        "mean_conf": 0.9486,
+        "mean_maha_dist": 9.9268
+      },
+      "matches_colab_l4_exact": true
+    }
+  },
+  "cli_load_and_banner_verification": {
+    "A_prime": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_A_prime_f5e872b4.npz",
+      "file_sha256": "29857671bc1b037e3eb4e58f7e9db0e9d803f5324fe42360f86d5871109ea052",
+      "meta_file_sha256": "29857671bc1b037e3eb4e58f7e9db0e9d803f5324fe42360f86d5871109ea052",
+      "file_sha256_matches_meta": true,
+      "npz_has_model_banner": true,
+      "npz_has_model_sha256": true,
+      "model_banner": "PAXINI TacNetV2 | candidate=A_prime | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1600 | indep_val_sim2F_IM=0.1600 | model_sha256=6f7a43fc83e2ca84",
+      "model_sha256_embedded": "6f7a43fc83e2ca845df408e2cf0ff57cc1193cdfa0265547cdc69fca009dc529",
+      "model_sha256_recomputed": "6f7a43fc83e2ca845df408e2cf0ff57cc1193cdfa0265547cdc69fca009dc529",
+      "model_sha256_verified": true,
+      "backbone_fingerprint_ws_a_canonical": "857a952bef4a2c9f6f41b0b86c5bb28dbe73d8271e2b1a937de98839486c4054",
+      "backbone_fingerprint_round2_meta": "3c664c06f83b3e873561b236d289552023dc367903d90c22d2917056dc1b8201",
+      "backbone_fingerprint_format_note": "WS-A canonical TacNetV2.backbone_fingerprint() uses length-prefixed `<f4` array headers (`\\x00{k}:{shape}:{len}:`); Round 2 export script wrote legacy unseparated `str(arr.shape)` into `_meta.json`. Runtime adapter & CLI use WS-A canonical `backbone_fingerprint()`.",
+      "cli_command": ".venv/bin/python -m paxini_grip.cli challenge --model models/candidates/ws_d_round2/tacnet_v2_A_prime_f5e872b4.npz --frozen-eval",
+      "cli_exit_code": 1,
+      "cli_exit_reason": "Expected exit 1 after model load & banner verification: no physical Paxini USB serial glove attached on Mac Studio",
+      "banner_printed": true,
+      "embedded_hash_printed_and_verified": true,
+      "backbone_fingerprint_printed": true,
+      "frozen_eval_isolation_printed": true,
+      "zero_python_traceback": true,
+      "stdout": "Loaded TacNetV2 Gen 6 from models/candidates/ws_d_round2/tacnet_v2_A_prime_f5e872b4.npz (6 classes)\nModel banner         : PAXINI TacNetV2 | candidate=A_prime | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1600 | indep_val_sim2F_IM=0.1600 | model_sha256=6f7a43fc83e2ca84\nModel SHA-256        : 6f7a43fc83e2ca845df408e2cf0ff57cc1193cdfa0265547cdc69fca009dc529 [VERIFIED]\nBackbone fingerprint : 857a952bef4a2c9f6f41b0b86c5bb28dbe73d8271e2b1a937de98839486c4054\nOnline adaptation    : DISABLED (isolated frozen eval \u2014 online state untouched)",
+      "stderr": "No Paxini USB serial ports found (COM*, /dev/cu.usbmodem*, /dev/cu.usbserial*, /dev/ttyACM*).\nPlug in 1 board (2 fingertips) or 2 boards (4 fingertips) and retry."
+    },
+    "B_prime_scratch": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_best_scratch_B_prime_scratch_f5e872b4.npz",
+      "file_sha256": "837aa2d1ce9a2c3404a07835dbe2477f9919adce4e064204cd9e9d80ab4548f7",
+      "meta_file_sha256": "837aa2d1ce9a2c3404a07835dbe2477f9919adce4e064204cd9e9d80ab4548f7",
+      "file_sha256_matches_meta": true,
+      "npz_has_model_banner": true,
+      "npz_has_model_sha256": true,
+      "model_banner": "PAXINI TacNetV2 | candidate=B_prime_scratch | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1853 | indep_val_sim2F_IM=0.1747 | model_sha256=20f4b28f96a3b940",
+      "model_sha256_embedded": "20f4b28f96a3b9407f2efbe010b3e33bbbf3c4214bba78cc7f24347a6b919351",
+      "model_sha256_recomputed": "20f4b28f96a3b9407f2efbe010b3e33bbbf3c4214bba78cc7f24347a6b919351",
+      "model_sha256_verified": true,
+      "backbone_fingerprint_ws_a_canonical": "c5c5ca8de050dcffa3e22f89852ed8fd55a181e8cf98de9af3016a646238b518",
+      "backbone_fingerprint_round2_meta": "35f0801a8edbb00add34adc0a977f7a121ad3b5ef6407dfd15e99dec3d8b6d5b",
+      "backbone_fingerprint_format_note": "WS-A canonical TacNetV2.backbone_fingerprint() uses length-prefixed `<f4` array headers (`\\x00{k}:{shape}:{len}:`); Round 2 export script wrote legacy unseparated `str(arr.shape)` into `_meta.json`. Runtime adapter & CLI use WS-A canonical `backbone_fingerprint()`.",
+      "cli_command": ".venv/bin/python -m paxini_grip.cli challenge --model models/candidates/ws_d_round2/tacnet_v2_best_scratch_B_prime_scratch_f5e872b4.npz --frozen-eval",
+      "cli_exit_code": 1,
+      "cli_exit_reason": "Expected exit 1 after model load & banner verification: no physical Paxini USB serial glove attached on Mac Studio",
+      "banner_printed": true,
+      "embedded_hash_printed_and_verified": true,
+      "backbone_fingerprint_printed": true,
+      "frozen_eval_isolation_printed": true,
+      "zero_python_traceback": true,
+      "stdout": "Loaded TacNetV2 Gen 6 from models/candidates/ws_d_round2/tacnet_v2_best_scratch_B_prime_scratch_f5e872b4.npz (6 classes)\nModel banner         : PAXINI TacNetV2 | candidate=B_prime_scratch | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1853 | indep_val_sim2F_IM=0.1747 | model_sha256=20f4b28f96a3b940\nModel SHA-256        : 20f4b28f96a3b9407f2efbe010b3e33bbbf3c4214bba78cc7f24347a6b919351 [VERIFIED]\nBackbone fingerprint : c5c5ca8de050dcffa3e22f89852ed8fd55a181e8cf98de9af3016a646238b518\nOnline adaptation    : DISABLED (isolated frozen eval \u2014 online state untouched)",
+      "stderr": "No Paxini USB serial ports found (COM*, /dev/cu.usbmodem*, /dev/cu.usbserial*, /dev/ttyACM*).\nPlug in 1 board (2 fingertips) or 2 boards (4 fingertips) and retry."
+    },
+    "B_prime_finetune": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_best_finetune_B_prime_finetune_f5e872b4.npz",
+      "file_sha256": "287f06517288fb8ac02291491d9405f8c2a390cf1d4b97ab806e98897b15166d",
+      "meta_file_sha256": "287f06517288fb8ac02291491d9405f8c2a390cf1d4b97ab806e98897b15166d",
+      "file_sha256_matches_meta": true,
+      "npz_has_model_banner": true,
+      "npz_has_model_sha256": true,
+      "model_banner": "PAXINI TacNetV2 | candidate=B_prime_finetune | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.6400 | indep_val_sim2F_IM=0.5347 | model_sha256=71f620f3ad751b31",
+      "model_sha256_embedded": "71f620f3ad751b317cac7e5993af4e4acf6f7d5d3fd41e29d21a5e3ac324ac2c",
+      "model_sha256_recomputed": "71f620f3ad751b317cac7e5993af4e4acf6f7d5d3fd41e29d21a5e3ac324ac2c",
+      "model_sha256_verified": true,
+      "backbone_fingerprint_ws_a_canonical": "e397a9e65c6ffec40db2932b5b550436dc3118fe9fd09e0b32f728080cea6332",
+      "backbone_fingerprint_round2_meta": "191085720a0c2cab1be80b401f65a3f824752b1824b691cbe57dfa998fc2b4eb",
+      "backbone_fingerprint_format_note": "WS-A canonical TacNetV2.backbone_fingerprint() uses length-prefixed `<f4` array headers (`\\x00{k}:{shape}:{len}:`); Round 2 export script wrote legacy unseparated `str(arr.shape)` into `_meta.json`. Runtime adapter & CLI use WS-A canonical `backbone_fingerprint()`.",
+      "cli_command": ".venv/bin/python -m paxini_grip.cli challenge --model models/candidates/ws_d_round2/tacnet_v2_best_finetune_B_prime_finetune_f5e872b4.npz --frozen-eval",
+      "cli_exit_code": 1,
+      "cli_exit_reason": "Expected exit 1 after model load & banner verification: no physical Paxini USB serial glove attached on Mac Studio",
+      "banner_printed": true,
+      "embedded_hash_printed_and_verified": true,
+      "backbone_fingerprint_printed": true,
+      "frozen_eval_isolation_printed": true,
+      "zero_python_traceback": true,
+      "stdout": "Loaded TacNetV2 Gen 6 from models/candidates/ws_d_round2/tacnet_v2_best_finetune_B_prime_finetune_f5e872b4.npz (6 classes)\nModel banner         : PAXINI TacNetV2 | candidate=B_prime_finetune | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.6400 | indep_val_sim2F_IM=0.5347 | model_sha256=71f620f3ad751b31\nModel SHA-256        : 71f620f3ad751b317cac7e5993af4e4acf6f7d5d3fd41e29d21a5e3ac324ac2c [VERIFIED]\nBackbone fingerprint : e397a9e65c6ffec40db2932b5b550436dc3118fe9fd09e0b32f728080cea6332\nOnline adaptation    : DISABLED (isolated frozen eval \u2014 online state untouched)",
+      "stderr": "No Paxini USB serial ports found (COM*, /dev/cu.usbmodem*, /dev/cu.usbserial*, /dev/ttyACM*).\nPlug in 1 board (2 fingertips) or 2 boards (4 fingertips) and retry."
+    },
+    "E_prime_scratch": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_E_prime_scratch_f5e872b4.npz",
+      "file_sha256": "b13202782ac44dd8514a4c109a69963dfd3431c0920c556b2fbb0e5522020be4",
+      "meta_file_sha256": "b13202782ac44dd8514a4c109a69963dfd3431c0920c556b2fbb0e5522020be4",
+      "file_sha256_matches_meta": true,
+      "npz_has_model_banner": true,
+      "npz_has_model_sha256": true,
+      "model_banner": "PAXINI TacNetV2 | candidate=E_prime_scratch | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1579 | indep_val_sim2F_IM=0.1579 | model_sha256=d1d706bb9e4ee58a",
+      "model_sha256_embedded": "d1d706bb9e4ee58a695befb53b58e2aa8f7567330bfd5b08e6522bd9f88c1a3e",
+      "model_sha256_recomputed": "d1d706bb9e4ee58a695befb53b58e2aa8f7567330bfd5b08e6522bd9f88c1a3e",
+      "model_sha256_verified": true,
+      "backbone_fingerprint_ws_a_canonical": "ee508fe225ab57c8235073680614ef33dd6512688d7bd3e137eeb08c9b867b61",
+      "backbone_fingerprint_round2_meta": "1b9af7cef37233e70d43ccf7399249da75de3a353c2b32dac12ca1d73121afb8",
+      "backbone_fingerprint_format_note": "WS-A canonical TacNetV2.backbone_fingerprint() uses length-prefixed `<f4` array headers (`\\x00{k}:{shape}:{len}:`); Round 2 export script wrote legacy unseparated `str(arr.shape)` into `_meta.json`. Runtime adapter & CLI use WS-A canonical `backbone_fingerprint()`.",
+      "cli_command": ".venv/bin/python -m paxini_grip.cli challenge --model models/candidates/ws_d_round2/tacnet_v2_E_prime_scratch_f5e872b4.npz --frozen-eval",
+      "cli_exit_code": 1,
+      "cli_exit_reason": "Expected exit 1 after model load & banner verification: no physical Paxini USB serial glove attached on Mac Studio",
+      "banner_printed": true,
+      "embedded_hash_printed_and_verified": true,
+      "backbone_fingerprint_printed": true,
+      "frozen_eval_isolation_printed": true,
+      "zero_python_traceback": true,
+      "stdout": "Loaded TacNetV2 Gen 6 from models/candidates/ws_d_round2/tacnet_v2_E_prime_scratch_f5e872b4.npz (6 classes)\nModel banner         : PAXINI TacNetV2 | candidate=E_prime_scratch | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1579 | indep_val_sim2F_IM=0.1579 | model_sha256=d1d706bb9e4ee58a\nModel SHA-256        : d1d706bb9e4ee58a695befb53b58e2aa8f7567330bfd5b08e6522bd9f88c1a3e [VERIFIED]\nBackbone fingerprint : ee508fe225ab57c8235073680614ef33dd6512688d7bd3e137eeb08c9b867b61\nOnline adaptation    : DISABLED (isolated frozen eval \u2014 online state untouched)",
+      "stderr": "No Paxini USB serial ports found (COM*, /dev/cu.usbmodem*, /dev/cu.usbserial*, /dev/ttyACM*).\nPlug in 1 board (2 fingertips) or 2 boards (4 fingertips) and retry."
+    },
+    "E_prime_finetune": {
+      "model_path": "models/candidates/ws_d_round2/tacnet_v2_E_prime_finetune_f5e872b4.npz",
+      "file_sha256": "03812a6724547310ede07c4d9a41604801a49a8e7a072334cab73a2c110fca2f",
+      "meta_file_sha256": "03812a6724547310ede07c4d9a41604801a49a8e7a072334cab73a2c110fca2f",
+      "file_sha256_matches_meta": true,
+      "npz_has_model_banner": true,
+      "npz_has_model_sha256": true,
+      "model_banner": "PAXINI TacNetV2 | candidate=E_prime_finetune | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.6000 | indep_val_sim2F_IM=0.4884 | model_sha256=5e5d03adeb7a0a7b",
+      "model_sha256_embedded": "5e5d03adeb7a0a7b382df5acbfb9f99839868e7e3e18e84d8480767418554971",
+      "model_sha256_recomputed": "5e5d03adeb7a0a7b382df5acbfb9f99839868e7e3e18e84d8480767418554971",
+      "model_sha256_verified": true,
+      "backbone_fingerprint_ws_a_canonical": "54239ac7e7cb46e12470b41cac00daec6cf63584a39f78047c5f40aa8c3bc09a",
+      "backbone_fingerprint_round2_meta": "70fdd298d5b7a8392681f744cdad80e90892d1807b1f7e66e0d2ecbde6d377af",
+      "backbone_fingerprint_format_note": "WS-A canonical TacNetV2.backbone_fingerprint() uses length-prefixed `<f4` array headers (`\\x00{k}:{shape}:{len}:`); Round 2 export script wrote legacy unseparated `str(arr.shape)` into `_meta.json`. Runtime adapter & CLI use WS-A canonical `backbone_fingerprint()`.",
+      "cli_command": ".venv/bin/python -m paxini_grip.cli challenge --model models/candidates/ws_d_round2/tacnet_v2_E_prime_finetune_f5e872b4.npz --frozen-eval",
+      "cli_exit_code": 1,
+      "cli_exit_reason": "Expected exit 1 after model load & banner verification: no physical Paxini USB serial glove attached on Mac Studio",
+      "banner_printed": true,
+      "embedded_hash_printed_and_verified": true,
+      "backbone_fingerprint_printed": true,
+      "frozen_eval_isolation_printed": true,
+      "zero_python_traceback": true,
+      "stdout": "Loaded TacNetV2 Gen 6 from models/candidates/ws_d_round2/tacnet_v2_E_prime_finetune_f5e872b4.npz (6 classes)\nModel banner         : PAXINI TacNetV2 | candidate=E_prime_finetune | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.6000 | indep_val_sim2F_IM=0.4884 | model_sha256=5e5d03adeb7a0a7b\nModel SHA-256        : 5e5d03adeb7a0a7b382df5acbfb9f99839868e7e3e18e84d8480767418554971 [VERIFIED]\nBackbone fingerprint : 54239ac7e7cb46e12470b41cac00daec6cf63584a39f78047c5f40aa8c3bc09a\nOnline adaptation    : DISABLED (isolated frozen eval \u2014 online state untouched)",
+      "stderr": "No Paxini USB serial ports found (COM*, /dev/cu.usbmodem*, /dev/cu.usbserial*, /dev/ttyACM*).\nPlug in 1 board (2 fingertips) or 2 boards (4 fingertips) and retry."
+    }
+  }
+}

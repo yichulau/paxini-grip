@@ -156,3 +156,95 @@ def test_shipped_bakery_tacnet_v2_checkpoint_loads_and_predicts():
         assert abs(sum(pred.probabilities.values()) - 1.0) < 1e-4
         assert "fresh_prob_pct" in pred.summary
 
+
+def test_tacnet_v2_backbone_fingerprint_and_adapter_state_roundtrip(tmp_path: Path):
+    m1 = _random_v2_model(n_classes=6, seed=21)
+    m2 = _random_v2_model(n_classes=6, seed=21)
+    fp1 = m1.backbone_fingerprint()
+    assert len(fp1) == 64
+    assert m2.backbone_fingerprint() == fp1
+
+    ckpt = tmp_path / "v2_fp.npz"
+    m1.model_banner = "PAXINI TacNetV2 | unit-test banner"
+    m1.model_sha256 = m1.canonical_model_sha256()
+    m1.save(ckpt)
+
+    reloaded = load_tactile_model(ckpt)
+    assert isinstance(reloaded, TacNetV2)
+    assert reloaded.backbone_fingerprint() == fp1
+    assert reloaded.model_banner == "PAXINI TacNetV2 | unit-test banner"
+    assert reloaded.model_sha256 == m1.canonical_model_sha256()
+
+    adapter = OnlineRecursiveAdapter(reloaded)
+    tel = adapter.telemetry()
+    assert tel["backbone_fingerprint"] == fp1
+
+    # Save & reload empty Tier-1 state to verify TacNetV2.backbone_fingerprint() compatibility check
+    state_path = tmp_path / "online_state.npz"
+    adapter.save_state(state_path)
+
+    adapter2 = OnlineRecursiveAdapter(reloaded)
+    assert adapter2.load_state(state_path) is True
+    assert adapter2.check_state_compatibility(state_path)["compatible"] is True
+
+    # Mutated backbone must fail-closed on fingerprint mismatch
+    m_other = _random_v2_model(n_classes=6, seed=99)
+    assert m_other.backbone_fingerprint() != fp1
+    adapter_other = OnlineRecursiveAdapter(m_other)
+    assert adapter_other.load_state(state_path) is False
+
+
+def test_cli_challenge_frozen_eval_prints_banner_and_embedded_hash(tmp_path: Path, monkeypatch, capsys):
+    from paxini_grip import challenge_runner, cli
+
+    v2 = _random_v2_model(n_classes=6, seed=33)
+    expected_sha = v2.canonical_model_sha256()
+    expected_banner = f"PAXINI TacNetV2 | candidate=unit_test | model_sha256={expected_sha[:16]}"
+    v2.model_banner = expected_banner
+    v2.model_sha256 = expected_sha
+    ckpt = tmp_path / "cand_v2.npz"
+    v2.save(ckpt)
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["challenge", "--model", str(ckpt), "--frozen-eval", "--no-viewer"])
+    assert args.frozen_eval is True
+    assert args.model == ckpt
+
+    # Exercise real CLI model-loading path without requiring a physical serial glove
+    def _stop_before_hardware(*_args, **_kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(challenge_runner, "_open_boards", _stop_before_hardware)
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=ckpt,
+        online_state_path=tmp_path / "untouched_online_state.npz",
+        live_dataset_dir=tmp_path / "live_ds",
+        frozen_eval=True,
+        no_viewer=True,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert expected_banner in out
+    assert f"{expected_sha} [VERIFIED]" in out
+    assert v2.backbone_fingerprint() in out
+    assert "DISABLED (isolated frozen eval" in out
+    assert not (tmp_path / "untouched_online_state.npz").exists()
+
+
+def test_ws_d_round2_candidate_checkpoints_have_valid_banner_sha_and_fingerprint():
+    cand_dir = Path("models/candidates/ws_d_round2")
+    if not cand_dir.exists():
+        pytest.skip("models/candidates/ws_d_round2 not present")
+    npzs = sorted(cand_dir.glob("*.npz"))
+    assert len(npzs) == 5
+    for npz in npzs:
+        m = load_tactile_model(npz)
+        assert isinstance(m, TacNetV2)
+        assert m.model_banner and "PAXINI TacNetV2" in m.model_banner
+        assert m.model_sha256 and len(m.model_sha256) == 64
+        assert m.canonical_model_sha256() == m.model_sha256
+        fp = m.backbone_fingerprint()
+        assert len(fp) == 64
+        assert OnlineRecursiveAdapter(m).telemetry()["backbone_fingerprint"] == fp
+
+
