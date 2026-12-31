@@ -13,6 +13,7 @@ This module closes all three gaps permanently.
 """
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -24,11 +25,13 @@ from paxini_grip import blind_classifier, challenge_runner, cli, tacnet_v2
 from paxini_grip.blind_classifier import (
     EMBED_DIM,
     PHYS_FEATURE_DIM,
+    AsyncOnlineLearningWorker,
     OnlineRecursiveAdapter,
     TacNet91Hz,
     TactileBackbone,
     extract_episode_tensors,
 )
+from paxini_grip.voxel_map import AutoTareTracker
 from paxini_grip.tacnet_v2 import (
     ALL_TACTILE_BACKBONE_CLASSES,
     DEFAULT_BAKERY_JOINT_CLASSES,
@@ -43,6 +46,7 @@ from paxini_grip.tacnet_v2 import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SHIPPED_V2_PATH = REPO_ROOT / "models" / "bakery_tacnet_v2.npz"
 SHIPPED_GEN3_PATH = REPO_ROOT / "models" / "paper_bag_tacnet.npz"
+RECORDED_FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "recorded_tactile"
 
 
 def _synthetic_pinch_arrays(
@@ -674,3 +678,611 @@ def test_e2e_explore_multitouch_fusion_and_incompatible_gen3_state_ignored(
     assert len(rows) >= 1
     assert rows[0]["votes"] >= 2
     assert rows[0]["top_candidate"] in DEFAULT_BAKERY_JOINT_CLASSES
+
+
+# ---------------------------------------------------------------------------
+# 5. Real Recorded GEN4 Tactile Replay Fixtures (First Prediction, Repeated Inference & All 3 Save/Load Paths)
+# ---------------------------------------------------------------------------
+
+
+def _load_recorded_fixture_manifest() -> Dict[str, Any]:
+    manifest_path = RECORDED_FIXTURE_DIR / "manifest.json"
+    assert manifest_path.exists(), f"Recorded tactile fixture manifest missing: {manifest_path}"
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _recorded_npz_to_replay_frames(
+    npz_path: Path,
+    finger_names: Sequence[str],
+    *,
+    finger_indices: Optional[Sequence[int]] = None,
+    lead_idle: int = 12,
+    tail_idle: int = 28,
+) -> Tuple[List[str], List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]]]:
+    """Convert a real recorded GEN4 `.npz` episode into `_RecordedReplayBoardWorker` frames."""
+    with np.load(npz_path, allow_pickle=False) as d:
+        taxels = np.asarray(d["tactile_taxels"])
+        wrench = np.asarray(d["resultant_wrench"], dtype=np.float32)
+
+    if finger_indices is not None:
+        idx = list(finger_indices)
+        taxels = taxels[:, idx, :, :]
+        wrench = wrench[:, idx, :]
+        selected_names = [finger_names[i] for i in idx]
+    else:
+        selected_names = list(finger_names)
+
+    zero_pts = [(0, 0, 0)] * 85
+    idle_forces = {n: (0.0, 0.0, 0.0) for n in selected_names}
+    idle_dist = {n: zero_pts for n in selected_names}
+    frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
+    for _ in range(lead_idle):
+        frames.append((idle_forces, idle_dist))
+    for t in range(taxels.shape[0]):
+        f_map: Dict[str, Tuple[float, float, float]] = {}
+        d_map: Dict[str, List[Tuple[int, int, int]]] = {}
+        for fi, name in enumerate(selected_names):
+            f_map[name] = (
+                float(wrench[t, fi, 0]),
+                float(wrench[t, fi, 1]),
+                float(wrench[t, fi, 2]),
+            )
+            d_map[name] = [
+                (int(taxels[t, fi, tid, 0]), int(taxels[t, fi, tid, 1]), int(taxels[t, fi, tid, 2]))
+                for tid in range(85)
+            ]
+        frames.append((f_map, d_map))
+    for _ in range(tail_idle):
+        frames.append((idle_forces, idle_dist))
+    return selected_names, frames
+
+
+def test_recorded_tactile_fixtures_first_prediction_repeated_inference_and_all_3_save_load_paths(tmp_path: Path):
+    """Verify shipped models/bakery_tacnet_v2.npz on real recorded GEN4 fixtures (4F & 2F):
+    first prediction, repeated-inference determinism, adapter.telemetry(), and all 3 save/load paths.
+    """
+    assert SHIPPED_V2_PATH.exists(), f"Shipped model missing: {SHIPPED_V2_PATH}"
+    manifest = _load_recorded_fixture_manifest()
+    fixtures = manifest["fixtures"]
+    assert len(fixtures) >= 4
+
+    backbone = load_tactile_model(SHIPPED_V2_PATH)
+    assert isinstance(backbone, TacNetV2)
+    fp = backbone.backbone_fingerprint()
+    assert len(fp) == 64
+
+    adapter = OnlineRecursiveAdapter(backbone)
+    tel = adapter.telemetry()
+    assert tel["backbone_fingerprint"] == fp
+    assert tel["backbone_class"] == "TacNetV2"
+    assert tel["model_generation"] == 5
+
+    recorded_episodes = []
+    for entry in fixtures:
+        npz_path = RECORDED_FIXTURE_DIR / entry["file"]
+        assert npz_path.exists(), f"Missing recorded fixture: {npz_path}"
+        with np.load(npz_path, allow_pickle=False) as d:
+            ts = d["timestamps_s"]
+            tax = d["tactile_taxels"]
+            wr = d["resultant_wrench"]
+            met = d["contact_metrics"]
+
+        fnames_4f = list(entry["finger_names"])
+        ep_4f = extract_episode_tensors(ts, tax, wr, met, finger_names=fnames_4f)
+        p4_first = adapter.predict(ep_4f)
+        p4_repeat = adapter.predict(ep_4f)
+        p4_frozen = adapter.predict_frozen(ep_4f)
+        assert p4_first.predicted_class == entry["ground_truth_class"]
+        assert not p4_first.is_ood
+        assert p4_repeat.predicted_class == p4_first.predicted_class
+        assert p4_repeat.probabilities == p4_first.probabilities
+        assert np.array_equal(p4_repeat.embedding, p4_first.embedding)
+        assert p4_frozen.predicted_class == p4_first.predicted_class
+
+        top2 = list(entry["top2_indices"])
+        fnames_2f = [fnames_4f[i] for i in top2]
+        ep_2f = extract_episode_tensors(ts, tax[:, top2], wr[:, top2], met[:, top2], finger_names=fnames_2f)
+        p2_first = adapter.predict(ep_2f)
+        p2_repeat = adapter.predict(ep_2f)
+        assert p2_first.predicted_class == entry["ground_truth_class"]
+        assert not p2_first.is_ood
+        assert p2_repeat.probabilities == p2_first.probabilities
+        recorded_episodes.append((entry["ground_truth_class"], ep_4f, ep_2f))
+
+    # Path 1: TacNetV2.save() -> load_tactile_model()
+    saved_model, _ = backbone.save(tmp_path / "v2_copy.npz")
+    reloaded_model = load_tactile_model(saved_model)
+    assert isinstance(reloaded_model, TacNetV2)
+    assert reloaded_model.backbone_fingerprint() == fp
+    assert reloaded_model.predict(recorded_episodes[0][1]).probabilities == backbone.predict(recorded_episodes[0][1]).probabilities
+
+    # Path 2: OnlineRecursiveAdapter.save_state() -> check_state_compatibility() -> load_state()
+    gt0, ep0_4f, ep0_2f = recorded_episodes[0]
+    assert adapter.update(ep0_4f, gt0, trust_tier="GOLD") is True
+    sync_state = adapter.save_state(tmp_path / "sync_online_state.npz")
+    restored_sync = OnlineRecursiveAdapter(reloaded_model)
+    assert restored_sync.check_state_compatibility(sync_state)["compatible"] is True
+    assert restored_sync.load_state(sync_state) is True
+    assert restored_sync.state_sha256() == adapter.state_sha256()
+    assert restored_sync.telemetry()["backbone_fingerprint"] == fp
+    assert restored_sync.predict(ep0_2f).probabilities == adapter.predict(ep0_2f).probabilities
+
+    # Path 3: AsyncOnlineLearningWorker background update + atomic save_state() -> load_state()
+    async_state = tmp_path / "async_online_state.npz"
+    worker = AsyncOnlineLearningWorker(restored_sync, state_path=async_state)
+    try:
+        gt1, ep1_4f, _ = recorded_episodes[1]
+        worker.submit_update(ep1_4f, gt1, trust_tier="GOLD", episode_id="recorded_async_1")
+        assert worker.flush(timeout=5.0) is True
+        assert worker.errors == []
+    finally:
+        worker.close()
+    assert async_state.exists()
+    restored_async = OnlineRecursiveAdapter(reloaded_model)
+    assert restored_async.load_state(async_state) is True
+    assert restored_async.online_updates == 2
+    assert restored_async.state_sha256() == restored_sync.state_sha256()
+
+
+@pytest.mark.parametrize("use_2f_subset", [False, True], ids=["recorded_4F", "recorded_2F"])
+def test_e2e_recorded_tactile_fixtures_challenge_runner_first_and_repeated_predictions(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+    use_2f_subset: bool,
+):
+    """End-to-end replay of real recorded GEN4 bread episodes through run_paper_bag_challenge()."""
+    assert SHIPPED_V2_PATH.exists()
+    manifest = _load_recorded_fixture_manifest()
+    # Select two real recorded fixtures sharing the same 4-finger layout
+    croissant_entries = [e for e in manifest["fixtures"] if e["file"].startswith("croissant_")]
+    assert len(croissant_entries) == 2
+
+    all_frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
+    finger_names: List[str] = []
+    for entry in croissant_entries:
+        idx = entry["top2_indices"] if use_2f_subset else None
+        fnames, ep_frames = _recorded_npz_to_replay_frames(
+            RECORDED_FIXTURE_DIR / entry["file"],
+            entry["finger_names"],
+            finger_indices=idx,
+            lead_idle=15,
+            tail_idle=28,
+        )
+        finger_names = fnames
+        all_frames.extend(ep_frames)
+
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_connect_or_spawn_rerun",
+        lambda rr_mod, app_id, *, spawn, no_viewer: rr_mod.init(app_id, spawn=False),
+    )
+
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=all_frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    binding = {n: (worker, n) for n in finger_names}
+    n_pts = {n: 85 for n in finger_names}
+
+    monkeypatch.setattr(challenge_runner, "_open_boards", lambda ports, baud, cal: ([worker], specs, binding, n_pts))
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({}, worker))
+
+    telem_path = tmp_path / "recorded_replay_telem.jsonl"
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "recorded_state.npz",
+        live_dataset_dir=tmp_path / "recorded_live",
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        votes=1,
+        telemetry_log_path=telem_path,
+        frozen_eval=True,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[REVEAL" in out
+    rows = [json.loads(line) for line in telem_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2
+    assert rows[0]["top_candidate"] == croissant_entries[0]["ground_truth_class"]
+    assert rows[1]["top_candidate"] == croissant_entries[1]["ground_truth_class"]
+    assert all(float(r["confidence_pct"]) >= 70.0 for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# 6. P0 Regression: Steady <= 2.0 N Hold (>= 3.0 s and >= 5.5 s) Must NOT Zero-Tare or Latch Offset
+# ---------------------------------------------------------------------------
+
+
+def _make_steady_pinch_frames(
+    finger_names: Sequence[str],
+    *,
+    fz_n: float,
+    n_hold_frames: int,
+    n_release_frames: int = 30,
+) -> List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]]:
+    """Build a flat steady low-force hold (<= 2.0 N) followed by complete open-hand release."""
+    zero_pts = [(0, 0, 0)] * 85
+    active_pts = [(0, 0, 18) if (10 <= i < 24) else (0, 0, 0) for i in range(85)]
+    hold_forces = {n: (0.12, -0.05, float(fz_n)) for n in finger_names}
+    hold_dist = {n: active_pts for n in finger_names}
+    idle_forces = {n: (0.0, 0.0, 0.0) for n in finger_names}
+    idle_dist = {n: zero_pts for n in finger_names}
+    frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
+    for _ in range(n_hold_frames):
+        frames.append((hold_forces, hold_dist))
+    for _ in range(n_release_frames):
+        frames.append((idle_forces, idle_dist))
+    return frames
+
+
+def test_steady_low_force_hold_3s_and_5p5s_does_not_zero_tare_or_latch_offset(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+):
+    """P0 regression test (WS-C handoff):
+    1. A steady <= 2.0 N pinch held >= 3.0 s (past the old 2.8 s AutoTareTracker contact-tare window)
+       MUST NOT zero-tare mid-hold and MUST classify at full force upon release.
+    2. A steady <= 2.0 N hold >= 5.5 s MUST NOT call force_tare() or latch loaded force as zero;
+       it MUST abort the touch with a clear open-hand prompt, emit zero truncated prediction,
+       and allow the very next <= 2.0 N pinch to read full true force cleanly.
+    """
+    assert SHIPPED_V2_PATH.exists()
+    finger_names = ["Index-Tip", "Middle-Tip"]
+
+    created_trackers: List[Any] = []
+    force_tare_calls: List[Tuple[str, float, float, float]] = []
+    max_observed_offset_n = 0.0
+
+    class _SpyAutoTareTracker(AutoTareTracker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created_trackers.append(self)
+
+        def force_tare(self, finger_name: str, fx: float, fy: float, fz: float) -> None:
+            force_tare_calls.append((finger_name, fx, fy, fz))
+            super().force_tare(finger_name, fx, fy, fz)
+
+        def apply(self, finger_name: str, fx: float, fy: float, fz: float, t_s: float, *, in_contact: bool = False):
+            nonlocal max_observed_offset_n
+            res = super().apply(finger_name, fx, fy, fz, t_s, in_contact=in_contact)
+            ox, oy, oz = self.offsets.get(finger_name, (0.0, 0.0, 0.0))
+            max_observed_offset_n = max(max_observed_offset_n, abs(ox), abs(oy), abs(oz))
+            return res
+
+    monkeypatch.setattr(challenge_runner, "AutoTareTracker", _SpyAutoTareTracker)
+
+    zero_pts = [(0, 0, 0)] * 85
+    idle_frame = ({n: (0.0, 0.0, 0.0) for n in finger_names}, {n: zero_pts for n in finger_names})
+
+    frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
+    # Initial idle lead-in
+    frames.extend([idle_frame] * 10)
+    # Hold 1: steady 1.45 N (<= 2.0 N) for 3.30 s (300 frames @ 91 Hz) -> release
+    frames.extend(_make_steady_pinch_frames(finger_names, fz_n=1.45, n_hold_frames=300, n_release_frames=30))
+    # Hold 2: steady 1.50 N (<= 2.0 N) for 6.26 s (570 frames @ 91 Hz, >= 5.5 s) -> open-hand release
+    frames.extend(_make_steady_pinch_frames(finger_names, fz_n=1.50, n_hold_frames=570, n_release_frames=30))
+    # Hold 3: immediate follow-up steady 1.45 N pinch (0.77 s = 70 frames) -> release
+    frames.extend(_make_steady_pinch_frames(finger_names, fz_n=1.45, n_hold_frames=70, n_release_frames=30))
+
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_connect_or_spawn_rerun",
+        lambda rr_mod, app_id, *, spawn, no_viewer: rr_mod.init(app_id, spawn=False),
+    )
+
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    binding = {n: (worker, n) for n in finger_names}
+    n_pts = {n: 85 for n in finger_names}
+
+    monkeypatch.setattr(challenge_runner, "_open_boards", lambda ports, baud, cal: ([worker], specs, binding, n_pts))
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({}, worker))
+
+    telem_path = tmp_path / "steady_hold_telem.jsonl"
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "steady_state.npz",
+        live_dataset_dir=tmp_path / "steady_live",
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        auto_tare=True,
+        votes=1,
+        telemetry_log_path=telem_path,
+        frozen_eval=True,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+
+    # AutoTareTracker MUST have tare_during_contact=False, NEVER call force_tare, NEVER latch any offset
+    assert len(created_trackers) == 1
+    assert created_trackers[0].tare_during_contact is False
+    assert force_tare_calls == [], f"force_tare() must never be called on >= 5.5 s timeout, got {force_tare_calls}"
+    assert max_observed_offset_n == pytest.approx(0.0, abs=1e-6)
+    for name in finger_names:
+        assert created_trackers[0].offsets[name] == (0.0, 0.0, 0.0)
+
+    # Clear open-hand abort prompt fired ONCE for the >= 5.5 s hold, then rearmed on release
+    assert out.count("[ABORT]") == 1
+    assert "Open hand" in out
+    assert "[READY]" in out
+
+    # Exactly 2 predictions: Hold 1 (3.30 s valid pinch) and Hold 3 (follow-up 1.45 N pinch).
+    # Hold 2 (>= 5.5 s) was cleanly aborted with zero truncated prediction and zero latched offset.
+    rows = [json.loads(line) for line in telem_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2, f"Expected 2 predictions (Hold 1 + Hold 3, aborting Hold 2), got {len(rows)}: {rows}"
+    # Hold 1 (>= 3.0 s) must NOT have been tared mid-hold at 2.8 s: full duration & full force preserved
+    assert float(rows[0]["physics_summary"]["duration_s"]) >= 3.0
+    assert float(rows[0]["physics_summary"]["peak_fz_n"]) == pytest.approx(1.45, abs=0.05)
+    for name in finger_names:
+        assert float(rows[0]["per_finger_peak_fz_n"][name]) == pytest.approx(1.45, abs=0.05)
+    # Hold 3 (immediately after aborted >= 5.5 s hold) must read full 1.45 N on every finger (zero latched offset)
+    assert float(rows[1]["physics_summary"]["peak_fz_n"]) == pytest.approx(1.45, abs=0.05)
+    for name in finger_names:
+        assert float(rows[1]["per_finger_peak_fz_n"][name]) == pytest.approx(1.45, abs=0.05)
+
+
+def test_challenge_runner_never_uses_contact_tare_or_force_tare_ast_guard():
+    """Structural AST guard: every AutoTareTracker in challenge_runner.py passes tare_during_contact=False
+    and challenge_runner.py never calls force_tare().
+    """
+    src_path = REPO_ROOT / "paxini_grip" / "challenge_runner.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+
+    auto_tare_calls = []
+    force_tare_calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "AutoTareTracker":
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                auto_tare_calls.append((node.lineno, kw_map))
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "force_tare":
+                force_tare_calls.append(node.lineno)
+
+    assert len(auto_tare_calls) >= 5
+    for lineno, kw_map in auto_tare_calls:
+        assert "tare_during_contact" in kw_map, f"challenge_runner.py:{lineno} missing tare_during_contact=False"
+        val = kw_map["tare_during_contact"]
+        assert isinstance(val, ast.Constant) and val.value is False, (
+            f"challenge_runner.py:{lineno} must pass tare_during_contact=False"
+        )
+    assert force_tare_calls == [], f"challenge_runner.py must never call force_tare() (found at lines {force_tare_calls})"
+
+
+def test_idle_sensor_drift_correction_and_glove_resting_without_contact(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+):
+    """Verify scenarios (d) legitimate idle-only sensor drift correction, (e) glove resting without
+    contact, and (c) normal release — while proving no baseline is established during genuine contact.
+    """
+    assert SHIPPED_V2_PATH.exists()
+    finger_names = ["Index-Tip", "Middle-Tip"]
+
+    created_trackers: List[Any] = []
+    max_oz_seen = 0.0
+
+    class _SpyAutoTareTracker(AutoTareTracker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created_trackers.append(self)
+
+        def apply(self, finger_name: str, fx: float, fy: float, fz: float, t_s: float, *, in_contact: bool = False):
+            nonlocal max_oz_seen
+            res = super().apply(finger_name, fx, fy, fz, t_s, in_contact=in_contact)
+            _, _, oz = self.offsets.get(finger_name, (0.0, 0.0, 0.0))
+            max_oz_seen = max(max_oz_seen, oz)
+            return res
+
+    monkeypatch.setattr(challenge_runner, "AutoTareTracker", _SpyAutoTareTracker)
+
+    zero_pts = [(0, 0, 0)] * 85
+    noisy_idle_pts = [(0, 0, 1) if i < 2 else (0, 0, 0) for i in range(85)]
+    active_pts = [(0, 0, 18) if (10 <= i < 24) else (0, 0, 0) for i in range(85)]
+
+    # Scenario (e): Glove resting open-hand with sub-threshold noise (0.00-0.03 N) for 4.0 s (364 frames)
+    resting_frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
+    for k in range(364):
+        fz_noise = 0.01 + 0.02 * (k % 2)
+        resting_frames.append(
+            ({n: (0.0, 0.0, fz_noise) for n in finger_names}, {n: noisy_idle_pts for n in finger_names})
+        )
+
+    # First run: pure resting glove without contact -> ZERO false activations / ZERO predictions
+    clock_rest = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock_rest.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_connect_or_spawn_rerun",
+        lambda rr_mod, app_id, *, spawn, no_viewer: rr_mod.init(app_id, spawn=False),
+    )
+    w_rest = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=resting_frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([w_rest], specs, {n: (w_rest, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({}, w_rest))
+
+    telem_rest = tmp_path / "resting_telem.jsonl"
+    rc_rest = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "rest_state.npz",
+        live_dataset_dir=tmp_path / "rest_live",
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        auto_tare=True,
+        votes=1,
+        telemetry_log_path=telem_rest,
+        frozen_eval=True,
+    )
+    assert rc_rest == 0
+    out_rest = capsys.readouterr().out
+    assert "[ABORT]" not in out_rest
+    assert "[REVEAL" not in out_rest
+    assert not telem_rest.exists() or telem_rest.read_text(encoding="utf-8").strip() == ""
+    assert max_oz_seen <= 0.05
+
+    # Scenario (d) + (c): Open-hand idle drift (+0.22 N for 4.0 s) is legitimately tracked and zeroed;
+    # then a genuine steady pinch (+1.45 N net -> 1.67 N raw) held 3.1 s does NOT climb the baseline,
+    # followed by normal open-hand release back to the drifted idle level (+0.22 N).
+    created_trackers.clear()
+    max_oz_seen = 0.0
+    drift_fz = 0.22
+    net_pinch_fz = 1.45
+    drift_frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
+    # 4.0 s open-hand thermal/strap idle drift (<= idle_band_n=0.35 N, zero taxel contact)
+    for _ in range(364):
+        drift_frames.append(({n: (0.04, -0.02, drift_fz) for n in finger_names}, {n: zero_pts for n in finger_names}))
+    # 3.13 s genuine contact (285 frames @ 91 Hz) on top of drifted baseline
+    for _ in range(285):
+        drift_frames.append(
+            ({n: (0.14, -0.06, drift_fz + net_pinch_fz) for n in finger_names}, {n: active_pts for n in finger_names})
+        )
+    # Normal open-hand release back to drifted idle baseline (30 frames = 0.33 s > 0.12 s debounce)
+    for _ in range(30):
+        drift_frames.append(({n: (0.04, -0.02, drift_fz) for n in finger_names}, {n: zero_pts for n in finger_names}))
+
+    clock_drift = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock_drift.monotonic)
+    w_drift = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=drift_frames)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([w_drift], specs, {n: (w_drift, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({}, w_drift))
+
+    telem_drift = tmp_path / "drift_telem.jsonl"
+    rc_drift = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "drift_state.npz",
+        live_dataset_dir=tmp_path / "drift_live",
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        auto_tare=True,
+        votes=1,
+        telemetry_log_path=telem_drift,
+        frozen_eval=True,
+    )
+    assert rc_drift == 0
+    out_drift = capsys.readouterr().out
+    assert "[ABORT]" not in out_drift
+    assert len(created_trackers) == 1
+    assert created_trackers[0].tare_during_contact is False
+
+    # Idle-only drift (+0.22 N) MUST have been tracked & neutralized, and NEVER climbed during the 1.67 N pinch
+    for name in finger_names:
+        ox, oy, oz = created_trackers[0].offsets[name]
+        assert oz == pytest.approx(drift_fz, abs=0.02)
+        assert ox == pytest.approx(0.04, abs=0.02)
+        assert oy == pytest.approx(-0.02, abs=0.02)
+    assert max_oz_seen == pytest.approx(drift_fz, abs=0.02)
+
+    # Exactly 1 prediction upon normal release, with drift accurately subtracted (net ~1.45 N, NOT raw 1.67 N)
+    rows = [json.loads(line) for line in telem_drift.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert float(rows[0]["physics_summary"]["duration_s"]) >= 3.0
+    assert float(rows[0]["physics_summary"]["peak_fz_n"]) == pytest.approx(net_pinch_fz, abs=0.05)
+    for name in finger_names:
+        assert float(rows[0]["per_finger_peak_fz_n"][name]) == pytest.approx(net_pinch_fz, abs=0.05)
+
+
+def test_repeated_pinch_cycles_recorded_replay_with_normal_releases(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+):
+    """Verify scenarios (f) repeated pinch cycles and (c) normal release on real recorded 2F GEN4 fixtures
+    with auto_tare=True: zero offset creep across 4 consecutive cycles and accurate class predictions.
+    """
+    assert SHIPPED_V2_PATH.exists()
+    manifest = _load_recorded_fixture_manifest()
+    croissant_entries = [e for e in manifest["fixtures"] if e["file"].startswith("croissant_")]
+    assert len(croissant_entries) == 2
+
+    # 4 consecutive real recorded 2F pinch-and-release cycles (fresh, stale, fresh, stale)
+    cycle_entries = [croissant_entries[0], croissant_entries[1], croissant_entries[0], croissant_entries[1]]
+    all_frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
+    finger_names: List[str] = []
+    for entry in cycle_entries:
+        fnames, ep_frames = _recorded_npz_to_replay_frames(
+            RECORDED_FIXTURE_DIR / entry["file"],
+            entry["finger_names"],
+            finger_indices=entry["top2_indices"],
+            lead_idle=12,
+            tail_idle=28,
+        )
+        finger_names = fnames
+        all_frames.extend(ep_frames)
+
+    created_trackers: List[Any] = []
+
+    class _SpyAutoTareTracker(AutoTareTracker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created_trackers.append(self)
+
+    monkeypatch.setattr(challenge_runner, "AutoTareTracker", _SpyAutoTareTracker)
+
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_connect_or_spawn_rerun",
+        lambda rr_mod, app_id, *, spawn, no_viewer: rr_mod.init(app_id, spawn=False),
+    )
+
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=all_frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([worker], specs, {n: (worker, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({}, worker))
+
+    telem_path = tmp_path / "repeated_cycles_telem.jsonl"
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "repeated_state.npz",
+        live_dataset_dir=tmp_path / "repeated_live",
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        auto_tare=True,
+        votes=1,
+        telemetry_log_path=telem_path,
+        frozen_eval=True,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[ABORT]" not in out
+    assert len(created_trackers) == 1
+    assert created_trackers[0].tare_during_contact is False
+    for name in finger_names:
+        assert created_trackers[0].offsets[name] == (0.0, 0.0, 0.0)
+
+    rows = [json.loads(line) for line in telem_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 4
+    expected_classes = [e["ground_truth_class"] for e in cycle_entries]
+    assert [r["top_candidate"] for r in rows] == expected_classes
+    assert all(float(r["confidence_pct"]) >= 70.0 for r in rows)
