@@ -10,7 +10,8 @@ Three separate records:
    - Evidence branch later commit f23a3117da547930f341852a3d36ea6ecde83626: --layout no longer drops episodes, and the stale report instructions were marked superseded.
    - PR #25 later commit 42174578a3420ab64bfb5eb7578db3de898e7035: baseline-drift and stuck-baseline messages tell the worker to stop and call the supervisor, and not to recalibrate. Windows CI run 53006628536 on 4217457 succeeded: 584 passed, 5 skipped.
    - PR #25 later commit 56bcef128e2f876460bb957dbe028f3d7caf3c02: English worker guide drift row says stop and call the supervisor, do not recalibrate. Windows CI run 53007960312 on 56bcef1 succeeded: 584 passed, 5 skipped.
-   - Current PR #25 head is 56bcef128e2f876460bb957dbe028f3d7caf3c02 unless a later commit on this branch supersedes it. Mentions of ed69418 in the historical Windows-build section are not the current head.
+   - PR #25 later commit f2dcafa37a1f4cd3f57952f5f80a3bcdb6c84b17: worker guides say the pilot protocol takes precedence, and pilot warnings mean stop and call the supervisor.
+   - Current PR #25 head is f2dcafa37a1f4cd3f57952f5f80a3bcdb6c84b17 unless a later commit on this branch supersedes it. Mentions of ed69418 in the historical Windows-build section are not the current head.
 3. Physical hardware validation: NONE so far. Do not call glove_win_02 healthy until a physical pilot passes.
 
 ## 1,215 versus 1,221
