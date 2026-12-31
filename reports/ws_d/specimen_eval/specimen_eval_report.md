@@ -1,6 +1,6 @@
 # WS-D Sections 10 & 11: Specimen- & Batch-Grouped Evaluation Report
 
-- **Generated UTC:** `2026-12-31T13:58:55.635667+00:00`
+- **Generated UTC:** `2026-12-31T14:31:57.300132+00:00`
 - **WS-B P6 Split SHA-256:** `2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282`
 - **Holdout Protection:** `440` `untouched_final_holdout` SHAs LOCKED OUT (`holdout_leakage_verified_zero=True`)
 - **Bootstrap Unit:** `cluster` (`n_resamples=1000`, `seed=42`)

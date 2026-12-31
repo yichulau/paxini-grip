@@ -1,6 +1,6 @@
 {
   "schema": "paxini_ws_d_specimen_eval_v1",
-  "generated_at_utc": "2026-12-31T13:58:55.635667+00:00",
+  "generated_at_utc": "2026-12-31T14:31:57.300132+00:00",
   "protocol": {
     "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
     "p6_split_sha256": "2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282",
@@ -522,14 +522,14 @@
   },
   "prospective_reservation_rule": {
     "schema": "paxini_prospective_reservation_rule_v1",
-    "generated_at_utc": "2026-12-31T13:58:46.901288+00:00",
+    "generated_at_utc": "2026-12-31T14:31:48.181768+00:00",
     "cutoff_utc": "2027-01-01T00:00:00Z",
     "prospective_split_name": "prospective_eval_jan1_3",
     "historical_manifest_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
     "historical_manifest_p6_sha256": "2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282",
     "historical_manifest_sha_count": 2239,
     "historical_known_batch_count": 14,
-    "rule_policy": "Fail-closed: an episode is historical_locked ONLY IF its raw_tactile_sha256 (or parent SHA for a derivative) is in the locked f5e872b4 manifest, its timestamp is valid/parseable and < 2027-01-01T00:00:00Z, its batch_id is in the locked manifest, and neither it nor its parent was reserved. All other episodes are AUTOMATICALLY assigned to prospective_eval_jan1_3 (never to train), sticky across reruns.",
+    "rule_policy": "Fail-closed: an episode is historical_locked ONLY IF its own computed raw_tactile_sha256 is in the locked f5e872b4 manifest (with no mismatch against claimed SHAs), its timestamp is valid/parseable and < 2027-01-01T00:00:00Z, its batch_id is in the locked manifest, and neither it nor any parent/ancestor was reserved. Parent/lineage fields may ONLY add restrictions, never grant eligibility. All other episodes are AUTOMATICALLY assigned to prospective_eval_jan1_3 (never to train), sticky across reruns.",
     "train_eligible_prospective_count": 0,
     "total_episodes_checked": 1365,
     "prospective_eval_jan1_3_count": 0,
