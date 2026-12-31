@@ -106,7 +106,7 @@ class GameSession:
         row.update(round=self.round, status=status, true_label=label,
                    utc=datetime.now(timezone.utc).isoformat(), n_touches=self.touch_count)
         if label is not None:
-            row["correct"] = label == row["predicted_label"] and not row["is_ood"]
+            row["correct"] = label == row["predicted_label"] and not row["is_ood"] and not row["is_uncertain"]
         rows = self.records + [row]
         self._write(rows, stopped)
         self.records = rows

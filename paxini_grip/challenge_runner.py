@@ -175,6 +175,18 @@ def assess_prediction_confidence(
     return is_uncertain, runner_up, gap_pp
 
 
+def format_public_abstention_reasons(reasons: Sequence[str]) -> Tuple[str, ...]:
+    """Strip parenthesized per-class thresholds/values so user-visible abstention outputs
+    cannot fingerprint the hidden predicted class via class-specific envelope limits.
+    """
+    out: List[str] = []
+    for item in reasons:
+        tag = str(item or "").split("(", 1)[0].strip()
+        if tag and tag not in out:
+            out.append(tag)
+    return tuple(out)
+
+
 def evaluate_bread_abstention(
     pred: BlindPrediction,
     *,
@@ -1070,20 +1082,22 @@ def _format_reveal_markdown(
                 f"**Confidence:** `{conf_pct:.1f}%` (margin `{gap_pp:.1f} pp`) · "
                 f"**Bread QA Verdict:** `{pred.qa_status}` · **Source:** `{pred.source}`"
             )
-        ood_line = (
-            f"**OOD Distance:** `{class_ood_d:.2f}` (predicted-class limit `{eff_ood_thr:.2f}`, global `{pred.ood_threshold:.2f}`)"
-            if abs(eff_ood_thr - float(pred.ood_threshold)) > 1e-3
-            else f"**OOD Distance:** `{pred.ood_distance:.2f}` (limit `{pred.ood_threshold:.2f}`)"
-        )
+        if abstained:
+            ood_line = f"**OOD Distance:** `{pred.ood_distance:.2f}` (global limit `{pred.ood_threshold:.2f}`)"
+        elif abs(eff_ood_thr - float(pred.ood_threshold)) > 1e-3:
+            ood_line = f"**OOD Distance:** `{class_ood_d:.2f}` (predicted-class limit `{eff_ood_thr:.2f}`, global `{pred.ood_threshold:.2f}`)"
+        else:
+            ood_line = f"**OOD Distance:** `{pred.ood_distance:.2f}` (limit `{pred.ood_threshold:.2f}`)"
         lines.extend([
             "",
             f"## {title}",
             status_line,
             ood_line,
         ])
-        if abstention_reasons and abstained:
+        public_reasons = format_public_abstention_reasons(abstention_reasons)
+        if public_reasons and abstained:
             gate_tag = "NOT_BREAD" if (is_not_bread or pred.is_ood) else "UNCERTAIN"
-            lines.append(f"**Abstention Gate (`{gate_tag}`):** `{'; '.join(abstention_reasons)}`")
+            lines.append(f"**Abstention Gate (`{gate_tag}`):** `{'; '.join(public_reasons)}`")
         rebound_row = (
             f"| Rebound / Loss Ratio | `{s.get('springback_pct', 0.0) / 100.0:.2f}` / `{s.get('hysteresis_pct', 0.0) / 100.0:.2f}` |"
             if abstained
@@ -1248,18 +1262,23 @@ def _log_probability_bars(
     effective_ood_threshold: Optional[float] = None,
     abstained: bool = False,
 ) -> None:
-    if abstained or pred.is_ood:
+    hide = bool(abstained or pred.is_ood)
+    if hide:
         vals = np.zeros(len(class_names), dtype=np.float32)
     else:
         vals = np.array([float(pred.probabilities.get(c, 0.0)) * 100.0 for c in class_names], dtype=np.float32)
     rr.log("challenge/probabilities/bars", rr.BarChart(vals))
-    dist_val = (
-        float(pred.summary.get("predicted_class_ood_distance", pred.ood_distance))
-        if effective_ood_threshold is not None
-        else float(pred.ood_distance)
-    )
+    if hide:
+        dist_val = float(pred.ood_distance)
+        thr = float(pred.ood_threshold)
+    else:
+        dist_val = (
+            float(pred.summary.get("predicted_class_ood_distance", pred.ood_distance))
+            if effective_ood_threshold is not None
+            else float(pred.ood_distance)
+        )
+        thr = float(effective_ood_threshold) if effective_ood_threshold is not None else float(pred.ood_threshold)
     rr.log("challenge/ood/distance", rr.Scalars(dist_val))
-    thr = float(effective_ood_threshold) if effective_ood_threshold is not None else float(pred.ood_threshold)
     rr.log("challenge/ood/threshold", rr.Scalars(thr))
 
 
@@ -2784,11 +2803,17 @@ def run_paper_bag_challenge(
                         _refresh_rerun_cards(t_now)
                     elif ch in ("\r", "\n", "y", "Y"):
                         if last_captured is not None and latest_pred is not None and not last_feedback_applied:
-                            if latest_not_bread or latest_pred.is_ood:
-                                status_banner = (
-                                    "🚫 Cannot confirm NOT BREAD as a bread label — press `1`-`9` to assign a real "
-                                    "bread class, or `n` in learn mode to enroll a new material."
-                                )
+                            if latest_not_bread or latest_pred.is_ood or latest_uncertain:
+                                if latest_not_bread or latest_pred.is_ood:
+                                    status_banner = (
+                                        "🚫 Cannot confirm NOT BREAD as a bread label — press `1`-`9` to assign a real "
+                                        "bread class, or `n` in learn mode to enroll a new material."
+                                    )
+                                else:
+                                    status_banner = (
+                                        "⚠️ Cannot auto-confirm UNCERTAIN — squeeze once more or press `1`-`9` to "
+                                        "assign the true bread class."
+                                    )
                                 print(f"  [BLOCKED] {status_banner}")
                                 announcer.chime("reject")
                                 _refresh_rerun_cards(t_now)
@@ -2863,7 +2888,13 @@ def run_paper_bag_challenge(
                             disp = adapter.display_names.get(target_cls, target_cls)
                             if is_eval_mode and eval_tracker is not None and latest_pred is not None and not last_feedback_applied:
                                 eff_ood_eval = bool(latest_pred.is_ood or latest_not_bread)
-                                eff_pred_lbl = "not_bread" if eff_ood_eval else latest_pred.predicted_class
+                                eff_abstained_eval = bool(eff_ood_eval or latest_uncertain)
+                                if eff_ood_eval:
+                                    eff_pred_lbl = "not_bread"
+                                elif latest_uncertain:
+                                    eff_pred_lbl = "uncertain"
+                                else:
+                                    eff_pred_lbl = latest_pred.predicted_class
                                 eval_tracker.record(
                                     true_label=target_cls,
                                     predicted_label=eff_pred_lbl,
@@ -2877,7 +2908,7 @@ def run_paper_bag_challenge(
                                 )
                                 last_feedback_applied = True
                                 es = eval_tracker.summary()
-                                tag_ok = "CORRECT" if (target_cls == eff_pred_lbl and not eff_ood_eval) else "MISS"
+                                tag_ok = "CORRECT" if (target_cls == eff_pred_lbl and not eff_abstained_eval) else "MISS"
                                 status_banner = (
                                     f"🧪 Eval logged true=**{disp}** ({tag_ok}) · "
                                     f"Acc `{es['accuracy'] * 100:.1f}%` ({es['correct']}/{es['n_trials']})"
@@ -3323,12 +3354,40 @@ def run_paper_bag_challenge(
                             game.touch_count = exp_status.n_touches
                             game.message = ""
                         if not exp_status.is_complete:
+                            interim_areas = [
+                                float(np.max(np.asarray(c_item.metrics_seq, dtype=np.float64)[:, :, 0]))
+                                for c_item, _, _ in active_explore_caps
+                                if c_item.metrics_seq
+                            ]
+                            interim_area = float(np.mean(interim_areas)) if interim_areas else None
+                            interim_abst = evaluate_bread_abstention(
+                                exp_status.fused_prediction,
+                                min_confidence=min_confidence,
+                                min_margin_pp=min_margin_pp,
+                                peak_area_mm2=interim_area,
+                            )
+                            interim_abstained = bool(
+                                interim_abst.is_not_bread
+                                or exp_status.fused_prediction.is_ood
+                                or interim_abst.is_uncertain
+                            )
                             latest_pred = exp_status.fused_prediction
+                            latest_not_bread = interim_abst.is_not_bread
+                            latest_uncertain = interim_abst.is_uncertain
+                            latest_abstention_reasons = interim_abst.reasons
+                            latest_eff_ood_thr = interim_abst.effective_ood_threshold
+                            latest_runner_up = interim_abst.runner_up
+                            latest_gap_pp = interim_abst.gap_pp
                             status_banner = exp_status.next_prompt
-                            if exp_status.fused_prediction.is_ood:
+                            if interim_abst.is_not_bread or exp_status.fused_prediction.is_ood:
                                 print(
                                     f"\n  [EXPLORE {exp_status.exploration_id} · {exp_status.n_touches}/{exp_status.min_touches}] "
                                     f"step=({p_reg}/{p_act}) -> interim NOT BREAD (outside bread tactile envelope)"
+                                )
+                            elif interim_abst.is_uncertain:
+                                print(
+                                    f"\n  [EXPLORE {exp_status.exploration_id} · {exp_status.n_touches}/{exp_status.min_touches}] "
+                                    f"step=({p_reg}/{p_act}) -> interim UNCERTAIN (ambiguous touch)"
                                 )
                             else:
                                 print(
@@ -3337,7 +3396,7 @@ def run_paper_bag_challenge(
                                     f"({exp_status.fused_prediction.confidence * 100:.1f}%, gap={exp_status.gap_pp:.1f}pp)"
                                 )
                             print(f"           >> {exp_status.next_prompt}")
-                            announcer.chime("warn" if exp_status.needs_more_exploration else "accept")
+                            announcer.chime("warn" if (exp_status.needs_more_exploration or interim_abstained) else "accept")
                             if exp_status.needs_more_exploration:
                                 announcer.speak(
                                     "Confidence low. Please slide across the surface."
@@ -3350,7 +3409,8 @@ def run_paper_bag_challenge(
                                     rr,
                                     exp_status.fused_prediction,
                                     adapter.class_names,
-                                    abstained=bool(exp_status.fused_prediction.is_ood),
+                                    effective_ood_threshold=interim_abst.effective_ood_threshold,
+                                    abstained=interim_abstained,
                                 )
                             _refresh_rerun_cards(t_now)
                             continue
@@ -3372,10 +3432,35 @@ def run_paper_bag_challenge(
                         )
                         active_explore_caps.append((cap, f"touch_{v_done}", "squeeze"))
                         if voted_pred is None:
-                            if raw_pred.is_ood:
+                            vote_area = (
+                                float(np.max(np.asarray(cap.metrics_seq, dtype=np.float64)[:, :, 0]))
+                                if cap.metrics_seq
+                                else None
+                            )
+                            vote_abst = evaluate_bread_abstention(
+                                raw_pred,
+                                min_confidence=min_confidence,
+                                min_margin_pp=min_margin_pp,
+                                peak_area_mm2=vote_area,
+                            )
+                            vote_abstained = bool(vote_abst.is_not_bread or raw_pred.is_ood or vote_abst.is_uncertain)
+                            latest_pred = raw_pred
+                            latest_not_bread = vote_abst.is_not_bread
+                            latest_uncertain = vote_abst.is_uncertain
+                            latest_abstention_reasons = vote_abst.reasons
+                            latest_eff_ood_thr = vote_abst.effective_ood_threshold
+                            latest_runner_up = vote_abst.runner_up
+                            latest_gap_pp = vote_abst.gap_pp
+                            if vote_abst.is_not_bread or raw_pred.is_ood:
                                 status_banner = f"🗳️ Multi-touch vote `{v_done}/{v_req}` captured (outside bread envelope) — squeeze again!"
                                 print(
-                                    f"\n  [VOTE {v_done}/{v_req}] outside bread envelope "
+                                    f"\n  [VOTE {v_done}/{v_req}] NOT BREAD (outside bread envelope) "
+                                    f"| peakFz={ep.peak_fz_n:.2f}N | squeeze {v_req - v_done} more time(s)"
+                                )
+                            elif vote_abst.is_uncertain:
+                                status_banner = f"🗳️ Multi-touch vote `{v_done}/{v_req}` captured (ambiguous touch) — squeeze again!"
+                                print(
+                                    f"\n  [VOTE {v_done}/{v_req}] UNCERTAIN (ambiguous touch) "
                                     f"| peakFz={ep.peak_fz_n:.2f}N | squeeze {v_req - v_done} more time(s)"
                                 )
                             else:
@@ -3387,7 +3472,16 @@ def run_paper_bag_challenge(
                                     f"\n  [VOTE {v_done}/{v_req}] {raw_pred.display_name} ({raw_pred.confidence * 100:.1f}%) "
                                     f"| peakFz={ep.peak_fz_n:.2f}N | squeeze {v_req - v_done} more time(s)"
                                 )
-                            announcer.chime("accept")
+                            announcer.chime("warn" if vote_abstained else "accept")
+                            if rr is not None:
+                                rr.set_time("session_s", duration=t_now)
+                                _log_probability_bars(
+                                    rr,
+                                    raw_pred,
+                                    adapter.class_names,
+                                    effective_ood_threshold=vote_abst.effective_ood_threshold,
+                                    abstained=vote_abstained,
+                                )
                             _refresh_rerun_cards(t_now)
                             continue
                         pred = voted_pred
@@ -3516,7 +3610,7 @@ def run_paper_bag_challenge(
                                 last_feedback_applied = True
                                 silver_applied = True
 
-                    reasons_str = "; ".join(abstention.reasons)
+                    public_reasons_str = "; ".join(format_public_abstention_reasons(abstention.reasons))
                     is_abstained_reveal = bool(is_not_bread or pred.is_ood or is_uncertain)
                     if camera_fooled and vlm_fusion_banner:
                         status_banner = vlm_fusion_banner
@@ -3527,12 +3621,12 @@ def run_paper_bag_challenge(
                         )
                     elif is_not_bread or pred.is_ood:
                         status_banner = (
-                            f"🚫 **NOT BREAD** — contact outside bread envelope (`{reasons_str}`). "
+                            f"🚫 **NOT BREAD** — contact outside bread envelope (`{public_reasons_str}`). "
                             "Squeeze bread or press `n` in learn mode to enroll a new material."
                         )
                     elif is_uncertain:
                         status_banner = (
-                            f"⚠️ **UNCERTAIN** — touch is ambiguous (`{reasons_str}`). "
+                            f"⚠️ **UNCERTAIN** — touch is ambiguous (`{public_reasons_str}`). "
                             "Squeeze once more or press `1`-`9` to teach."
                         )
                     elif vlm_fusion_banner:
@@ -3557,14 +3651,14 @@ def run_paper_bag_challenge(
                     if is_not_bread or pred.is_ood:
                         print(
                             f"\n  [ABSTAIN · NOT BREAD t={t_now:6.2f}s] NOT BREAD (no bread detected; "
-                            f"ABSTENTION=NOT_BREAD, OOD={class_ood_shown:.2f}/{abstention.effective_ood_threshold:.2f}, "
-                            f"reasons={reasons_str}, src={pred.source}){fault_note}"
+                            f"ABSTENTION=NOT_BREAD, OOD={pred.ood_distance:.2f}/{pred.ood_threshold:.2f}, "
+                            f"reasons={public_reasons_str}, src={pred.source}){fault_note}"
                         )
                     elif is_uncertain:
                         print(
                             f"\n  [ABSTAIN · UNCERTAIN t={t_now:6.2f}s] UNCERTAIN — Squeeze Once More "
-                            f"(ABSTENTION=UNCERTAIN, OOD={class_ood_shown:.2f}/{abstention.effective_ood_threshold:.2f}, "
-                            f"reasons={reasons_str}, src={pred.source}){fault_note}"
+                            f"(ABSTENTION=UNCERTAIN, OOD={pred.ood_distance:.2f}/{pred.ood_threshold:.2f}, "
+                            f"reasons={public_reasons_str}, src={pred.source}){fault_note}"
                         )
                     else:
                         print(

@@ -3049,22 +3049,19 @@ class ActiveExplorationSession:
             has_slide = any(o.action_type == "slide" for o in self.observations)
             n_reg = "surface_slide" if not has_slide else f"fresh_edge_{n_done + 1}"
             n_act = "slide" if not has_slide else "squeeze"
-            ru_disp = d_names.get(runner_up, runner_up) if runner_up else "another class"
             if not has_slide:
-                prompt = (
-                    f"Low confidence ({fused.confidence * 100:.0f}%, {fused.display_name} vs {ru_disp}) — "
-                    "please SLIDE across the outer surface for texture!"
-                )
+                prompt = "Low confidence — please SLIDE across the outer surface for texture!"
             else:
-                prompt = (
-                    f"Still close ({fused.confidence * 100:.0f}%, margin {gap_pp:.0f} pp vs {ru_disp}) — "
-                    "touch one more fresh edge/region!"
-                )
+                prompt = "Still ambiguous — touch one more fresh edge/region!"
         else:
             is_complete = True
             needs_more = False
             n_reg, n_act = "complete", "done"
-            prompt = f"Exploration complete ({n_done} touches): {fused.display_name} ({fused.confidence * 100:.1f}%)"
+            prompt = (
+                f"Exploration complete ({n_done} touches)."
+                if (fused.is_ood or low_conf)
+                else f"Exploration complete ({n_done} touches): {fused.display_name} ({fused.confidence * 100:.1f}%)"
+            )
 
         elapsed_s = max(0.0, float(timestamp_s) - float(self._start_t))
         return ExplorationStatus(
@@ -3110,7 +3107,7 @@ class EvaluationSessionTracker:
             "exploration_id": exploration_id,
             "true_label": t_slug,
             "predicted_label": p_slug,
-            "correct": bool(t_slug == p_slug and not is_ood),
+            "correct": bool(t_slug == p_slug and not is_ood and not is_uncertain),
             "confidence": round(float(confidence), 4),
             "recognition_time_s": round(float(recognition_time_s), 3),
             "n_touches": int(n_touches),
@@ -3138,9 +3135,18 @@ class EvaluationSessionTracker:
         f1s: List[float] = []
         per_class: Dict[str, Dict[str, object]] = {}
         for cls in classes:
-            tp = sum(1 for r in self.records if r["true_label"] == cls and r["predicted_label"] == cls and not r["is_ood"])
-            fp = sum(1 for r in self.records if r["true_label"] != cls and r["predicted_label"] == cls and not r["is_ood"])
-            fn = sum(1 for r in self.records if r["true_label"] == cls and (r["predicted_label"] != cls or r["is_ood"]))
+            tp = sum(
+                1 for r in self.records
+                if r["true_label"] == cls and r["predicted_label"] == cls and not (r["is_ood"] or r["is_uncertain"])
+            )
+            fp = sum(
+                1 for r in self.records
+                if r["true_label"] != cls and r["predicted_label"] == cls and not (r["is_ood"] or r["is_uncertain"])
+            )
+            fn = sum(
+                1 for r in self.records
+                if r["true_label"] == cls and (r["predicted_label"] != cls or r["is_ood"] or r["is_uncertain"])
+            )
             prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
             rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
             f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
