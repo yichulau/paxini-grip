@@ -1006,3 +1006,192 @@ def test_b3_stale_hardware_state_layout_ignored_across_rotated_gloves(tmp_path: 
     assert len(npzs2) == 1
 
 
+def test_finding3_negative_sample_qc_npz_arrays_and_isolated_public_dataset_sync(tmp_path: Path):
+    """Finding 3:
+    - Negative recordings run real episode QC (NOT hard-coded GOLD) with standard QCConfig thresholds.
+    - Negative NPZs include `phase_labels` and `aruco_uv` alongside raw tactile/wrench/metrics arrays.
+    - Flawed negatives (saturated, sensor fault, duplicate) are quarantined (REJECTED/REVIEW), not GOLD.
+    - `negative|air_pinch` runs zero-contact-aware negative QC (valid air pinch -> GOLD; too-short/faulted -> fails).
+    - Negatives sync via `sync_worker_pending_shifts` / `push_negative_dataset` into the public dataset
+      `YiChuLau/paxini-paper-bag-tactile-91hz` under `negatives/<date>/<shift_id>.zip` (strictly separate
+      from `shifts/`), tested locally via `LocalStagingHFBackend` and `dry_run=True` with zero live uploads
+      and no private repo creation; `pull_new_shifts` never ingests negatives as bread.
+    """
+    from paxini_grip.hf_sync import (
+        DEFAULT_PUBLIC_DATASET_REPO,
+        LocalStagingHFBackend,
+        pull_all_shifts,
+        push_negative_dataset,
+    )
+    from paxini_grip.worker_mode import sync_worker_pending_shifts
+
+    home = tmp_path / "worker_neg_sync"
+    paths = WorkerPaths.resolve(home)
+    paths.ensure_dirs()
+    provision_worker(
+        paths,
+        device_id="glove_win_01",
+        site_id="bakery_jkt",
+        hf_dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+    )
+    neg_shift_dir = paths.shifts_dir.parent / "negatives" / "20261231_glove_win_01"
+    neg_sess = NegativeCollectionSession(
+        neg_shift_dir,
+        session_id="20261231_glove_win_01_s1",
+        operator_id="op_neg",
+        glove_id="glove_win_01",
+    )
+    fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    zero_pts = [(0, 0, 0)] * 85
+    hot_pts = _pts(12, 10)
+
+    def _build_episode(fz_vals: list[float], *, pts_hot=hot_pts, dt: float = 0.03):
+        ts = [i * dt for i in range(len(fz_vals))]
+        wr = [[(0.05 if fz >= 0.4 else 0.0, 0.0, fz) for _ in fingers] for fz in fz_vals]
+        tx = [[pts_hot if fz >= 0.4 else zero_pts for _ in fingers] for fz in fz_vals]
+        met = [[(0.05, 50.0, fz * 10.0) if fz >= 0.4 else (0.0, 0.0, 0.0) for _ in fingers] for fz in fz_vals]
+        return ts, tx, wr, met
+
+    # 1. Clean contact negative -> GOLD + full NPZ arrays (including phase_labels & aruco_uv)
+    clean_fz = [0.01] * 5 + [0.8, 1.5, 2.2, 2.5, 2.4, 2.1, 1.6, 1.1, 0.6, 0.4] + [0.01] * 6
+    ts1, tx1, wr1, met1 = _build_episode(clean_fz)
+    rec_gold = neg_sess.record_negative_episode(
+        "negative|table",
+        timestamps_s=ts1,
+        finger_names=fingers,
+        raw_taxels_seq=tx1,
+        raw_wrench_seq=wr1,
+        metrics_seq=met1,
+        qc_wrench_seq=wr1,
+    )
+    assert rec_gold.qc_status == "GOLD"
+    assert rec_gold.training_eligible is True
+    assert is_negative_recording_id(rec_gold.negative_recording_id)
+    assert rec_gold.data_ref is not None
+    npz_gold = Path(rec_gold.data_ref)
+    assert npz_gold.parent.name == "episodes"
+    with np.load(npz_gold) as d:
+        for required_key in ("timestamps_s", "tactile_taxels", "resultant_wrench", "contact_metrics", "aruco_uv", "phase_labels"):
+            assert required_key in d, f"Missing {required_key} in negative NPZ"
+        assert d["aruco_uv"].shape == (len(ts1), 4, 2)
+        assert d["phase_labels"].shape == (len(ts1),)
+
+    # 2. Saturated + sensor-faulted negative MUST NOT be hard-coded GOLD -> REJECTED in quarantine!
+    sat_fz = [0.01] * 4 + [25.2] * 12 + [0.01] * 4
+    ts2, tx2, wr2, met2 = _build_episode(sat_fz, pts_hot=_pts(250, 20))
+    rec_bad = neg_sess.record_negative_episode(
+        "negative|laptop",
+        timestamps_s=ts2,
+        finger_names=fingers,
+        raw_taxels_seq=tx2,
+        raw_wrench_seq=wr2,
+        metrics_seq=met2,
+        qc_wrench_seq=wr2,
+        sensor_faults=("Ring-Tip",),
+    )
+    assert rec_bad.qc_status == "REJECTED"
+    assert rec_bad.training_eligible is False
+    assert "failed_sensor_communication" in rec_bad.qc_reason_codes
+    assert "excessive_sensor_saturation" in rec_bad.qc_reason_codes
+    assert "quarantine/rejected" in str(rec_bad.data_ref)
+
+    # 3. Duplicate negative recording MUST be caught by QC (REJECTED, not GOLD)
+    rec_dup = neg_sess.record_negative_episode(
+        "negative|table",
+        timestamps_s=ts1,
+        finger_names=fingers,
+        raw_taxels_seq=tx1,
+        raw_wrench_seq=wr1,
+        metrics_seq=met1,
+        qc_wrench_seq=wr1,
+    )
+    assert rec_dup.qc_status == "REJECTED"
+    assert "duplicate_recordings" in rec_dup.qc_reason_codes
+
+    # 4. Air pinch: valid zero-contact duration -> GOLD; too-short -> REVIEW (not hard-coded GOLD!)
+    ts_air_ok, tx_air_ok, wr_air_ok, met_air_ok = _build_episode([0.01] * 16, dt=0.03)  # 0.45s
+    rec_air_ok = neg_sess.record_negative_episode(
+        "negative|air_pinch",
+        timestamps_s=ts_air_ok,
+        finger_names=fingers,
+        raw_taxels_seq=tx_air_ok,
+        raw_wrench_seq=wr_air_ok,
+        metrics_seq=met_air_ok,
+        qc_wrench_seq=wr_air_ok,
+    )
+    assert rec_air_ok.qc_status == "GOLD"
+    assert rec_air_ok.training_eligible is True
+
+    ts_air_short, tx_air_short, wr_air_short, met_air_short = _build_episode([0.01] * 9, dt=0.01)  # 0.08s
+    rec_air_short = neg_sess.record_negative_episode(
+        "negative|air_pinch",
+        timestamps_s=ts_air_short,
+        finger_names=fingers,
+        raw_taxels_seq=tx_air_short,
+        raw_wrench_seq=wr_air_short,
+        metrics_seq=met_air_short,
+        qc_wrench_seq=wr_air_short,
+    )
+    assert rec_air_short.qc_status != "GOLD"
+    assert "unusable_contact_duration" in rec_air_short.qc_reason_codes
+
+    # Ensure ZERO bread manifest.json or bread shift files were created
+    assert not (neg_shift_dir / "manifest.json").exists()
+    assert (neg_shift_dir / "negative_manifest.json").is_file()
+    assert list(paths.shifts_dir.rglob("*.npz")) == []
+
+    # 5. Dry-run push check targeting existing public repo (no network, no private repo)
+    dry = push_negative_dataset(
+        neg_shift_dir,
+        dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+        worker_id="glove_win_01",
+        shift_id="20261231_glove_win_01",
+        dry_run=True,
+    )
+    assert dry["dry_run"] is True and dry["uploaded"] is False
+    assert dry["repo_id"] == DEFAULT_PUBLIC_DATASET_REPO
+    assert dry["remote_path"].startswith("negatives/") and dry["remote_path"].endswith(".zip")
+    assert dry["episode_count"] == 5
+
+    # 6. Local staging end-to-end sync through sync_worker_pending_shifts (public repo, separate from shifts/)
+    staging = LocalStagingHFBackend(tmp_path / "hf_staging")
+    staging.create_repo(repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset", private=False)
+
+    def _local_push_neg(neg_dir, *, dataset_repo, worker_id, shift_id, mode="worker_negatives", token=None):
+        return push_negative_dataset(
+            neg_dir,
+            dataset_repo=dataset_repo,
+            worker_id=worker_id,
+            shift_id=shift_id,
+            mode=mode,
+            token=token or "worker_upload_local_test_tok",
+            api_client=staging,
+        )
+
+    sync_res = sync_worker_pending_shifts(
+        worker_home=home,
+        dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+        token="worker_upload_local_test_tok",
+        push_negative_fn=_local_push_neg,
+    )
+    assert sync_res["ok"] is True
+    assert sync_res["discovered_untracked_negatives"] == 5
+    assert sync_res["pending_after"] == 0
+    # Repo stays public (visibility untouched) and archive lives strictly under negatives/, NOT shifts/
+    assert staging.repo_info(repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset").private is False
+    remote_files = staging.list_repo_files(repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset")
+    assert len(remote_files) == 1
+    assert remote_files[0].startswith("negatives/") and remote_files[0].endswith(".zip")
+    assert not any(rf.startswith("shifts/") for rf in remote_files)
+
+    # Bread shift downloader (pull_all_shifts) MUST NOT ingest negative archives as bread shifts!
+    pulled = pull_all_shifts(
+        dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
+        inbox_dir=tmp_path / "central_pull_cache",
+        api_client=staging,
+        token="central_train_local_tok",
+    )
+    assert pulled["shift_zips"] == []
+
+
+

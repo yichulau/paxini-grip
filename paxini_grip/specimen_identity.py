@@ -1052,6 +1052,7 @@ class HierarchicalCollectionStateMachine:
                 "episode_ids": [],
                 "operators": [],
             }
+        piece["last_age_hours"] = normalize_age_hours(age_hours)
         return piece, ckpts[age_tag]
 
     def _recompute_batch_completion(self, st: Dict[str, Any], bkey: str, age_tag: str) -> bool:
@@ -1509,7 +1510,15 @@ class HierarchicalCollectionStateMachine:
         age_hours: Optional[float] = None,
         storage_duration_hours: Optional[float] = None,
     ) -> SpecimenIdentity:
-        """Explicitly select a physical specimen (new, different slice/loaf/pack, or paired-ageing revisit)."""
+        """Explicitly select a physical specimen (new, different slice/loaf/pack, or paired-ageing revisit).
+
+        Age-label isolation (Finding 4):
+          - If an explicit age (``storage_duration_hours`` / ``age_hours``) is passed, use it.
+          - If no age is given and the specimen ALREADY exists in this store (re-selecting the
+            same physical specimen), preserve THAT specimen's own recorded age.
+          - If no age is given and the specimen is NEW, default to ``0.0`` (``0h``) — NEVER
+            inherit the previous specimen's or previous session's stale age tag (e.g. ``24h``).
+        """
         b = self.active_batch()
         if b is None:
             raise CollectionStateError("No active batch; call select_batch() first.")
@@ -1517,9 +1526,6 @@ class HierarchicalCollectionStateMachine:
             raise CollectionStateError("Cannot switch piece while a touch is actively being captured.")
 
         raw_age = storage_duration_hours if storage_duration_hours is not None else age_hours
-        eff_age = normalize_age_hours(
-            self._state.get("active_age_hours", 0.0) if raw_age is None else raw_age
-        )
         eff_pk = normalize_pack_id(pack_id or self._state.get("active_pack_id") or "BKG01")
         eff_lf = normalize_loaf_id(loaf_id or self._state.get("active_loaf_id") or "L01")
         piece_index: Optional[int] = None
@@ -1538,6 +1544,26 @@ class HierarchicalCollectionStateMachine:
         else:
             piece_index = int(b["next_piece_index"])
             eff_sl = piece_id_for(piece_index)
+
+        target_phys_id = format_physical_bag_id(b["bakery_id"], eff_pk, eff_lf, eff_sl)
+        if raw_age is not None:
+            eff_age = normalize_age_hours(raw_age)
+        else:
+            existing_piece = self._state.get("pieces", {}).get(target_phys_id)
+            if isinstance(existing_piece, Mapping):
+                if existing_piece.get("last_age_hours") is not None:
+                    eff_age = normalize_age_hours(existing_piece["last_age_hours"])
+                else:
+                    ckpts = existing_piece.get("checkpoints") or {}
+                    ckpt_ages = [
+                        float(ck.get("age_hours", 0.0))
+                        for ck in ckpts.values()
+                        if isinstance(ck, Mapping)
+                    ]
+                    eff_age = normalize_age_hours(max(ckpt_ages) if ckpt_ages else 0.0)
+            else:
+                # New specimen with no explicit age: NEVER inherit previous specimen's stale age!
+                eff_age = 0.0
 
         self._commit(
             "piece_selected",

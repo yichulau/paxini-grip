@@ -345,6 +345,28 @@ def _validate_shift_remote_path(remote_path: str) -> str:
     return rp
 
 
+def _validate_negative_remote_path(remote_path: str) -> str:
+    """Ensure negative-control uploads write strictly under ``negatives/<date>/<name>.zip``.
+
+    Completely separate from ``shifts/`` so bread shift loaders never ingest negatives as bread specimens,
+    and never touches protected repo assets.
+    """
+    rp = str(remote_path or "").strip().replace("\\", "/")
+    if not rp.startswith("negatives/") or not rp.endswith(".zip"):
+        raise ValueError(
+            f"Negative upload path must be under 'negatives/<date>/<name>.zip', got {remote_path!r}."
+        )
+    parts = [p for p in rp.split("/") if p]
+    if len(parts) < 3 or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Invalid negative upload path {remote_path!r} (traversal or missing date folder).")
+    low = rp.lower()
+    if any(low.startswith(pref) for pref in PROTECTED_DATASET_ROOT_PREFIXES):
+        raise ValueError(f"Refusing to write to protected dataset prefix: {remote_path!r}")
+    if parts[-1].lower() in PROTECTED_DATASET_FILENAMES:
+        raise ValueError(f"Refusing to overwrite protected dataset file: {remote_path!r}")
+    return rp
+
+
 def _require_hf_api(
     token: Optional[str] = None,
     *,
@@ -621,6 +643,108 @@ def pack_shift_archive(
             }
             zf.writestr("shift_meta.json", json.dumps(meta, indent=2))
 
+        with tmp_zip.open("r+b") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp_zip, out_zip)
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+
+    meta["zip_path"] = str(out_zip)
+    meta["zip_bytes"] = int(out_zip.stat().st_size)
+    meta["zip_sha256"] = _sha256_file(out_zip)
+    return meta
+
+
+def pack_negative_archive(
+    neg_dir: Path,
+    out_zip: Path,
+    *,
+    worker_id: str,
+    shift_id: str,
+    mode: str = "worker_negatives",
+) -> Dict[str, Any]:
+    """Package one isolated non-bread negative-control directory into a self-contained zip.
+
+    Fail-closed guards:
+      - Verifies every packed episode uses the ``NEG-`` recording ID and ``physical_specimen_id is None``
+        (refuses to pack bread specimens into a negative archive).
+      - Writes ``negative_shift_meta.json`` (never bread ``manifest.json`` or ``shift_meta.json``)
+        with ``is_bread: false`` and ``dataset_partition: "negatives"``.
+    """
+    from .negative_collection import is_negative_recording_id
+
+    src = Path(neg_dir)
+    if not src.exists():
+        raise FileNotFoundError(f"Negative directory does not exist: {src}")
+
+    episode_ids: List[str] = []
+    content_hashes: List[str] = []
+    qc_status_counts: Dict[str, int] = {}
+    label_counts: Dict[str, int] = {}
+
+    for meta_p in sorted(p for p in src.rglob("NEG-*_meta.json") if p.is_file()):
+        raw = json.loads(meta_p.read_text(encoding="utf-8"))
+        eid = str(raw.get("negative_recording_id") or raw.get("episode_id") or "")
+        if not is_negative_recording_id(eid):
+            raise ValueError(f"Refusing non-NEG recording inside negative archive: {meta_p}")
+        if raw.get("physical_specimen_id") not in (None, ""):
+            raise ValueError(
+                f"Refusing bread physical_specimen_id={raw.get('physical_specimen_id')!r} inside negative archive: {meta_p}"
+            )
+        episode_ids.append(eid)
+        ch = str(raw.get("raw_tactile_sha256") or raw.get("content_sha256") or "")
+        if ch:
+            content_hashes.append(ch)
+        qst = str(raw.get("qc_status") or (raw.get("data_quality_status") or {}).get("status") or "UNKNOWN").upper()
+        qc_status_counts[qst] = qc_status_counts.get(qst, 0) + 1
+        nlbl = str(raw.get("negative_label") or "")
+        if nlbl:
+            label_counts[nlbl] = label_counts.get(nlbl, 0) + 1
+
+    out_zip = Path(out_zip)
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = out_zip.with_name(f".{out_zip.name}.part.{os.getpid()}")
+    content_fp_hasher = hashlib.sha256()
+    files_written = 0
+    try:
+        with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in sorted(src.rglob("*")):
+                if p.is_file() and ".tmp." not in p.name and not p.name.endswith(".part"):
+                    if p.name == "manifest.json":
+                        raise ValueError(
+                            f"Refusing bread manifest.json inside negative directory {src}"
+                        )
+                    arc = p.relative_to(src).as_posix()
+                    zf.write(p, arcname=arc)
+                    files_written += 1
+                    if arc != "negative_shift_meta.json":
+                        content_fp_hasher.update(arc.encode("utf-8"))
+                        content_fp_hasher.update(b":")
+                        content_fp_hasher.update(_sha256_file(p).encode("utf-8"))
+                        content_fp_hasher.update(b"\n")
+            neg_content_sha256 = content_fp_hasher.hexdigest()
+            meta = {
+                "schema": "paxini_factory_negatives_v1",
+                "dataset_partition": "negatives",
+                "is_bread": False,
+                "is_negative_control": True,
+                "packed_at_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "worker_id": str(worker_id or "worker"),
+                "shift_id": str(shift_id),
+                "mode": str(mode),
+                "episode_count": int(len(episode_ids)),
+                "episode_ids": episode_ids,
+                "content_hashes": content_hashes,
+                "qc_status_counts": dict(sorted(qc_status_counts.items())),
+                "label_counts": dict(sorted(label_counts.items())),
+                "negative_content_sha256": neg_content_sha256,
+                "file_count": int(files_written),
+            }
+            zf.writestr("negative_shift_meta.json", json.dumps(meta, indent=2))
         with tmp_zip.open("r+b") as fh:
             os.fsync(fh.fileno())
         os.replace(tmp_zip, out_zip)
@@ -1645,6 +1769,109 @@ def push_shift_dataset(
             repo_id=dataset_repo,
             repo_type="dataset",
             commit_message=f"Upload shift {safe_sid} ({meta['episode_count']} eps, worker={worker_id})",
+        )
+        if hasattr(api, "get_remote_sha256"):
+            r_sha = api.get_remote_sha256(repo_id=dataset_repo, repo_type="dataset", filename=remote_path)
+            if r_sha != meta["zip_sha256"]:
+                raise IntegrityCheckError(f"Post-upload checksum mismatch for {remote_path}")
+        return {
+            "uploaded": True,
+            "repo_id": dataset_repo,
+            "remote_path": remote_path,
+            **meta,
+        }
+
+
+def push_negative_dataset(
+    neg_dir: Path,
+    *,
+    dataset_repo: str = DEFAULT_PUBLIC_DATASET_REPO,
+    worker_id: str,
+    shift_id: str,
+    mode: str = "worker_negatives",
+    token: Optional[str] = None,
+    role: CredentialRole | str = CredentialRole.WORKER_UPLOAD,
+    api_client: Optional[Any] = None,
+    allow_public: Optional[bool] = None,
+    allow_overwrite: Optional[bool] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Pack and upload one shift's isolated non-bread negatives to the HF Dataset repo.
+
+    Writes strictly under ``negatives/<date>/<shift_id>.zip`` on the existing dataset repo
+    (default public ``YiChuLau/paxini-paper-bag-tactile-91hz``), completely separate from
+    ``shifts/<date>/<shift_id>.zip`` so bread loaders never read negatives as bread specimens.
+    Does not create repos and does not modify dataset visibility. When ``dry_run=True``,
+    packs and validates locally without uploading anything.
+    """
+    authorize_role_action(role, "upload_shift_data", worker_context=True)
+    safe_sid = _sanitize_shift_id(shift_id)
+    day_tag = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    base_remote = _validate_negative_remote_path(f"negatives/{day_tag}/{safe_sid}.zip")
+
+    with tempfile.TemporaryDirectory(prefix="paxini_neg_push_") as td:
+        zip_p = Path(td) / f"{safe_sid}.zip"
+        meta = pack_negative_archive(
+            neg_dir,
+            zip_p,
+            worker_id=worker_id,
+            shift_id=safe_sid,
+            mode=mode,
+        )
+        if meta["episode_count"] <= 0:
+            return {"uploaded": False, "dry_run": bool(dry_run), "reason": "No negative episodes recorded", **meta}
+        if dry_run:
+            return {
+                "uploaded": False,
+                "dry_run": True,
+                "repo_id": dataset_repo,
+                "remote_path": base_remote,
+                **meta,
+            }
+
+        api, _ = _require_hf_api(token, api_client=api_client, role=role, worker_context=True)
+        eff_allow_public = is_public_dataset_repo(dataset_repo) if allow_public is None else bool(allow_public)
+        verify_repo_private(api, repo_id=dataset_repo, repo_type="dataset", allow_public=eff_allow_public)
+        eff_allow_overwrite = (not eff_allow_public) if allow_overwrite is None else bool(allow_overwrite)
+
+        remote_path = base_remote
+        if not eff_allow_overwrite:
+            zip_sha = str(meta["zip_sha256"]).lower()
+            try:
+                remote_existing = set(api.list_repo_files(repo_id=dataset_repo, repo_type="dataset"))
+            except Exception:
+                remote_existing = {base_remote}
+            if base_remote in remote_existing:
+                _rver, r_sha = _get_remote_file_version(
+                    api, repo_id=dataset_repo, repo_type="dataset", filename=base_remote
+                )
+                if r_sha and r_sha.lower() == zip_sha:
+                    return {
+                        "uploaded": False,
+                        "deduplicated_remote": True,
+                        "repo_id": dataset_repo,
+                        "remote_path": base_remote,
+                        **meta,
+                    }
+                content_tag = (str(meta.get("negative_content_sha256") or "").strip().lower() or zip_sha)[:12]
+                cand_short = _validate_negative_remote_path(f"negatives/{day_tag}/{safe_sid}_{content_tag}.zip")
+                if cand_short in remote_existing:
+                    return {
+                        "uploaded": False,
+                        "deduplicated_remote": True,
+                        "repo_id": dataset_repo,
+                        "remote_path": cand_short,
+                        **meta,
+                    }
+                remote_path = cand_short
+
+        remote_path = _validate_negative_remote_path(remote_path)
+        api.upload_file(
+            path_or_fileobj=str(zip_p),
+            path_in_repo=remote_path,
+            repo_id=dataset_repo,
+            repo_type="dataset",
+            commit_message=f"Upload negative controls {safe_sid} ({meta['episode_count']} negs, worker={worker_id})",
         )
         if hasattr(api, "get_remote_sha256"):
             r_sha = api.get_remote_sha256(repo_id=dataset_repo, repo_type="dataset", filename=remote_path)

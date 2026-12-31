@@ -431,6 +431,80 @@ class PendingSyncQueue:
                 continue
         return ep_count, (h.hexdigest() if ep_count > 0 else "")
 
+    @staticmethod
+    def negative_dir_fingerprint(neg_dir: Path) -> Tuple[int, str]:
+        """Return ``(negative_count, deterministic_digest)`` for a negative-control directory."""
+        import hashlib
+
+        root = Path(neg_dir)
+        if not root.exists() or not root.is_dir():
+            return 0, ""
+        meta_files = sorted(p for p in root.rglob("NEG-*_meta.json") if p.is_file())
+        if not meta_files:
+            return 0, ""
+        h = hashlib.sha256()
+        for mp in meta_files:
+            rel = mp.relative_to(root).as_posix()
+            try:
+                raw_bytes = mp.read_bytes()
+                h.update(rel.encode("utf-8"))
+                h.update(b":")
+                h.update(hashlib.sha256(raw_bytes).hexdigest().encode("utf-8"))
+                h.update(b"\n")
+            except OSError:
+                continue
+        man_p = root / "negative_manifest.json"
+        if man_p.is_file():
+            try:
+                h.update(b"negative_manifest.json:")
+                h.update(hashlib.sha256(man_p.read_bytes()).hexdigest().encode("utf-8"))
+                h.update(b"\n")
+            except OSError:
+                pass
+        return len(meta_files), h.hexdigest()
+
+    def enqueue_untracked_negatives(self, negatives_root: Path) -> int:
+        """Discover and enqueue negative-control shift directories separately from bread shifts."""
+        root = Path(negatives_root)
+        if not root.exists() or not root.is_dir():
+            return 0
+        added_total = 0
+        with self._lock:
+            changed = False
+            for cand in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
+                qkey = f"negatives:{cand.name}"
+                if qkey in self._shifts and int(self._shifts[qkey].get("pending", 0)) > 0:
+                    continue
+                ep_count, fp = self.negative_dir_fingerprint(cand)
+                if ep_count <= 0 or not fp:
+                    continue
+                if self._synced_fingerprints.get(qkey) == fp:
+                    continue
+                self._shifts[qkey] = {
+                    "dir": str(cand),
+                    "pending": int(ep_count),
+                    "kind": "negatives",
+                    "shift_id": cand.name,
+                }
+                added_total += int(ep_count)
+                changed = True
+            if changed:
+                self._save()
+        return added_total
+
+    def add_negative(self, shift_id: str, neg_dir: Path, n: int = 1) -> None:
+        qkey = f"negatives:{shift_id}"
+        with self._lock:
+            entry = self._shifts.setdefault(
+                qkey,
+                {"dir": str(neg_dir), "pending": 0, "kind": "negatives", "shift_id": str(shift_id)},
+            )
+            entry["dir"] = str(neg_dir)
+            entry["kind"] = "negatives"
+            entry["shift_id"] = str(shift_id)
+            entry["pending"] = int(entry["pending"]) + int(n)
+            self._save()
+
     def enqueue_untracked_shifts(self, shifts_root: Path) -> int:
         """Discover and enqueue shift directories recorded offline / before provisioning."""
         root = Path(shifts_root)
@@ -525,6 +599,16 @@ class PendingSyncQueue:
     def items(self) -> List[Tuple[str, Path, int]]:
         with self._lock:
             return [(k, Path(v["dir"]), int(v["pending"])) for k, v in self._shifts.items()]
+
+    def items_with_kind(self) -> List[Tuple[str, str, str, Path, int]]:
+        """Return ``(queue_key, kind, shift_id, dir_path, pending)`` for bread shifts & negative shifts."""
+        with self._lock:
+            out: List[Tuple[str, str, str, Path, int]] = []
+            for k, v in self._shifts.items():
+                kind = str(v.get("kind") or ("negatives" if k.startswith("negatives:") else "shift"))
+                sid = str(v.get("shift_id") or (k[len("negatives:") :] if k.startswith("negatives:") else k))
+                out.append((k, kind, sid, Path(v["dir"]), int(v["pending"])))
+            return out
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +922,7 @@ class WorkerModeController:
         expected_fingers: Optional[Sequence[str]] = None,
         enforce_pre_shift_gate: bool = False,
         negative_session: Optional[NegativeCollectionSession] = None,
+        on_negative_recorded: Optional[Callable[[Any], None]] = None,
     ) -> None:
         self.session = session
         self.lang = normalize_language(lang)
@@ -869,6 +954,7 @@ class WorkerModeController:
         self.sensor_health = sensor_health or SensorHealthMonitor()
         self.hierarchy = hierarchy
         self.negative_session = negative_session
+        self.on_negative_recorded = on_negative_recorded
         self.active_negative_label: Optional[str] = None
         self._session_last_class: Optional[Tuple[str, str]] = None
         self._session_class_streak: int = 0
@@ -1068,7 +1154,7 @@ class WorkerModeController:
                 if self.hierarchy is not None:
                     hier_sum = self.hierarchy.summary()
                     t_lim = int(hier_sum.get("touches_per_piece") or 0)
-                    t_done = int(hier_sum.get("accepted_touches_in_session") or 0)
+                    t_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
                     phys_id = hier_sum.get("physical_specimen_id")
                     if t_lim > 0 and t_done >= t_lim and phys_id:
                         self._set_instruction("piece_touch_limit_reached", "warning", limit=t_lim)
@@ -1500,13 +1586,22 @@ class WorkerModeController:
             self._event("pinch refused (pre-shift named-sensor gate blocked)")
             return
 
-        # Isolated non-bread negative-class path: saves raw 91 Hz tactile NPZ under NEG-* ID,
-        # NEVER mixes with bread physical_specimen_id and NEVER increments bread specimen counts.
+        # Isolated non-bread negative-class path: saves raw 91 Hz tactile NPZ + phase_labels + aruco_uv
+        # under NEG-* ID with real episode QC (never hard-coded GOLD), NEVER mixes with bread
+        # physical_specimen_id and NEVER increments bread specimen counts.
         if self.active_negative_label is not None:
+            is_air_pinch = self.active_negative_label == "negative|air_pinch"
             accepted_neg, reason_neg, _summary_neg = assess_pinch_quality(pinch, self.cfg)
+            if is_air_pinch and reason_neg in ("quality_too_light", "quality_one_finger"):
+                accepted_neg, reason_neg = True, ""
             if accepted_neg and self.negative_session is not None:
                 eff_neg_action = validate_exploration_action(self.exploration_action)
                 names = list(pinch.finger_names)
+                cal_wr_seq = (
+                    [[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.cal_forces]
+                    if len(pinch.cal_forces) == len(pinch.timestamps_s)
+                    else None
+                )
                 neg_rec = self.negative_session.record_negative_episode(
                     self.active_negative_label,
                     timestamps_s=pinch.timestamps_s,
@@ -1514,17 +1609,37 @@ class WorkerModeController:
                     raw_taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
                     raw_wrench_seq=[[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces],
                     metrics_seq=[[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics],
+                    qc_wrench_seq=cal_wr_seq,
                     operator_id=self.session.worker_id or self.negative_session.operator_id,
                     calibration_id=str(pinch.calibration_id or self.negative_session.calibration_id),
+                    calibration_valid=self._calibrated(),
+                    sensor_faults=sorted(pinch.sensor_faults),
                     exploration_action=eff_neg_action,
                 )
-                self.calibration.mark_sample_recorded()
-                self.audio.play("sample_accepted")
-                self._set_guidance(None)
-                self._show_feedback("success", "sample_recorded", t_now)
-                self._event(
-                    f"negative control recorded {neg_rec.negative_recording_id} ({neg_rec.negative_label}) -> {neg_rec.data_ref}"
-                )
+                if self.on_negative_recorded is not None:
+                    try:
+                        self.on_negative_recorded(neg_rec)
+                    except Exception as exc:
+                        self._event(f"negative sync hook failed: {exc}")
+                if neg_rec.training_eligible:
+                    self.calibration.mark_sample_recorded()
+                    self.audio.play("sample_accepted")
+                    self._set_guidance(None)
+                    self._show_feedback("success", "sample_recorded", t_now)
+                    self._event(
+                        f"negative control recorded {neg_rec.negative_recording_id} "
+                        f"({neg_rec.negative_label}, qc={neg_rec.qc_status}) -> {neg_rec.data_ref}"
+                    )
+                else:
+                    neg_guidance = self._qc_reason_to_guidance(neg_rec.qc_reason_codes, pinch, self.cfg)
+                    self.calibration.mark_try_again(neg_guidance)
+                    self.audio.play("sample_rejected")
+                    self._set_guidance(neg_guidance)
+                    self._show_feedback("error", "try_again", t_now)
+                    self._event(
+                        f"negative control quarantined {neg_rec.negative_recording_id} "
+                        f"(qc={neg_rec.qc_status}: {list(neg_rec.qc_reason_codes)})"
+                    )
             else:
                 self.calibration.mark_try_again(reason_neg)
                 self.audio.play("sample_rejected")
@@ -1544,7 +1659,8 @@ class WorkerModeController:
 
         # When specimen hierarchy is active (always true on live worker path), NEVER fall back to
         # auto-incrementing progress.next_specimen_id: require an explicit toko-bungkus-loaf-potong
-        # physical identity before recording, and enforce the per-piece per-session touch limit (3).
+        # physical identity before recording, and enforce the durable max-touches limit (3) per
+        # (physical_specimen_id, age_tag) across app restarts.
         active_ident: Optional[SpecimenIdentity] = None
         if self.hierarchy is not None:
             active_ident = self.hierarchy.active_identity()
@@ -1556,7 +1672,7 @@ class WorkerModeController:
                 return
             hier_sum = self.hierarchy.summary()
             touches_limit = int(hier_sum.get("touches_per_piece") or 0)
-            touches_done = int(hier_sum.get("accepted_touches_in_session") or 0)
+            touches_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
             if touches_limit > 0 and touches_done >= touches_limit:
                 self.audio.play("error")
                 self._set_guidance(
@@ -1566,8 +1682,8 @@ class WorkerModeController:
                 )
                 self._show_feedback("warning", "piece_touch_limit_reached", t_now, limit=touches_limit)
                 self._event(
-                    f"pinch refused (piece {active_ident.physical_specimen_id} reached "
-                    f"{touches_done}/{touches_limit} session touch limit; awaiting operator piece switch)"
+                    f"pinch refused (piece {active_ident.physical_specimen_id} @ {active_ident.age_tag} "
+                    f"reached {touches_done}/{touches_limit} persistent touch limit; awaiting operator piece switch)"
                 )
                 return
 
@@ -1783,7 +1899,7 @@ class WorkerModeController:
             if self.hierarchy is not None and active_ident is not None:
                 post_sum = self.hierarchy.summary()
                 t_lim = int(post_sum.get("touches_per_piece") or 0)
-                t_done = int(post_sum.get("accepted_touches_in_session") or 0)
+                t_done = int(post_sum.get("accepted_touches_on_checkpoint") or 0)
                 if t_lim > 0 and t_done >= t_lim:
                     hit_piece_limit = True
                     self._set_guidance(
@@ -2379,6 +2495,15 @@ class WorkerModeController:
             if self.hierarchy is not None
             else prog.next_specimen_id
         )
+        hud_touches_limit = int(hier_summary.get("touches_per_piece") or 0)
+        hud_accepted_touches = int(hier_summary.get("accepted_touches_on_checkpoint") or 0)
+        hud_touch_count: Optional[int] = None
+        if hier_summary.get("physical_piece_id"):
+            hud_touch_count = (
+                min(hud_accepted_touches, hud_touches_limit)
+                if hud_touches_limit > 0
+                else hud_accepted_touches
+            )
         return WorkerHudSnapshot(
             lang=self.lang,
             instruction_key=self.instruction_key,
@@ -2401,8 +2526,8 @@ class WorkerModeController:
             next_specimen_id=hud_next_spec,
             piece_id=hier_summary.get("physical_piece_id"),
             age_hours=hier_summary.get("age_hours") if hier_summary.get("physical_piece_id") else None,
-            touch_index=hier_summary.get("next_touch_index"),
-            touches_per_piece=int(hier_summary.get("touches_per_piece") or 0),
+            touch_index=hud_touch_count,
+            touches_per_piece=hud_touches_limit,
             accepted=prog.accepted,
             rejected=prog.rejected,
             today_accepted=prog.today_accepted,
@@ -2981,8 +3106,9 @@ def _flush_pending_sync_queue(
     extra_files: Sequence[Path],
     token: Optional[str],
     push_fn: Optional[Callable[..., Any]] = None,
+    push_negative_fn: Optional[Callable[..., Any]] = None,
 ) -> bool:
-    """Upload all queued or undo-dirty shifts; returns True when every queued shift synced."""
+    """Upload all queued or undo-dirty bread shifts AND isolated negative shifts; returns True when all synced."""
     if sync_queue.total() <= 0:
         return True
     if not sync.begin():
@@ -2991,31 +3117,48 @@ def _flush_pending_sync_queue(
         from .hf_sync import push_shift_dataset
 
         push_fn = push_shift_dataset
+    if push_negative_fn is None:
+        from .hf_sync import push_negative_dataset
+
+        push_negative_fn = push_negative_dataset
     failed = False
-    for q_shift, q_dir, q_pending in sync_queue.items():
+    for q_key, q_kind, q_shift, q_dir, q_pending in sync_queue.items_with_kind():
         if not q_dir.exists() or q_pending <= 0:
-            sync_queue.clear(q_shift, q_pending)
+            sync_queue.clear(q_key, q_pending)
             sync.mark_removed(q_pending)
             continue
-        rev = sync_queue.dirty_rev(q_shift)
-        _ep_cnt, dir_fp = PendingSyncQueue.shift_dir_fingerprint(q_dir)
+        rev = sync_queue.dirty_rev(q_key)
+        if q_kind == "negatives":
+            _ep_cnt, dir_fp = PendingSyncQueue.negative_dir_fingerprint(q_dir)
+        else:
+            _ep_cnt, dir_fp = PendingSyncQueue.shift_dir_fingerprint(q_dir)
         try:
-            push_fn(
-                q_dir,
-                dataset_repo=dataset_repo,
-                worker_id=worker_id,
-                shift_id=q_shift,
-                mode="worker_batch",
-                extra_files=extra_files,
-                token=token,
-            )
+            if q_kind == "negatives":
+                push_negative_fn(
+                    q_dir,
+                    dataset_repo=dataset_repo,
+                    worker_id=worker_id,
+                    shift_id=q_shift,
+                    mode="worker_negatives",
+                    token=token,
+                )
+            else:
+                push_fn(
+                    q_dir,
+                    dataset_repo=dataset_repo,
+                    worker_id=worker_id,
+                    shift_id=q_shift,
+                    mode="worker_batch",
+                    extra_files=extra_files,
+                    token=token,
+                )
             sync_queue.clear(
-                q_shift,
+                q_key,
                 q_pending,
                 expected_dirty_rev=rev,
                 synced_fingerprint=dir_fp or None,
             )
-            sync.record_upload(q_pending, note=f"shift {q_shift}")
+            sync.record_upload(q_pending, note=f"{q_kind} {q_shift}")
         except Exception as exc:
             sync.fail(exc)
             failed = True
@@ -3032,8 +3175,9 @@ def sync_worker_pending_shifts(
     dataset_repo: Optional[str] = None,
     token: Optional[str] = None,
     push_fn: Optional[Callable[..., Any]] = None,
+    push_negative_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Discover any offline/pre-provisioning shifts under ``worker_home`` and flush ``sync_queue.json``."""
+    """Discover offline bread shifts AND isolated negatives under ``worker_home`` and flush ``sync_queue.json``."""
     from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token
 
     paths = WorkerPaths.resolve(worker_home)
@@ -3052,22 +3196,25 @@ def sync_worker_pending_shifts(
     )
     sync_queue = PendingSyncQueue(paths.state_dir / "sync_queue.json")
     discovered_eps = sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
+    discovered_negs = sync_queue.enqueue_untracked_negatives(paths.shifts_dir.parent / "negatives")
     pending_before = sync_queue.total()
     if not resolved_repo:
         return {
             "ok": False,
             "reason": "No dataset repo configured (run provision-worker --dataset-repo ...)",
             "discovered_untracked_episodes": discovered_eps,
+            "discovered_untracked_negatives": discovered_negs,
             "pending_before": pending_before,
             "pending_after": pending_before,
         }
     resolved_token = token if token is not None else load_worker_secret_token(paths, config=cfg)
-    if push_fn is None and not resolved_token:
+    if push_fn is None and push_negative_fn is None and not resolved_token:
         return {
             "ok": False,
             "dataset_repo": resolved_repo,
             "worker_id": worker_id,
             "discovered_untracked_episodes": discovered_eps,
+            "discovered_untracked_negatives": discovered_negs,
             "pending_before": pending_before,
             "pending_after": pending_before,
             "status": "missing_token",
@@ -3092,6 +3239,7 @@ def sync_worker_pending_shifts(
         extra_files=extra_files,
         token=resolved_token,
         push_fn=push_fn,
+        push_negative_fn=push_negative_fn,
     )
     with sync._lock:
         sync_status = sync.status
@@ -3102,6 +3250,7 @@ def sync_worker_pending_shifts(
         "dataset_repo": resolved_repo,
         "worker_id": worker_id,
         "discovered_untracked_episodes": discovered_eps,
+        "discovered_untracked_negatives": discovered_negs,
         "pending_before": pending_before,
         "pending_after": sync_queue.total(),
         "status": sync_status,
@@ -3371,11 +3520,18 @@ def run_worker_mode(
     sync = SyncStatusTracker(enabled=sync_enabled)
     sync_queue = PendingSyncQueue(paths.state_dir / "sync_queue.json")
     sync_request = threading.Event()
+    neg_root = paths.shifts_dir.parent / "negatives"
+    neg_shift_dir = neg_root / shift_id
     if sync.enabled:
         sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
+        sync_queue.enqueue_untracked_negatives(neg_root)
         if sync_queue.total() > 0:
             sync.mark_new_data(sync_queue.total())  # offline / pre-provisioning data from earlier launches
             sync_request.set()  # flush immediately on startup instead of waiting sync_interval_s
+
+    def _on_negative_recorded(_neg_rec: Any) -> None:
+        sync_queue.add_negative(shift_id, neg_shift_dir, 1)
+        sync.mark_new_data(1)
 
     class _QueuedSink:
         def __call__(self, pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
@@ -3432,6 +3588,7 @@ def run_worker_mode(
         expected_fingers=resolved_expected_fingers,
         enforce_pre_shift_gate=True,
         negative_session=negative_session,
+        on_negative_recorded=_on_negative_recorded,
     )
     controller.diagnostics.update(
         {
