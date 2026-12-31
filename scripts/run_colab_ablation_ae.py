@@ -70,6 +70,7 @@ from paxini_grip.tacnet_v2 import (
     extract_spatial_from_taxels,
 )
 from paxini_grip.task_training import load_task_samples_from_dataset_dirs
+from paxini_grip.training_protection import TrainingProtectionError, TrainingProtectionPolicy
 
 CLASSES = list(DEFAULT_BAKERY_JOINT_CLASSES)
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -218,19 +219,42 @@ def build_or_load_byname_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
                 ds_dirs.append(mp.parent)
         print(f"Unpacked {len(ds_dirs)} manifests from cached HF zips in {time.time() - t0:.1f}s.")
 
+    policy = TrainingProtectionPolicy.load()
+
     # Reuse exact deduplicated physical episode list from exp1 cache if available (saves ~7 min hashing)
     exp1_cache = DRIVE_ROOT / "feature_cache" / f"features_{REV_SHORT}_v1.npz"
     if exp1_cache.exists():
         print(f"Reusing exact deduplicated physical episode list from {exp1_cache} ...")
         c1 = np.load(exp1_cache, allow_pickle=True)
-        ep_shas = [str(s).strip().lower() for s in c1["ep_shas"].tolist()]
-        y = np.asarray(c1["y"], dtype=np.int64)
-        specimen_ids = [str(s) for s in c1["specimen_ids"].tolist()]
-        device_ids = [str(s) for s in c1["device_ids"].tolist()]
-        session_ids = [str(s) for s in c1["session_ids"].tolist()]
+        raw_ep_shas = [str(s).strip().lower() for s in c1["ep_shas"].tolist()]
+        raw_y = np.asarray(c1["y"], dtype=np.int64)
+        raw_specimens = [str(s) for s in c1["specimen_ids"].tolist()]
+        raw_devices = [str(s) for s in c1["device_ids"].tolist()]
+        raw_sessions = [str(s) for s in c1["session_ids"].tolist()]
+        keep_idx = [i for i, s in enumerate(raw_ep_shas) if s in policy.allowed_train_raw_shas and s not in policy.holdout_raw_shas]
+        excluded_cache = len(raw_ep_shas) - len(keep_idx)
+        print(f"[TRAINING PROTECTION] exp1_cache checked={len(raw_ep_shas)} allowed={len(keep_idx)} excluded={excluded_cache}")
+        if not keep_idx:
+            raise TrainingProtectionError("run_colab_ablation_ae ABORT: 0 allowed historical train SHAs remain in exp1_cache.")
+        ep_shas = [raw_ep_shas[i] for i in keep_idx]
+        y = raw_y[keep_idx]
+        specimen_ids = [raw_specimens[i] for i in keep_idx]
+        device_ids = [raw_devices[i] for i in keep_idx]
+        session_ids = [raw_sessions[i] for i in keep_idx]
     else:
-        print("Running load_task_samples_from_dataset_dirs (strict physical provenance) ...")
-        samples, _ = load_task_samples_from_dataset_dirs(ds_dirs, allow_non_physical_provenance=False)
+        print("Running load_task_samples_from_dataset_dirs (strict physical provenance + protection filter) ...")
+        samples, _ = load_task_samples_from_dataset_dirs(
+            ds_dirs,
+            allow_non_physical_provenance=False,
+            protection_policy=policy,
+            protection_mode="filter",
+        )
+        policy.assert_training_allowed(
+            samples,
+            record_getter=lambda s: s.record,
+            context="run_colab_ablation_ae.loaded_samples",
+            require_non_empty=True,
+        )
         ep_shas, y_l, specimen_ids, device_ids, session_ids = [], [], [], [], []
         for s in samples:
             r = s.record
@@ -247,6 +271,13 @@ def build_or_load_byname_cache() -> Tuple[Dict[str, Any], Dict[str, Any]]:
             device_ids.append(str(r.get("device_id") or r.get("station_id") or r.get("device_pseudonym") or "unknown"))
             session_ids.append(str(r.get("session_id") or r.get("shift_id") or "unknown"))
         y = np.array(y_l, dtype=np.int64)
+
+    # Final guard on selected SHAs before any extraction from unpacked manifests
+    bad_shas = [s for s in ep_shas if s not in policy.allowed_train_raw_shas or s in policy.holdout_raw_shas]
+    if bad_shas:
+        raise TrainingProtectionError(
+            f"run_colab_ablation_ae ABORT: {len(bad_shas)} non-train/protected SHA(s) reached extraction."
+        )
 
     needed = set(ep_shas)
     ds_dirs_sorted = sorted(

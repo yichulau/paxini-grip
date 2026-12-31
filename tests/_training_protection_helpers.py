@@ -95,13 +95,19 @@ def build_test_protection_kwargs(
     embargo_rows: Sequence[Mapping[str, Any]] = (),
     quarantined_rows: Sequence[Mapping[str, Any]] = (),
     prospective_rows: Sequence[Mapping[str, Any]] = (),
-    cutoff_utc: str = "2099-01-01T00:00:00Z",
+    cutoff_utc: str = "2027-01-01T00:00:00Z",
     name_prefix: str = "test_prot",
+    install_canonical: bool = True,
 ) -> Dict[str, Any]:
     """Create a valid SHA-256-verified test WS-B split manifest + prospective rule in ``out_dir``.
 
-    Returns kwargs ``ws_b_split_path``, ``prospective_rule_path``, ``expected_ws_b_sha256``
-    ready to pass into ``run_continuous_training`` or ``run_train_tacnet_v2``.
+    When ``install_canonical=True`` (default), pins ``training_protection.CANONICAL_*`` to the
+    generated synthetic test manifest/rule/SHA for the duration of the test (automatically
+    restored by ``tests/conftest.py`` after every test), since production entry functions do not
+    expose a public ``expected_ws_b_sha256`` override.
+
+    Returns kwargs ``ws_b_split_path`` and ``prospective_rule_path`` ready to pass into
+    ``run_continuous_training``, ``run_train_tacnet_v2``, or ``TrainingProtectionPolicy.load``.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -173,8 +179,14 @@ def build_test_protection_kwargs(
     rule_path = out_dir / f"{name_prefix}_prospective_rule.json"
     write_prospective_reservation_rule(rule, rule_path)
 
+    if install_canonical:
+        import paxini_grip.training_protection as tp
+
+        tp.CANONICAL_WS_B_SPLIT_PATH = split_path
+        tp.CANONICAL_PROSPECTIVE_RULE_PATH = rule_path
+        tp.CANONICAL_EXPECTED_WS_B_SHA256 = split_sha
+
     return {
         "ws_b_split_path": split_path,
         "prospective_rule_path": rule_path,
-        "expected_ws_b_sha256": split_sha,
     }

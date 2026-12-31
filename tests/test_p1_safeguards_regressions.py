@@ -7,6 +7,7 @@ generated in temporary directories; this test suite NEVER reads, decodes, trains
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -200,9 +201,10 @@ def test_p1_1_unknown_sha_missing_sha_invalid_timestamps_epochs_and_derivatives(
             "recorded_utc": pre_epoch_ms,
             "n_fingers": 4,
         },
-        # 4. Derivative of historical parent (parent SHA in manifest, pre-cutoff, known batch) -> historical_locked
+        # 4. New recording claiming a historical parent (parent SHA in manifest, pre-cutoff, known batch)
+        #    MUST STILL BE PROSPECTIVE! Parent claims may only ADD restrictions, never grant eligibility.
         {
-            "episode_id": "ok_deriv_hist",
+            "episode_id": "forged_parent_hist",
             "raw_tactile_sha256": deriv_of_hist_sha,
             "parent_raw_tactile_sha256": hist_parent_sha,
             "batch_id": hist_batch,
@@ -300,10 +302,11 @@ def test_p1_1_unknown_sha_missing_sha_invalid_timestamps_epochs_and_derivatives(
     )
     by_id = {a["episode_id"]: a for a in rule["assignments"]}
 
-    for ok_id in ("ok_hist_iso", "ok_hist_epoch_s", "ok_hist_epoch_ms", "ok_deriv_hist"):
+    for ok_id in ("ok_hist_iso", "ok_hist_epoch_s", "ok_hist_epoch_ms"):
         assert by_id[ok_id]["assigned_split"] == "historical_locked", f"{ok_id} should be historical_locked"
 
     for bad_id in (
+        "forged_parent_hist",
         "new_unknown_sha_skew",
         "missing_sha",
         "missing_ts",
@@ -316,6 +319,8 @@ def test_p1_1_unknown_sha_missing_sha_invalid_timestamps_epochs_and_derivatives(
         "grandchild_of_reserved",
     ):
         assert by_id[bad_id]["assigned_split"] == PROSPECTIVE_SPLIT_NAME, f"{bad_id} must be reserved"
+
+    assert "sha_absent_from_historical_manifest" in by_id["forged_parent_hist"]["reasons"]
 
     assert "sha_absent_from_historical_manifest" in by_id["new_unknown_sha_skew"]["reasons"]
     assert "missing_raw_tactile_sha256" in by_id["missing_sha"]["reasons"]
@@ -768,23 +773,30 @@ def test_p1_2_missing_corrupt_wrong_schema_and_hash_mismatch_abort_both_scripts_
     )
     prot_ok = build_test_protection_kwargs(tmp_path / "prot_ok", [shift], name_prefix="cfg")
 
+    # Tampered split file whose SHA-256 will not match pinned CANONICAL_EXPECTED_WS_B_SHA256
+    tampered_split = tmp_path / "tampered_ws_b_split.json"
+    tampered_split.write_text(
+        prot_ok["ws_b_split_path"].read_text(encoding="utf-8") + " ",
+        encoding="utf-8",
+    )
+
     bad_cases = []
     # 1. Missing split manifest
-    bad_cases.append(("missing_split", tmp_path / "does_not_exist.json", prot_ok["prospective_rule_path"], prot_ok["expected_ws_b_sha256"]))
+    bad_cases.append(("missing_split", tmp_path / "does_not_exist.json", prot_ok["prospective_rule_path"]))
     # 2. Missing prospective rule
-    bad_cases.append(("missing_rule", prot_ok["ws_b_split_path"], tmp_path / "missing_rule.json", prot_ok["expected_ws_b_sha256"]))
-    # 3. SHA-256 mismatch
-    bad_cases.append(("sha_mismatch", prot_ok["ws_b_split_path"], prot_ok["prospective_rule_path"], "0" * 64))
+    bad_cases.append(("missing_rule", prot_ok["ws_b_split_path"], tmp_path / "missing_rule.json"))
+    # 3. SHA-256 mismatch (tampered split bytes)
+    bad_cases.append(("sha_mismatch", tampered_split, prot_ok["prospective_rule_path"]))
     # 4. Corrupt JSON rule
     corrupt_rule = tmp_path / "corrupt_rule.json"
     corrupt_rule.write_text("{not valid json", encoding="utf-8")
-    bad_cases.append(("corrupt_rule", prot_ok["ws_b_split_path"], corrupt_rule, prot_ok["expected_ws_b_sha256"]))
+    bad_cases.append(("corrupt_rule", prot_ok["ws_b_split_path"], corrupt_rule))
     # 5. Wrong-schema rule
     wrong_schema_rule = tmp_path / "wrong_schema_rule.json"
     wrong_schema_rule.write_text(json.dumps({"schema": "wrong_v99"}), encoding="utf-8")
-    bad_cases.append(("wrong_schema_rule", prot_ok["ws_b_split_path"], wrong_schema_rule, prot_ok["expected_ws_b_sha256"]))
+    bad_cases.append(("wrong_schema_rule", prot_ok["ws_b_split_path"], wrong_schema_rule))
 
-    for label, sp_p, rl_p, exp_sha in bad_cases:
+    for label, sp_p, rl_p in bad_cases:
         ct_state = tmp_path / f"ct_state_{label}"
         ct_out = tmp_path / f"ct_out_{label}" / "model.npz"
         with pytest.raises(ProtectionConfigError):
@@ -799,7 +811,6 @@ def test_p1_2_missing_corrupt_wrong_schema_and_hash_mismatch_abort_both_scripts_
                 prefer_torch=False,
                 ws_b_split_path=sp_p,
                 prospective_rule_path=rl_p,
-                expected_ws_b_sha256=exp_sha,
             )
         # Nothing written on failure!
         assert not ct_state.exists(), f"{label}: continuous_train created state_dir on config failure"
@@ -814,7 +825,6 @@ def test_p1_2_missing_corrupt_wrong_schema_and_hash_mismatch_abort_both_scripts_
                 swa_start=1,
                 ws_b_split_path=sp_p,
                 prospective_rule_path=rl_p,
-                expected_ws_b_sha256=exp_sha,
             )
         assert not v2_out.exists(), f"{label}: train_tacnet_v2 wrote checkpoint on config failure"
         assert not v2_out.parent.exists(), f"{label}: train_tacnet_v2 created output dir on config failure"
@@ -901,32 +911,53 @@ def test_p1_2_train_tacnet_v2_actual_entry_path_allows_historical_and_aborts_pro
         assert Path(res_ok["weights_path"]).exists()
         assert res_ok["total_episodes"] == 12
 
-    # 2. Holdout episode aborts with HoldoutLockoutViolationError; ZERO files written!
-    out_ho = tmp_path / "v2_ho" / "model.npz"
-    with pytest.raises(HoldoutLockoutViolationError):
-        run_train_tacnet_v2(dataset_dirs=[allowed_dir, ho_dir], out=out_ho, epochs=2, swa_start=2, n_cv_splits=2, **prot)
-    assert not out_ho.exists() and not out_ho.parent.exists()
-
-    # 3. Prospective episode (both listed and unlisted) aborts with ProspectiveReservationViolationError; ZERO writes!
-    for pname, pdir in (("listed", prosp_listed_dir), ("unlisted", prosp_unlisted_dir)):
-        out_p = tmp_path / f"v2_prosp_{pname}" / "model.npz"
-        with pytest.raises(ProspectiveReservationViolationError):
-            run_train_tacnet_v2(dataset_dirs=[allowed_dir, pdir], out=out_p, epochs=2, swa_start=2, n_cv_splits=2, **prot)
-        assert not out_p.exists() and not out_p.parent.exists()
-
-    # 4. Derivative of holdout or prospective parent (via parent_raw_tactile_sha256) aborts!
+    # 2. Mixed dataset (full-HF-style: allowed + holdout + val + embargo + quarantine + prospective + deriv_ho):
+    #    excludes ALL protected episodes BEFORE decoding, logs counts, and trains ONLY on the 12 allowed historical episodes!
     deriv_ho_dir = _write_schema_v2_bakery_shift(
         tmp_path / "deriv_ho",
         [("croissant", "verified_fresh", "DERIV_HO", "B_HIST_TR", 9010)],
         extra_meta={"parent_raw_tactile_sha256": ho_rows[0]["raw_tactile_sha256"]},
     )
-    with pytest.raises(HoldoutLockoutViolationError):
-        load_protected_tacnet_v2_dataset([allowed_dir, deriv_ho_dir], policy=policy)
+    ds_mixed = load_protected_tacnet_v2_dataset(
+        [allowed_dir, ho_dir, val_dir, emb_dir, quar_dir, prosp_listed_dir, prosp_unlisted_dir, deriv_ho_dir],
+        policy=policy,
+    )
+    assert len(ds_mixed["y"]) == 12
+    assert ds_mixed["protection_audit"]["allowed_count"] == 12
+    assert ds_mixed["protection_audit"]["excluded_count"] == 0
+    assert ds_mixed["load_protection_audit"]["excluded_count"] == 7
+    assert ds_mixed["load_protection_audit"]["excluded_by_category"] == {
+        "embargo_buffer": 1,
+        "independent_val": 1,
+        "prospective_eval_jan1_3": 2,
+        "quarantined": 1,
+        "untouched_final_holdout": 2,
+    }
+    allowed_shas_expected = {r["raw_tactile_sha256"] for r in _scan_sources_for_records([allowed_dir])}
+    selected_shas = {r["raw_tactile_sha256"] for r in ds_mixed["selected_records"]}
+    assert selected_shas == allowed_shas_expected
 
-    # 5. independent_val, embargo_buffer, and quarantined buckets abort with ProtectedBucketViolationError!
+    # 3. Holdout-only dataset aborts with HoldoutLockoutViolationError; ZERO files written!
+    out_ho = tmp_path / "v2_ho" / "model.npz"
+    with pytest.raises(HoldoutLockoutViolationError):
+        run_train_tacnet_v2(dataset_dirs=[ho_dir], out=out_ho, epochs=2, swa_start=2, n_cv_splits=2, **prot)
+    assert not out_ho.exists() and not out_ho.parent.exists()
+
+    # 4. Prospective-only dataset (both listed and unlisted) aborts with ProspectiveReservationViolationError; ZERO writes!
+    for pname, pdir in (("listed", prosp_listed_dir), ("unlisted", prosp_unlisted_dir)):
+        out_p = tmp_path / f"v2_prosp_{pname}" / "model.npz"
+        with pytest.raises(ProspectiveReservationViolationError):
+            run_train_tacnet_v2(dataset_dirs=[pdir], out=out_p, epochs=2, swa_start=2, n_cv_splits=2, **prot)
+        assert not out_p.exists() and not out_p.parent.exists()
+
+    # 5. Derivative-of-holdout-only dataset aborts with HoldoutLockoutViolationError!
+    with pytest.raises(HoldoutLockoutViolationError):
+        load_protected_tacnet_v2_dataset([deriv_ho_dir], policy=policy)
+
+    # 6. independent_val, embargo_buffer, and quarantined-only datasets abort with ProtectedBucketViolationError!
     for bdir in (val_dir, emb_dir, quar_dir):
         with pytest.raises(ProtectedBucketViolationError):
-            load_protected_tacnet_v2_dataset([allowed_dir, bdir], policy=policy)
+            load_protected_tacnet_v2_dataset([bdir], policy=policy)
 
 
 def test_p1_2_continuous_train_entry_path_filters_logs_aborts_on_protected_only_and_guards_final(tmp_path: Path):
@@ -974,7 +1005,7 @@ def test_p1_2_continuous_train_entry_path_filters_logs_aborts_on_protected_only_
         holdout_rows=ho_rows,
         val_rows=val_rows,
         prospective_rows=prosp_rows,
-        cutoff_utc="2099-01-01T00:00:00Z",
+        cutoff_utc="2027-01-01T00:00:00Z",
         name_prefix="ct_guard",
     )
 
@@ -1233,4 +1264,591 @@ def test_p1_3_tacnet_v2_models_evaluated_on_non_bread_with_matching_preprocessin
             blk = rep["models"][mname]["non_bread_real"]["by_device_mode"][vn]
             assert blk["status"] == "MEASURED"
             assert blk["ood_only_rejection_rate"]["bootstrap_unit"] == "cluster"
+
+
+# ---------------------------------------------------------------------------
+# Repair-Cycle Regression Tests (Forged Parent, Mismatched Hash, Additive Rule,
+# Zero Holdout Decoding, Quarantine Purge, Zip Manifest & Rebuild, Batch-Scoped Keys)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_and_p1_2_forged_parent_copied_metadata_and_mismatched_hash_blocked_everywhere(tmp_path: Path):
+    """Explicit forged parent, copied metadata claiming train SHA, and mismatched hashes MUST be
+    rejected across reservation, TrainingProtectionPolicy, task loader, train_tacnet_v2, and continuous_train.
+    """
+    from scripts.continuous_train import _filter_dataset_dirs_with_protection
+    from tests._training_protection_helpers import _scan_sources_for_records
+    from tests.test_continuous_training import _synth_episode, _write_shift_dataset
+
+    # 1. Build allowed historical 6-class dataset
+    allowed_entries = []
+    seed = 10
+    for cls_name in DEFAULT_BAKERY_JOINT_CLASSES:
+        prod, fresh = cls_name.split("|", 1)
+        for j in range(2):
+            allowed_entries.append((prod, fresh, f"HIST-{prod[:4]}-{fresh[-5:]}-{j}", "B_HIST_TR", seed))
+            seed += 1
+    allowed_dir = _write_schema_v2_bakery_shift(tmp_path / "allowed_shift", allowed_entries)
+    train_rows = _scan_sources_for_records([allowed_dir])
+    victim_sha = train_rows[0]["raw_tactile_sha256"]
+    prot = build_test_protection_kwargs(
+        tmp_path / "prot_forge", [allowed_dir], cutoff_utc="2027-01-01T00:00:00Z", name_prefix="forge"
+    )
+    policy = TrainingProtectionPolicy.load(**prot)
+
+    # 1a. Reservation rejects forged parent AND claimed-vs-computed SHA mismatch
+    forged_new_sha = hashlib.sha256(b"brand_new_jan2_recording").hexdigest()
+    res_rule = reserve_prospective_batches(
+        [
+            {
+                "episode_id": "legit_hist",
+                "raw_tactile_sha256": victim_sha,
+                "batch_id": "B_HIST_TR",
+                "recorded_utc": "2026-12-29T08:00:00Z",
+            },
+            {
+                "episode_id": "forged_parent_skew",
+                "raw_tactile_sha256": forged_new_sha,
+                "parent_raw_tactile_sha256": victim_sha,
+                "batch_id": "B_HIST_TR",
+                "recorded_utc": "2026-12-31T23:30:00Z",
+            },
+            {
+                "episode_id": "mismatched_claimed_sha",
+                "raw_tactile_sha256": forged_new_sha,
+                "claimed_raw_tactile_sha256": victim_sha,
+                "batch_id": "B_HIST_TR",
+                "recorded_utc": "2026-12-31T23:30:00Z",
+            },
+            {
+                "episode_id": "mismatched_even_if_self_matches_hist",
+                "raw_tactile_sha256": victim_sha,
+                "claimed_raw_tactile_sha256": forged_new_sha,
+                "batch_id": "B_HIST_TR",
+                "recorded_utc": "2026-12-29T08:00:00Z",
+            },
+        ],
+        historical_manifest_shas={victim_sha},
+        cutoff_utc="2027-01-01T00:00:00Z",
+        historical_batch_ids={"B_HIST_TR"},
+    )
+    by_eid = {a["episode_id"]: a for a in res_rule["assignments"]}
+    assert by_eid["legit_hist"]["assigned_split"] == "historical_locked"
+    assert by_eid["forged_parent_skew"]["assigned_split"] == PROSPECTIVE_SPLIT_NAME
+    assert by_eid["mismatched_claimed_sha"]["assigned_split"] == PROSPECTIVE_SPLIT_NAME
+    assert "claimed_raw_tactile_sha256_mismatch" in by_eid["mismatched_claimed_sha"]["reasons"]
+    assert by_eid["mismatched_even_if_self_matches_hist"]["assigned_split"] == PROSPECTIVE_SPLIT_NAME
+    assert "claimed_raw_tactile_sha256_mismatch" in by_eid["mismatched_even_if_self_matches_hist"]["reasons"]
+
+    # 1b. Direct policy classification rejects forged parent and mismatched hash
+    d_forged = policy.classify_record({
+        "episode_id": "fp",
+        "raw_tactile_sha256": forged_new_sha,
+        "parent_raw_tactile_sha256": victim_sha,
+        "batch_id": "B_HIST_TR",
+        "recorded_utc": "2026-12-31T23:30:00Z",
+    })
+    assert not d_forged.allowed
+    assert "sha_not_in_locked_historical_train_split" in d_forged.reasons
+
+    d_mismatch = policy.classify_record({
+        "episode_id": "mm",
+        "raw_tactile_sha256": victim_sha,
+        "content_sha256": forged_new_sha,
+        "batch_id": "B_HIST_TR",
+        "recorded_utc": "2026-12-29T08:00:00Z",
+    })
+    assert not d_mismatch.allowed
+    assert "claimed_raw_tactile_sha256_mismatch" in d_mismatch.reasons
+
+    # 2. Build on-disk forged variants:
+    #    A: copied metadata claiming victim_sha (computed array hash differs!)
+    #    B: explicit parent_raw_tactile_sha256 = victim_sha with pre-cutoff skewed clock
+    def _make_forged_dir(name: str, extra_meta: dict, rewrite_sha: bool) -> Path:
+        d = _write_schema_v2_bakery_shift(
+            tmp_path / name,
+            [("croissant", "verified_fresh", f"{name}_SID", "B_HIST_TR", 7777 if rewrite_sha else 7778)],
+            recorded_utc="2026-12-31T23:30:00Z",
+            extra_meta=extra_meta,
+        )
+        if rewrite_sha:
+            for mp in d.rglob("*_meta.json"):
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                m["raw_tactile_sha256"] = victim_sha
+                m["content_sha256"] = victim_sha
+                if isinstance(m.get("provenance"), dict):
+                    m["provenance"]["raw_tactile_sha256"] = victim_sha
+                mp.write_text(json.dumps(m), encoding="utf-8")
+            man_p = d / "manifest.json"
+            mm = json.loads(man_p.read_text(encoding="utf-8"))
+            for e in mm["episodes"]:
+                e["raw_tactile_sha256"] = victim_sha
+                e["content_sha256"] = victim_sha
+            man_p.write_text(json.dumps(mm), encoding="utf-8")
+        return d
+
+    dir_copied_meta = _make_forged_dir("A_copied_meta", {}, rewrite_sha=True)
+    dir_explicit_parent = _make_forged_dir("B_explicit_parent", {"parent_raw_tactile_sha256": victim_sha}, rewrite_sha=False)
+
+    for vname, vdir in (("copied_meta", dir_copied_meta), ("explicit_parent", dir_explicit_parent)):
+        # (a) Shared task loader: abort mode raises, filter mode excludes
+        with pytest.raises(ProspectiveReservationViolationError):
+            load_task_samples_from_dataset_dirs([allowed_dir, vdir], protection_policy=policy, protection_mode="abort")
+        filt_samples, filt_sum = load_task_samples_from_dataset_dirs(
+            [allowed_dir, vdir], protection_policy=policy, protection_mode="filter"
+        )
+        assert len(filt_samples) == 12, f"{vname}: forged recording leaked into task loader filter mode"
+        assert filt_sum["protection_audit"]["excluded_count"] == 1
+        assert all(s.record.get("physical_specimen_id") != f"{vdir.name}_SID" for s in filt_samples)
+
+        # (b) train_tacnet_v2 loader: mixed filters out forged, forged-only aborts
+        ds = load_protected_tacnet_v2_dataset([allowed_dir, vdir], policy=policy)
+        assert len(ds["y"]) == 12, f"{vname}: forged recording leaked into train_tacnet_v2"
+        assert ds["load_protection_audit"]["excluded_count"] == 1
+        with pytest.raises(ProspectiveReservationViolationError):
+            load_protected_tacnet_v2_dataset([vdir], policy=policy)
+
+        # (c) continuous_train pre-screen excludes forged
+        _, _, audit = _filter_dataset_dirs_with_protection(
+            [allowed_dir, vdir], [], policy=policy, staging_root=tmp_path / f"stage_{vname}"
+        )
+        assert audit["allowed_count"] == 12, f"{vname}: forged recording leaked into continuous_train pre-screen"
+        assert audit["excluded_count"] == 1
+
+    # 3. End-to-end continuous_train with forged-parent + copied-meta Jan-2 shift: ZERO forged SHAs in merged zip!
+    ct_allowed = _write_shift_dataset(
+        tmp_path / "ct_hist",
+        [("fresh_soft_bun", f"hb_{i}", False) for i in range(1, 5)]
+        + [("stale_baguette", f"hs_{i}", True) for i in range(1, 5)],
+        seed_base=10,
+    )
+    ct_rows = _scan_sources_for_records([ct_allowed])
+    ct_victim = ct_rows[0]["raw_tactile_sha256"]
+    ct_prot = build_test_protection_kwargs(
+        tmp_path / "prot_ct_forge", [ct_allowed], cutoff_utc="2027-01-01T00:00:00Z", name_prefix="ctf"
+    )
+    rec = VisuoTactileDatasetRecorder(
+        tmp_path / "ct_jan2_forged",
+        task="gen4_active_exploration",
+        finger_names=("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip"),
+    )
+    for step in range(1, 5):
+        ts, tax, wr, met = _synth_episode(4, stiff=True, seed=5000 + step)
+        rec.save_episode(
+            timestamps_s=ts,
+            taxels_seq=tax,
+            wrench_seq=wr,
+            metrics_seq=met,
+            metadata={
+                "object_label": "stale_baguette",
+                "sample_id": "jan2_bag_1",
+                "trust_tier": "GOLD",
+                "exploration_id": "jan2_bag_1_exp01",
+                "step_index": step,
+                "region": f"zone_{step}",
+                "action_type": "squeeze",
+                "operator_id": "worker_01",
+                "batch_id": "B_TEST_HIST",
+                "recorded_utc": "2026-12-31T23:30:00Z",
+                "parent_raw_tactile_sha256": ct_victim,
+            },
+        )
+    forged_shas = {r["raw_tactile_sha256"] for r in _scan_sources_for_records([tmp_path / "ct_jan2_forged"])}
+    res_ct = run_continuous_training(
+        prod_model_path=tmp_path / "ct_m" / "paper_bag_tacnet.npz",
+        state_dir=tmp_path / "ct_st",
+        inbox_dir=tmp_path / "ct_in",
+        extra_datasets=[ct_allowed, tmp_path / "ct_jan2_forged"],
+        archive_dir=tmp_path / "ct_m" / "archive",
+        evolution_log_path=tmp_path / "ct_m" / "evo.json",
+        report_md_path=tmp_path / "ct_m" / "REPORT.md",
+        prefer_torch=False,
+        **ct_prot,
+    )
+    assert res_ct["protection_audit"]["allowed_count"] == 32
+    assert res_ct["protection_audit"]["excluded_count"] == 4
+    with zipfile.ZipFile(tmp_path / "ct_st" / "factory_merged_latest.zip", "r") as zf:
+        man = json.loads(zf.read("merged_manifest.json"))
+    merged_shas = {str(e.get("raw_tactile_sha256") or "").lower() for e in man["episodes"]}
+    assert merged_shas.isdisjoint(forged_shas)
+
+
+def test_p1_2_custom_prospective_rule_is_strictly_additive_and_no_public_sha_override(tmp_path: Path):
+    """Caller-supplied --prospective-rule cannot relax cutoff, drop p6 binding, or drop canonical
+    reservations; production entry functions must not expose public expected_ws_b_sha256 override.
+    """
+    from tests._training_protection_helpers import _scan_sources_for_records
+
+    # 1. Production entry functions do NOT expose public expected_ws_b_sha256 override
+    for fn in (TrainingProtectionPolicy.load, run_train_tacnet_v2, run_continuous_training):
+        assert "expected_ws_b_sha256" not in inspect.signature(fn).parameters
+
+    allowed_dir = _write_schema_v2_bakery_shift(
+        tmp_path / "allowed",
+        [
+            ("croissant", "verified_fresh", "S1", "B_HIST_TR", 1),
+            ("croissant", "verified_stale", "S2", "B_HIST_TR", 2),
+        ],
+        recorded_utc="2026-12-30T12:00:00Z",
+    )
+    canon_reserved_sha = hashlib.sha256(b"canon_reserved_ep").hexdigest()
+    prot = build_test_protection_kwargs(
+        tmp_path / "prot_add",
+        [allowed_dir],
+        prospective_rows=[{
+            "episode_id": "canon_res_1",
+            "raw_tactile_sha256": canon_reserved_sha,
+            "batch_id": "B20270102-CANON",
+            "recorded_utc": "2027-01-02T09:00:00Z",
+        }],
+        cutoff_utc="2027-01-01T00:00:00Z",
+        name_prefix="add",
+    )
+    import paxini_grip.training_protection as tp
+
+    split_sha = tp.CANONICAL_EXPECTED_WS_B_SHA256
+
+    # 2. Stub rule with cutoff 2099 -> ProtectionConfigError
+    stub_2099 = tmp_path / "stub_2099.json"
+    stub_2099.write_text(
+        json.dumps({
+            "schema": PROSPECTIVE_RULE_SCHEMA,
+            "prospective_split_name": PROSPECTIVE_SPLIT_NAME,
+            "train_eligible_prospective_count": 0,
+            "cutoff_utc": "2099-01-01T00:00:00Z",
+            "historical_manifest_p6_sha256": split_sha,
+            "prospective_groups": {},
+            "assignments": [],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ProtectionConfigError):
+        TrainingProtectionPolicy.load(ws_b_split_path=prot["ws_b_split_path"], prospective_rule_path=stub_2099)
+
+    # 3. Stub rule missing historical_manifest_p6_sha256 -> ProtectionConfigError
+    stub_no_p6 = tmp_path / "stub_no_p6.json"
+    stub_no_p6.write_text(
+        json.dumps({
+            "schema": PROSPECTIVE_RULE_SCHEMA,
+            "prospective_split_name": PROSPECTIVE_SPLIT_NAME,
+            "train_eligible_prospective_count": 0,
+            "cutoff_utc": "2027-01-01T00:00:00Z",
+            "prospective_groups": {},
+            "assignments": [],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ProtectionConfigError):
+        TrainingProtectionPolicy.load(ws_b_split_path=prot["ws_b_split_path"], prospective_rule_path=stub_no_p6)
+
+    # 4. Stub rule with wrong historical_manifest_p6_sha256 -> ProtectionConfigError
+    stub_bad_p6 = tmp_path / "stub_bad_p6.json"
+    stub_bad_p6.write_text(
+        json.dumps({
+            "schema": PROSPECTIVE_RULE_SCHEMA,
+            "prospective_split_name": PROSPECTIVE_SPLIT_NAME,
+            "train_eligible_prospective_count": 0,
+            "cutoff_utc": "2027-01-01T00:00:00Z",
+            "historical_manifest_p6_sha256": "a" * 64,
+            "prospective_groups": {},
+            "assignments": [],
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ProtectionConfigError):
+        TrainingProtectionPolicy.load(ws_b_split_path=prot["ws_b_split_path"], prospective_rule_path=stub_bad_p6)
+
+    # 5. Valid custom rule with empty assignments MUST NOT drop canonical reservations
+    empty_valid_custom = tmp_path / "empty_custom.json"
+    empty_valid_custom.write_text(
+        json.dumps({
+            "schema": PROSPECTIVE_RULE_SCHEMA,
+            "prospective_split_name": PROSPECTIVE_SPLIT_NAME,
+            "train_eligible_prospective_count": 0,
+            "cutoff_utc": "2027-01-01T00:00:00Z",
+            "historical_manifest_p6_sha256": split_sha,
+            "prospective_groups": {},
+            "assignments": [],
+        }),
+        encoding="utf-8",
+    )
+    p_union_empty = TrainingProtectionPolicy.load(
+        ws_b_split_path=prot["ws_b_split_path"], prospective_rule_path=empty_valid_custom
+    )
+    assert canon_reserved_sha in p_union_empty.reserved_raw_shas
+
+    # 6. Valid custom rule with EARLIER cutoff & extra reservation ADDS both restrictions
+    extra_res_sha = hashlib.sha256(b"custom_extra_reserved").hexdigest()
+    train_sha_0 = _scan_sources_for_records([allowed_dir])[0]["raw_tactile_sha256"]
+    tighter_custom = tmp_path / "tighter_custom.json"
+    tighter_custom.write_text(
+        json.dumps({
+            "schema": PROSPECTIVE_RULE_SCHEMA,
+            "prospective_split_name": PROSPECTIVE_SPLIT_NAME,
+            "train_eligible_prospective_count": 0,
+            "cutoff_utc": "2026-12-30T00:00:00Z",
+            "historical_manifest_p6_sha256": split_sha,
+            "reserved_raw_tactile_shas": [extra_res_sha],
+            "prospective_groups": {},
+            "assignments": [],
+        }),
+        encoding="utf-8",
+    )
+    p_tight = TrainingProtectionPolicy.load(
+        ws_b_split_path=prot["ws_b_split_path"], prospective_rule_path=tighter_custom
+    )
+    assert canon_reserved_sha in p_tight.reserved_raw_shas
+    assert extra_res_sha in p_tight.reserved_raw_shas
+    assert p_tight.cutoff_utc == "2026-12-30T00:00:00Z"
+    # Dec 30 12:00Z is now blocked by the tighter custom cutoff!
+    d_tight = p_tight.classify_record({
+        "episode_id": "S1",
+        "raw_tactile_sha256": train_sha_0,
+        "batch_id": "B_HIST_TR",
+        "recorded_utc": "2026-12-30T12:00:00Z",
+    })
+    assert not d_tight.allowed
+    assert "recorded_utc_gte_cutoff" in d_tight.reasons
+
+
+def test_p1_2_zero_holdout_npz_decoding_even_when_metadata_stripped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Holdout .npz files MUST NOT be decoded/hashed in abort or filter mode, even when metadata
+    SHAs are stripped (unusable metadata is rejected/excluded without decoding).
+    """
+    import paxini_grip.task_training as tt
+    import scripts.continuous_train as ct_mod
+    from tests._training_protection_helpers import _scan_sources_for_records
+
+    allowed = _write_schema_v2_bakery_shift(
+        tmp_path / "allowed", [("croissant", "verified_fresh", "S1", "B_HIST_TR", 1)]
+    )
+    ho = _write_schema_v2_bakery_shift(
+        tmp_path / "fake_holdout", [("croissant", "verified_fresh", "H1", "B_HIST_TR", 2)]
+    )
+    prot = build_test_protection_kwargs(
+        tmp_path / "prot_dec", [allowed], holdout_rows=_scan_sources_for_records([ho]), name_prefix="dec"
+    )
+    pol = TrainingProtectionPolicy.load(**prot)
+
+    orig_tt = tt.compute_raw_tactile_sha256_from_npz
+    orig_ct = ct_mod.compute_raw_tactile_sha256_from_npz
+    decoded: list[str] = []
+
+    def _spy_tt(p):
+        decoded.append(Path(p).parent.parent.name)
+        return orig_tt(p)
+
+    def _spy_ct(p):
+        decoded.append(Path(p).parent.parent.name)
+        return orig_ct(p)
+
+    monkeypatch.setattr(tt, "compute_raw_tactile_sha256_from_npz", _spy_tt)
+    monkeypatch.setattr(ct_mod, "compute_raw_tactile_sha256_from_npz", _spy_ct)
+
+    def _strip_sha(o):
+        if isinstance(o, dict):
+            return {k: _strip_sha(v) for k, v in o.items() if "sha" not in k.lower()}
+        return o
+
+    for stripped in (False, True):
+        if stripped:
+            for mp in ho.rglob("*_meta.json"):
+                m = _strip_sha(json.loads(mp.read_text(encoding="utf-8")))
+                m["episode_id"] = "renamed_ho"
+                mp.write_text(json.dumps(m), encoding="utf-8")
+            man = ho / "manifest.json"
+            mm = json.loads(man.read_text(encoding="utf-8"))
+            mm["episodes"] = [dict(_strip_sha(e), episode_id="renamed_ho") for e in mm["episodes"]]
+            man.write_text(json.dumps(mm), encoding="utf-8")
+
+        # 1. Shared task loader: abort mode
+        decoded.clear()
+        with pytest.raises((HoldoutLockoutViolationError, ProspectiveReservationViolationError)):
+            tt.load_task_samples_from_dataset_dirs([ho, allowed], protection_policy=pol, protection_mode="abort")
+        assert decoded.count("fake_holdout") == 0, f"stripped={stripped}: holdout decoded in abort mode!"
+
+        # 2. Shared task loader: filter mode
+        decoded.clear()
+        s_filt, _ = tt.load_task_samples_from_dataset_dirs([ho, allowed], protection_policy=pol, protection_mode="filter")
+        assert len(s_filt) == 1
+        assert decoded.count("fake_holdout") == 0, f"stripped={stripped}: holdout decoded in filter mode!"
+
+        # 3. train_tacnet_v2 loader
+        decoded.clear()
+        ds_v2 = load_protected_tacnet_v2_dataset([ho, allowed], policy=pol)
+        assert len(ds_v2["y"]) == 1
+        assert decoded.count("fake_holdout") == 0, f"stripped={stripped}: holdout decoded in train_tacnet_v2!"
+
+        # 4. continuous_train pre-screen
+        decoded.clear()
+        _, _, audit_ct = ct_mod._filter_dataset_dirs_with_protection(
+            [ho, allowed], [], policy=pol, staging_root=tmp_path / f"stage_{stripped}"
+        )
+        assert audit_ct["allowed_count"] == 1
+        assert audit_ct["excluded_count"] == 1
+        assert decoded.count("fake_holdout") == 0, f"stripped={stripped}: holdout decoded in continuous_train!"
+
+
+def test_p1_3_excludes_quarantine_qc_rejected_review_purges_registry_fixes_zip_manifest_and_rebuilds(tmp_path: Path):
+    """P1-3 must exclude WS-C quarantine/rejected & quarantine/review paths and QC rejected/review
+    records, purge such records from persisted registries, avoid matching negative_manifest.json as
+    manifest.json inside zips, and rebuild zip-sourced tensors when tensor cache is missing.
+    """
+    sess = tmp_path / "wsc_sess"
+    items = [
+        ("negative|table", "episodes", 4, "GOLD"),
+        ("negative|sponge", "episodes", 2, "GOLD"),
+        ("negative|laptop", "quarantine/rejected", 4, "REJECTED"),
+        ("negative|fabric", "quarantine/review", 4, "REVIEW"),
+    ]
+    eps = []
+    for i, (lbl, bucket, n_f, qc) in enumerate(items, 1):
+        neg_id = f"NEG-{lbl.split('|')[1]}-sess01-{i:04d}"
+        (sess / bucket).mkdir(parents=True, exist_ok=True)
+        ts, tax, wr, met = _make_synth_arrays(n_fingers=n_f, stiff=True, seed=700 + i)
+        np.savez_compressed(
+            sess / bucket / f"{neg_id}.npz",
+            timestamps_s=ts,
+            tactile_taxels=tax,
+            resultant_wrench=wr,
+            contact_metrics=met,
+        )
+        sha = compute_raw_tactile_sha256(tax, wr)
+        meta = {
+            "negative_recording_id": neg_id,
+            "episode_id": neg_id,
+            "negative_label": lbl,
+            "session_id": "sess01",
+            "calibration_id": "cal_v1",
+            "captured_at": "2027-01-02T09:00:00Z",
+            "finger_names": list(FINGERS_4 if n_f == 4 else FINGERS_2),
+            "qc_status": qc,
+            "data_quality_status": {"status": qc, "training_eligible": qc in ("GOLD", "SILVER")},
+            "training_eligible": qc in ("GOLD", "SILVER"),
+            "source_provenance": "original_physical",
+            "raw_tactile_sha256": sha,
+            "npz_file": f"{bucket}/{neg_id}.npz",
+            "meta_file": f"{bucket}/{neg_id}_meta.json",
+        }
+        (sess / bucket / f"{neg_id}_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        eps.append({
+            "episode_id": neg_id,
+            "negative_recording_id": neg_id,
+            "negative_label": lbl,
+            "is_bread": False,
+            "is_negative_control": True,
+            "physical_specimen_id": None,
+            "npz_file": meta["npz_file"],
+            "meta_file": meta["meta_file"],
+            "qc_status": qc,
+            "training_eligible": meta["training_eligible"],
+            "raw_tactile_sha256": sha,
+            "captured_at": "2027-01-02T09:00:00Z",
+        })
+    (sess / "negative_manifest.json").write_text(
+        json.dumps({"schema": "paxini_negative_manifest_v1", "is_bread": False, "episodes": eps}),
+        encoding="utf-8",
+    )
+
+    # 1. Local WS-C dir: ONLY the 2 GOLD episodes counted; quarantine/rejected & quarantine/review excluded
+    b_dir = discover_real_non_bread_recordings([sess], forbidden_holdout_shas=frozenset())
+    assert b_dir["n_valid_episodes"] == 2
+    assert {r["negative_label"] for r in b_dir["recordings"]} == {"negative|table", "negative|sponge"}
+    assert any("quarantine_path_excluded" in r["reason"] for r in b_dir["rejected_files"])
+
+    # 2. Packed WS-C negative zip (negative_manifest.json at zip root): 0 bogus missing_zip_member errors!
+    zp = tmp_path / "zips" / "neg_shift.zip"
+    zp.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zp, "w") as zf:
+        gold_eps = [e for e in eps if e["qc_status"] == "GOLD"]
+        for e in gold_eps:
+            zf.write(sess / e["npz_file"], e["npz_file"])
+            zf.write(sess / e["meta_file"], e["meta_file"])
+        zf.writestr(
+            "negative_manifest.json",
+            json.dumps({"schema": "paxini_negative_manifest_v1", "is_bread": False, "episodes": gold_eps}),
+        )
+    b_zip = discover_real_non_bread_recordings([zp.parent], forbidden_holdout_shas=frozenset())
+    assert b_zip["n_valid_episodes"] == 2
+    assert b_zip["rejected_file_count"] == 0, f"Unexpected zip rejections: {b_zip['rejected_files']}"
+    for r in b_zip["recordings"]:
+        assert r["source_zip_path"] == str(zp.resolve())
+        assert r["source_zip_member"].endswith(".npz")
+
+    # 3. Persisted zip-sourced recordings rebuild cleanly if tensor cache is deleted!
+    out = tmp_path / "out_reg"
+    reg_p, cache_p = save_persisted_non_bread_registry(b_zip, out / "non_bread_registry.json", out / "non_bread_tensor_cache.npz")
+    cache_p.unlink()
+    empty_dir = tmp_path / "empty_in"
+    empty_dir.mkdir()
+    b_rebuilt = discover_real_non_bread_recordings(
+        [empty_dir],
+        forbidden_holdout_shas=frozenset(),
+        existing_registry_path=reg_p,
+        existing_tensor_cache_path=cache_p,
+    )
+    assert b_rebuilt["n_valid_episodes"] == 2
+    assert b_rebuilt["persisted_prior_count"] == 2
+
+    # 4. Stale quarantined/rejected record injected into persisted registry is purged on reload!
+    reg_json = json.loads(reg_p.read_text(encoding="utf-8"))
+    reg_json["recordings"].append({
+        "episode_id": "NEG-laptop-sess01-0003",
+        "raw_tactile_sha256": hashlib.sha256(b"stale_quarantined_neg").hexdigest(),
+        "negative_label": "negative|laptop",
+        "qc_status": "REJECTED",
+        "training_eligible": False,
+        "source_desc": str(sess / "quarantine" / "rejected" / "NEG-laptop-sess01-0003.npz"),
+    })
+    reg_p.write_text(json.dumps(reg_json, indent=2), encoding="utf-8")
+    b_purged = discover_real_non_bread_recordings(
+        [empty_dir],
+        forbidden_holdout_shas=frozenset(),
+        existing_registry_path=reg_p,
+        existing_tensor_cache_path=cache_p,
+    )
+    assert b_purged["n_valid_episodes"] == 2
+    assert b_purged["purged_persisted_count"] == 1
+    assert all(r["episode_id"] != "NEG-laptop-sess01-0003" for r in b_purged["recordings"])
+
+
+def test_p1_1_sticky_shaless_reservation_scoped_by_batch(tmp_path: Path):
+    """SHA-less reservations must be keyed by (batch_id, episode_id) so a same episode_id in
+    another batch neither drops the prior reservation nor corrupts the other batch's assignment.
+    """
+    hist_sha = hashlib.sha256(b"hist_ep_for_scope_test").hexdigest()
+    rp = tmp_path / "rule.json"
+    hist_ep = {
+        "episode_id": "hist_0000",
+        "raw_tactile_sha256": hist_sha,
+        "batch_id": "B_SYN_HIST",
+        "recorded_utc": "2026-12-29T08:00:00Z",
+    }
+    nosha = {
+        "episode_id": "ep_0001",
+        "batch_id": "B_OTHER",
+        "recorded_utc": "2027-01-02T08:00:00Z",
+    }
+    r1 = reserve_prospective_batches(
+        [hist_ep, nosha], {hist_sha}, "2027-01-01T00:00:00Z", historical_batch_ids={"B_SYN_HIST"}, existing_rule_path=rp
+    )
+    write_prospective_reservation_rule(r1, rp)
+    assert "B_OTHER::ep_0001" in json.loads(rp.read_text(encoding="utf-8"))["reserved_episode_ids"]
+
+    collide = {
+        "episode_id": "ep_0001",
+        "raw_tactile_sha256": hist_sha,
+        "batch_id": "B_SYN_HIST",
+        "recorded_utc": "2026-12-29T08:00:00Z",
+    }
+    r2 = reserve_prospective_batches(
+        [collide], {hist_sha}, "2027-01-01T00:00:00Z", historical_batch_ids={"B_SYN_HIST"}, existing_rule_path=rp
+    )
+    write_prospective_reservation_rule(r2, rp)
+    d = json.loads(rp.read_text(encoding="utf-8"))
+    assert "B_OTHER::ep_0001" in d["reserved_episode_ids"]
+    hist_asgns = [a for a in d["assignments"] if a.get("raw_tactile_sha256") == hist_sha]
+    assert len(hist_asgns) == 1
+    assert hist_asgns[0]["assigned_split"] == "historical_locked"
+
 

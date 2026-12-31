@@ -41,7 +41,14 @@ This note documents how `scripts/qc_monitor.py` should invoke `scripts/run_speci
 - Corrupt, truncated, NaN/Inf, wrong-shape, or unlabelled `.npz` files.
 - Protected hard-surface session files (`hard_surface`, `yc_hard`, `b82b8bfc`).
 
-## 3. Incremental Persistence Across QC Runs
+## 3. Incremental Persistence & `--output-dir` Behavior Across QC Runs
 Discovered negatives and their extracted feature tensors are persisted atomically in `--output-dir`:
 - `prospective_reservation_rule.json` — sticky across reruns; never drops previously reserved episodes.
 - `non_bread_registry.json` + `non_bread_tensor_cache.npz` — retains previously discovered genuine raw `.npz` negatives across incremental uploads so a subsequent shift without negatives never silently reverts P1-3 back to `BLOCKED`.
+  - WS-C `quarantine/rejected` and `quarantine/review` paths and any record with QC status `REJECTED`/`REVIEW` or `training_eligible: false` are automatically excluded and purged from persisted registries.
+  - Zip-sourced non-bread recordings store their `source_zip_path` and `source_zip_member` so their feature tensors can be rebuilt even if `non_bread_tensor_cache.npz` is regenerated.
+
+### What Happens If the QC Monitor Uses a Different `--output-dir`
+- In standard operation, the QC monitor should pass `--output-dir reports/ws_d/specimen_eval` so the repository's canonical `prospective_reservation_rule.json` is updated in-place.
+- **Fail-closed guarantee even with a different `--output-dir`:** if the QC monitor invokes `--qc-hook` with a separate `--output-dir` (so `reports/ws_d/specimen_eval/prospective_reservation_rule.json` is not modified), **all guarded trainers (`scripts/train_tacnet_v2.py`, `scripts/continuous_train.py`, `scripts/run_colab_gen6_pipeline.py`, `scripts/run_colab_ablation_ae.py`, and `paxini_grip.task_training.load_task_samples_from_dataset_dirs`) STILL block every unknown/new SHA, unseen batch, claimed-vs-computed hash mismatch, forged parent claim, and post-`2027-01-01T00:00:00Z` episode** via the fixed canonical WS-B split manifest allowlist (`EXPECTED_P6_SHA256`) and pinned cutoff rule.
+- Callers may additionally pass `--prospective-rule <custom_output_dir>/prospective_reservation_rule.json` to `train_tacnet_v2.py` or `continuous_train.py`: custom rules are **strictly additive** (the canonical rule is always loaded, cutoff is pinned `<= 2027-01-01T00:00:00Z` with required matching `historical_manifest_p6_sha256`, and all restrictions are unioned).

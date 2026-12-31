@@ -1489,7 +1489,6 @@ class TestReviewFindingsRegressions:
             seed_base=77,
         )
         prot_cli = build_test_protection_kwargs(tmp_path / "prot_cli", [single_site_ds], name_prefix="cli")
-        monkeypatch.setattr(ct_mod, "EXPECTED_P6_SHA256", prot_cli["expected_ws_b_sha256"])
         rc = ct_main([
             "--prod-model", str(tmp_path / "m_cli" / "paper_bag_tacnet.npz"),
             "--state-dir", str(tmp_path / "st_cli"),

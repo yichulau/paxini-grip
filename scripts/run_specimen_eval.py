@@ -212,7 +212,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             existing_registry_path=nb_registry_path if nb_registry_path.exists() else None,
             existing_tensor_cache_path=nb_cache_path if nb_cache_path.exists() else None,
         )
-        if nb_bundle["n_valid_episodes"] > 0:
+        if nb_bundle["n_valid_episodes"] > 0 or nb_bundle.get("purged_persisted_count", 0) > 0:
             save_persisted_non_bread_registry(nb_bundle, nb_registry_path, nb_cache_path)
 
         tacnets = {} if args.skip_tacnet_models else _load_tacnet_checkpoints(REPO_ROOT)
@@ -287,8 +287,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         existing_registry_path=nb_registry_path if nb_registry_path.exists() else None,
         existing_tensor_cache_path=nb_cache_path if nb_cache_path.exists() else None,
     )
-    if nb_bundle["n_valid_episodes"] > 0:
+    if nb_bundle["n_valid_episodes"] > 0 or nb_bundle.get("purged_persisted_count", 0) > 0:
         save_persisted_non_bread_registry(nb_bundle, nb_registry_path, nb_cache_path)
+    if nb_bundle["n_valid_episodes"] > 0:
         print(
             f"[P1-3 NON-BREAD DISCOVERED] valid={nb_bundle['n_valid_episodes']} "
             f"(new={nb_bundle['newly_discovered_count']}, prior={nb_bundle['persisted_prior_count']}, "

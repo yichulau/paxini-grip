@@ -71,6 +71,10 @@ import zipfile
 import numpy as np
 from scipy.optimize import minimize
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from paxini_grip.blind_classifier import (
     DEFAULT_DISPLAY_NAMES,
     DEFAULT_QA_STATUS_MAP,
@@ -116,7 +120,7 @@ from paxini_grip.model_registry import CentralModelRegistry, get_git_commit_sha
 from paxini_grip.specimen_eval import (
     DEFAULT_P6_SPLIT_PATH,
     DEFAULT_PROSPECTIVE_RULE_PATH,
-    EXPECTED_P6_SHA256,
+    extract_claimed_raw_shas,
 )
 from paxini_grip.task_schema import CANONICAL_TASK_NAMES
 from paxini_grip.task_training import (
@@ -149,7 +153,6 @@ from scripts.eval_gen4_matrix import format_matrix_markdown, run_gen4_validation
 
 # Mask collector-timing & finger-count shortcuts for cross-worker & 2F/4F invariance
 MASKED_PHYS_INDICES = (21, 22, 23, 24)
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _filter_dataset_dirs_with_protection(
@@ -174,18 +177,26 @@ def _filter_dataset_dirs_with_protection(
         for npz_path, meta_path, meta in _discover_dataset_episodes(Path(d)):
             rec = dict(meta)
             meta_dec = policy.classify_record(rec)
-            if meta_dec.category != "untouched_final_holdout":
+            # Only decode/hash .npz when metadata ALREADY passes policy (never decode holdout,
+            # val, embargo, quarantined, prospective, or stripped/unusable-metadata .npz files!).
+            if meta_dec.allowed:
+                _, claimed_self_shas, _ = extract_claimed_raw_shas(rec)
+                orig_claimed = str(rec.get("raw_tactile_sha256") or "").strip().lower()
                 try:
                     raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
                     active_sha = compute_active_contact_tactile_sha256_from_npz(npz_path)
-                    orig_claimed = str(rec.get("raw_tactile_sha256") or "").strip().lower()
-                    if orig_claimed and orig_claimed != raw_sha and not rec.get("parent_raw_tactile_sha256"):
-                        rec["parent_raw_tactile_sha256"] = orig_claimed
+                    if claimed_self_shas:
+                        rec["claimed_raw_tactile_shas"] = sorted(claimed_self_shas)
+                    if orig_claimed:
+                        rec["claimed_raw_tactile_sha256"] = orig_claimed
+                    if claimed_self_shas and any(s != raw_sha for s in claimed_self_shas):
+                        rec["_raw_sha_mismatch"] = True
                     rec["raw_tactile_sha256"] = raw_sha
                     if active_sha:
                         rec["active_contact_tactile_sha256"] = active_sha
-                except Exception:
-                    pass
+                except Exception as exc:
+                    rec["raw_tactile_sha256"] = ""
+                    rec["_npz_hash_error"] = str(exc)
             all_entries.append({
                 "dir_idx": d_idx,
                 "source_dir": Path(d),
@@ -727,6 +738,8 @@ def _load_tensors_from_bundle(
                 )
                 if not v_ok:
                     continue
+            _, rec_claimed_shas, _ = extract_claimed_raw_shas(rec)
+            rec_orig_sha = str(rec.get("raw_tactile_sha256") or "").strip().lower()
             with np.load(io.BytesIO(zf.read(rec["npz_file"]))) as d:
                 tax = d["tactile_taxels"]
                 wr = d["resultant_wrench"]
@@ -749,6 +762,7 @@ def _load_tensors_from_bundle(
             seen_raw_hashes.add(raw_sha)
             if active_sha:
                 seen_active_hashes.add(active_sha)
+            sha_mismatch = bool(rec_claimed_shas and any(s != raw_sha for s in rec_claimed_shas))
             items.append({
                 "episode_id": str(rec["episode_id"]),
                 "label": str(rec["object_label"]),
@@ -758,6 +772,9 @@ def _load_tensors_from_bundle(
                 "raw_tactile_sha256": raw_sha,
                 "active_contact_tactile_sha256": active_sha,
                 "content_sha256": raw_sha,
+                "claimed_raw_tactile_sha256": rec_orig_sha,
+                "claimed_raw_tactile_shas": sorted(rec_claimed_shas),
+                "_raw_sha_mismatch": sha_mismatch,
                 "source_provenance": str(rec.get("source_provenance") or ""),
                 "original_source_provenance": str(rec.get("original_source_provenance") or ""),
                 "split": str(rec.get("split", "train")),
@@ -1421,9 +1438,8 @@ def run_continuous_training(
     task_models_root: Optional[Path] = None,
     task_report_md_path: Optional[Path] = None,
     task_summary_json_path: Optional[Path] = None,
-    ws_b_split_path: Path = REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
-    prospective_rule_path: Path = REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
-    expected_ws_b_sha256: str = EXPECTED_P6_SHA256,
+    ws_b_split_path: Optional[Path] = None,
+    prospective_rule_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Execute one full nightly factory continuous-training & hardened No-Regression Gate cycle."""
     if benchmark_role not in VALID_BENCHMARK_ROLES:
@@ -1434,7 +1450,6 @@ def run_continuous_training(
     protection_policy = TrainingProtectionPolicy.load(
         ws_b_split_path=ws_b_split_path,
         prospective_rule_path=prospective_rule_path,
-        expected_ws_b_sha256=expected_ws_b_sha256,
     )
 
     env_pilot_only = os.environ.get("PAXINI_PILOT_COLLECTION_ONLY", "").strip().lower() in ("1", "true", "yes")
@@ -2605,14 +2620,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--ws-b-split",
         type=Path,
-        default=REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
-        help="Path to WS-B 6-class split manifest (SHA-256 strictly verified against locked f5e872b4).",
+        default=None,
+        help=f"Path to WS-B 6-class split manifest (default: {DEFAULT_P6_SPLIT_PATH}; SHA-256 strictly verified against locked f5e872b4).",
     )
     p.add_argument(
         "--prospective-rule",
         type=Path,
-        default=REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
-        help="Path to prospective_reservation_rule.json (always enforced fail-closed).",
+        default=None,
+        help=(
+            f"Optional additive prospective_reservation_rule.json (always unioned with canonical "
+            f"{DEFAULT_PROSPECTIVE_RULE_PATH}; cutoff pinned <= 2027-01-01T00:00:00Z with matching WS-B SHA-256)."
+        ),
     )
     return p
 
@@ -2717,7 +2735,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         task_summary_json_path=args.task_summary_json,
         ws_b_split_path=args.ws_b_split,
         prospective_rule_path=args.prospective_rule,
-        expected_ws_b_sha256=EXPECTED_P6_SHA256,
     )
     if res.get("skipped_duplicate"):
         print("\n=== Continuous Training Skipped (Duplicate Dataset) ===")

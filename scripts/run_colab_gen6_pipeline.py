@@ -80,7 +80,9 @@ from paxini_grip.tacnet_v2 import (
     extract_spatial_from_taxels,
 )
 from paxini_grip.blind_classifier import extract_episode_tensors
+from paxini_grip.episode_qc import compute_active_contact_tactile_sha256, compute_raw_tactile_sha256
 from paxini_grip.task_training import load_task_samples_from_dataset_dirs
+from paxini_grip.training_protection import TrainingProtectionPolicy
 print("Imported paxini_grip modules successfully.")
 
 # ==================== CELL 3 ====================
@@ -151,16 +153,29 @@ else:
             for mp in sorted(out_d.rglob("manifest.json")):
                 ds_dirs.append(mp.parent)
 
-        samples, load_report = load_task_samples_from_dataset_dirs(ds_dirs, allow_non_physical_provenance=False)
-        print(f"Loaded {len(samples)} physical task samples from {len(ds_dirs)} manifests.")
+        policy = TrainingProtectionPolicy.load()
+        samples, load_report = load_task_samples_from_dataset_dirs(
+            ds_dirs,
+            allow_non_physical_provenance=False,
+            protection_policy=policy,
+            protection_mode="filter",
+        )
+        policy.assert_training_allowed(
+            samples,
+            record_getter=lambda s: s.record,
+            context="run_colab_gen6_pipeline.loaded_samples",
+            require_non_empty=True,
+        )
+        print(f"Loaded {len(samples)} allowed historical training samples from {len(ds_dirs)} manifests.")
 
-        # Map raw_tactile_sha256 -> npz path
+        # Map raw_tactile_sha256 -> verified npz path
         ds_dirs_sorted = sorted(
             ds_dirs,
             key=lambda d: (d / "manifest.json").stat().st_size if (d / "manifest.json").exists() else 0,
             reverse=True,
         )
         needed = set()
+        sha_to_npz = {}
         for s in samples:
             r = s.record
             em = r.get("training_eligibility_by_task") or {}
@@ -170,8 +185,10 @@ else:
                     sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
                     if sha:
                         needed.add(sha)
+                        vp = r.get("_verified_npz_path")
+                        if vp and Path(str(vp)).exists():
+                            sha_to_npz[sha] = Path(str(vp))
 
-        sha_to_npz = {}
         for d in ds_dirs_sorted:
             if len(sha_to_npz) >= len(needed):
                 break
@@ -193,6 +210,7 @@ else:
         Xp_im_l, Xs_im_l, Xsp_im_l = [], [], []
         Xp_alt_l, Xs_alt_l, Xsp_alt_l = [], [], []
         y_l, nf_l, spec_l, dev_l, sess_l, sha_l = [], [], [], [], [], []
+        verified_records = []
 
         for s in samples:
             r = s.record
@@ -211,6 +229,18 @@ else:
                 met = np.array(d["contact_metrics"]) if "contact_metrics" in d.files else None
             if tax.ndim != 4 or tax.shape[1] < 2:
                 continue
+
+            computed_raw_sha = compute_raw_tactile_sha256(tax, wr)
+            rec_verify = dict(r)
+            if sha and computed_raw_sha != sha:
+                rec_verify["claimed_raw_tactile_sha256"] = sha
+                rec_verify["_raw_sha_mismatch"] = True
+            rec_verify["raw_tactile_sha256"] = computed_raw_sha
+            act_sha = compute_active_contact_tactile_sha256(tax, wr)
+            if act_sha:
+                rec_verify["active_contact_tactile_sha256"] = act_sha
+            policy.assert_training_allowed([rec_verify], context=f"run_colab_gen6_pipeline.npz:{npz_p.name}")
+            verified_records.append(rec_verify)
 
             n_f = int(tax.shape[1])
             sp4, ex4 = extract_spatial_from_taxels(tax, wr)
@@ -257,6 +287,11 @@ else:
             sess_l.append(str(r.get("session_id") or r.get("shift_id") or "unknown"))
             sha_l.append(sha)
 
+        policy.assert_training_allowed(
+            verified_records,
+            context="run_colab_gen6_pipeline.pre_fit",
+            require_non_empty=True,
+        )
         Xp_4f, Xs_4f, Xsp_4f = np.stack(Xp_4f_l), np.stack(Xs_4f_l), np.stack(Xsp_4f_l)
         Xp_2f_top, Xs_2f_top, Xsp_2f_top = np.stack(Xp_top_l), np.stack(Xs_top_l), np.stack(Xsp_top_l)
         Xp_2f_im, Xs_2f_im, Xsp_2f_im = np.stack(Xp_im_l), np.stack(Xs_im_l), np.stack(Xsp_im_l)

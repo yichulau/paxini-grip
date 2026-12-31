@@ -7,15 +7,23 @@ Enforces BOTH:
        - Hard lockout of all 440 ``untouched_final_holdout`` episodes
        - Hard exclusion of ``independent_val`` (475), ``embargo_buffer`` (70),
          ``quarantined_dec28_disputed`` (228), and ``quarantined_3f_hardware_confound`` (136)
-       - Only episodes from the verified historical ``train`` bucket (890) or valid
-         derivatives of an allowed ``train`` parent are eligible.
-  2. ``prospective_reservation_rule.json`` AND the live fail-closed prospective rule:
-       - Checks raw tactile SHA-256, active-contact tactile SHA-256, derivative/parent
-         SHA-256s, episode IDs, recorded UTC timestamps (ISO-8601 & Unix epoch s/ms),
-         batch IDs, and explicitly reserved prospective assignments.
-       - Any unknown SHA, unseen batch, missing/invalid/NaN/post-cutoff timestamp, or
-         derivative of a protected/reserved parent is blocked even if not yet listed in
-         ``prospective_reservation_rule.json``.
+       - Only episodes whose OWN verified computed ``raw_tactile_sha256`` is in the
+         historical ``train`` bucket (890) — with NO claimed-vs-computed hash mismatch —
+         are eligible. Parent/lineage claims may ONLY add restrictions, never grant eligibility.
+  2. The canonical ``prospective_reservation_rule.json`` (plus any additive custom rule)
+     AND the live fail-closed prospective rule:
+       - Always loads and enforces the canonical rule bound to the verified WS-B split SHA-256,
+         with cutoff pinned to ``<= 2027-01-01T00:00:00Z``.
+       - Caller-supplied custom ``--prospective-rule`` files are strictly additive: they must
+         match the verified WS-B split SHA-256 and have ``cutoff_utc <= 2027-01-01T00:00:00Z``;
+         their reservations are unioned with the canonical rule and the effective cutoff is the
+         minimum (earliest) of canonical and custom cutoffs.
+       - Checks raw tactile SHA-256, active-contact tactile SHA-256, claimed-vs-computed SHA
+         mismatches, derivative/parent SHA-256s, episode IDs, recorded UTC timestamps
+         (ISO-8601 & Unix epoch s/ms), batch IDs, and explicitly reserved prospective assignments.
+       - Any unknown SHA, claimed-vs-computed SHA mismatch, unseen batch, missing/invalid/NaN/
+         post-cutoff timestamp, or derivative of a protected/reserved parent is blocked even if
+         not yet listed in ``prospective_reservation_rule.json``.
 
 Fail-closed invariants:
   - Missing, corrupt, wrong-schema, or SHA-256-mismatched protection files ALWAYS abort
@@ -35,6 +43,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from .specimen_eval import (
     DEFAULT_P6_SPLIT_PATH,
+    DEFAULT_PROSPECTIVE_CUTOFF_UTC,
     DEFAULT_PROSPECTIVE_RULE_PATH,
     EXPECTED_P6_SHA256,
     PROSPECTIVE_RULE_SCHEMA,
@@ -42,6 +51,7 @@ from .specimen_eval import (
     HoldoutLeakageError,
     classify_real_non_bread_label,
     extract_active_contact_sha,
+    extract_claimed_raw_shas,
     extract_episode_utc_raw,
     extract_parent_episode_id,
     extract_parent_shas,
@@ -51,6 +61,10 @@ from .specimen_eval import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CANONICAL_WS_B_SPLIT_PATH: Path = REPO_ROOT / DEFAULT_P6_SPLIT_PATH
+CANONICAL_PROSPECTIVE_RULE_PATH: Path = REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH
+CANONICAL_EXPECTED_WS_B_SHA256: str = EXPECTED_P6_SHA256
+MAX_PROSPECTIVE_CUTOFF_UTC: str = DEFAULT_PROSPECTIVE_CUTOFF_UTC
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 T = TypeVar("T")
@@ -114,34 +128,159 @@ class TrainingProtectionPolicy:
     reserved_batch_ids: frozenset[str]
 
     @classmethod
-    def load(
+    def _parse_and_validate_prospective_rule(
         cls,
+        rule_p: Path,
         *,
-        ws_b_split_path: Path | str = REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
-        prospective_rule_path: Path | str = REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
-        expected_ws_b_sha256: str = EXPECTED_P6_SHA256,
-    ) -> "TrainingProtectionPolicy":
-        """Load and strictly verify both WS-B split manifest and prospective reservation rule.
-
-        Always fails closed with :class:`ProtectionConfigError` on missing, corrupt,
-        wrong-schema, or hash-mismatched files.
-        """
-        exp_sha = normalize_sha(expected_ws_b_sha256)
-        if not exp_sha or not _SHA256_HEX_RE.match(exp_sha):
-            raise ProtectionConfigError(
-                f"expected_ws_b_sha256 must be a valid 64-hex SHA-256 string, got {expected_ws_b_sha256!r}"
-            )
-
-        split_p = Path(ws_b_split_path)
-        rule_p = Path(prospective_rule_path)
-        if not split_p.exists() or not split_p.is_file():
-            raise ProtectionConfigError(
-                f"Required WS-B split manifest not found: {split_p} (fail closed: refusing to train)"
-            )
+        expected_p6_sha: str,
+        max_cutoff_dt: datetime,
+    ) -> Tuple[str, datetime, Set[str], Set[str], Set[str], Set[str]]:
         if not rule_p.exists() or not rule_p.is_file():
             raise ProtectionConfigError(
                 f"Required prospective_reservation_rule.json not found: {rule_p} "
                 f"(fail closed: refusing to train)"
+            )
+        try:
+            rule = json.loads(rule_p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ProtectionConfigError(
+                f"Corrupt prospective_reservation_rule.json at {rule_p}: {exc}"
+            ) from exc
+        if not isinstance(rule, Mapping):
+            raise ProtectionConfigError(
+                f"prospective_reservation_rule.json at {rule_p} must be a JSON object"
+            )
+        if rule.get("schema") != PROSPECTIVE_RULE_SCHEMA:
+            raise ProtectionConfigError(
+                f"Wrong schema in {rule_p}: got {rule.get('schema')!r}, expected {PROSPECTIVE_RULE_SCHEMA!r}"
+            )
+        if rule.get("prospective_split_name") != PROSPECTIVE_SPLIT_NAME:
+            raise ProtectionConfigError(
+                f"Wrong prospective_split_name in {rule_p}: got {rule.get('prospective_split_name')!r}, "
+                f"expected {PROSPECTIVE_SPLIT_NAME!r}"
+            )
+        if rule.get("train_eligible_prospective_count") != 0:
+            raise ProtectionConfigError(
+                f"Invalid train_eligible_prospective_count in {rule_p}: "
+                f"{rule.get('train_eligible_prospective_count')!r} (must be 0)"
+            )
+        cutoff_utc = str(rule.get("cutoff_utc") or "").strip()
+        cutoff_dt = parse_utc_timestamp(cutoff_utc)
+        if cutoff_dt is None:
+            raise ProtectionConfigError(
+                f"Invalid or missing cutoff_utc in {rule_p}: {rule.get('cutoff_utc')!r}"
+            )
+        if cutoff_dt > max_cutoff_dt:
+            raise ProtectionConfigError(
+                f"cutoff_utc={cutoff_utc!r} in {rule_p} exceeds pinned maximum "
+                f"{MAX_PROSPECTIVE_CUTOFF_UTC!r} (custom rules may only tighten cutoff, never relax)"
+            )
+        if not isinstance(rule.get("prospective_groups"), Mapping):
+            raise ProtectionConfigError(f"Missing or non-dict 'prospective_groups' in {rule_p}")
+        if not isinstance(rule.get("assignments"), list):
+            raise ProtectionConfigError(f"Missing or non-list 'assignments' in {rule_p}")
+
+        rule_p6_sha = normalize_sha(rule.get("historical_manifest_p6_sha256"))
+        if not rule_p6_sha or not _SHA256_HEX_RE.match(rule_p6_sha):
+            raise ProtectionConfigError(
+                f"prospective_reservation_rule.json at {rule_p} is missing required 64-hex "
+                f"historical_manifest_p6_sha256 binding (fail closed)"
+            )
+        if rule_p6_sha != expected_p6_sha:
+            raise ProtectionConfigError(
+                f"prospective_reservation_rule.json at {rule_p} bound to historical_manifest_p6_sha256="
+                f"{rule_p6_sha}, which does not match WS-B split SHA-256 {expected_p6_sha}"
+            )
+
+        res_raw: Set[str] = set()
+        res_act: Set[str] = set()
+        res_eids: Set[str] = set()
+        res_bids: Set[str] = set()
+        for s in rule.get("reserved_raw_tactile_shas") or ():
+            ns = normalize_sha(s)
+            if ns:
+                res_raw.add(ns)
+        for s in rule.get("reserved_active_contact_shas") or ():
+            ns = normalize_sha(s)
+            if ns:
+                res_act.add(ns)
+        for e in rule.get("reserved_episode_ids") or ():
+            ne = str(e or "").strip()
+            if ne:
+                res_eids.add(ne)
+        for b in rule.get("reserved_batch_ids") or ():
+            nb = str(b or "").strip()
+            if nb:
+                res_bids.add(nb)
+
+        for grp in rule["prospective_groups"].values():
+            if not isinstance(grp, Mapping):
+                continue
+            if grp.get("train_eligible") is not False:
+                raise ProtectionConfigError(
+                    f"Corrupt prospective_groups entry in {rule_p}: train_eligible must be False"
+                )
+            bid = str(grp.get("batch_id") or "").strip()
+            if bid and bid != "UNKNOWN_BATCH":
+                res_bids.add(bid)
+            for s in grp.get("episode_shas") or ():
+                ns = normalize_sha(s)
+                if ns:
+                    res_raw.add(ns)
+
+        for asgn in rule["assignments"]:
+            if not isinstance(asgn, Mapping):
+                continue
+            if asgn.get("assigned_split") != PROSPECTIVE_SPLIT_NAME:
+                continue
+            rs = normalize_sha(asgn.get("raw_tactile_sha256"))
+            ac = extract_active_contact_sha(asgn)
+            eid = str(asgn.get("episode_id") or "").strip()
+            bid = str(asgn.get("batch_id") or "").strip()
+            if rs:
+                res_raw.add(rs)
+            if ac:
+                res_act.add(ac)
+            if eid and bid:
+                res_eids.add(f"{bid}::{eid}")
+            if bid and bid != "UNKNOWN_BATCH":
+                res_bids.add(bid)
+
+        return cutoff_utc, cutoff_dt, res_raw, res_act, res_eids, res_bids
+
+    @classmethod
+    def load(
+        cls,
+        *,
+        ws_b_split_path: Optional[Path | str] = None,
+        prospective_rule_path: Optional[Path | str] = None,
+    ) -> "TrainingProtectionPolicy":
+        """Load and strictly verify WS-B split manifest + canonical (and optional additive custom) rule.
+
+        Always fails closed with :class:`ProtectionConfigError` on missing, corrupt,
+        wrong-schema, or hash-mismatched files. The expected WS-B split SHA-256 is pinned to
+        ``CANONICAL_EXPECTED_WS_B_SHA256`` (no public override parameter). Any caller-supplied
+        ``prospective_rule_path`` is strictly additive: the canonical rule is ALWAYS loaded,
+        both rules must bind to the verified WS-B split SHA-256 with ``cutoff_utc <= 2027-01-01T00:00:00Z``,
+        and all restrictions are unioned with the earliest cutoff winning.
+        """
+        exp_sha = normalize_sha(CANONICAL_EXPECTED_WS_B_SHA256)
+        if not exp_sha or not _SHA256_HEX_RE.match(exp_sha):
+            raise ProtectionConfigError(
+                f"CANONICAL_EXPECTED_WS_B_SHA256 must be a valid 64-hex SHA-256 string, got {CANONICAL_EXPECTED_WS_B_SHA256!r}"
+            )
+        max_cutoff_dt = parse_utc_timestamp(MAX_PROSPECTIVE_CUTOFF_UTC)
+        if max_cutoff_dt is None:
+            raise ProtectionConfigError(
+                f"Invalid MAX_PROSPECTIVE_CUTOFF_UTC: {MAX_PROSPECTIVE_CUTOFF_UTC!r}"
+            )
+
+        split_p = Path(ws_b_split_path) if ws_b_split_path is not None else Path(CANONICAL_WS_B_SPLIT_PATH)
+        canon_rule_p = Path(CANONICAL_PROSPECTIVE_RULE_PATH)
+        custom_rule_p = Path(prospective_rule_path) if prospective_rule_path is not None else canon_rule_p
+        if not split_p.exists() or not split_p.is_file():
+            raise ProtectionConfigError(
+                f"Required WS-B split manifest not found: {split_p} (fail closed: refusing to train)"
             )
 
         # 1. Verify WS-B split manifest SHA-256 before parsing
@@ -231,107 +370,33 @@ class TrainingProtectionPolicy:
                 f"Corrupt WS-B split manifest at {split_p}: train overlaps untouched_final_holdout"
             )
 
-        # 2. Load & validate prospective_reservation_rule.json
-        try:
-            rule = json.loads(rule_p.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise ProtectionConfigError(
-                f"Corrupt prospective_reservation_rule.json at {rule_p}: {exc}"
-            ) from exc
-        if not isinstance(rule, Mapping):
-            raise ProtectionConfigError(
-                f"prospective_reservation_rule.json at {rule_p} must be a JSON object"
-            )
-        if rule.get("schema") != PROSPECTIVE_RULE_SCHEMA:
-            raise ProtectionConfigError(
-                f"Wrong schema in {rule_p}: got {rule.get('schema')!r}, expected {PROSPECTIVE_RULE_SCHEMA!r}"
-            )
-        if rule.get("prospective_split_name") != PROSPECTIVE_SPLIT_NAME:
-            raise ProtectionConfigError(
-                f"Wrong prospective_split_name in {rule_p}: got {rule.get('prospective_split_name')!r}, "
-                f"expected {PROSPECTIVE_SPLIT_NAME!r}"
-            )
-        if rule.get("train_eligible_prospective_count") != 0:
-            raise ProtectionConfigError(
-                f"Invalid train_eligible_prospective_count in {rule_p}: "
-                f"{rule.get('train_eligible_prospective_count')!r} (must be 0)"
-            )
-        cutoff_utc = str(rule.get("cutoff_utc") or "").strip()
-        cutoff_dt = parse_utc_timestamp(cutoff_utc)
-        if cutoff_dt is None:
-            raise ProtectionConfigError(
-                f"Invalid or missing cutoff_utc in {rule_p}: {rule.get('cutoff_utc')!r}"
-            )
-        if not isinstance(rule.get("prospective_groups"), Mapping):
-            raise ProtectionConfigError(f"Missing or non-dict 'prospective_groups' in {rule_p}")
-        if not isinstance(rule.get("assignments"), list):
-            raise ProtectionConfigError(f"Missing or non-list 'assignments' in {rule_p}")
+        # 2. ALWAYS load & validate the canonical prospective_reservation_rule.json
+        cutoff_utc, cutoff_dt, res_raw, res_act, res_eids, res_bids = cls._parse_and_validate_prospective_rule(
+            canon_rule_p,
+            expected_p6_sha=actual_sha,
+            max_cutoff_dt=max_cutoff_dt,
+        )
 
-        rule_p6_sha = normalize_sha(rule.get("historical_manifest_p6_sha256"))
-        if rule_p6_sha and rule_p6_sha != actual_sha:
-            raise ProtectionConfigError(
-                f"prospective_reservation_rule.json at {rule_p} bound to historical_manifest_p6_sha256="
-                f"{rule_p6_sha}, which does not match WS-B split SHA-256 {actual_sha}"
+        # 3. If a distinct caller-supplied custom rule was provided, validate it with the same strict
+        #    requirements and UNION its restrictions additively (earliest cutoff wins).
+        if custom_rule_p.resolve() != canon_rule_p.resolve():
+            c_utc, c_dt, c_raw, c_act, c_eids, c_bids = cls._parse_and_validate_prospective_rule(
+                custom_rule_p,
+                expected_p6_sha=actual_sha,
+                max_cutoff_dt=max_cutoff_dt,
             )
-
-        res_raw: Set[str] = set()
-        res_act: Set[str] = set()
-        res_eids: Set[str] = set()
-        res_bids: Set[str] = set()
-        for s in rule.get("reserved_raw_tactile_shas") or ():
-            ns = normalize_sha(s)
-            if ns:
-                res_raw.add(ns)
-        for s in rule.get("reserved_active_contact_shas") or ():
-            ns = normalize_sha(s)
-            if ns:
-                res_act.add(ns)
-        for e in rule.get("reserved_episode_ids") or ():
-            ne = str(e or "").strip()
-            if ne:
-                res_eids.add(ne)
-        for b in rule.get("reserved_batch_ids") or ():
-            nb = str(b or "").strip()
-            if nb:
-                res_bids.add(nb)
-
-        for grp in rule["prospective_groups"].values():
-            if not isinstance(grp, Mapping):
-                continue
-            if grp.get("train_eligible") is not False:
-                raise ProtectionConfigError(
-                    f"Corrupt prospective_groups entry in {rule_p}: train_eligible must be False"
-                )
-            bid = str(grp.get("batch_id") or "").strip()
-            if bid and bid != "UNKNOWN_BATCH":
-                res_bids.add(bid)
-            for s in grp.get("episode_shas") or ():
-                ns = normalize_sha(s)
-                if ns:
-                    res_raw.add(ns)
-
-        for asgn in rule["assignments"]:
-            if not isinstance(asgn, Mapping):
-                continue
-            if asgn.get("assigned_split") != PROSPECTIVE_SPLIT_NAME:
-                continue
-            rs = normalize_sha(asgn.get("raw_tactile_sha256"))
-            ac = extract_active_contact_sha(asgn)
-            eid = str(asgn.get("episode_id") or "").strip()
-            bid = str(asgn.get("batch_id") or "").strip()
-            if rs:
-                res_raw.add(rs)
-            if ac:
-                res_act.add(ac)
-            if eid and bid:
-                res_eids.add(f"{bid}::{eid}")
-            if bid and bid != "UNKNOWN_BATCH":
-                res_bids.add(bid)
+            if c_dt < cutoff_dt:
+                cutoff_dt = c_dt
+                cutoff_utc = c_utc
+            res_raw |= c_raw
+            res_act |= c_act
+            res_eids |= c_eids
+            res_bids |= c_bids
 
         return cls(
             ws_b_split_path=split_p,
             ws_b_split_sha256=actual_sha,
-            prospective_rule_path=rule_p,
+            prospective_rule_path=custom_rule_p,
             cutoff_utc=cutoff_utc,
             cutoff_dt=cutoff_dt,
             allowed_train_raw_shas=frozenset(tr_raw),
@@ -353,24 +418,29 @@ class TrainingProtectionPolicy:
             reserved_batch_ids=frozenset(res_bids),
         )
 
-    def _extract_record_shas(self, record: Mapping[str, Any]) -> Tuple[Set[str], Set[str], Tuple[str, ...]]:
-        prov = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else {}
-        raw_cands: Set[str] = set()
-        for container in (record, prov):
-            for k in ("raw_tactile_sha256", "content_sha256"):
-                s = normalize_sha(container.get(k))
-                if s:
-                    raw_cands.add(s)
+    def _extract_record_shas(
+        self, record: Mapping[str, Any]
+    ) -> Tuple[str, Set[str], bool, Set[str], Tuple[str, ...]]:
+        primary_raw_sha, all_raw_cands, has_raw_mismatch = extract_claimed_raw_shas(record)
         act_cands: Set[str] = set()
         ac = extract_active_contact_sha(record)
         if ac:
             act_cands.add(ac)
+        claimed_ac = normalize_sha(record.get("claimed_active_contact_tactile_sha256"))
+        if claimed_ac:
+            act_cands.add(claimed_ac)
         parent_shas = extract_parent_shas(record)
-        return raw_cands, act_cands, parent_shas
+        return primary_raw_sha, all_raw_cands, has_raw_mismatch, act_cands, parent_shas
 
     def classify_record(self, record: Mapping[str, Any]) -> RecordProtectionDecision:
-        """Classify a single episode record fail-closed for training/model-selection eligibility."""
-        raw_cands, act_cands, parent_shas = self._extract_record_shas(record)
+        """Classify a single episode record fail-closed for training/model-selection eligibility.
+
+        Parent/lineage fields may ONLY add restrictions (if any ancestor is holdout, val,
+        embargo, quarantined, or reserved -> block), NEVER grant training eligibility.
+        Only an episode whose OWN verified computed ``raw_tactile_sha256`` (with NO claimed-vs-
+        computed SHA mismatch) is in the locked WS-B ``train`` bucket may be allowed.
+        """
+        primary_raw_sha, raw_cands, has_raw_mismatch, act_cands, parent_shas = self._extract_record_shas(record)
         parent_set = set(parent_shas)
         ep_id = str(record.get("episode_id") or "").strip()
         parent_ep_id = extract_parent_episode_id(record)
@@ -439,13 +509,20 @@ class TrainingProtectionPolicy:
         if scoped_parent_key and scoped_parent_key in self.reserved_episode_ids:
             prosp_reasons.append("parent_episode_id_in_prospective_reservation_rule")
 
-        # Live fail-closed check even when episode is NOT yet listed in prospective_reservation_rule.json
-        in_allowed_train = bool(raw_cands & self.allowed_train_raw_shas) or bool(
-            parent_set & self.allowed_train_raw_shas
+        # Strict self-content-hash check: parent_set NEVER grants training eligibility!
+        if has_raw_mismatch:
+            prosp_reasons.append("claimed_raw_tactile_sha256_mismatch")
+        if record.get("_npz_hash_error"):
+            prosp_reasons.append("npz_hash_verification_failed")
+
+        in_allowed_train = (
+            bool(primary_raw_sha)
+            and (not has_raw_mismatch)
+            and (primary_raw_sha in self.allowed_train_raw_shas)
         )
-        if not raw_cands and not parent_set:
+        if not primary_raw_sha:
             prosp_reasons.append("missing_raw_tactile_sha256")
-        elif not in_allowed_train:
+        elif primary_raw_sha not in self.allowed_train_raw_shas:
             prosp_reasons.append("sha_not_in_locked_historical_train_split")
 
         if not batch_id or batch_id == "UNKNOWN_BATCH" or batch_id not in self.historical_batch_ids:
@@ -485,7 +562,7 @@ class TrainingProtectionPolicy:
         blocked_eids: Dict[str, str] = {}
         for r, dec in zip(records, decisions):
             if not dec.allowed:
-                raw_c, act_c, _ = self._extract_record_shas(r)
+                _, raw_c, _, act_c, _ = self._extract_record_shas(r)
                 for s in raw_c | act_c:
                     blocked_shas[s] = dec.category
                 eid = str(r.get("episode_id") or "").strip()
@@ -499,7 +576,7 @@ class TrainingProtectionPolicy:
             for idx, (r, dec) in enumerate(zip(records, decisions)):
                 if not dec.allowed:
                     continue
-                _, _, p_shas = self._extract_record_shas(r)
+                _, _, _, _, p_shas = self._extract_record_shas(r)
                 p_eid = extract_parent_episode_id(r)
                 bid = str(r.get("batch_id") or "").strip()
                 scoped_p = f"{bid}::{p_eid}" if (bid and p_eid) else ""
@@ -516,7 +593,7 @@ class TrainingProtectionPolicy:
                         parent_cat,
                         (f"derivative_of_blocked_{parent_cat}_parent",),
                     )
-                    raw_c, act_c, _ = self._extract_record_shas(r)
+                    _, raw_c, _, act_c, _ = self._extract_record_shas(r)
                     for s in raw_c | act_c:
                         blocked_shas[s] = parent_cat
                     eid = str(r.get("episode_id") or "").strip()
@@ -630,7 +707,11 @@ class TrainingProtectionPolicy:
 
 
 __all__ = [
+    "CANONICAL_EXPECTED_WS_B_SHA256",
+    "CANONICAL_PROSPECTIVE_RULE_PATH",
+    "CANONICAL_WS_B_SPLIT_PATH",
     "HoldoutLockoutViolationError",
+    "MAX_PROSPECTIVE_CUTOFF_UTC",
     "ProtectedBucketViolationError",
     "ProtectionConfigError",
     "ProspectiveReservationViolationError",

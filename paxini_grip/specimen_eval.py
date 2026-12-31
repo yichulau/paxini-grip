@@ -316,6 +316,53 @@ def extract_active_contact_sha(record: Mapping[str, Any]) -> str:
     return ""
 
 
+def extract_claimed_raw_shas(record: Mapping[str, Any]) -> Tuple[str, Set[str], bool]:
+    """Return ``(primary_raw_sha, all_self_raw_shas, has_sha_mismatch)``.
+
+    Collects every self-identity raw SHA field across top-level, ``provenance``, and
+    ``worker_collection_record`` containers. Any disagreement between two non-empty
+    self-identity SHAs (or an explicit ``_raw_sha_mismatch`` flag) sets
+    ``has_sha_mismatch=True`` so callers reject mismatches fail-closed.
+    """
+    containers: List[Mapping[str, Any]] = [record]
+    prov = record.get("provenance")
+    if isinstance(prov, Mapping):
+        containers.append(prov)
+    wcr = record.get("worker_collection_record")
+    if isinstance(wcr, Mapping):
+        containers.append(wcr)
+        wcr_prov = wcr.get("provenance")
+        if isinstance(wcr_prov, Mapping):
+            containers.append(wcr_prov)
+
+    all_self: Set[str] = set()
+    for container in containers:
+        for key in (
+            "raw_tactile_sha256",
+            "content_sha256",
+            "claimed_raw_tactile_sha256",
+            "metadata_raw_tactile_sha256",
+            "manifest_raw_tactile_sha256",
+        ):
+            s = normalize_sha(container.get(key))
+            if s:
+                all_self.add(s)
+        multi = container.get("claimed_raw_tactile_shas")
+        if isinstance(multi, (list, tuple, set, frozenset)):
+            for item in multi:
+                s = normalize_sha(item)
+                if s:
+                    all_self.add(s)
+
+    primary_sha = normalize_sha(record.get("raw_tactile_sha256"))
+    if not primary_sha and len(all_self) == 1:
+        primary_sha = next(iter(all_self))
+    has_mismatch = bool(record.get("_raw_sha_mismatch")) or (len(all_self) > 1) or (
+        bool(primary_sha) and any(s != primary_sha for s in all_self)
+    )
+    return primary_sha, all_self, has_mismatch
+
+
 def extract_parent_shas(record: Mapping[str, Any]) -> Tuple[str, ...]:
     """Return all normalized parent/source SHA-256 hashes declared for a derivative record."""
     prov = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else None
@@ -985,7 +1032,7 @@ def _extract_sticky_reserved_from_rule(
         if e:
             sticky_ep_ids.add(e)
 
-    seen_keys: Set[Tuple[str, str]] = set()
+    seen_keys: Set[Tuple[str, str, str]] = set()
     for rec in prev_assignments or ():
         if not isinstance(rec, Mapping):
             continue
@@ -995,15 +1042,14 @@ def _extract_sticky_reserved_from_rule(
         r_sha = normalize_sha(r_copy.get("raw_tactile_sha256"))
         a_sha = extract_active_contact_sha(r_copy)
         ep_id = str(r_copy.get("episode_id") or "").strip()
+        bid_s = str(r_copy.get("batch_id") or "").strip()
         if r_sha:
             sticky_raw_shas.add(r_sha)
         if a_sha:
             sticky_active_shas.add(a_sha)
-        if ep_id:
-            bid_s = str(r_copy.get("batch_id") or "").strip()
-            if bid_s:
-                sticky_ep_ids.add(f"{bid_s}::{ep_id}")
-        key = (r_sha, ep_id)
+        if ep_id and bid_s:
+            sticky_ep_ids.add(f"{bid_s}::{ep_id}")
+        key = (r_sha, "", "") if r_sha else ("", bid_s, ep_id)
         if key not in seen_keys:
             seen_keys.add(key)
             sticky_records.append(r_copy)
@@ -1139,18 +1185,19 @@ def reserve_prospective_batches(
 
     Fail-closed rule:
       An episode may be ``historical_locked`` ONLY IF:
-        1. Its ``raw_tactile_sha256`` (or its parent SHA for a derivative view) is present
-           in ``historical_manifest_shas`` (the locked ``f5e872b4`` WS-B manifest), AND
+        1. Its own computed ``raw_tactile_sha256`` is present in ``historical_manifest_shas``
+           (the locked ``f5e872b4`` WS-B manifest) with NO mismatch against any claimed SHA
+           (parent/lineage fields may ONLY add restrictions, NEVER grant historical eligibility), AND
         2. Its timestamp is present, valid, parseable (ISO-8601 or Unix epoch s/ms),
            and strictly ``< cutoff_utc`` (default ``2027-01-01T00:00:00Z``), AND
         3. Its ``batch_id`` is present in ``historical_batch_ids``, AND
         4. Neither it nor any parent/ancestor was previously reserved (sticky) or reserved
            in the current run.
 
-      Every other episode (missing/unknown SHA, missing/empty/unparseable/NaN/invalid
-      timestamp, timestamp >= cutoff, unseen batch_id, derivative of a reserved parent,
-      or previously reserved episode) is AUTOMATICALLY assigned to
-      ``prospective_eval_jan1_3`` (NEVER to ``train``), grouped by
+      Every other episode (missing/unknown SHA, claimed-vs-computed SHA mismatch,
+      missing/empty/unparseable/NaN/invalid timestamp, timestamp >= cutoff, unseen batch_id,
+      derivative of a reserved parent, or previously reserved episode) is AUTOMATICALLY assigned
+      to ``prospective_eval_jan1_3`` (NEVER to ``train``), grouped by
       ``(batch_id, bakery, operator, device_mode[4F|native_2F])``.
 
       Reservations are sticky across reruns: passing ``existing_rule`` or
@@ -1183,10 +1230,9 @@ def reserve_prospective_batches(
     if forbidden_holdout_shas:
         all_check_shas: List[str] = []
         for ep in episodes:
-            r_sha = normalize_sha(ep.get("raw_tactile_sha256"))
+            _, all_self_shas, _ = extract_claimed_raw_shas(ep)
             a_sha = extract_active_contact_sha(ep)
-            if r_sha:
-                all_check_shas.append(r_sha)
+            all_check_shas.extend(sorted(all_self_shas))
             if a_sha:
                 all_check_shas.append(a_sha)
             all_check_shas.extend(extract_parent_shas(ep))
@@ -1213,7 +1259,7 @@ def reserve_prospective_batches(
 
     # Pass 1: evaluate every episode fail-closed
     for idx, ep in enumerate(episodes):
-        sha = normalize_sha(ep.get("raw_tactile_sha256"))
+        sha, all_self_shas, has_sha_mismatch = extract_claimed_raw_shas(ep)
         active_sha = extract_active_contact_sha(ep)
         parent_shas = extract_parent_shas(ep)
         parent_ep_id = extract_parent_episode_id(ep)
@@ -1232,12 +1278,14 @@ def reserve_prospective_batches(
 
         reasons: List[str] = []
 
-        # 1. Historical manifest SHA check (self SHA or parent SHA for derivative)
-        self_in_hist = bool(sha) and (sha in hist_shas)
-        parent_in_hist = bool(parent_shas) and any(p in hist_shas for p in parent_shas)
-        if not sha and not parent_shas:
+        # 1. Historical manifest SHA check: ONLY the episode's own verified content SHA
+        #    may grant historical eligibility. Parent/lineage claims may ONLY add restrictions.
+        self_in_hist = bool(sha) and (not has_sha_mismatch) and (sha in hist_shas)
+        if has_sha_mismatch:
+            reasons.append("claimed_raw_tactile_sha256_mismatch")
+        if not sha:
             reasons.append("missing_raw_tactile_sha256")
-        elif not self_in_hist and not parent_in_hist:
+        elif not self_in_hist:
             reasons.append("sha_absent_from_historical_manifest")
 
         # 2. Timestamp check (fail closed on missing, empty, unparseable, NaN/invalid, or >= cutoff)
@@ -1256,7 +1304,7 @@ def reserve_prospective_batches(
         scoped_ep_key = f"{batch_id}::{ep_id}" if (batch_id and ep_id) else ""
         scoped_parent_key = f"{batch_id}::{parent_ep_id}" if (batch_id and parent_ep_id) else ""
         if (
-            (sha and sha in sticky_all_shas)
+            bool(all_self_shas & sticky_all_shas)
             or (active_sha and active_sha in sticky_all_shas)
             or (not sha and scoped_ep_key and scoped_ep_key in sticky_ep_ids)
         ):
@@ -1338,12 +1386,19 @@ def reserve_prospective_batches(
 
     # Pass 3: sticky retention — preserve previously reserved episodes absent from this rerun
     current_raw_shas = {r["raw_tactile_sha256"] for r in assignments if r["raw_tactile_sha256"]}
-    current_ep_ids = {r["episode_id"] for r in assignments if r["episode_id"]}
+    current_scoped_ep_ids = {
+        (str(r.get("batch_id") or "").strip(), str(r.get("episode_id") or "").strip())
+        for r in assignments
+        if str(r.get("episode_id") or "").strip()
+    }
     sticky_retained_count = 0
     for srec in sticky_records:
         s_sha = normalize_sha(srec.get("raw_tactile_sha256"))
+        s_bid = str(srec.get("batch_id") or "").strip()
         s_eid = str(srec.get("episode_id") or "").strip()
-        if (s_sha and s_sha in current_raw_shas) or (not s_sha and s_eid and s_eid in current_ep_ids):
+        if (s_sha and s_sha in current_raw_shas) or (
+            not s_sha and s_eid and (s_bid, s_eid) in current_scoped_ep_ids
+        ):
             continue
         merged = dict(srec)
         merged["assigned_split"] = PROSPECTIVE_SPLIT_NAME
@@ -1373,11 +1428,13 @@ def reserve_prospective_batches(
         "historical_manifest_sha_count": len(hist_shas),
         "historical_known_batch_count": len(known_hist_batches),
         "rule_policy": (
-            f"Fail-closed: an episode is historical_locked ONLY IF its raw_tactile_sha256 "
-            f"(or parent SHA for a derivative) is in the locked f5e872b4 manifest, its timestamp "
-            f"is valid/parseable and < {cutoff_utc}, its batch_id is in the locked manifest, and "
-            f"neither it nor its parent was reserved. All other episodes are AUTOMATICALLY "
-            f"assigned to {PROSPECTIVE_SPLIT_NAME} (never to train), sticky across reruns."
+            f"Fail-closed: an episode is historical_locked ONLY IF its own computed "
+            f"raw_tactile_sha256 is in the locked f5e872b4 manifest (with no mismatch against "
+            f"claimed SHAs), its timestamp is valid/parseable and < {cutoff_utc}, its batch_id "
+            f"is in the locked manifest, and neither it nor any parent/ancestor was reserved. "
+            f"Parent/lineage fields may ONLY add restrictions, never grant eligibility. All other "
+            f"episodes are AUTOMATICALLY assigned to {PROSPECTIVE_SPLIT_NAME} (never to train), "
+            f"sticky across reruns."
         ),
         "train_eligible_prospective_count": 0,
         "total_episodes_checked": len(assignments),
@@ -1417,16 +1474,17 @@ def write_prospective_reservation_rule(
                 for a in cur_assignments
                 if normalize_sha(a.get("raw_tactile_sha256"))
             }
-            cur_by_eid = {
-                str(a.get("episode_id") or "").strip(): a
+            cur_by_scoped_eid = {
+                (str(a.get("batch_id") or "").strip(), str(a.get("episode_id") or "").strip()): a
                 for a in cur_assignments
                 if str(a.get("episode_id") or "").strip()
             }
             added = 0
             for srec in sticky_records:
                 s_sha = normalize_sha(srec.get("raw_tactile_sha256"))
+                s_bid = str(srec.get("batch_id") or "").strip()
                 s_eid = str(srec.get("episode_id") or "").strip()
-                existing_cur = cur_by_sha.get(s_sha) if s_sha else cur_by_eid.get(s_eid)
+                existing_cur = cur_by_sha.get(s_sha) if s_sha else cur_by_scoped_eid.get((s_bid, s_eid))
                 if existing_cur is not None:
                     if existing_cur.get("assigned_split") != PROSPECTIVE_SPLIT_NAME:
                         existing_cur["assigned_split"] = PROSPECTIVE_SPLIT_NAME
@@ -3027,16 +3085,90 @@ def _extract_non_bread_npz_views(
     }, None
 
 
+_QUARANTINE_PATH_SEGMENTS: frozenset[str] = frozenset({
+    "quarantine",
+    "quarantined",
+    "quarantine_rejected",
+    "quarantine_review",
+})
+_EXCLUDED_NON_BREAD_QC_STATUSES: frozenset[str] = frozenset({
+    "REJECTED",
+    "REVIEW",
+    "QUARANTINE",
+    "QUARANTINED",
+    "FAILED",
+    "INVALID",
+    "EXCLUDED",
+    "UNDONE",
+    "INVALIDATED",
+})
+
+
+def _is_quarantine_or_qc_excluded_non_bread(
+    source_desc: str,
+    meta: Optional[Mapping[str, Any]],
+) -> Optional[str]:
+    """Return exclusion reason if a non-bread candidate is in a quarantine path or QC rejected/review."""
+    path_tokens: List[str] = []
+    if source_desc:
+        path_tokens.append(str(source_desc))
+    if isinstance(meta, Mapping):
+        for k in ("npz_file", "meta_file", "source_desc", "source_npz_path", "source_zip_member"):
+            v = meta.get(k)
+            if v:
+                path_tokens.append(str(v))
+    for tok in path_tokens:
+        for seg in re.split(r"::|/|\\", tok):
+            if seg.strip().lower() in _QUARANTINE_PATH_SEGMENTS:
+                return "quarantine_path_excluded"
+
+    if not isinstance(meta, Mapping):
+        return None
+
+    for k in ("qc_status", "ground_truth_status"):
+        st = str(meta.get(k) or "").strip().upper()
+        if st in _EXCLUDED_NON_BREAD_QC_STATUSES:
+            return f"qc_status_excluded:{st.lower()}"
+
+    dqs = meta.get("data_quality_status")
+    if isinstance(dqs, Mapping):
+        dqs_st = str(dqs.get("status") or "").strip().upper()
+        if dqs_st in _EXCLUDED_NON_BREAD_QC_STATUSES:
+            return f"qc_status_excluded:{dqs_st.lower()}"
+        if dqs.get("training_eligible") is False:
+            return "qc_not_training_eligible"
+    elif dqs is not None:
+        dqs_st = str(dqs).strip().upper()
+        if dqs_st in _EXCLUDED_NON_BREAD_QC_STATUSES:
+            return f"qc_status_excluded:{dqs_st.lower()}"
+
+    if meta.get("training_eligible") is False or meta.get("excluded_from_training") is True:
+        return "qc_not_training_eligible"
+
+    return None
+
+
+def _matches_zip_manifest_name(member_name: str, manifest_basename: str) -> bool:
+    """Exact basename match inside a zip archive (prevents ``negative_manifest.json`` matching ``manifest.json``)."""
+    return member_name == manifest_basename or member_name.endswith("/" + manifest_basename)
+
+
 def load_persisted_non_bread_registry(
     registry_path: Path | str,
     tensor_cache_path: Optional[Path | str] = None,
     *,
     forbidden_holdout_shas: AbstractSet[str] = frozenset(),
-) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Dict[str, np.ndarray]]]]:
-    """Load persisted real non-bread records + cached tensors across incremental QC runs."""
+    return_purged_count: bool = False,
+) -> Any:
+    """Load persisted real non-bread records + cached tensors across incremental QC runs.
+
+    Purges any persisted records located in quarantine paths or marked QC rejected/review/ineligible,
+    and rebuilds missing cached tensors from either loose ``source_npz_path`` or stored zip member
+    locations (``source_zip_path`` + ``source_zip_member``).
+    """
     rp = Path(registry_path)
     if not rp.exists():
-        return [], {}
+        return ([], {}, 0) if return_purged_count else ([], {})
     raw = json.loads(rp.read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping) or raw.get("schema") != NON_BREAD_REGISTRY_SCHEMA:
         raise ValueError(f"Invalid non_bread_registry schema at {rp}: {raw.get('schema') if isinstance(raw, Mapping) else type(raw)}")
@@ -3064,14 +3196,31 @@ def load_persisted_non_bread_registry(
                         for tk in ("Xp_def", "Xs_def", "Xsp_def", "Xp_raw", "Xs_raw", "Xsp_raw")
                     }
 
-    # Re-hydrate any record missing from tensor cache if its source .npz still exists on disk
+    # Filter out quarantined / QC-rejected persisted entries and re-hydrate missing cache entries
     hydrated_records: List[Dict[str, Any]] = []
+    purged_count = 0
+    kept_shas: Set[str] = set()
     for rec in records:
         sha = normalize_sha(rec.get("raw_tactile_sha256"))
         if not sha:
+            purged_count += 1
+            continue
+        q_reason = _is_quarantine_or_qc_excluded_non_bread(
+            str(rec.get("source_desc") or rec.get("source_npz_path") or ""), rec
+        )
+        if q_reason is not None:
+            cached_by_sha.pop(sha, None)
+            purged_count += 1
             continue
         if sha not in cached_by_sha:
-            src_p = rec.get("source_npz_path")
+            src_p = str(rec.get("source_npz_path") or "").strip()
+            zip_p = str(rec.get("source_zip_path") or "").strip()
+            zip_mem = str(rec.get("source_zip_member") or "").strip()
+            if (not zip_p or not zip_mem) and "::" in str(rec.get("source_desc") or ""):
+                cand_zp, cand_mem = str(rec["source_desc"]).split("::", 1)
+                if cand_zp.lower().endswith(".zip"):
+                    zip_p = zip_p or cand_zp
+                    zip_mem = zip_mem or cand_mem
             if src_p and Path(src_p).exists():
                 try:
                     with np.load(src_p) as npz_d:
@@ -3084,10 +3233,32 @@ def load_persisted_non_bread_registry(
                     raise
                 except Exception:
                     continue
+            elif zip_p and zip_mem and Path(zip_p).is_file():
+                try:
+                    with zipfile.ZipFile(zip_p, "r") as zf:
+                        if zip_mem in set(zf.namelist()):
+                            raw_bytes = zf.read(zip_mem)
+                            with np.load(io.BytesIO(raw_bytes)) as npz_d:
+                                parsed, err = _extract_non_bread_npz_views(
+                                    npz_d,
+                                    rec,
+                                    source_desc=f"{zip_p}::{zip_mem}",
+                                    forbidden_holdout_shas=forbidden_holdout_shas,
+                                )
+                            if parsed is not None and err is None:
+                                cached_by_sha[sha] = parsed["views_tensors"]
+                except HoldoutLeakageError:
+                    raise
+                except Exception:
+                    continue
         if sha in cached_by_sha:
             hydrated_records.append(rec)
+            kept_shas.add(sha)
 
-    return hydrated_records, dict(cached_by_sha)
+    cleaned_cache = {s: v for s, v in cached_by_sha.items() if s in kept_shas}
+    if return_purged_count:
+        return hydrated_records, cleaned_cache, purged_count
+    return hydrated_records, cleaned_cache
 
 
 def save_persisted_non_bread_registry(
@@ -3157,11 +3328,13 @@ def discover_real_non_bread_recordings(
     """
     persisted_recs: List[Dict[str, Any]] = []
     tensors_by_sha: Dict[str, Dict[str, Dict[str, np.ndarray]]] = {}
+    purged_persisted_count = 0
     if existing_registry_path is not None and Path(existing_registry_path).exists():
-        persisted_recs, tensors_by_sha = load_persisted_non_bread_registry(
+        persisted_recs, tensors_by_sha, purged_persisted_count = load_persisted_non_bread_registry(
             existing_registry_path,
             existing_tensor_cache_path,
             forbidden_holdout_shas=forbidden_holdout_shas,
+            return_purged_count=True,
         )
 
     by_sha: Dict[str, Dict[str, Any]] = {}
@@ -3179,6 +3352,8 @@ def discover_real_non_bread_recordings(
         meta: Optional[Mapping[str, Any]],
         open_npz: Callable[[], Any],
         source_npz_path: Optional[str] = None,
+        source_zip_path: Optional[str] = None,
+        source_zip_member: Optional[str] = None,
     ) -> None:
         nonlocal newly_discovered
         if _is_protected_hard_surface_path(source_desc):
@@ -3187,6 +3362,29 @@ def discover_real_non_bread_recordings(
         if meta is None or not isinstance(meta, Mapping):
             rejected_files.append({"path": source_desc, "reason": "unlabelled_file"})
             return
+
+        # Enforce metadata-level holdout lockout BEFORE any quarantine/label skip
+        if forbidden_holdout_shas:
+            meta_check_shas: List[str] = []
+            _, self_shas_m, _ = extract_claimed_raw_shas(meta)
+            meta_check_shas.extend(sorted(self_shas_m))
+            act_m = extract_active_contact_sha(meta)
+            if act_m:
+                meta_check_shas.append(act_m)
+            meta_check_shas.extend(extract_parent_shas(meta))
+            if meta_check_shas:
+                assert_no_holdout_leakage(
+                    meta_check_shas,
+                    forbidden_holdout_shas,
+                    context=f"non_bread_meta:{source_desc}",
+                )
+
+        # Exclude WS-C quarantine paths (quarantine/rejected, quarantine/review) and QC rejected/review
+        q_reason = _is_quarantine_or_qc_excluded_non_bread(source_desc, meta)
+        if q_reason is not None:
+            rejected_files.append({"path": source_desc, "reason": q_reason})
+            return
+
         synth_reason = _is_synthetic_or_non_physical_record(meta)
         neg_lbl = classify_real_non_bread_label(meta)
         if neg_lbl is None:
@@ -3228,6 +3426,12 @@ def discover_real_non_bread_recordings(
         if sha in by_sha and sha in tensors_by_sha:
             return  # Deduplicated across reruns / archives
 
+        dqs_raw = meta.get("data_quality_status")
+        qc_st = str(
+            meta.get("qc_status")
+            or (dqs_raw.get("status") if isinstance(dqs_raw, Mapping) else dqs_raw)
+            or ""
+        ).strip()
         rec_out: Dict[str, Any] = {
             "episode_id": str(
                 meta.get("episode_id")
@@ -3240,6 +3444,8 @@ def discover_real_non_bread_recordings(
             "is_bread": False,
             "is_negative_control": True,
             "source_provenance": str(meta.get("source_provenance") or "original_physical"),
+            "qc_status": qc_st,
+            "training_eligible": meta.get("training_eligible", True),
             "batch_id": str(meta.get("batch_id") or meta.get("session_id") or "UNKNOWN_NB_BATCH").strip(),
             "session_id": str(meta.get("session_id") or "").strip(),
             "calibration_id": str(meta.get("calibration_id") or meta.get("calibration_version") or "UNKNOWN_CAL").strip(),
@@ -3259,6 +3465,8 @@ def discover_real_non_bread_recordings(
             "n_frames": parsed["n_frames"],
             "source_desc": source_desc,
             "source_npz_path": source_npz_path or "",
+            "source_zip_path": source_zip_path or "",
+            "source_zip_member": source_zip_member or "",
         }
         rec_out["cluster_key"] = assign_non_bread_cluster_key(rec_out)
         by_sha[sha] = rec_out
@@ -3382,7 +3590,7 @@ def discover_real_non_bread_recordings(
                     covered_members: Set[str] = set()
 
                     for man_base in ("negative_manifest.json", "manifest.json"):
-                        man_members = [n for n in names if n.endswith(man_base)]
+                        man_members = [n for n in names if _matches_zip_manifest_name(n, man_base)]
                         for mn in man_members:
                             prefix = mn[: -len(man_base)]
                             try:
@@ -3425,6 +3633,8 @@ def discover_real_non_bread_recordings(
                                     source_desc=f"{zp}::{npz_member}",
                                     meta=merged_meta,
                                     open_npz=lambda b=raw_bytes: np.load(io.BytesIO(b)),
+                                    source_zip_path=str(zp.resolve()),
+                                    source_zip_member=npz_member,
                                 )
 
                     for mem in sorted(n for n in names if n.endswith(".npz")):
@@ -3446,6 +3656,8 @@ def discover_real_non_bread_recordings(
                             source_desc=f"{zp}::{mem}",
                             meta=meta_obj,
                             open_npz=lambda b=raw_bytes: np.load(io.BytesIO(b)),
+                            source_zip_path=str(zp.resolve()),
+                            source_zip_member=mem,
                         )
             except HoldoutLeakageError:
                 raise
@@ -3485,6 +3697,7 @@ def discover_real_non_bread_recordings(
         "n_batches": len({r.get("batch_id") for r in ordered_recs}),
         "newly_discovered_count": int(newly_discovered),
         "persisted_prior_count": int(len(persisted_recs)),
+        "purged_persisted_count": int(purged_persisted_count),
         "by_device_mode": by_mode_counts,
         "rejected_file_count": len(rejected_files),
         "rejected_files": rejected_files,
@@ -4053,7 +4266,7 @@ def _scan_manifest_entries_in_dir(
             try:
                 with zipfile.ZipFile(zp, "r") as zf:
                     names = zf.namelist()
-                    man_names = [n for n in names if n.endswith("manifest.json")]
+                    man_names = [n for n in names if _matches_zip_manifest_name(n, "manifest.json")]
                     for mn in man_names:
                         try:
                             man = json.loads(zf.read(mn).decode("utf-8"))
@@ -4195,7 +4408,7 @@ def load_episodes_from_new_data_dir(
                 names = zf.namelist()
                 name_set = set(names)
                 for man_base in ("manifest.json", "negative_manifest.json"):
-                    for mn in [n for n in names if n.endswith(man_base)]:
+                    for mn in [n for n in names if _matches_zip_manifest_name(n, man_base)]:
                         prefix = mn[: -len(man_base)]
                         try:
                             man = json.loads(zf.read(mn).decode("utf-8"))

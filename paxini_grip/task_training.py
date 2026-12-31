@@ -85,6 +85,7 @@ from .validation import (
     compute_comprehensive_metrics,
     evaluate_promotion_gate,
 )
+from .specimen_eval import extract_claimed_raw_shas
 from .training_protection import TrainingProtectionPolicy
 from .worker_collection_schema import (
     evaluate_training_eligibility_by_task,
@@ -727,9 +728,10 @@ def load_task_samples_from_dataset_dirs(
         for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
             raw_discovered += 1
             meta_copy = dict(meta)
-            # Never decode an .npz already identified in metadata as untouched_final_holdout
+            # Exclude/abort ANY metadata-ineligible episode (holdout, val, embargo, quarantine,
+            # prospective, stripped/missing metadata, forged parent, etc.) BEFORE decoding .npz!
             meta_dec = policy.classify_record(meta_copy)
-            if meta_dec.category == "untouched_final_holdout":
+            if not meta_dec.allowed:
                 if protection_mode == "abort":
                     policy.assert_training_allowed(
                         [meta_copy],
@@ -738,19 +740,40 @@ def load_task_samples_from_dataset_dirs(
                 pre_decode_blocked.append((meta_copy, meta_dec))
                 continue
 
-            raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
-            active_sha = compute_active_contact_tactile_sha256_from_npz(npz_path)
-            # Also check computed array hashes BEFORE any feature extraction
+            # Metadata passed -> now verify actual .npz array bytes against claimed SHA & policy.
+            _, claimed_self_shas, _ = extract_claimed_raw_shas(meta_copy)
+            orig_meta_sha = str(meta_copy.get("raw_tactile_sha256") or "").strip().lower()
+            try:
+                raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
+                active_sha = compute_active_contact_tactile_sha256_from_npz(npz_path)
+            except Exception as exc:
+                err_probe = dict(meta_copy)
+                err_probe["raw_tactile_sha256"] = ""
+                err_probe["_npz_hash_error"] = str(exc)
+                err_dec = policy.classify_record(err_probe)
+                if protection_mode == "abort":
+                    policy.assert_training_allowed(
+                        [err_probe],
+                        context=f"load_task_samples_from_dataset_dirs.hash_error:{npz_path.name}",
+                    )
+                pre_decode_blocked.append((err_probe, err_dec))
+                continue
+
+            # Never convert a claimed-vs-computed SHA mismatch into parent_raw_tactile_sha256:
+            # record the mismatch explicitly so the guard rejects it fail-closed.
             hash_probe = dict(meta_copy)
+            if claimed_self_shas:
+                hash_probe["claimed_raw_tactile_shas"] = sorted(claimed_self_shas)
+            if orig_meta_sha:
+                hash_probe["claimed_raw_tactile_sha256"] = orig_meta_sha
+            sha_mismatch = bool(claimed_self_shas and any(s != raw_sha for s in claimed_self_shas))
+            if sha_mismatch:
+                hash_probe["_raw_sha_mismatch"] = True
             hash_probe["raw_tactile_sha256"] = raw_sha
             if active_sha:
                 hash_probe["active_contact_tactile_sha256"] = active_sha
-            # Preserve any metadata-claimed raw_tactile_sha256 as parent_sha if it differed
-            orig_meta_sha = str(meta_copy.get("raw_tactile_sha256") or "").strip().lower()
-            if orig_meta_sha and orig_meta_sha != raw_sha and not hash_probe.get("parent_raw_tactile_sha256"):
-                hash_probe["parent_raw_tactile_sha256"] = orig_meta_sha
             arr_dec = policy.classify_record(hash_probe)
-            if arr_dec.category == "untouched_final_holdout":
+            if not arr_dec.allowed:
                 if protection_mode == "abort":
                     policy.assert_training_allowed(
                         [hash_probe],
@@ -776,6 +799,8 @@ def load_task_samples_from_dataset_dirs(
                 "meta": meta_copy,
                 "digest": raw_sha,
                 "active_contact_sha": active_sha,
+                "claimed_self_shas": sorted(claimed_self_shas),
+                "sha_mismatch": sha_mismatch,
                 "trust_legacy_missing": trust_legacy,
                 "manifest_updated_at": man_ts,
                 "archive_packed_at": pack_ts,
@@ -901,9 +926,17 @@ def load_task_samples_from_dataset_dirs(
                 meta = _apply_authoritative_correction(meta, auth_corr)
 
         # Ensure canonical hashes computed from the actual .npz are always stamped onto meta
+        # WITHOUT converting claimed-vs-computed SHA mismatches into parent_raw_tactile_sha256.
+        _, claimed_after_corr, _ = extract_claimed_raw_shas(meta)
+        claimed_all = set(winner.get("claimed_self_shas") or ()) | claimed_after_corr
         orig_claimed_sha = str(meta.get("raw_tactile_sha256") or "").strip().lower()
-        if orig_claimed_sha and orig_claimed_sha != digest and not meta.get("parent_raw_tactile_sha256"):
-            meta["parent_raw_tactile_sha256"] = orig_claimed_sha
+        mismatch_flag = bool(winner.get("sha_mismatch")) or any(s != digest for s in claimed_all)
+        if claimed_all:
+            meta["claimed_raw_tactile_shas"] = sorted(claimed_all)
+        if orig_claimed_sha:
+            meta["claimed_raw_tactile_sha256"] = orig_claimed_sha
+        if mismatch_flag:
+            meta["_raw_sha_mismatch"] = True
         meta["raw_tactile_sha256"] = digest
         meta["content_sha256"] = digest
         if active_sha:
@@ -937,6 +970,9 @@ def load_task_samples_from_dataset_dirs(
                 "timestamp",
                 "utc",
                 "batch_id",
+                "claimed_raw_tactile_sha256",
+                "claimed_raw_tactile_shas",
+                "_raw_sha_mismatch",
                 "parent_raw_tactile_sha256",
                 "source_raw_tactile_sha256",
                 "original_raw_tactile_sha256",
@@ -950,6 +986,7 @@ def load_task_samples_from_dataset_dirs(
             ):
                 if pkey in meta and meta[pkey] is not None and not canonical.get(pkey):
                     canonical[pkey] = meta[pkey]
+            canonical["_verified_npz_path"] = str(npz_path)
             canonical["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
                 canonical,
                 registry=registry,
@@ -1043,6 +1080,11 @@ def load_task_samples_from_dataset_dirs(
             protection_audit["total_checked"] = int(protection_audit.get("total_checked", 0)) + len(pre_decode_blocked)
             protection_audit["excluded_by_category"] = dict(sorted(cat_c.items()))
             protection_audit["excluded_by_reason"] = dict(sorted(rsn_c.items()))
+        print(
+            f"[TRAINING PROTECTION] task_loader checked={protection_audit['total_checked']} "
+            f"allowed={protection_audit['allowed_count']} excluded={protection_audit['excluded_count']} "
+            f"breakdown={protection_audit['excluded_by_category']}"
+        )
         # Rebuild fp_rows strictly from surviving allowed samples
         allowed_digests = {
             str(s.record.get("raw_tactile_sha256") or "").strip().lower() for s in samples

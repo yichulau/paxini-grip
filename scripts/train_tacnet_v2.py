@@ -39,7 +39,6 @@ from paxini_grip.episode_qc import (
 from paxini_grip.specimen_eval import (
     DEFAULT_P6_SPLIT_PATH,
     DEFAULT_PROSPECTIVE_RULE_PATH,
-    EXPECTED_P6_SHA256,
 )
 from paxini_grip.tacnet_v2 import (
     DEFAULT_BAKERY_DISPLAY_NAMES,
@@ -53,7 +52,11 @@ from paxini_grip.tacnet_v2 import (
     export_torch_tacnet_v2_weights,
     extract_spatial_from_taxels,
 )
-from paxini_grip.task_training import load_task_samples_from_dataset_dirs
+from paxini_grip.task_training import (
+    evaluate_training_eligibility_by_task,
+    load_task_samples_from_dataset_dirs,
+    upgrade_legacy_record,
+)
 from paxini_grip.training_protection import TrainingProtectionError, TrainingProtectionPolicy
 
 
@@ -258,24 +261,197 @@ def _eval_arrays(model, stats, Xp_v: np.ndarray, Xs_v: np.ndarray, Xsp_v: np.nda
     return lg.cpu().numpy(), z.cpu().numpy()
 
 
+def select_protected_tacnet_v2_metadata(
+    sources: Sequence[Path | str],
+    *,
+    policy: TrainingProtectionPolicy,
+    classes: Sequence[str] = DEFAULT_BAKERY_JOINT_CLASSES,
+) -> Dict[str, Any]:
+    """Metadata-only selection matching ``load_protected_tacnet_v2_dataset`` (ZERO ``.npz`` decodes).
+
+    Inspects ``manifest.json`` + sidecar ``*_meta.json`` across unpacked directories and/or
+    ``.zip`` shift archives without ever opening or decoding any ``.npz`` array file.
+    Excludes all protected episodes before decoding, deduplicates by ``raw_tactile_sha256``,
+    applies the exact same task-eligibility + 6-class filter, and runs the final mandatory
+    guard on all selected metadata records.
+    """
+    class_set = set(classes)
+    excluded_by_category: Counter[str] = Counter()
+    excluded_by_reason: Counter[str] = Counter()
+    total_checked = 0
+    allowed_occurrences = 0
+    selected_by_sha: Dict[str, Dict[str, Any]] = {}
+
+    def _consider_meta(meta_in: Dict[str, Any]) -> None:
+        nonlocal total_checked, allowed_occurrences
+        total_checked += 1
+        dec = policy.classify_record(meta_in)
+        if not dec.allowed:
+            excluded_by_category[dec.category] += 1
+            for rsn in dec.reasons:
+                excluded_by_reason[rsn] += 1
+            return
+        allowed_occurrences += 1
+        sha = str(meta_in.get("raw_tactile_sha256") or "").strip().lower()
+        if not sha or sha in selected_by_sha:
+            return
+        try:
+            canonical = upgrade_legacy_record(meta_in, trust_legacy_provenance=False)
+            for pkey in (
+                "recorded_utc",
+                "recorded_at_utc",
+                "captured_at",
+                "captured_at_utc",
+                "timestamp_utc",
+                "timestamp",
+                "utc",
+                "batch_id",
+                "parent_raw_tactile_sha256",
+                "negative_label",
+                "is_negative_control",
+                "is_bread",
+            ):
+                if pkey in meta_in and meta_in[pkey] is not None and not canonical.get(pkey):
+                    canonical[pkey] = meta_in[pkey]
+            canonical["raw_tactile_sha256"] = sha
+            canonical["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
+                canonical, trust_legacy_missing=False, allow_non_physical=False
+            )
+        except Exception:
+            return
+        em = canonical.get("training_eligibility_by_task") or {}
+        if not (em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible")):
+            return
+        key = f"{canonical.get('product_identity')}|{canonical.get('freshness')}"
+        if key not in class_set:
+            return
+        selected_by_sha[sha] = canonical
+
+    def _scan_zip(zp: Path) -> None:
+        with zipfile.ZipFile(zp, "r") as zf:
+            names = zf.namelist()
+            name_set = set(names)
+            for mn in names:
+                if not (mn == "manifest.json" or mn.endswith("/manifest.json")):
+                    continue
+                prefix = mn[: -len("manifest.json")]
+                try:
+                    man = json.loads(zf.read(mn).decode("utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(man, dict):
+                    continue
+                for ep in man.get("episodes", []):
+                    if not isinstance(ep, dict):
+                        continue
+                    merged = dict(ep)
+                    rel_meta = str(ep.get("meta_file") or "").lstrip("./")
+                    if not rel_meta and ep.get("npz_file"):
+                        npzf = str(ep["npz_file"]).lstrip("./")
+                        if npzf.endswith(".npz"):
+                            rel_meta = npzf[:-4] + "_meta.json"
+                    m_mem = f"{prefix}{rel_meta}" if (prefix and rel_meta) else rel_meta
+                    if m_mem and m_mem in name_set:
+                        try:
+                            sm = json.loads(zf.read(m_mem).decode("utf-8"))
+                            if isinstance(sm, dict):
+                                sm.pop("calibrated_wrench_n", None)
+                                merged.update(sm)
+                        except Exception:
+                            pass
+                    _consider_meta(merged)
+
+    def _scan_manifest_dir(d: Path) -> None:
+        mp = d / "manifest.json"
+        if not mp.exists():
+            return
+        try:
+            man = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(man, dict):
+            return
+        for ep in man.get("episodes", []):
+            if not isinstance(ep, dict):
+                continue
+            merged = dict(ep)
+            rel_meta = str(ep.get("meta_file") or "").lstrip("./")
+            if not rel_meta and ep.get("npz_file"):
+                npzf = str(ep["npz_file"]).lstrip("./")
+                if npzf.endswith(".npz"):
+                    rel_meta = npzf[:-4] + "_meta.json"
+            m_path = (d / rel_meta) if rel_meta else None
+            if m_path is not None and m_path.exists():
+                try:
+                    sm = json.loads(m_path.read_text(encoding="utf-8"))
+                    if isinstance(sm, dict):
+                        sm.pop("calibrated_wrench_n", None)
+                        merged.update(sm)
+                except Exception:
+                    pass
+            _consider_meta(merged)
+
+    for src in sources:
+        p = Path(src)
+        if not p.exists():
+            continue
+        if p.is_file() and p.suffix.lower() == ".zip":
+            _scan_zip(p)
+        elif p.is_dir():
+            if (p / "manifest.json").exists():
+                _scan_manifest_dir(p)
+            else:
+                for mp in sorted(p.rglob("manifest.json")):
+                    _scan_manifest_dir(mp.parent)
+                for zp in sorted(p.rglob("*.zip")):
+                    _scan_zip(zp)
+
+    selected_records = [selected_by_sha[s] for s in sorted(selected_by_sha)]
+    if selected_records:
+        policy.assert_training_allowed(
+            selected_records,
+            context="train_tacnet_v2.metadata_select.final_guard",
+            require_non_empty=True,
+        )
+    by_class = Counter(f"{r.get('product_identity')}|{r.get('freshness')}" for r in selected_records)
+    return {
+        "selected_records": selected_records,
+        "selected_shas": sorted(selected_by_sha),
+        "selected_count": len(selected_records),
+        "by_class_counts": dict(sorted(by_class.items())),
+        "total_occurrences_checked": total_checked,
+        "allowed_occurrences": allowed_occurrences,
+        "excluded_occurrences": int(sum(excluded_by_category.values())),
+        "excluded_by_category": dict(sorted(excluded_by_category.items())),
+        "excluded_by_reason": dict(sorted(excluded_by_reason.items())),
+    }
+
+
 def load_protected_tacnet_v2_dataset(
     ds_dirs: Sequence[Path],
     *,
     policy: TrainingProtectionPolicy,
     classes: Sequence[str] = DEFAULT_BAKERY_JOINT_CLASSES,
 ) -> Dict[str, Any]:
-    """Load, strictly guard, and extract multi-view TacNetV2 arrays (fail-closed on any violation).
+    """Load, filter before decoding, verify, and extract multi-view TacNetV2 arrays.
 
-    Enforces ``policy`` BOTH inside the shared ``load_task_samples_from_dataset_dirs`` loader
-    AND via an entry-point mandatory guard before any feature/CV/model fitting.
+    - Uses ``load_task_samples_from_dataset_dirs(..., protection_mode='filter')`` so protected
+      episodes (holdout, independent_val, embargo_buffer, quarantined, prospective, stripped/
+      unusable metadata, forged parents, mismatched SHAs) are excluded BEFORE decoding ``.npz``,
+      with excluded counts logged by category.
+    - Aborts fail-closed if 0 allowed historical training episodes remain.
+    - Re-verifies actual array SHA-256 bytes before generating legitimate in-memory 2F derivative
+      views from verified training parents, and runs the final mandatory guard immediately before
+      returning arrays for CV / fitting.
     """
     samples, load_summary = load_task_samples_from_dataset_dirs(
         ds_dirs,
         allow_non_physical_provenance=False,
         protection_policy=policy,
-        protection_mode="abort",
+        protection_mode="filter",
     )
-    # Entry-point guard on all loaded samples
+    load_audit = load_summary.get("protection_audit") or {}
+    # Entry-point mandatory guard on all surviving loaded samples
     policy.assert_training_allowed(
         samples,
         record_getter=lambda s: s.record,
@@ -289,6 +465,7 @@ def load_protected_tacnet_v2_dataset(
         reverse=True,
     )
     needed = set()
+    sha_to_npz: Dict[str, Path] = {}
     for s in samples:
         r = s.record
         em = r.get("training_eligibility_by_task") or {}
@@ -298,8 +475,10 @@ def load_protected_tacnet_v2_dataset(
                 sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
                 if sha:
                     needed.add(sha)
+                    vp = r.get("_verified_npz_path")
+                    if vp and Path(str(vp)).exists():
+                        sha_to_npz[sha] = Path(str(vp))
 
-    sha_to_npz: Dict[str, Path] = {}
     for d in ds_dirs_sorted:
         if len(sha_to_npz) >= len(needed):
             break
@@ -339,9 +518,13 @@ def load_protected_tacnet_v2_dataset(
         if tax.ndim != 4 or tax.shape[1] < 2:
             continue
 
-        # Re-verify true array hashes directly against policy before extracting derivative views
+        # Re-verify true array hashes directly against policy before extracting in-memory derivative views
+        computed_raw_sha = compute_raw_tactile_sha256(tax, wr)
         rec_verify = dict(r)
-        rec_verify["raw_tactile_sha256"] = compute_raw_tactile_sha256(tax, wr)
+        if sha and computed_raw_sha != sha:
+            rec_verify["claimed_raw_tactile_sha256"] = sha
+            rec_verify["_raw_sha_mismatch"] = True
+        rec_verify["raw_tactile_sha256"] = computed_raw_sha
         act_sha = compute_active_contact_tactile_sha256(tax, wr)
         if act_sha:
             rec_verify["active_contact_tactile_sha256"] = act_sha
@@ -407,6 +590,7 @@ def load_protected_tacnet_v2_dataset(
         "groups": np.asarray(g_list),
         "selected_records": selected_records,
         "load_summary": load_summary,
+        "load_protection_audit": load_audit,
         "protection_audit": pre_fit_audit,
     }
 
@@ -420,9 +604,8 @@ def run_train_tacnet_v2(
     swa_start: int = 110,
     generation: int = 5,
     seed: int = 42,
-    ws_b_split_path: Path | str = REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
-    prospective_rule_path: Path | str = REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
-    expected_ws_b_sha256: str = EXPECTED_P6_SHA256,
+    ws_b_split_path: Optional[Path | str] = None,
+    prospective_rule_path: Optional[Path | str] = None,
     n_cv_splits: int = 5,
 ) -> Dict[str, Any]:
     """Always-guarded TacNetV2 training entry point (fails closed before fitting or writing)."""
@@ -430,7 +613,6 @@ def run_train_tacnet_v2(
     policy = TrainingProtectionPolicy.load(
         ws_b_split_path=ws_b_split_path,
         prospective_rule_path=prospective_rule_path,
-        expected_ws_b_sha256=expected_ws_b_sha256,
     )
 
     classes = list(DEFAULT_BAKERY_JOINT_CLASSES)
@@ -636,14 +818,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ws-b-split",
         type=Path,
-        default=REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
-        help="Path to WS-B 6-class split manifest (SHA-256 strictly verified against locked f5e872b4).",
+        default=None,
+        help=f"Path to WS-B 6-class split manifest (default: {DEFAULT_P6_SPLIT_PATH}; SHA-256 strictly verified against locked f5e872b4).",
     )
     parser.add_argument(
         "--prospective-rule",
         type=Path,
-        default=REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
-        help="Path to prospective_reservation_rule.json (always enforced fail-closed).",
+        default=None,
+        help=(
+            f"Optional additive prospective_reservation_rule.json (always unioned with canonical "
+            f"{DEFAULT_PROSPECTIVE_RULE_PATH}; cutoff pinned <= 2027-01-01T00:00:00Z with matching WS-B SHA-256)."
+        ),
     )
     return parser
 
@@ -660,7 +845,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seed=args.seed,
         ws_b_split_path=args.ws_b_split,
         prospective_rule_path=args.prospective_rule,
-        expected_ws_b_sha256=EXPECTED_P6_SHA256,
     )
     return 0
 
