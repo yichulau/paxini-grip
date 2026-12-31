@@ -1595,8 +1595,8 @@ class SafeCalibrationManager:
                 steady = abs(fz - prev_fz) <= self.drift_steady_delta_n
                 delta_base = abs(fz - bz)
 
-                # Monitor drift only on steady resting frames below heavy press loads
-                if (not finger_contact) and steady and abs(fz) < 1.5 and delta_base >= self.drift_threshold_n:
+                # Monitor drift on steady unloaded frames, including resting force at or above 1.5 N.
+                if (not finger_contact) and steady and delta_base >= self.drift_threshold_n:
                     streak = self._drift_steady_streak.get(name, 0) + 1
                     self._drift_steady_streak[name] = streak
                     self._drift_max_n[name] = max(self._drift_max_n.get(name, 0.0), delta_base)

@@ -450,3 +450,32 @@ def test_cable_disconnect_auto_reconnect_and_application_restart_recovery(tmp_pa
     assert st_loaded.connected is True
     assert st_loaded.restored_calibration is False
     assert st_loaded.needs_calibration is True
+
+
+def test_baseline_drift_detected_when_unloaded_resting_force_reaches_1_5_n():
+    """Regression: drift monitoring must not go blind once abs(fz) >= 1.5 N."""
+    mgr = SafeCalibrationManager(
+        expected_fingers=("Thumb-Tip", "Index-Tip"),
+        min_samples=6,
+        min_duration_s=0.15,
+        drift_threshold_n=0.22,
+        drift_window_samples=8,
+    )
+    mgr.on_connected(fingers=("Thumb-Tip", "Index-Tip"))
+    mgr.start_calibration()
+    for i in range(8):
+        mgr.feed_calibration_sample(_make_frame(i * 0.03, {"Thumb-Tip": 0.04, "Index-Tip": 0.04}))
+    assert mgr.active_calibration is not None
+
+    last_reading = None
+    for i in range(10):
+        fr = _make_frame(
+            5.0 + i * 0.05,
+            {"Thumb-Tip": 1.60, "Index-Tip": 0.04},
+            taxel_z=0,
+        )
+        last_reading = mgr.apply(fr, in_contact=False)
+
+    assert last_reading is not None
+    assert last_reading.drift_detected is True
+    assert "Thumb-Tip" in last_reading.drift_fingers
