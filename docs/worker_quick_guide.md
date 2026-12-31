@@ -50,7 +50,7 @@ flowchart LR
 | **Recalibration refused: the glove is under pressure** | Release the bread first, then click **Recalibrate** (or press **R** in terminal) again. |
 | **Hand moved during calibration** | Hold your hand open and still for one second. |
 | **A fingertip sensor is missing** / *Sensor problem* | Check the glove cables are clicked in. Tell your supervisor if it repeats. |
-| **Sensor baseline has drifted** (amber *Drift warning*) | Put the bread down, open your hand, click **Recalibrate** (or press **R** in terminal). |
+| **Sensor baseline has drifted** (amber *Drift warning*) | Stop immediately and call the supervisor. Do not recalibrate. |
 | **The pinch was too light / too short / too hard / one fingertip** | Just pinch the same specimen again — nothing was counted. |
 | **Scan the batch QR code** / *No batch selected* | Click **Next task** (`.app` mode with preassigned `batch_tasks.json`), or scan the rack tag in a focused terminal (`paxini-grip worker`). Pinches without a batch are not saved. |
 | **Batch code not recognised** / *conflicts with the verified batch record* | Do not guess — call your supervisor. |
