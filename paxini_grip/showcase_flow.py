@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 import enum
 import hashlib
@@ -7,7 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -19,16 +20,25 @@ TAXELS_PER_FINGER = 85
 SUPPORTED_FINGER_COUNTS = (2, 3, 4)
 DEFAULT_SHOWCASE_MODEL_PATH = Path("models/bakery_tacnet_v2.npz")
 KNOWN_MODEL_SCHEMAS = ("paxini_tacnet_v2", "paxini_tacnet91_v1")
-RECORDING_SCHEMAS = ("paxini_visuo_tactile_v1", "paxini_visuo_tactile_v2")
 DEFAULT_MIN_CONFIDENCE = 0.50
 DEFAULT_MIN_MARGIN_PP = 10.0
 DEFAULT_MIN_RATE_HZ = 80.0
 CONTACT_THRESHOLD_N = 0.35
 CONTACT_THRESHOLD_LSB = 3
+NON_BREAD_METRIC_KEYS = ("not_bread_rejection_rate", "non_bread_rejection_rate", "non_bread_true_reject_pct")
 
-KNOWN_GLOVE_PROFILES: Dict[Tuple[str, ...], str] = {
-    ("Index-Tip", "Middle-Tip"): "Two-finger glove",
-    ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip"): "Four-sensor glove",
+FINGER_INITIALS: Dict[str, str] = {
+    "thumb": "T",
+    "index": "I",
+    "middle": "M",
+    "ring": "R",
+    "little": "L",
+    "pinky": "L",
+}
+KNOWN_LAYOUTS: Dict[str, str] = {
+    "IMRL": "Four-finger glove · Index, Middle, Ring, Little",
+    "TIMR": "Four-finger glove · Thumb, Index, Middle, Ring",
+    "IM": "Two-finger glove · Index, Middle",
 }
 
 
@@ -84,7 +94,7 @@ ALLOWED_TRANSITIONS: Dict[ShowcaseStage, frozenset] = {
     _S.AWAITING_CONTACT: frozenset({_S.LIVE_CONTACT, _S.RESET, _S.READY}),
     _S.LIVE_CONTACT: frozenset({_S.ANALYSING, _S.AWAITING_CONTACT, _S.REQUEST_TOUCH, _S.RESET, _S.READY}),
     _S.ANALYSING: frozenset({_S.REQUEST_TOUCH, _S.REVEAL, _S.RESET, _S.READY}),
-    _S.REQUEST_TOUCH: frozenset({_S.LIVE_CONTACT, _S.RESET, _S.READY}),
+    _S.REQUEST_TOUCH: frozenset({_S.LIVE_CONTACT, _S.REVEAL, _S.RESET, _S.READY}),
     _S.REVEAL: frozenset({_S.MEASURED_CHARACTERISTICS, _S.RESET, _S.READY}),
     _S.MEASURED_CHARACTERISTICS: frozenset({_S.RESET, _S.READY}),
     _S.RESET: frozenset({_S.AWAITING_CONTACT, _S.READY}),
@@ -207,11 +217,24 @@ def finger_slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_") or "finger"
 
 
+def finger_initial(name: str) -> Optional[str]:
+    base = re.sub(r"^B\d+-", "", str(name)).split("-")[0].strip().lower()
+    return FINGER_INITIALS.get(base)
+
+
+def layout_code(names: Sequence[str]) -> Optional[str]:
+    initials = [finger_initial(n) for n in names]
+    if any(i is None for i in initials):
+        return None
+    return "".join(i for i in initials if i is not None)
+
+
 @dataclass(frozen=True)
 class FingerConfiguration:
     names: Tuple[str, ...]
     taxels_per_finger: Tuple[int, ...]
     detected_from: str
+    derived_from: str = ""
 
     def __post_init__(self) -> None:
         if not self.names:
@@ -255,6 +278,31 @@ class FingerConfiguration:
             )
         return cls(names, tuple([n_tax] * len(names)), "replay metadata")
 
+    def select(self, fingers: Sequence[int | str]) -> Tuple["FingerConfiguration", Tuple[int, ...]]:
+        indices: List[int] = []
+        for f in fingers:
+            if isinstance(f, (int, np.integer)):
+                idx = int(f)
+            elif str(f) in self.names:
+                idx = self.names.index(str(f))
+            else:
+                raise FingerConfigurationError(f"finger {f!r} is not in the recorded layout {list(self.names)}")
+            if not 0 <= idx < self.count:
+                raise FingerConfigurationError(f"finger index {idx} outside the recorded layout {list(self.names)}")
+            if idx in indices:
+                raise FingerConfigurationError(f"finger {self.names[idx]} selected twice")
+            indices.append(idx)
+        if not indices or len(indices) >= self.count:
+            raise FingerConfigurationError("a derived view must select a strict subset of the recorded fingers")
+        source = f"{self.count}-finger {self.layout_code or 'custom'} recording"
+        derived = FingerConfiguration(
+            tuple(self.names[i] for i in indices),
+            tuple(self.taxels_per_finger[i] for i in indices),
+            self.detected_from,
+            derived_from=source,
+        )
+        return derived, tuple(indices)
+
     @property
     def count(self) -> int:
         return len(self.names)
@@ -268,9 +316,30 @@ class FingerConfiguration:
         return list(zip(self.names, self.slugs))
 
     @property
+    def layout_code(self) -> Optional[str]:
+        return layout_code(self.names)
+
+    @property
+    def is_derived(self) -> bool:
+        return bool(self.derived_from)
+
+    @property
     def profile_name(self) -> str:
-        base = tuple(re.sub(r"^B\d+-", "", n) for n in self.names)
-        return KNOWN_GLOVE_PROFILES.get(base, "Custom fingertip layout")
+        return KNOWN_LAYOUTS.get(self.layout_code or "", "Custom fingertip layout")
+
+    @property
+    def derived_badge(self) -> str:
+        return f"DERIVED {self.count}-FINGER VIEW" if self.is_derived else ""
+
+    @property
+    def derived_detail(self) -> str:
+        if not self.is_derived:
+            return ""
+        return f"{', '.join(self.names)} selected from a {self.derived_from}. Not real {self.count}-finger hardware."
+
+    @property
+    def derived_notice(self) -> str:
+        return f"{self.derived_badge} — {self.derived_detail}" if self.is_derived else ""
 
     @property
     def uniform_taxels(self) -> Optional[int]:
@@ -282,7 +351,9 @@ class FingerConfiguration:
         noun = "finger" if self.count == 1 else "fingers"
         tax = self.uniform_taxels
         tax_txt = f"{tax} taxels each" if tax is not None else "taxels " + "/".join(str(t) for t in self.taxels_per_finger)
-        return f"{self.count} {noun} · {', '.join(self.names)} · {tax_txt}"
+        code = self.layout_code or "custom layout"
+        derived = " · DERIVED" if self.is_derived else ""
+        return f"{code} · {self.count} {noun} · {', '.join(self.names)} · {tax_txt}{derived}"
 
 
 class Readiness(str, enum.Enum):
@@ -312,6 +383,8 @@ class HardwareHealth:
         if bad_tax:
             blocking.append(f"expected {TAXELS_PER_FINGER} taxels on {', '.join(bad_tax)}")
         if self.source is DataSource.LIVE:
+            if self.fingers.is_derived:
+                blocking.append("a derived finger view is only allowed for recorded replays")
             if self.calibrated is not True:
                 blocking.append("baseline not zeroed — run calibration with the glove in free air")
             if not self.firmware:
@@ -369,10 +442,34 @@ class ModelIdentity:
     temperature: Optional[float]
     ece: Optional[float]
     ood_available: bool
+    ood_threshold: Optional[float] = None
+    metrics: Mapping[str, object] = dataclasses.field(default_factory=dict)
 
     @property
     def name(self) -> str:
         return self.path.stem
+
+    @property
+    def non_bread_rejection_validated(self) -> bool:
+        return any(_finite_or_none(self.metrics.get(k)) is not None for k in NON_BREAD_METRIC_KEYS)
+
+    def heldout_accuracy(self, mode: "ShowcaseMode", n_fingers: int) -> Optional[Tuple[float, str]]:
+        block: Mapping[str, object] = self.metrics
+        layout = f"{n_fingers}-finger"
+        if n_fingers == 2:
+            sub = self.metrics.get("unseen_2f_metrics")
+            if not isinstance(sub, Mapping):
+                return None
+            block = sub
+        elif n_fingers != 4:
+            return None
+        key, what = (
+            ("sku_conditioned_freshness_acc", "freshness given the declared product")
+            if mode is ShowcaseMode.KNOWN_PRODUCT_QA
+            else ("joint_6class_acc", "blind product + freshness, 6 classes")
+        )
+        acc = _finite_or_none(block.get(key))
+        return (acc, f"{what}, {layout} held-out episodes") if acc is not None else None
 
     @property
     def short_sha(self) -> str:
@@ -432,6 +529,7 @@ def verify_showcase_model(
             keys = set(z.files)
             npz_temperature = _finite_or_none(np.asarray(z["temperature"]).ravel()[0]) if "temperature" in keys else None
             npz_has_ood = "ood_threshold" in keys
+            npz_ood = _finite_or_none(np.asarray(z["ood_threshold"]).ravel()[0]) if npz_has_ood else None
     except Exception as exc:
         raise ShowcaseModelError(f"Model weights unreadable: {npz_path} ({exc})") from exc
     if not keys:
@@ -487,6 +585,8 @@ def verify_showcase_model(
         temperature=temperature,
         ece=ece,
         ood_available=npz_has_ood or _finite_or_none(metrics.get("ood_threshold")) is not None,
+        ood_threshold=_finite_or_none(metrics.get("ood_threshold")) if metrics.get("ood_threshold") is not None else npz_ood,
+        metrics=dict(metrics),
     )
 
 
@@ -497,6 +597,14 @@ def confidence_text(evidence: CalibrationEvidence, probability: float) -> Option
     if evidence is CalibrationEvidence.TEMPERATURE_SCALED:
         return f"Model probability {pct:.0f}% (temperature-scaled; reliability not verified)"
     return None
+
+
+@dataclass(frozen=True)
+class SensorFrame:
+    t_s: float
+    taxels_lsb: np.ndarray
+    wrench_n: np.ndarray
+    contact_metrics: Optional[np.ndarray] = None
 
 
 @dataclass(frozen=True)
@@ -528,6 +636,46 @@ class TouchRecording:
     def duration_s(self) -> float:
         t = np.asarray(self.timestamps_s, dtype=float)
         return float(t[-1] - t[0]) if t.size >= 2 else 0.0
+
+    def select_fingers(self, fingers: Sequence[int | str]) -> "TouchRecording":
+        derived, idx = self.fingers.select(fingers)
+        sel = list(idx)
+        metrics = None if self.contact_metrics is None else np.asarray(self.contact_metrics)[:, sel]
+        return TouchRecording(
+            np.asarray(self.timestamps_s),
+            np.asarray(self.taxels_lsb)[:, sel],
+            np.asarray(self.wrench_n)[:, sel],
+            metrics,
+            derived,
+            self.sample_rate_hz,
+            self.episode_id,
+        )
+
+    def window(self, start: int, stop: int) -> "TouchRecording":
+        s = slice(max(0, int(start)), min(self.n_frames, int(stop)))
+        metrics = None if self.contact_metrics is None else np.asarray(self.contact_metrics)[s]
+        return TouchRecording(
+            np.asarray(self.timestamps_s)[s],
+            np.asarray(self.taxels_lsb)[s],
+            np.asarray(self.wrench_n)[s],
+            metrics,
+            self.fingers,
+            self.sample_rate_hz,
+            self.episode_id,
+        )
+
+    def frames(self) -> "Iterator[SensorFrame]":
+        metrics = None if self.contact_metrics is None else np.asarray(self.contact_metrics)
+        ts = np.asarray(self.timestamps_s, dtype=float)
+        tax = np.asarray(self.taxels_lsb)
+        wr = np.asarray(self.wrench_n, dtype=float)
+        for i in range(self.n_frames):
+            yield SensorFrame(
+                float(ts[i]),
+                tax[i],
+                wr[i],
+                None if metrics is None else metrics[i],
+            )
 
     def area_mm2(self) -> np.ndarray:
         if self.contact_metrics is not None and np.asarray(self.contact_metrics).shape[:2] == np.asarray(self.wrench_n).shape[:2]:
@@ -680,34 +828,75 @@ class ReplaySource:
     episode_id: str
     recorded_at_utc: str = ""
     declared_label: str = ""
+    dataset: str = ""
+    sha256_verified: Optional[bool] = None
+    derived_view: str = ""
 
     @property
     def banner(self) -> str:
         return REPLAY_BANNERS[self.provenance]
 
-
-def _provenance_from_meta(meta: Mapping[str, object]) -> Provenance:
-    raw = str(meta.get("provenance", "")).strip().lower()
-    if raw == "synthetic":
-        return Provenance.SYNTHETIC
-    if raw in ("recorded", "real", "real_recording"):
-        return Provenance.RECORDED
-    if not raw and str(meta.get("schema", "")) in RECORDING_SCHEMAS and meta.get("recorded_at_utc"):
-        return Provenance.RECORDED
-    return Provenance.UNVERIFIED
+    def with_derived_view(self, notice: str) -> "ReplaySource":
+        return dataclasses.replace(self, derived_view=notice)
 
 
-def load_replay_touch(
+@dataclass(frozen=True)
+class ReplaySession:
+    sources: Tuple[ReplaySource, ...]
+
+    def __post_init__(self) -> None:
+        if not self.sources:
+            raise ShowcaseError("a replay session needs at least one recorded source")
+
+    @property
+    def provenance(self) -> Provenance:
+        provs = {s.provenance for s in self.sources}
+        if provs == {Provenance.RECORDED}:
+            return Provenance.RECORDED
+        if Provenance.SYNTHETIC in provs:
+            return Provenance.SYNTHETIC
+        return Provenance.UNVERIFIED
+
+    @property
+    def banner(self) -> str:
+        return REPLAY_BANNERS[self.provenance]
+
+    @property
+    def derived_view(self) -> str:
+        return next((s.derived_view for s in self.sources if s.derived_view), "")
+
+    @property
+    def episode_id(self) -> str:
+        return " + ".join(s.episode_id for s in self.sources)
+
+
+def _manifest_entry(npz_path: Path, manifest_path: Path) -> Tuple[Dict[str, object], Dict[str, object]]:
+    if not manifest_path.is_file():
+        raise ShowcaseError(f"Recorded fixture manifest not found: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ShowcaseError(f"Recorded fixture manifest is not valid JSON: {manifest_path} ({exc})") from exc
+    entries = manifest.get("fixtures") if isinstance(manifest, dict) else None
+    if not isinstance(entries, list):
+        raise ShowcaseError(f"Recorded fixture manifest has no fixtures list: {manifest_path}")
+    for entry in entries:
+        if isinstance(entry, dict) and str(entry.get("file")) == npz_path.name:
+            return manifest, entry
+    raise ShowcaseError(f"{npz_path.name} is not listed in {manifest_path}")
+
+
+def load_recorded_fixture(
     npz_path: Path | str,
-    meta_path: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
+    *,
+    fingers: Optional[Sequence[int | str]] = None,
 ) -> Tuple[TouchRecording, HardwareHealth, ReplaySource]:
     p = Path(npz_path)
-    mp = Path(meta_path) if meta_path is not None else p.with_name(f"{p.stem}_meta.json")
+    mp = Path(manifest_path) if manifest_path is not None else p.with_name("manifest.json")
     if not p.is_file():
         raise ShowcaseError(f"Replay fixture not found: {p}")
-    if not mp.is_file():
-        raise ShowcaseError(f"Replay fixture metadata not found: {mp}")
-    meta = json.loads(mp.read_text(encoding="utf-8"))
+    manifest, entry = _manifest_entry(p, mp)
     with np.load(p, allow_pickle=False) as z:
         missing = [k for k in ("timestamps_s", "tactile_taxels", "resultant_wrench") if k not in z.files]
         if missing:
@@ -716,29 +905,81 @@ def load_replay_touch(
         taxels = np.asarray(z["tactile_taxels"])
         wrench = np.asarray(z["resultant_wrench"], dtype=float)
         metrics = np.asarray(z["contact_metrics"], dtype=float) if "contact_metrics" in z.files else None
-    fingers = FingerConfiguration.from_replay(meta, taxels.shape)
-    rate = _finite_or_none(meta.get("sample_rate_hz"))
-    if rate is None and ts.size >= 2 and ts[-1] > ts[0]:
-        rate = float((ts.size - 1) / (ts[-1] - ts[0]))
-    episode_id = str(meta.get("episode_id") or p.stem)
-    touch = TouchRecording(ts, taxels, wrench, metrics, fingers, rate, episode_id)
-    faults = tuple(str(f) for f in meta.get("sensor_faults", []) or [])
-    health = HardwareHealth(
-        source=DataSource.REPLAY,
-        fingers=fingers,
-        sample_rate_hz=rate,
-        firmware=str(meta["firmware"]) if meta.get("firmware") else None,
-        calibrated=None,
-        faults=faults,
-    )
+    recorded_fingers = FingerConfiguration.from_replay({"finger_names": entry.get("finger_names")}, taxels.shape)
+    digest = _sha256_file(p)
+    declared_sha = str(entry.get("sha256") or "").strip().lower()
+    sha_ok = bool(declared_sha) and digest == declared_sha
+    provenance = Provenance.RECORDED if sha_ok and entry.get("source_episode") else Provenance.UNVERIFIED
+    if str(entry.get("provenance", "")).strip().lower() == "synthetic":
+        provenance = Provenance.SYNTHETIC
+    rate = float((ts.size - 1) / (ts[-1] - ts[0])) if ts.size >= 2 and ts[-1] > ts[0] else None
+    episode_id = str(entry.get("source_episode") or p.stem)
+    touch = TouchRecording(ts, taxels, wrench, metrics, recorded_fingers, rate, episode_id)
+    archive = str(entry.get("source_archive") or "")
+    date = re.search(r"(\d{4}-\d{2}-\d{2})", archive)
+    repo = str(manifest.get("dataset_repo") or "")
+    rev = str(manifest.get("dataset_revision") or "")
     source = ReplaySource(
         path=p,
-        provenance=_provenance_from_meta(meta),
+        provenance=provenance,
         episode_id=episode_id,
-        recorded_at_utc=str(meta.get("recorded_at_utc") or ""),
-        declared_label=str(meta.get("object_label") or ""),
+        recorded_at_utc=date.group(1) if date else "",
+        declared_label=str(entry.get("ground_truth_class") or ""),
+        dataset=f"{repo}@{rev[:10]}" if repo else "",
+        sha256_verified=sha_ok,
+    )
+    if fingers is not None:
+        touch = touch.select_fingers(fingers)
+        source = source.with_derived_view(touch.fingers.derived_notice)
+    health = HardwareHealth(
+        source=DataSource.REPLAY,
+        fingers=touch.fingers,
+        sample_rate_hz=rate,
+        firmware=str(entry["firmware"]) if entry.get("firmware") else None,
+        calibrated=None,
     )
     return touch, health, source
+
+
+class GateDecision(str, enum.Enum):
+    ACCEPT = "ACCEPT"
+    UNCERTAIN = "UNCERTAIN"
+    OUT_OF_DISTRIBUTION = "OUT_OF_DISTRIBUTION"
+    NOT_BREAD = "NOT_BREAD"
+
+
+_WS_A_VERDICTS: Dict[str, GateDecision] = {
+    "BREAD": GateDecision.ACCEPT,
+    "NOT_BREAD": GateDecision.NOT_BREAD,
+    "UNCERTAIN": GateDecision.UNCERTAIN,
+}
+
+
+def evaluate_ws_a_gate(
+    pred: object,
+    *,
+    peak_area_mm2: Optional[float],
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    min_margin_pp: float = DEFAULT_MIN_MARGIN_PP,
+) -> Tuple[Optional[GateDecision], str]:
+    """Run WS-A's NOT_BREAD / UNCERTAIN gate (challenge_runner.evaluate_bread_abstention) on one prediction.
+
+    The showcase never decides abstention itself: if the gate is unavailable it returns (None, "") and the
+    reveal falls back to the model's OOD flag plus the existing confidence/margin rule. An unknown verdict
+    fails closed (UNCERTAIN).
+    """
+    try:
+        from .challenge_runner import evaluate_bread_abstention
+    except ImportError:
+        return None, ""
+    res = evaluate_bread_abstention(
+        pred,
+        min_confidence=min_confidence,
+        min_margin_pp=min_margin_pp,
+        peak_area_mm2=peak_area_mm2,
+    )
+    verdict = str(getattr(res, "verdict", "")).strip().upper()
+    return _WS_A_VERDICTS.get(verdict, GateDecision.UNCERTAIN), "; ".join(str(r) for r in getattr(res, "reasons", ()))
 
 
 @dataclass(frozen=True)
@@ -748,19 +989,46 @@ class ModelOutput:
     ood_distance: Optional[float] = None
     ood_threshold: Optional[float] = None
     source: str = "model"
+    gate: Optional[GateDecision] = None
+    gate_reason: str = ""
+
+    @property
+    def gate_source(self) -> str:
+        if self.gate is not None:
+            return "WS-A abstention gate (per-class OOD + physical plausibility) + confidence/margin rule"
+        return "WS-A gate unavailable — OOD flag + confidence/margin rule"
 
 
-def model_output_from_prediction(pred: object) -> ModelOutput:
+def model_output_from_prediction(
+    pred: object,
+    *,
+    gate: Optional[GateDecision] = None,
+    gate_reason: str = "",
+) -> ModelOutput:
     return ModelOutput(
         probabilities={str(k): float(v) for k, v in dict(getattr(pred, "probabilities")).items()},
         is_ood=bool(getattr(pred, "is_ood")),
         ood_distance=_finite_or_none(getattr(pred, "ood_distance", None)),
         ood_threshold=_finite_or_none(getattr(pred, "ood_threshold", None)),
         source=str(getattr(pred, "source", "model")),
+        gate=gate,
+        gate_reason=gate_reason,
     )
 
 
-def predict_touch_with_model(model: object, touch: TouchRecording) -> ModelOutput:
+def touch_peak_area_mm2(touch: TouchRecording) -> Optional[float]:
+    """Largest single-finger contact area of the touch (the input WS-A's gate uses in the challenge runner)."""
+    area = touch.area_mm2()
+    return float(np.max(area)) if area.size else None
+
+
+def predict_touch_with_model(
+    model: object,
+    touch: TouchRecording,
+    *,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    min_margin_pp: float = DEFAULT_MIN_MARGIN_PP,
+) -> ModelOutput:
     from .blind_classifier import extract_episode_tensors
 
     ep = extract_episode_tensors(
@@ -770,7 +1038,22 @@ def predict_touch_with_model(model: object, touch: TouchRecording) -> ModelOutpu
         touch.contact_metrics,
         list(touch.fingers.names),
     )
-    return model_output_from_prediction(getattr(model, "predict")(ep))
+    pred = getattr(model, "predict")(ep)
+    gate, reason = evaluate_ws_a_gate(
+        pred,
+        peak_area_mm2=touch_peak_area_mm2(touch),
+        min_confidence=min_confidence,
+        min_margin_pp=min_margin_pp,
+    )
+    return model_output_from_prediction(pred, gate=gate, gate_reason=reason)
+
+
+_GATE_RANK = {
+    GateDecision.NOT_BREAD: 3,
+    GateDecision.OUT_OF_DISTRIBUTION: 2,
+    GateDecision.UNCERTAIN: 1,
+    GateDecision.ACCEPT: 0,
+}
 
 
 def fuse_model_outputs(outputs: Sequence[ModelOutput]) -> ModelOutput:
@@ -792,14 +1075,61 @@ def fuse_model_outputs(outputs: Sequence[ModelOutput]) -> ModelOutput:
     mean_dist = float(np.mean(dists)) if dists else None
     thr = float(thrs[-1]) if thrs else None
     is_ood = all(o.is_ood for o in outputs) or (mean_dist is not None and thr is not None and mean_dist > thr)
-    return ModelOutput(mean, is_ood, mean_dist, thr, f"mean of {len(outputs)} touches")
+    # NOT_BREAD / OOD on any touch rejects the sample. A per-touch UNCERTAIN does not veto the fused
+    # result: the confidence/margin rule is re-applied to the mean probabilities in build_reveal.
+    gates = [o.gate for o in outputs if o.gate is not None]
+    hard = [g for g in gates if g in (GateDecision.NOT_BREAD, GateDecision.OUT_OF_DISTRIBUTION)]
+    if hard:
+        gate: Optional[GateDecision] = max(hard, key=lambda g: _GATE_RANK[g])
+    elif len(gates) == len(outputs):
+        gate = GateDecision.ACCEPT
+    else:
+        gate = None
+    reason = next((o.gate_reason for o in outputs if o.gate is gate and o.gate_reason), "")
+    return ModelOutput(mean, is_ood, mean_dist, thr, f"mean of {len(outputs)} touches", gate, reason)
+
+
+def assess_confidence(
+    probabilities: Mapping[str, float],
+    *,
+    min_confidence: float,
+    min_margin_pp: float,
+) -> Tuple[bool, float, float]:
+    """Existing challenge rule (challenge_runner.assess_prediction_confidence) applied to probabilities."""
+    from .challenge_runner import assess_prediction_confidence
+
+    ranked = sorted(probabilities.items(), key=lambda kv: float(kv[1]), reverse=True)
+    top = float(ranked[0][1]) if ranked else 0.0
+    shim = type("_Probabilities", (), {})()
+    shim.probabilities = dict(probabilities)
+    shim.confidence = top
+    shim.is_ood = False
+    uncertain, _runner_up, gap_pp = assess_prediction_confidence(
+        shim, min_confidence=min_confidence, min_margin_pp=min_margin_pp
+    )
+    return bool(uncertain), top, float(gap_pp)
 
 
 class PredictionOutcome(str, enum.Enum):
     CONFIDENT = "CONFIDENT"
     UNCERTAIN = "UNCERTAIN"
     OUT_OF_DISTRIBUTION = "OUT_OF_DISTRIBUTION"
+    NOT_BREAD = "NOT_BREAD"
     NO_MODEL_OUTPUT = "NO_MODEL_OUTPUT"
+
+    @property
+    def shows_class(self) -> bool:
+        return self is PredictionOutcome.CONFIDENT
+
+
+ABSTAINING_OUTCOMES = frozenset(
+    {
+        PredictionOutcome.UNCERTAIN,
+        PredictionOutcome.OUT_OF_DISTRIBUTION,
+        PredictionOutcome.NOT_BREAD,
+        PredictionOutcome.NO_MODEL_OUTPUT,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -811,19 +1141,24 @@ class RevealCard:
     product_declared: bool
     condition: Optional[str]
     confidence_text: Optional[str]
-    candidates: Tuple[Tuple[str, float], ...]
+    reasons: Tuple[str, ...]
     verdict: Optional[str]
     ood_text: Optional[str]
     n_touches: int
     model_label: str
     probability_source: str = ""
+    gate_source: str = ""
+    accuracy_text: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not self.outcome.shows_class and (self.condition is not None or self.confidence_text is not None):
+            raise ShowcaseError(f"{self.outcome.value} reveal must not carry a class or confidence")
+        if not self.outcome.shows_class and self.product is not None and not self.product_declared:
+            raise ShowcaseError(f"{self.outcome.value} reveal must not name a predicted product")
 
 
 def _ranked(probabilities: Mapping[str, float], allowed: Optional[Sequence[str]] = None) -> List[Tuple[str, float]]:
     items = [(str(k), float(v)) for k, v in probabilities.items() if allowed is None or k in allowed]
-    total = sum(v for _, v in items)
-    if allowed is not None and total > 1e-12:
-        items = [(k, v / total) for k, v in items]
     return sorted(items, key=lambda kv: kv[1], reverse=True)
 
 
@@ -834,6 +1169,14 @@ def _class_display(class_name: str, *, with_product: bool = True) -> str:
     return f"{humanize(product)} · {humanize(condition)}" if condition else humanize(product)
 
 
+ABSTAIN_HEADLINES: Dict[PredictionOutcome, str] = {
+    PredictionOutcome.UNCERTAIN: "UNCERTAIN — no prediction made",
+    PredictionOutcome.OUT_OF_DISTRIBUTION: "NOT RECOGNISED — outside the model's training distribution",
+    PredictionOutcome.NOT_BREAD: "NOT BREAD — the sample was rejected before classification",
+    PredictionOutcome.NO_MODEL_OUTPUT: "NO PREDICTION — model inference not run",
+}
+
+
 def build_reveal(
     profile: ModeProfile,
     model: ModelIdentity,
@@ -841,91 +1184,119 @@ def build_reveal(
     *,
     n_touches: int,
     product: Optional[str] = None,
+    n_fingers: int = 4,
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
     min_margin_pp: float = DEFAULT_MIN_MARGIN_PP,
 ) -> RevealCard:
     declared = profile.requires_product
-    product_disp = humanize(product) if declared else None
     base = dict(
         mode=profile.mode,
-        product=product_disp,
+        product=humanize(product) if declared and product else None,
         product_declared=declared,
         n_touches=n_touches,
         model_label=model.label,
     )
-    if fused is None:
+
+    def abstain(outcome: PredictionOutcome, reasons: Sequence[str], verdict: Optional[str], **extra: object) -> RevealCard:
+        extra.setdefault("ood_text", None)
         return RevealCard(
-            outcome=PredictionOutcome.NO_MODEL_OUTPUT,
-            headline="NO PREDICTION — model inference not run",
+            outcome=outcome,
+            headline=ABSTAIN_HEADLINES[outcome],
             condition=None,
             confidence_text=None,
-            candidates=(),
-            verdict=None,
-            ood_text=None,
-            **base,
+            reasons=tuple(r for r in reasons if r),
+            verdict=verdict if profile.shows_factory_verdict else None,
+            **base,  # type: ignore[arg-type]
+            **extra,  # type: ignore[arg-type]
         )
+
+    if fused is None:
+        return abstain(PredictionOutcome.NO_MODEL_OUTPUT, ("No model output was supplied for this demonstration.",), None)
     ood_text = None
     if fused.ood_distance is not None and fused.ood_threshold is not None:
         ood_text = f"Distance to training data {fused.ood_distance:.2f} (limit {fused.ood_threshold:.2f})"
-    if fused.is_ood:
-        return RevealCard(
-            outcome=PredictionOutcome.OUT_OF_DISTRIBUTION,
-            headline="NOT RECOGNISED — outside the model's training distribution",
-            condition=None,
-            confidence_text=None,
-            candidates=(),
-            verdict="ALERT · Outside model coverage" if profile.shows_factory_verdict else None,
-            ood_text=ood_text,
-            probability_source=fused.source,
-            **base,
+    extra = dict(ood_text=ood_text, probability_source=fused.source, gate_source=fused.gate_source)
+    gate_reason = (f"Gate checks: {fused.gate_reason}",) if fused.gate_reason else ()
+
+    if fused.gate is GateDecision.NOT_BREAD:
+        return abstain(
+            PredictionOutcome.NOT_BREAD,
+            ("The abstention gate found the touch outside the recorded bread envelope (OOD / physical plausibility).",) + gate_reason,
+            "ALERT · Not bread",
+            **extra,
         )
+    if fused.is_ood or fused.gate is GateDecision.OUT_OF_DISTRIBUTION:
+        return abstain(
+            PredictionOutcome.OUT_OF_DISTRIBUTION,
+            ("The touch is further from the training data than the model's out-of-distribution limit.",) + gate_reason,
+            "ALERT · Outside model coverage",
+            **extra,
+        )
+    if fused.gate is GateDecision.UNCERTAIN:
+        return abstain(
+            PredictionOutcome.UNCERTAIN,
+            ("The abstention gate withheld a prediction.",) + gate_reason,
+            "WARN · Inconclusive — re-test",
+            **extra,
+        )
+
     allowed = model.classes_for_product(product) if declared and product else None
-    ranked = _ranked(fused.probabilities, allowed)
-    if not ranked:
-        return RevealCard(
-            outcome=PredictionOutcome.NO_MODEL_OUTPUT,
-            headline="NO PREDICTION — model returned no class probabilities",
-            condition=None,
-            confidence_text=None,
-            candidates=(),
-            verdict=None,
-            ood_text=ood_text,
-            probability_source=fused.source,
-            **base,
+    ranked_all = _ranked(fused.probabilities)
+    if not ranked_all:
+        return abstain(PredictionOutcome.NO_MODEL_OUTPUT, ("The model returned no class probabilities.",), None, **extra)
+
+    if allowed is not None:
+        mass = float(sum(p for c, p in ranked_all if c in allowed))
+        if mass < min_confidence:
+            return abstain(
+                PredictionOutcome.UNCERTAIN,
+                (
+                    f"The touch does not match the declared product: the model assigns {100.0 * mass:.0f}% "
+                    f"to {humanize(product)} classes (needs at least {100.0 * min_confidence:.0f}%).",
+                    "No freshness estimate is made for a product the touch does not resemble.",
+                ),
+                "WARN · Inconclusive — re-test",
+                **extra,
+            )
+        within = {c: p / mass for c, p in ranked_all if c in allowed}
+        uncertain, top_p, gap_pp = assess_confidence(within, min_confidence=min_confidence, min_margin_pp=min_margin_pp)
+        top_cls = max(within, key=lambda c: within[c])
+    else:
+        uncertain, top_p, gap_pp = assess_confidence(
+            dict(ranked_all), min_confidence=min_confidence, min_margin_pp=min_margin_pp
         )
-    top_cls, top_p = ranked[0]
-    second_p = ranked[1][1] if len(ranked) > 1 else 0.0
-    gap_pp = 100.0 * (top_p - second_p)
-    with_product = not declared
-    if top_p < min_confidence or gap_pp < min_margin_pp:
-        cands = tuple((_class_display(c, with_product=with_product), p) for c, p in ranked[:2])
-        return RevealCard(
-            outcome=PredictionOutcome.UNCERTAIN,
-            headline="UNCERTAIN — no prediction made",
-            condition=None,
-            confidence_text=None,
-            candidates=cands,
-            verdict="WARN · Inconclusive — re-test" if profile.shows_factory_verdict else None,
-            ood_text=ood_text,
-            probability_source=fused.source,
-            **base,
-        )
+        top_cls = ranked_all[0][0]
+
+    if uncertain:
+        reasons: List[str] = []
+        if top_p < min_confidence:
+            reasons.append(
+                f"Highest model probability {100.0 * top_p:.0f}% is below the {100.0 * min_confidence:.0f}% decision threshold."
+            )
+        if gap_pp < min_margin_pp:
+            reasons.append(
+                f"The two leading classes are only {gap_pp:.0f} pp apart (needs {min_margin_pp:.0f} pp)."
+            )
+        return abstain(PredictionOutcome.UNCERTAIN, reasons, "WARN · Inconclusive — re-test", **extra)
+
     top_product, top_condition = parse_class_label(top_cls)
-    conf = confidence_text(model.calibration, top_p)
+    joint_p = float(dict(ranked_all).get(top_cls, top_p))
+    conf = confidence_text(model.calibration, joint_p)
+    acc = model.heldout_accuracy(profile.mode, n_fingers)
+    accuracy_text = f"Held-out accuracy {100.0 * acc[0]:.1f}% ({acc[1]})" if acc else None
     if declared:
-        headline = f"Freshness estimate: {humanize(top_condition) or humanize(top_product)}"
         verdict_code = model.qa_status_map.get(top_cls)
         verdict = f"{verdict_code} · {humanize(top_condition)}" if verdict_code and top_condition else verdict_code
         return RevealCard(
             outcome=PredictionOutcome.CONFIDENT,
-            headline=headline,
+            headline=f"Freshness estimate: {humanize(top_condition) or humanize(top_product)}",
             condition=humanize(top_condition) or None,
             confidence_text=conf,
-            candidates=(),
+            reasons=(),
             verdict=verdict if profile.shows_factory_verdict else None,
-            ood_text=ood_text,
-            probability_source=fused.source,
-            **base,
+            accuracy_text=accuracy_text,
+            **base,  # type: ignore[arg-type]
+            **extra,  # type: ignore[arg-type]
         )
     base["product"] = humanize(top_product)
     return RevealCard(
@@ -933,11 +1304,11 @@ def build_reveal(
         headline=_class_display(top_cls),
         condition=humanize(top_condition) or None,
         confidence_text=conf,
-        candidates=(),
+        reasons=(),
         verdict=None,
-        ood_text=ood_text,
-        probability_source=fused.source,
-        **base,
+        accuracy_text=accuracy_text,
+        **base,  # type: ignore[arg-type]
+        **extra,  # type: ignore[arg-type]
     )
 
 
@@ -975,7 +1346,7 @@ class ShowcaseSnapshot:
     health: HardwareHealth
     readiness: Readiness
     readiness_reasons: Tuple[str, ...]
-    replay: Optional[ReplaySource]
+    replay: Optional[ReplaySource | ReplaySession]
     touches: Tuple[CapturedTouch, ...]
     progress: TouchProgress
     prompt: str
@@ -1007,7 +1378,7 @@ class ShowcaseSession:
         health: HardwareHealth,
         *,
         product: Optional[str] = None,
-        replay: Optional[ReplaySource] = None,
+        replay: Optional[ReplaySource | ReplaySession] = None,
         min_confidence: float = DEFAULT_MIN_CONFIDENCE,
         min_margin_pp: float = DEFAULT_MIN_MARGIN_PP,
     ) -> None:
@@ -1143,26 +1514,45 @@ class ShowcaseSession:
             self.notice = f"Touch {progress.done} of at least {progress.min_touches} recorded."
             self._go(ShowcaseStage.REQUEST_TOUCH, "minimum touches not reached")
             return self.stage
-        outputs = [t.model_output for t in self.touches]
-        fused = None if any(o is None for o in outputs) else fuse_model_outputs([o for o in outputs if o is not None])
-        card = build_reveal(
-            self.profile,
-            self.model,
-            fused,
-            n_touches=progress.done,
-            product=self.product,
-            min_confidence=self.min_confidence,
-            min_margin_pp=self.min_margin_pp,
-        )
+        card = self._current_card()
         retryable = card.outcome in (PredictionOutcome.UNCERTAIN, PredictionOutcome.OUT_OF_DISTRIBUTION)
         if retryable and not progress.exhausted:
             self.notice = "Result inconclusive — one more informative touch requested."
             self._go(ShowcaseStage.REQUEST_TOUCH, "inconclusive, touches remain")
             return self.stage
+        self._reveal(card)
+        return self.stage
+
+    def _current_card(self) -> RevealCard:
+        outputs = [t.model_output for t in self.touches]
+        fused = None if any(o is None for o in outputs) else fuse_model_outputs([o for o in outputs if o is not None])
+        return build_reveal(
+            self.profile,
+            self.model,
+            fused,
+            n_touches=len(self.touches),
+            product=self.product,
+            n_fingers=self.health.fingers.count,
+            min_confidence=self.min_confidence,
+            min_margin_pp=self.min_margin_pp,
+        )
+
+    def _reveal(self, card: RevealCard) -> None:
         self.reveal = card
         self.notice = ""
         self._go(ShowcaseStage.REVEAL, card.outcome.value)
-        return self.stage
+
+    def finish_early(self, reason: str = "operator ended the touch sequence") -> RevealCard:
+        """Reveal with the touches recorded so far (never fabricates the missing ones)."""
+        self._require(ShowcaseStage.REQUEST_TOUCH)
+        if not self.progress.minimum_reached or not all(t.analysed for t in self.touches):
+            raise InvalidTransition(
+                f"cannot reveal: {self.progress.done} of at least {self.progress.min_touches} touches analysed"
+            )
+        card = self._current_card()
+        self._reveal(card)
+        self.history[-1].reason = f"{card.outcome.value} · {reason}"
+        return card
 
     def show_measured_characteristics(self) -> None:
         self._require(ShowcaseStage.REVEAL)
@@ -1208,3 +1598,183 @@ class ShowcaseSession:
 
 
 Predictor = Callable[[TouchRecording], Optional[ModelOutput]]
+
+
+def make_model_predictor(model: object) -> Predictor:
+    """Wrap a loaded tactile model (TacNetV2 / TacNet91Hz / OnlineRecursiveAdapter) as a showcase predictor."""
+    if not callable(getattr(model, "predict", None)):
+        raise ShowcaseModelError("the predictor needs a loaded model with a predict(episode) method")
+
+    def _predict(touch: TouchRecording) -> Optional[ModelOutput]:
+        return predict_touch_with_model(model, touch)
+
+    return _predict
+
+
+def check_model_matches_identity(model: object, identity: ModelIdentity) -> None:
+    names = tuple(str(c) for c in (getattr(model, "class_names", None) or ()))
+    if names != identity.class_names:
+        raise ShowcaseModelError(
+            f"loaded model classes {list(names)} differ from the verified identity {list(identity.class_names)}"
+        )
+
+
+class SegmentKind(str, enum.Enum):
+    ONSET = "onset"
+    RELEASE = "release"
+    REJECT = "reject"
+
+
+@dataclass(frozen=True)
+class SegmentEvent:
+    kind: SegmentKind
+    t_s: float
+    recording: Optional[TouchRecording] = None
+    reason: str = ""
+
+
+class TouchSegmenter:
+    """Turn a frame stream (live board or recorded replay) into touches with the canonical contact detector."""
+
+    def __init__(
+        self,
+        fingers: FingerConfiguration,
+        *,
+        sample_rate_hz: Optional[float] = None,
+        release_frames: int = 8,
+        preroll_frames: int = 10,
+        min_contact_s: float = 0.20,
+        max_contact_s: float = 12.0,
+        threshold_n: float = CONTACT_THRESHOLD_N,
+        threshold_lsb: int = CONTACT_THRESHOLD_LSB,
+    ) -> None:
+        if release_frames < 1 or preroll_frames < 0:
+            raise ShowcaseConfigError("release_frames must be >= 1 and preroll_frames >= 0")
+        self.fingers = fingers
+        self.sample_rate_hz = sample_rate_hz
+        self.release_frames = int(release_frames)
+        self.preroll_frames = int(preroll_frames)
+        self.min_contact_s = float(min_contact_s)
+        self.max_contact_s = float(max_contact_s)
+        self.threshold_n = float(threshold_n)
+        self.threshold_lsb = int(threshold_lsb)
+        self._holding = [False] * fingers.count
+        self._ring: List[SensorFrame] = []
+        self._touch: Optional[List[SensorFrame]] = None
+        self._quiet = 0
+        self._onset_t = 0.0
+        self._last_contact_t = 0.0
+        self.episode_prefix = "touch"
+        self._count = 0
+
+    @property
+    def in_contact(self) -> bool:
+        return self._touch is not None
+
+    def _contact(self, frame: SensorFrame) -> bool:
+        wr = np.asarray(frame.wrench_n, dtype=float)
+        tax = np.asarray(frame.taxels_lsb)
+        if wr.shape[0] != self.fingers.count or tax.shape[0] != self.fingers.count:
+            raise ShowcaseError("frame finger count differs from the detected configuration")
+        any_on = False
+        for f in range(self.fingers.count):
+            on = is_fingertip_contact(
+                float(wr[f, 2]),
+                tax[f].tolist(),
+                threshold_n=self.threshold_n,
+                threshold_lsb=self.threshold_lsb,
+                holding=self._holding[f],
+            )
+            self._holding[f] = on
+            any_on = any_on or on
+        return any_on
+
+    def _recording(self, frames: Sequence[SensorFrame]) -> TouchRecording:
+        self._count += 1
+        metrics = None
+        if all(f.contact_metrics is not None for f in frames):
+            metrics = np.stack([np.asarray(f.contact_metrics, dtype=float) for f in frames])
+        return TouchRecording(
+            np.asarray([f.t_s for f in frames], dtype=float),
+            np.stack([np.asarray(f.taxels_lsb) for f in frames]),
+            np.stack([np.asarray(f.wrench_n, dtype=float) for f in frames]),
+            metrics,
+            self.fingers,
+            self.sample_rate_hz,
+            f"{self.episode_prefix}_{self._count:03d}",
+        )
+
+    def _end(self) -> None:
+        self._touch = None
+        self._quiet = 0
+        self._ring = []
+
+    def push(self, frame: SensorFrame) -> Optional[SegmentEvent]:
+        contact = self._contact(frame)
+        if self._touch is None:
+            self._ring.append(frame)
+            if len(self._ring) > self.preroll_frames + 1:
+                self._ring = self._ring[-(self.preroll_frames + 1):]
+            if contact:
+                self._touch = list(self._ring)
+                self._ring = []
+                self._onset_t = self._last_contact_t = float(frame.t_s)
+                self._quiet = 0
+                return SegmentEvent(SegmentKind.ONSET, float(frame.t_s))
+            return None
+        self._touch.append(frame)
+        if contact:
+            self._quiet = 0
+            self._last_contact_t = float(frame.t_s)
+        else:
+            self._quiet += 1
+        held = self._last_contact_t - self._onset_t
+        if held > self.max_contact_s:
+            self._end()
+            return SegmentEvent(SegmentKind.REJECT, float(frame.t_s), reason=f"contact held longer than {self.max_contact_s:.0f} s")
+        if self._quiet >= self.release_frames:
+            frames = self._touch
+            self._end()
+            if held < self.min_contact_s:
+                return SegmentEvent(SegmentKind.REJECT, float(frame.t_s), reason=f"brief brush under {self.min_contact_s:.2f} s")
+            return SegmentEvent(SegmentKind.RELEASE, float(frame.t_s), self._recording(frames))
+        return None
+
+    def flush(self) -> Optional[SegmentEvent]:
+        """End of stream while in contact: the touch ends where the recording ends."""
+        if self._touch is None:
+            return None
+        frames = self._touch
+        held = self._last_contact_t - self._onset_t
+        self._end()
+        t_end = float(frames[-1].t_s)
+        if held < self.min_contact_s:
+            return SegmentEvent(SegmentKind.REJECT, t_end, reason=f"brief brush under {self.min_contact_s:.2f} s")
+        return SegmentEvent(SegmentKind.RELEASE, t_end, self._recording(frames), reason="stream ended during contact")
+
+
+def model_identity_from_runtime_bundle(bundle: object) -> ModelIdentity:
+    """Integration hook: re-verify a showcase_runtime.VerifiedModelBundle into the UX ModelIdentity."""
+    return verify_showcase_model(
+        Path(getattr(bundle, "model_path")),
+        meta_path=getattr(bundle, "meta_path", None),
+        expected_sha256=getattr(bundle, "sha256", None),
+    )
+
+
+def touch_from_runtime_episode(episode: object) -> TouchRecording:
+    """Integration hook: wrap a showcase_runtime.ReplayEpisode as a TouchRecording (layout from its finger_names)."""
+    taxels = np.asarray(getattr(episode, "tactile_taxels"))
+    fingers = FingerConfiguration.from_replay({"finger_names": list(getattr(episode, "finger_names"))}, taxels.shape)
+    ts = np.asarray(getattr(episode, "timestamps_s"), dtype=float)
+    rate = float((ts.size - 1) / (ts[-1] - ts[0])) if ts.size >= 2 and ts[-1] > ts[0] else None
+    metrics = getattr(episode, "contact_metrics", None)
+    return TouchRecording(
+        ts,
+        taxels,
+        np.asarray(getattr(episode, "resultant_wrench"), dtype=float),
+        None if metrics is None else np.asarray(metrics, dtype=float),
+        fingers,
+        rate,
+        str(getattr(episode, "episode_id", "")),
+    )

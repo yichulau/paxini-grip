@@ -5,13 +5,13 @@ Scope: the audience-facing CES demonstration flow. It is built entirely in Rerun
 
 | Module | Role |
 | :--- | :--- |
-| `paxini_grip/showcase_flow.py` | 8-stage state machine, 3 demo modes, hardware health, finger configuration, model identity check, honest reveal (UNCERTAIN / OUT OF DISTRIBUTION), measured characteristics, replay sources |
-| `paxini_grip/showcase_rerun.py` | Rerun blueprint (adapts to 2 or 4 fingers), HUD markdown cards, 85-taxel dome logging, contact timeline, loading/release curves, `.rrd` replay recording |
-| `tests/test_showcase_flow.py` | Stage transitions, modes, honesty rules, REPLAY labelling, blueprint/markdown generation from fixture data |
+| `paxini_grip/showcase_flow.py` | The one state machine: 8 stages, 3 modes, hardware health, finger layout (IMRL / TIMR / IM, derived views), model identity check, honest reveal (UNCERTAIN / OUT OF DISTRIBUTION / NOT BREAD), measured characteristics, recorded-fixture loading, `TouchSegmenter` (live and replay), WS-A gate adapter |
+| `paxini_grip/showcase_rerun.py` | The one Rerun layout: blueprint adapting to 2 or 4 fingers, markdown cards, 85-taxel domes, contact timeline, loading/release curves, `ShowcaseDirector` (drives live boards and replays identically), `.rrd` replay recording, headless screenshots, live board loop |
+| `tests/test_showcase_flow.py` | Stage transitions, modes (Mode B never blind), honest abstention, REPLAY labelling, all three finger layouts, segmentation, end-to-end replays through the shipped model |
 
-The showcase never opens a serial port itself. Live operation takes the finger
-configuration that `tactile_mapper._open_boards` already returns. Replay reads
-fixture files by path.
+Replays and tests never open a serial port. Only `python -m paxini_grip.showcase_rerun live`
+opens the boards, through the existing `tactile_mapper._open_boards` / `_BoardWorker`
+(single `sensor.stream_auto_push_resilient` gateway), and takes the finger configuration they report.
 
 ---
 
@@ -54,7 +54,7 @@ in an explicit table, and any other move raises `InvalidTransition`.
 | **2 · Waiting for contact** | Calm prompt with the mode's first touch instruction. Domes idle. | Ready, or after reset | `contact_onset()` |
 | **3 · Live tactile activity** | One 85-taxel dome per active finger (2 or 4 panels), pressure colours and shear arrows. Contact timeline: Fz, \|Fxy\| and contact area for each finger. | Contact onset (canonical `voxel_map.is_fingertip_contact`) | `contact_release(touch)` or `reject_touch()` for brushes |
 | **4 · Analysing compression & release** | Loading (teal) and release (amber) curves of total Fz against contact area. Loading and release durations. | Touch released | `analyse(model_output)` |
-| **5 · Another informative touch** | Touch progress `n / min (max)` and a guidance prompt for the next touch (Mode C plan, or a "different spot" retry when the result is inconclusive). | The mode's minimum is not reached, or the result is UNCERTAIN/OOD with touches left | `contact_onset()` |
+| **5 · Another informative touch** | Touch progress `n / min (max)` and a guidance prompt for the next touch (Mode C plan, or a "different spot" retry when the result is inconclusive). | The mode's minimum is not reached, or the result is UNCERTAIN/OOD with touches left | `contact_onset()`, or `finish_early()` (operator; minimum reached) → 6 with the touches so far |
 | **6 · Prediction reveal** | Large result card. See §6 for the outcome states. | Minimum touches reached, and the result is confident or touches are exhausted | `show_measured_characteristics()` |
 | **7 · Measured tactile characteristics** | Table of measured quantities only (§7), for each touch and each finger. | After the reveal | `request_reset()` |
 | **8 · Reset & retry** | "Ready for the next sample" card. Clears touches, reveal and curves, and keeps the model, mode, configuration and replay state. | `request_reset()` from any stage except 1 | `complete_reset()` goes to 2 if hardware is ready, otherwise to 1 |
@@ -100,15 +100,23 @@ presence) is shown in stage 1 and on the reveal card.
 
 ## 5. Finger configuration and REPLAY labelling
 
-- **Finger configuration is detected, never assumed.** `FingerConfiguration.from_board(finger_specs, n_pts_by_name)` covers live operation. `FingerConfiguration.from_replay(meta, taxels_shape)` covers replay: `finger_names` from the metadata must agree with the array's finger axis, and every finger must report 85 taxels, or loading fails. The label appears in the header, the health card and every dome title:
-  `2 fingers · Index-Tip, Middle-Tip · 85 taxels each` / `4 fingers · Thumb-Tip, Index-Tip, Middle-Tip, Little-Tip · 85 taxels each`.
-  A known layout also gets a profile name ("Two-finger glove", "Four-sensor glove").
-- **Layout adapts.** The dome row has one `Spatial3DView` per detected finger. 2 fingers are shown side by side. 4 fingers are shown as a 2 × 2 grid, so dome size stays readable.
-- **REPLAY is derived from the data source.** A `ReplaySource` always sets `replay = True`, and there is no override. The provenance is shown verbatim:
-  - `REPLAY · RECORDED SESSION` — fixture metadata declares a real recording
-  - `REPLAY · SYNTHETIC FIXTURE — NOT A REAL RECORDING` — metadata declares `provenance: synthetic`
-  - `REPLAY · PROVENANCE UNVERIFIED` — anything else
-- During replay, the banner is the first line of the header card, of the reveal card and of the reset card, and every view title gets the suffix `· REPLAY`.
+- **Finger layout is detected, never assumed.** Live: `FingerConfiguration.from_board(finger_specs, n_pts_by_name)` from `_open_boards`. Replay: `load_recorded_fixture()` reads `finger_names` from `tests/fixtures/recorded_tactile/manifest.json` and checks them against the array's finger axis (every finger must have 85 taxels). There is no hardcoded finger tuple.
+- **Layout code from the names:** Thumb/Index/Middle/Ring/Little → `T I M R L`. Known layouts get a profile name:
+
+  | Code | Profile | Source in this repo |
+  | :--- | :--- | :--- |
+  | `IMRL` | Four-finger glove · Index, Middle, Ring, Little | `croissant_fresh_4f`, `croissant_stale_4f` (real) |
+  | `TIMR` | Four-finger glove · Thumb, Index, Middle, Ring | `soft_bun_fresh_4f`, `white_bread_stale_4f` (real) |
+  | `IM` | Two-finger glove · Index, Middle | live 2-finger glove; **no real 2-finger fixture yet** |
+
+  Anything else shows `custom layout`. The label appears in the header, the health card and every dome title, e.g. `IMRL · 4 fingers · Index-Tip, Middle-Tip, Ring-Tip, Little-Tip · 85 taxels each`.
+- **Derived views.** `load_recorded_fixture(..., fingers=("Index-Tip", "Middle-Tip"))` selects a strict subset of a 4-finger recording. The configuration then carries `derived_from`, the label ends in `· DERIVED`, every dome title says `DERIVED`, and the header and result card show `DERIVED 2-FINGER VIEW — Index-Tip, Middle-Tip selected from a 4-finger IMRL recording. Not real 2-finger hardware.` A derived view on a LIVE source is `NOT READY`.
+- **Layout adapts.** One `Spatial3DView` per detected finger: 2 side by side, 4 as a 2 × 2 grid.
+- **REPLAY is derived from the data source.** A replay session requires a `ReplaySource` / `ReplaySession`, and a live session refuses one; there is no flag in between. The provenance banner:
+  - `REPLAY · RECORDED SESSION` — the fixture's SHA-256 matches the manifest and the manifest names the source episode
+  - `REPLAY · SYNTHETIC FIXTURE — NOT A REAL RECORDING` — manifest declares `provenance: synthetic`
+  - `REPLAY · PROVENANCE UNVERIFIED` — anything else (e.g. a checksum mismatch)
+- During replay the banner is on the header, the result card (reveal and reset) and every view title (`· REPLAY`). The dataset's ground-truth label is never shown on screen (it would spoil Mode A and could be read as a prediction).
 
 ---
 
@@ -116,16 +124,40 @@ presence) is shown in stage 1 and on the reveal card.
 
 | Outcome | Rule | Card headline | Class shown? |
 | :--- | :--- | :--- | :--- |
-| `CONFIDENT` | Not OOD, top probability ≥ 0.50, and top-2 margin ≥ 10 pp | Product + condition (Mode A/C), or "Freshness: Fresh / Stale" for the declared product (Mode B) | Yes |
-| `UNCERTAIN` | Not OOD, and either threshold fails after the last allowed touch | `UNCERTAIN — no prediction made`, listing the top-2 candidates with probabilities as "candidates, not a prediction" | No single answer |
-| `OUT_OF_DISTRIBUTION` | Mahalanobis distance > the model threshold (all touches, or the mean distance) | `NOT RECOGNISED — outside the model's training distribution` | **No** |
-| `NO_MODEL_OUTPUT` | No inference was supplied for this touch (e.g. a replay with inference disabled) | `NO PREDICTION — model inference not run` | No |
+| `CONFIDENT` | No gate abstention, not OOD, top probability ≥ 0.50 and top-2 margin ≥ 10 pp (the existing `challenge_runner.assess_prediction_confidence` rule) | Product + condition (Mode A/C), or "Freshness estimate: Fresh / Stale" for the declared product (Mode B) | Yes |
+| `UNCERTAIN` | Gate says UNCERTAIN, or the confidence/margin rule fails after the last allowed touch, or (Mode B) the model gives the declared product < 50 % of its probability | `UNCERTAIN — no prediction made` with the reason in numbers | **No** — candidates are not listed |
+| `OUT_OF_DISTRIBUTION` | Gate says OOD, or Mahalanobis distance > the model threshold | `NOT RECOGNISED — outside the model's training distribution` | **No** |
+| `NOT_BREAD` | WS-A gate says NOT_BREAD | `NOT BREAD — the sample was rejected before classification` | **No** |
+| `NO_MODEL_OUTPUT` | Inference not run or failed | `NO PREDICTION — model inference not run` | No |
 
-The confidence label depends on the evidence in the model metadata:
-`Calibrated confidence N %` only when a reliability metric (`ece`) is recorded.
-`Model probability N % (temperature-scaled; reliability not verified)` when only a
-temperature is recorded. No percentage at all for an uncalibrated model. The
-current Gen 5 checkpoint gets the middle label.
+`RevealCard` refuses to be constructed with a condition, a confidence text or a predicted product for any
+non-CONFIDENT outcome, so a later formatter cannot leak one.
+
+**Abstention gate (WS-A, consumed — not reimplemented).** Every touch's prediction goes through WS-A's
+`challenge_runner.evaluate_bread_abstention(pred, peak_area_mm2=…)` (per-class OOD envelope + physical plausibility,
+PR #22 @ `66859ba`), called by `showcase_flow.evaluate_ws_a_gate` with the same peak-area input the challenge runner
+uses (largest single-finger contact area). Verdict `NOT_BREAD` → NOT BREAD card, `UNCERTAIN` → UNCERTAIN card,
+`BREAD` → the confidence/margin rule still applies; an unknown verdict fails closed (UNCERTAIN). The gate's reasons
+(e.g. `class_ood(11.34>8.61)`) are printed on the card. Across touches, a NOT_BREAD / OOD touch rejects the sample;
+a single UNCERTAIN touch does not veto the fused result, which is re-assessed on the mean probabilities. If the gate
+cannot be imported, the card says `WS-A gate unavailable — OOD flag + confidence/margin rule`. The showcase adds no
+gate of its own. The one showcase-side rule is Mode B's declared-product check (below), which only ever withholds.
+
+**Mode B renormalisation.** The freshness decision is taken within the declared product's classes, but the
+percentage shown is the model's raw class probability, never the renormalised one.
+
+**Confidence label by evidence.** `Calibrated confidence N %` only when an ECE is recorded. `Model probability N %
+(temperature-scaled; reliability not verified)` when only a temperature is recorded (the Gen 5 checkpoint). No
+percentage for an uncalibrated model. The CONFIDENT card also shows the held-out accuracy that matches the mode and
+layout (`joint_6class_acc` blind, `sku_conditioned_freshness_acc` for Mode B, `unseen_2f_metrics` for 2 fingers).
+The model card states **non-bread rejection: not validated** — the OOD limit was calibrated on unseen bread only.
+
+Findings for WS-A (real model + real gate, real fixtures):
+- Every 4-finger recording is classified correctly at 91–94 % and passes the gate.
+- Some 2-finger subsets of the same recordings are confidently wrong under the global OOD limit alone (e.g.
+  `soft_bun_fresh` Thumb+Index → white sandwich bread 90 %).
+- The gate rejects real bread as NOT_BREAD on two derived Index/Middle views (`croissant_fresh` class_ood 11.3 > 8.61,
+  `white_bread_stale` 17.7 > 8.15). The per-class envelopes may be too tight for 2-finger input.
 
 ---
 
@@ -155,21 +187,56 @@ inferences, not measurements.
 ## 8. Layout (Rerun blueprint)
 
 ```
-┌───────────────────────────── header: mode badge · REPLAY banner · finger configuration ─────────────────────────────┐
-├── stage tracker (1–8) ──┬──────────── 85-taxel domes (2 side-by-side | 4 as 2×2) ────────────┬── reveal card ───────┤
-│ health badge            │                                                                    │ measured             │
-│ model identity          ├──────── contact timeline: Fz · |Fxy| · area per finger ────────────┤ characteristics      │
-│ touch progress + prompt ├──────── loading (teal) / release (amber): Fz vs contact area ──────┤                      │
-└─────────────────────────┴────────────────────────────────────────────────────────────────────┴──────────────────────┘
+┌────────── header: mode badge · REPLAY / DERIVED banner · subtitle · active finger layout ──────────┐
+├── stage tracker (1–8) ──┬──────── 85-taxel domes (2 side by side | 4 as 2×2) ────────┬── result ───┤
+│ touch progress + prompt │                                                            │             │
+│ hardware health         ├── Fz / |Fxy| / area timeline ──┬── loading / release ──────┤ measured    │
+│ model identity          │   (per finger, 8 s window)     │   total Fz vs area        │ table       │
+└─────────────────────────┴────────────────────────────────┴───────────────────────────┴─────────────┘
 ```
 
-Palette: near-black canvas `(16, 18, 22)`, the existing pressure ramp (teal → amber
-→ coral), loading teal `(68, 206, 188)`, release amber `(245, 180, 72)`. Text cards
-use plain markdown with code-span badges and no emoji. Status words (`READY`,
-`REPLAY`, `UNCERTAIN`) are uppercase. Blueprint and selection panels are collapsed.
+Near-black canvas, the existing pressure ramp, loading teal, release amber; blueprint, selection and time panels
+collapsed. The timeline breaks (no interpolated line) where a recording ends.
 
-## 9. Integration notes for the runtime module
+## 9. Running it
 
-- Feed `ShowcaseSession` from the live loop: `contact_onset` on the first `is_fingertip_contact` frame, then `contact_release(TouchRecording)` at contact end, then `analyse(model_output_from_prediction(model.predict(...)))`.
-- Use `ShowcaseRerunView.render(session.snapshot())` after every transition, and `log_frame()` at sensor rate.
-- `record_replay_rrd(fixture, out.rrd, mode=…, predictor=…)` writes an `.rrd` from a fixture without a display or serial port. With `predictor=None`, the reveal shows `NO PREDICTION — model inference not run`.
+```bash
+# Every replay scenario → .rrd, plus headless Rerun screenshots of the key stages
+.venv/bin/python -m paxini_grip.showcase_rerun replay-suite \
+    --out-dir data/ces_showcase_replays --screenshots docs/ces_showcase_screenshots
+# One scenario
+.venv/bin/python -m paxini_grip.showcase_rerun replay --scenario mode_a_imrl_croissant_fresh --out /tmp/a.rrd
+rerun /tmp/a.rrd
+# Live glove (opens the boards; never used by tests)
+.venv/bin/python -m paxini_grip.showcase_rerun live --mode A
+.venv/bin/python -m paxini_grip.showcase_rerun live --mode B --product croissant
+```
+
+Live keys: `r` reset · `f` reveal with the touches so far · `m` measured characteristics · `a` / `c` mode · `q` quit.
+
+Replay scenarios (all real recordings, all real model outputs; nothing scripted):
+
+| Scenario | Mode | Layout | Outcome |
+| :--- | :-: | :--- | :--- |
+| `mode_a_imrl_croissant_fresh` | A | IMRL | CONFIDENT · Croissant · Fresh (91 %) |
+| `mode_a_timr_soft_bun_fresh` | A | TIMR | CONFIDENT · Soft Bun · Fresh |
+| `mode_a_im_derived_croissant_stale` | A | IM, DERIVED from IMRL | CONFIDENT · Croissant · Stale |
+| `mode_a_im_derived_croissant_fresh_gate_not_bread` | A | IM, DERIVED from IMRL | **NOT BREAD** — WS-A gate `class_ood(11.34>8.61)`; real croissant, false rejection, no class shown |
+| `mode_b_timr_white_bread_stale` | B (white sandwich bread) | TIMR | Freshness: Stale · REJECT |
+| `mode_b_abstain_declared_soft_bun_on_white_bread` | B (operator declares soft bun) | TIMR | **UNCERTAIN** — model gives soft bun 4 %; no freshness shown |
+| `mode_c_imrl_multitouch_progress` | C | IMRL | 2 of 3 touches (only two different IMRL recordings exist) → no reveal |
+
+Gaps between recordings carry no sensor data; only the stage clock advances.
+
+## 10. Integration contract (for `feat/ces-showcase-wse-integration`)
+
+- **One state machine** (`showcase_flow.ShowcaseSession`) and **one layout** (`showcase_rerun`). `showcase_runtime`
+  should drop its own replay card (`format_replay_status_markdown`) and `assess_showcase_prediction`, which always print
+  `Prediction:` / `Confidence:` — the P0 honesty defect.
+- **Runtime keeps** model verification, glove detection, replay discovery and recovery. Hooks:
+  `model_identity_from_runtime_bundle(VerifiedModelBundle)` re-verifies into a `ModelIdentity`;
+  `touch_from_runtime_episode(ReplayEpisode)` wraps a runtime episode as a `TouchRecording`.
+- **Live launch** should call `showcase_rerun.run_live_showcase(...)` (or build `LiveBoardSource` +
+  `ShowcaseDirector`) instead of `challenge_runner.run_paper_bag_challenge`. It reuses `_open_boards` / `_BoardWorker`
+  without modifying any WS-A file; no WS-A hook is required. Recovery hooks: `session.update_health(...)` on faults.
+- **WS-A gate**: consumed through `evaluate_ws_a_gate` (§6). No WS-A file is modified.
