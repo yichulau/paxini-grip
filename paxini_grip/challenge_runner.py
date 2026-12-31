@@ -71,8 +71,8 @@ except ImportError:  # pragma: no cover
     termios = None  # type: ignore[assignment]
     tty = None  # type: ignore[assignment]
 
-DEFAULT_MODEL_PATH = Path("models/paper_bag_tacnet.npz")
-DEFAULT_ONLINE_STATE_PATH = Path("models/paper_bag_online_state.npz")
+DEFAULT_MODEL_PATH = Path("models/bakery_tacnet_v2.npz")
+DEFAULT_ONLINE_STATE_PATH = Path("models/bakery_tacnet_v2_online_state.npz")
 DEFAULT_COLLECT_OUT_DIR = Path("data/datasets/paper_bag_v1")
 DEFAULT_LIVE_DATASET_DIR = Path("data/datasets/paper_bag_live")
 DEFAULT_CHALLENGE_LOG_DIR = Path("data/sessions")
@@ -923,6 +923,56 @@ def _format_reveal_markdown(
     return "\n".join(lines)
 
 
+def _format_startup_summary_lines(
+    adapter: OnlineRecursiveAdapter,
+    *,
+    model_path: Path,
+    finger_specs: Sequence[Tuple[str, str]],
+    n_pts_by_name: Dict[str, int],
+    run_mode: str,
+    is_eval_mode: bool,
+    game_mode: bool,
+    is_blind: bool,
+    explore: bool,
+    min_touches: int,
+    max_touches: int,
+    votes: int,
+    online_status: str,
+) -> List[str]:
+    """Build deterministic startup diagnostic lines for console & audit logs."""
+    bb = adapter.backbone
+    fp = bb.backbone_fingerprint()
+    short_fp = fp[:12]
+    arch = str(getattr(bb, "architecture", type(bb).__name__))
+    gen_str = f"Gen {int(bb.model_generation)}"
+    cls_str = ", ".join(adapter.class_names)
+    finger_parts = [f"{name} ({int(n_pts_by_name.get(name, 85))} taxels)" for name, _ in finger_specs]
+    finger_cfg = f"{len(finger_specs)}F [{', '.join(finger_parts)}]" if finger_specs else "0F []"
+    if game_mode:
+        mode_tag = "GAME (frozen blind exploration)"
+    elif is_eval_mode:
+        mode_tag = "FROZEN EVAL (isolated)"
+    else:
+        mode_tag = f"LIVE {run_mode.upper()}"
+    vision_tag = "BLIND (0% vision)" if is_blind else "CAMERA + TOUCH"
+    touch_tag = (
+        f"Active Exploration ({min_touches}-{max_touches} touches)"
+        if explore
+        else (f"{votes}-Touch Voting" if votes > 1 else "Single-Touch")
+    )
+    return [
+        "=== PaXini Tactile Challenge Startup ===",
+        f"  Model          : {model_path}",
+        f"  Architecture   : {type(bb).__name__} ({arch})",
+        f"  Generation     : {gen_str}",
+        f"  Checksum       : {short_fp} (sha256)",
+        f"  Classes ({len(adapter.class_names)})    : {cls_str}",
+        f"  Fingers        : {finger_cfg}",
+        f"  Inference Mode : {mode_tag} | {vision_tag} | {touch_tag}",
+        f"  Online Adapt   : {online_status}",
+    ]
+
+
 def _format_telemetry_markdown(
     adapter: OnlineRecursiveAdapter,
     *,
@@ -930,18 +980,24 @@ def _format_telemetry_markdown(
     online_state_path: Path,
     live_dataset_dir: Path,
     live_saved: int,
+    is_eval_mode: bool = False,
+    online_status: str = "",
 ) -> str:
     tel = adapter.telemetry()
     gen = int(tel["model_generation"])
     gen_label = f"Gen {gen}" if gen > 0 else "Gen 0 (Physics Bootstrap)"
+    arch = str(tel.get("architecture") or type(adapter.backbone).__name__)
+    short_fp = str(tel.get("backbone_fingerprint") or "")[:12]
     ho = adapter.backbone.holdout_accuracy
     ho_str = f"{ho * 100:.1f}%" if ho is not None else "—"
     enrolled = list(tel["enrolled_classes"])
     enr_str = ", ".join(f"`{c}`" for c in enrolled) if enrolled else "*none yet (press `n`)*"
+    adapt_label = online_status or ("DISABLED (frozen eval)" if is_eval_mode else "ENABLED (Tier-1 live)")
     lines = [
-        f"### Recursive Learning — **{gen_label}**",
+        f"### Recursive Learning — **{gen_label}** (`{arch}` · `{short_fp}`)",
         "| Metric | Count / Value |",
         "| :--- | :---: |",
+        f"| Online Adaptation | `{adapt_label}` |",
         f"| Locked Holdout Accuracy | `{ho_str}` |",
         f"| Total Learned Episodes | `{tel['total_learned_episodes']}` |",
         f"| Tier-1 Online Updates | `{tel['online_updates']}` (`GOLD`: `{tel['gold_updates']}`, `SILVER`: `{tel['silver_updates']}`) |",
@@ -950,7 +1006,7 @@ def _format_telemetry_markdown(
         "",
         f"**Base Classes ({len(tel['base_classes'])}):** " + ", ".join(f"`{c}`" for c in tel["base_classes"]),
         f"**Enrolled Live ({len(enrolled)}):** {enr_str}",
-        f"*Weights:* `{model_path}` · *State:* `{online_state_path}`",
+        f"*Weights:* `{model_path}` · *State:* `{online_state_path if not is_eval_mode else 'isolated (frozen)'}`",
     ]
     return "\n".join(lines)
 
@@ -2074,6 +2130,7 @@ def run_paper_bag_challenge(
     min_margin_pp: float = 10.0,
     telemetry_log_path: Optional[Path] = None,
     mode: str = "learn",
+    frozen_eval: bool = False,
     explore: bool = False,
     min_touches: int = 3,
     max_touches: int = 5,
@@ -2086,7 +2143,6 @@ def run_paper_bag_challenge(
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
     eval_tracker = None
-    is_eval_mode = False
     game = game_view = None
     if game_mode:
         if no_viewer or camera_index is not None:
@@ -2096,39 +2152,60 @@ def run_paper_bag_challenge(
         from .game_session import GameSession
         from .rerun_ui import GameViewer
         blind, explore, mode = True, True, "eval"
+    if frozen_eval:
+        mode = "eval"
+    run_mode = str(mode or "learn").strip().lower()
+    if run_mode not in ("learn", "eval"):
+        raise ValueError(f"Unsupported challenge mode {mode!r}; expected 'learn' or 'eval'.")
+    is_eval_mode = (run_mode == "eval") or bool(frozen_eval) or bool(game_mode)
+    if is_eval_mode and reset_online:
+        raise ValueError("Frozen evaluation mode (--mode eval / --frozen-eval) never modifies online state. Omit --reset-online.")
+
     model_p = Path(model_path)
     state_p = Path(online_state_path)
     live_dir = Path(live_dataset_dir)
 
-    if model_p.exists():
-        from .tacnet_v2 import load_tactile_model
-
-        backbone = load_tactile_model(model_p)
-        print(
-            f"Loaded {type(backbone).__name__} Gen {backbone.model_generation} from {model_p} "
-            f"({len(backbone.class_names)} classes)"
+    if not model_p.exists():
+        raise FileNotFoundError(
+            f"Tactile model checkpoint not found: {model_p} "
+            "(pass --model <path> to an existing TacNetV2 or TacNet91Hz .npz checkpoint; "
+            "silent bootstrap fallback is disabled)"
         )
-    else:
-        if game_mode:
-            raise FileNotFoundError(model_p)
-        backbone = TacNet91Hz.create_bootstrap_model()
-        print(f"Model {model_p} not found — running physics-calibrated Bootstrap TacNet91Hz (Gen 0)")
+    from .tacnet_v2 import load_tactile_model
 
-    adapter = OnlineRecursiveAdapter(backbone)
-    if reset_online:
+    try:
+        backbone = load_tactile_model(model_p)
+    except Exception as exc:
+        raise ValueError(f"Invalid or unreadable tactile model checkpoint '{model_p}': {exc}") from exc
+
+    adapter = OnlineRecursiveAdapter(backbone, shadow_mode=is_eval_mode)
+    if is_eval_mode:
+        online_status = "DISABLED (isolated frozen eval — no state load/save, zero adaptation updates)"
+    elif reset_online:
         adapter.reset_online()
         if state_p.exists():
             try:
                 state_p.unlink()
             except OSError:
                 pass
+        online_status = f"ENABLED (reset clean via --reset-online; state={state_p})"
         print("Reset Tier-1 online state (--reset-online).")
-    elif not game_mode and state_p.exists():
+    elif state_p.exists():
         if adapter.load_state(state_p):
+            online_status = (
+                f"ENABLED (restored {adapter.online_updates} updates, "
+                f"enrolled={adapter.enrolled_classes} from {state_p})"
+            )
             print(
                 f"Restored Tier-1 online state from {state_p} "
                 f"({adapter.online_updates} updates, enrolled={adapter.enrolled_classes})"
             )
+        else:
+            rej_reason = adapter.last_rejection_reason or "incompatible checkpoint"
+            online_status = f"ENABLED (ignored incompatible state {state_p}: {rej_reason}; clean start)"
+            print(f"[challenge] Ignored incompatible online state {state_p}: {rej_reason} (starting clean with 0 updates)")
+    else:
+        online_status = f"ENABLED (clean start, 0 updates; state={state_p})"
 
     rr = None
     if not no_viewer:
@@ -2207,11 +2284,23 @@ def run_paper_bag_challenge(
             if rr is not None:
                 log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, zero_pts, show_arrows=show_arrows)
 
-        run_mode = str(mode or "learn").strip().lower()
-        if run_mode not in ("learn", "eval"):
-            run_mode = "learn"
-        is_eval_mode = (run_mode == "eval")
         is_blind_now = True if (blind or cam_worker is None) else False
+        for line in _format_startup_summary_lines(
+            adapter,
+            model_path=model_p,
+            finger_specs=finger_specs,
+            n_pts_by_name=n_pts_by_name,
+            run_mode=run_mode,
+            is_eval_mode=is_eval_mode,
+            game_mode=game_mode,
+            is_blind=is_blind_now,
+            explore=explore,
+            min_touches=min_touches,
+            max_touches=max_touches,
+            votes=max(1, int(votes)),
+            online_status=online_status,
+        ):
+            print(line)
         latest_pred: Optional[BlindPrediction] = None
         latest_uncertain = False
         latest_runner_up = ""
@@ -2290,6 +2379,8 @@ def run_paper_bag_challenge(
                         online_state_path=state_p,
                         live_dataset_dir=live_dir,
                         live_saved=live_saved,
+                        is_eval_mode=is_eval_mode,
+                        online_status=online_status,
                     ),
                     media_type="text/markdown",
                 ),
@@ -2910,7 +3001,7 @@ def run_paper_bag_challenge(
                         continue
 
                     # Mode B: Blindfolded Tactile Classification (Active Exploration or Multi-Touch / Single-Touch)
-                    raw_pred = adapter.predict(ep)
+                    raw_pred = adapter.predict_frozen(ep) if is_eval_mode else adapter.predict(ep)
                     latest_faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
 
                     if explorer is not None:
@@ -3165,4 +3256,10 @@ def run_paper_bag_challenge(
             if game.phase != "stopped" and game.act("stop") == "error":
                 print("[GAME] Could not save final status.")
             game_view.close()
+        elif rr is not None:
+            try:
+                if hasattr(rr, "disconnect"):
+                    rr.disconnect()
+            except Exception:
+                pass
     return 0
