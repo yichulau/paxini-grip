@@ -92,6 +92,10 @@ class SpecimenIdentityError(ValueError):
     """Raised when a hierarchical specimen identifier or recording schema is invalid."""
 
 
+class MissingSpecimenAgeError(SpecimenIdentityError):
+    """Raised when a new specimen is scanned without AGE_H inside a stale or aged batch/checkpoint."""
+
+
 class CollectionStateError(RuntimeError):
     """Raised on an invalid collection state-machine transition."""
 
@@ -1082,6 +1086,8 @@ class HierarchicalCollectionStateMachine:
             cond = VerifiedCondition.parse(p["verified_condition"])
             prov = validate_ground_truth_provenance(p["label_provenance"])
             age_h = normalize_age_hours(p.get("age_hours", 0.0))
+            raw_batch_age = p.get("batch_age_hours")
+            batch_age_h = normalize_age_hours(raw_batch_age) if raw_batch_age is not None else None
             split_tag = validate_split_tag(str(p.get("split_tag", "train")))
             pack_id = normalize_pack_id(str(p.get("pack_id", "BKG01")))
             loaf_id = normalize_loaf_id(str(p.get("loaf_id", "L01")))
@@ -1094,6 +1100,8 @@ class HierarchicalCollectionStateMachine:
                 b["target_pieces"] = target_pieces
                 b["touches_per_piece"] = touches_per_piece
                 b["split_tag"] = split_tag
+                if batch_age_h is not None:
+                    b["batch_age_hours"] = batch_age_h
             else:
                 batches[bkey] = {
                     "bakery_id": bakery_id,
@@ -1106,6 +1114,7 @@ class HierarchicalCollectionStateMachine:
                     "target_pieces": target_pieces,
                     "touches_per_piece": touches_per_piece,
                     "split_tag": split_tag,
+                    "batch_age_hours": batch_age_h,
                     "next_piece_index": 1,
                     "completed_pieces_by_age": {},
                     "created_at_utc": at,
@@ -1443,6 +1452,9 @@ class HierarchicalCollectionStateMachine:
         cond = VerifiedCondition.parse(verified_condition)
         prov = validate_ground_truth_provenance(label_provenance)
         age_h = normalize_age_hours(age_hours if storage_duration_hours is None else storage_duration_hours)
+        explicit_batch_age = (
+            age_h if (storage_duration_hours is not None or float(age_hours) > 0.0) else None
+        )
         stag = validate_split_tag(split_tag)
         if int(target_pieces) < 1 or int(touches_per_piece) < 1:
             raise ValueError("target_pieces and touches_per_piece must be >= 1")
@@ -1474,6 +1486,7 @@ class HierarchicalCollectionStateMachine:
                 "target_pieces": int(target_pieces),
                 "touches_per_piece": int(touches_per_piece),
                 "age_hours": age_h,
+                "batch_age_hours": explicit_batch_age,
                 "split_tag": stag,
             },
         )
@@ -1551,6 +1564,7 @@ class HierarchicalCollectionStateMachine:
         else:
             existing_piece = self._state.get("pieces", {}).get(target_phys_id)
             if isinstance(existing_piece, Mapping):
+                # Re-selecting the SAME physical specimen keeps THAT specimen's own recorded age.
                 if existing_piece.get("last_age_hours") is not None:
                     eff_age = normalize_age_hours(existing_piece["last_age_hours"])
                 else:
@@ -1562,8 +1576,25 @@ class HierarchicalCollectionStateMachine:
                     ]
                     eff_age = normalize_age_hours(max(ckpt_ages) if ckpt_ages else 0.0)
             else:
-                # New specimen with no explicit age: NEVER inherit previous specimen's stale age!
-                eff_age = 0.0
+                # New specimen with no explicit AGE_H:
+                # 1. If the active batch itself carries an explicit paired-ageing age (> 0h), use it.
+                # 2. If the active batch is verified_stale OR the active checkpoint in this batch is
+                #    at an aged checkpoint (> 0h) without a batch-level age, REFUSE and require AGE_H
+                #    (never silently label a stale/aged specimen as 0h/fresh!).
+                # 3. Otherwise (no active aged/stale batch), default cleanly to 0.0 (0h).
+                batch_explicit_age = b.get("batch_age_hours")
+                batch_cond = str(b.get("verified_condition") or "").strip().lower()
+                active_age_h = float(self._state.get("active_age_hours", 0.0) or 0.0)
+                if batch_explicit_age is not None and float(batch_explicit_age) > 0.0:
+                    eff_age = normalize_age_hours(batch_explicit_age)
+                elif batch_cond == "verified_stale" or active_age_h > 0.0:
+                    raise MissingSpecimenAgeError(
+                        f"AGE_H is required for new specimen {target_phys_id!r} in "
+                        f"batch {b['batch_id']!r} (condition={batch_cond!r}, active_age_hours={active_age_h:g}h). "
+                        "Scan with explicit AGE_H (e.g. AGE_H=24/48/72)."
+                    )
+                else:
+                    eff_age = 0.0
 
         self._commit(
             "piece_selected",
@@ -1719,6 +1750,7 @@ __all__ = [
     "HIERARCHICAL_STATE_SCHEMA",
     "HierarchicalCollectionStateMachine",
     "HierarchicalTouchRecord",
+    "MissingSpecimenAgeError",
     "REQUIRED_SPECIMEN_RECORDING_FIELDS",
     "SpecimenIdentity",
     "SpecimenIdentityError",

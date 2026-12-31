@@ -163,6 +163,10 @@ _EN: Dict[str, str] = {
     "piece_touch_limit_detail": (
         "Piece {piece} reached {limit} touches this session. Scan the next bag ID to continue."
     ),
+    "specimen_age_required": "Age required (AGE_H). Scan bag with AGE_H.",
+    "specimen_age_required_detail": (
+        "Cannot record {piece} without AGE_H for a stale or aged batch. Scan with AGE_H=24/48/72."
+    ),
     "alert_recalibration_refused_under_load": (
         "Recalibration refused: the glove is under pressure. Open your hand and release the bread first."
     ),
@@ -327,6 +331,8 @@ _ZH: Dict[str, str] = {
     "single_class_interleave_warning": "同一类别已连续录制 {count} 次。请穿插其他面包种类或新鲜度。",
     "piece_touch_limit_reached": "该样品已达 {limit}/{limit} 次上限，请更换样品。",
     "piece_touch_limit_detail": "样品 {piece} 本场已达 {limit} 次触碰上限。请扫描下一个袋号继续。",
+    "specimen_age_required": "需要填写存放时长（AGE_H）。请带 AGE_H 重新扫描。",
+    "specimen_age_required_detail": "陈化或熟成批次必须提供 AGE_H 才能录制 {piece}。请使用 AGE_H=24/48/72 扫描。",
     "alert_recalibration_refused_under_load": "已拒绝重新校准：手套正在受压。请先张开手并松开面包。",
     "batch_none_selected": "尚未选择批次。",
     "batch_scan_prompt": "请扫描批次二维码或条形码以开始。",
@@ -491,6 +497,10 @@ _MS: Dict[str, str] = {
     "piece_touch_limit_reached": "Had kepingan dicapai ({limit}/{limit}). Tukar kepingan.",
     "piece_touch_limit_detail": (
         "Kepingan {piece} telah mencapai had {limit} sentuhan sesi ini. Imbas ID beg seterusnya."
+    ),
+    "specimen_age_required": "Umur diperlukan (AGE_H). Imbas beg dengan AGE_H.",
+    "specimen_age_required_detail": (
+        "Tidak boleh merekod {piece} tanpa AGE_H untuk kelompok basi/berumur. Imbas dengan AGE_H=24/48/72."
     ),
     "alert_recalibration_refused_under_load": (
         "Kalibrasi semula ditolak: sarung tangan sedang ditekan. Buka tangan dan lepaskan roti dahulu."
@@ -666,6 +676,10 @@ _ID: Dict[str, str] = {
     "piece_touch_limit_reached": "Batas {limit}/{limit} tercapai. Ganti roti.",
     "piece_touch_limit_detail": (
         "Potongan {piece} sudah {limit} sentuhan di sesi ini. Pindai ID bungkus lain untuk lanjut."
+    ),
+    "specimen_age_required": "Umur wajib diisi (AGE_H). Pindai ulang.",
+    "specimen_age_required_detail": (
+        "Tidak bisa merekam {piece} tanpa AGE_H untuk batch basi/berumur. Pindai dengan AGE_H=24/48/72."
     ),
     "alert_recalibration_refused_under_load": (
         "Kalibrasi ulang belum bisa: sarung tangan tertekan. Buka tangan, lepaskan roti dulu."

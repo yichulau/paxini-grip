@@ -666,16 +666,20 @@ def pack_negative_archive(
     worker_id: str,
     shift_id: str,
     mode: str = "worker_negatives",
+    include_quarantine: bool = False,
 ) -> Dict[str, Any]:
     """Package one isolated non-bread negative-control directory into a self-contained zip.
 
     Fail-closed guards:
       - Verifies every packed episode uses the ``NEG-`` recording ID and ``physical_specimen_id is None``
         (refuses to pack bread specimens into a negative archive).
-      - Writes ``negative_shift_meta.json`` (never bread ``manifest.json`` or ``shift_meta.json``)
-        with ``is_bread: false`` and ``dataset_partition: "negatives"``.
+      - Excludes ``quarantine/`` (REJECTED / REVIEW) and non-training-eligible negatives by default
+        (``include_quarantine=False``) so quarantined/rejected negatives are NEVER synced as
+        training-eligible GOLD negatives.
+      - Writes ``negative_shift_meta.json`` and a filtered ``negative_manifest.json`` (never bread
+        ``manifest.json`` or ``shift_meta.json``) with ``is_bread: false`` and ``dataset_partition: "negatives"``.
     """
-    from .negative_collection import is_negative_recording_id
+    from .negative_collection import NEGATIVE_MANIFEST_SCHEMA, is_negative_recording_id
 
     src = Path(neg_dir)
     if not src.exists():
@@ -685,8 +689,13 @@ def pack_negative_archive(
     content_hashes: List[str] = []
     qc_status_counts: Dict[str, int] = {}
     label_counts: Dict[str, int] = {}
+    included_files: List[Path] = []
+    manifest_entries: List[Dict[str, Any]] = []
+    excluded_quarantine_count = 0
 
     for meta_p in sorted(p for p in src.rglob("NEG-*_meta.json") if p.is_file()):
+        rel_parts = meta_p.relative_to(src).parts
+        in_quarantine = any(part.lower() == "quarantine" for part in rel_parts)
         raw = json.loads(meta_p.read_text(encoding="utf-8"))
         eid = str(raw.get("negative_recording_id") or raw.get("episode_id") or "")
         if not is_negative_recording_id(eid):
@@ -695,15 +704,44 @@ def pack_negative_archive(
             raise ValueError(
                 f"Refusing bread physical_specimen_id={raw.get('physical_specimen_id')!r} inside negative archive: {meta_p}"
             )
+        dq = raw.get("data_quality_status") if isinstance(raw.get("data_quality_status"), dict) else {}
+        qst = str(raw.get("qc_status") or dq.get("status") or "UNKNOWN").upper()
+        eligible = bool(
+            raw.get("training_eligible", dq.get("training_eligible", qst in ("GOLD", "SILVER")))
+        ) and qst in ("GOLD", "SILVER")
+        if (not include_quarantine) and (in_quarantine or not eligible):
+            excluded_quarantine_count += 1
+            continue
+
+        npz_p = meta_p.with_name(f"{eid}.npz")
+        if npz_p.is_file():
+            included_files.append(npz_p)
+        included_files.append(meta_p)
         episode_ids.append(eid)
         ch = str(raw.get("raw_tactile_sha256") or raw.get("content_sha256") or "")
         if ch:
             content_hashes.append(ch)
-        qst = str(raw.get("qc_status") or (raw.get("data_quality_status") or {}).get("status") or "UNKNOWN").upper()
         qc_status_counts[qst] = qc_status_counts.get(qst, 0) + 1
         nlbl = str(raw.get("negative_label") or "")
         if nlbl:
             label_counts[nlbl] = label_counts.get(nlbl, 0) + 1
+        manifest_entries.append({
+            "episode_id": eid,
+            "negative_recording_id": eid,
+            "negative_label": nlbl,
+            "is_bread": False,
+            "is_negative_control": True,
+            "physical_specimen_id": None,
+            "npz_file": npz_p.relative_to(src).as_posix() if npz_p.is_file() else raw.get("npz_file"),
+            "meta_file": meta_p.relative_to(src).as_posix(),
+            "qc_status": qst,
+            "training_eligible": eligible,
+            "raw_tactile_sha256": ch,
+            "captured_at": raw.get("captured_at", ""),
+        })
+
+    if (src / "manifest.json").exists():
+        raise ValueError(f"Refusing bread manifest.json inside negative directory {src}")
 
     out_zip = Path(out_zip)
     out_zip.parent.mkdir(parents=True, exist_ok=True)
@@ -712,20 +750,31 @@ def pack_negative_archive(
     files_written = 0
     try:
         with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for p in sorted(src.rglob("*")):
-                if p.is_file() and ".tmp." not in p.name and not p.name.endswith(".part"):
-                    if p.name == "manifest.json":
-                        raise ValueError(
-                            f"Refusing bread manifest.json inside negative directory {src}"
-                        )
-                    arc = p.relative_to(src).as_posix()
-                    zf.write(p, arcname=arc)
-                    files_written += 1
-                    if arc != "negative_shift_meta.json":
-                        content_fp_hasher.update(arc.encode("utf-8"))
-                        content_fp_hasher.update(b":")
-                        content_fp_hasher.update(_sha256_file(p).encode("utf-8"))
-                        content_fp_hasher.update(b"\n")
+            for p in sorted(set(included_files)):
+                arc = p.relative_to(src).as_posix()
+                zf.write(p, arcname=arc)
+                files_written += 1
+                content_fp_hasher.update(arc.encode("utf-8"))
+                content_fp_hasher.update(b":")
+                content_fp_hasher.update(_sha256_file(p).encode("utf-8"))
+                content_fp_hasher.update(b"\n")
+
+            filtered_manifest = {
+                "schema": NEGATIVE_MANIFEST_SCHEMA,
+                "is_bread": False,
+                "is_negative_control": True,
+                "dataset_partition": "negatives",
+                "training_eligible_only": not include_quarantine,
+                "excluded_quarantine_count": int(excluded_quarantine_count),
+                "episodes": manifest_entries,
+            }
+            man_bytes = json.dumps(filtered_manifest, indent=2).encode("utf-8")
+            zf.writestr("negative_manifest.json", man_bytes)
+            files_written += 1
+            content_fp_hasher.update(b"negative_manifest.json:")
+            content_fp_hasher.update(hashlib.sha256(man_bytes).hexdigest().encode("utf-8"))
+            content_fp_hasher.update(b"\n")
+
             neg_content_sha256 = content_fp_hasher.hexdigest()
             meta = {
                 "schema": "paxini_factory_negatives_v1",
@@ -737,6 +786,8 @@ def pack_negative_archive(
                 "shift_id": str(shift_id),
                 "mode": str(mode),
                 "episode_count": int(len(episode_ids)),
+                "excluded_quarantine_count": int(excluded_quarantine_count),
+                "training_eligible_only": not include_quarantine,
                 "episode_ids": episode_ids,
                 "content_hashes": content_hashes,
                 "qc_status_counts": dict(sorted(qc_status_counts.items())),

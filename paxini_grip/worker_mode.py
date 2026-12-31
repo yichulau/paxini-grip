@@ -76,6 +76,7 @@ from .sensor_health import (
 )
 from .specimen_identity import (
     HierarchicalCollectionStateMachine,
+    MissingSpecimenAgeError,
     SpecimenIdentity,
     SpecimenIdentityError,
     parse_physical_bag_id,
@@ -433,17 +434,30 @@ class PendingSyncQueue:
 
     @staticmethod
     def negative_dir_fingerprint(neg_dir: Path) -> Tuple[int, str]:
-        """Return ``(negative_count, deterministic_digest)`` for a negative-control directory."""
+        """Return ``(eligible_negative_count, deterministic_digest)`` for training-eligible negatives."""
         import hashlib
+        import json
 
         root = Path(neg_dir)
         if not root.exists() or not root.is_dir():
             return 0, ""
-        meta_files = sorted(p for p in root.rglob("NEG-*_meta.json") if p.is_file())
-        if not meta_files:
+        eligible_files: List[Path] = []
+        for mp in sorted(p for p in root.rglob("NEG-*_meta.json") if p.is_file()):
+            if any(part.lower() == "quarantine" for part in mp.relative_to(root).parts):
+                continue
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+                dq = raw.get("data_quality_status") if isinstance(raw.get("data_quality_status"), dict) else {}
+                qst = str(raw.get("qc_status") or dq.get("status") or "").upper()
+                elig = bool(raw.get("training_eligible", dq.get("training_eligible", qst in ("GOLD", "SILVER"))))
+                if elig and qst in ("GOLD", "SILVER"):
+                    eligible_files.append(mp)
+            except (OSError, ValueError):
+                continue
+        if not eligible_files:
             return 0, ""
         h = hashlib.sha256()
-        for mp in meta_files:
+        for mp in eligible_files:
             rel = mp.relative_to(root).as_posix()
             try:
                 raw_bytes = mp.read_bytes()
@@ -453,15 +467,7 @@ class PendingSyncQueue:
                 h.update(b"\n")
             except OSError:
                 continue
-        man_p = root / "negative_manifest.json"
-        if man_p.is_file():
-            try:
-                h.update(b"negative_manifest.json:")
-                h.update(hashlib.sha256(man_p.read_bytes()).hexdigest().encode("utf-8"))
-                h.update(b"\n")
-            except OSError:
-                pass
-        return len(meta_files), h.hexdigest()
+        return len(eligible_files), h.hexdigest()
 
     def enqueue_untracked_negatives(self, negatives_root: Path) -> int:
         """Discover and enqueue negative-control shift directories separately from bread shifts."""
@@ -956,6 +962,7 @@ class WorkerModeController:
         self.negative_session = negative_session
         self.on_negative_recorded = on_negative_recorded
         self.active_negative_label: Optional[str] = None
+        self._age_required_bag_id: Optional[str] = None
         self._session_last_class: Optional[Tuple[str, str]] = None
         self._session_class_streak: int = 0
         self.expected_fingers: Optional[Tuple[str, ...]] = (
@@ -1149,6 +1156,10 @@ class WorkerModeController:
             self.calibration.prompt_pinch_bread()
             if self.active_negative_label is not None:
                 self._set_instruction("pinch_bread", "action")
+                self._set_feedback("info", None)
+            elif self._age_required_bag_id is not None:
+                self._set_instruction("specimen_age_required", "warning")
+                self._set_guidance("specimen_age_required_detail", piece=self._age_required_bag_id)
                 self._set_feedback("info", None)
             else:
                 if self.hierarchy is not None:
@@ -1616,12 +1627,12 @@ class WorkerModeController:
                     sensor_faults=sorted(pinch.sensor_faults),
                     exploration_action=eff_neg_action,
                 )
-                if self.on_negative_recorded is not None:
-                    try:
-                        self.on_negative_recorded(neg_rec)
-                    except Exception as exc:
-                        self._event(f"negative sync hook failed: {exc}")
                 if neg_rec.training_eligible:
+                    if self.on_negative_recorded is not None:
+                        try:
+                            self.on_negative_recorded(neg_rec)
+                        except Exception as exc:
+                            self._event(f"negative sync hook failed: {exc}")
                     self.calibration.mark_sample_recorded()
                     self.audio.play("sample_accepted")
                     self._set_guidance(None)
@@ -1663,6 +1674,14 @@ class WorkerModeController:
         # (physical_specimen_id, age_tag) across app restarts.
         active_ident: Optional[SpecimenIdentity] = None
         if self.hierarchy is not None:
+            if self._age_required_bag_id is not None:
+                self.audio.play("error")
+                self._set_guidance("specimen_age_required_detail", piece=self._age_required_bag_id)
+                self._show_feedback("warning", "specimen_age_required", t_now)
+                self._event(
+                    f"pinch refused (AGE_H required for new specimen {self._age_required_bag_id}; do not record)"
+                )
+                return
             active_ident = self.hierarchy.active_identity()
             if active_ident is None:
                 self.audio.play("error")
@@ -2003,6 +2022,13 @@ class WorkerModeController:
             or active_b.get("bakery_id") != toko
             or active_b.get("batch_id") != task.batch_id
         ):
+            # Preserve an explicit batch-level age if the same batch_id already carried one;
+            # NEVER turn a single piece's storage_duration_hours into a batch-wide age.
+            inherited_batch_age = (
+                active_b.get("batch_age_hours")
+                if active_b is not None and active_b.get("batch_id") == task.batch_id
+                else None
+            )
             self.hierarchy.select_batch(
                 bakery_id=toko,
                 batch_id=task.batch_id,
@@ -2012,14 +2038,23 @@ class WorkerModeController:
                 verified_condition=task.verified_condition.value,
                 target_pieces=task.target_specimens,
                 label_provenance=task.label_provenance.value,
-                storage_duration_hours=(
-                    float(storage_duration_hours) if storage_duration_hours is not None else 0.0
-                ),
+                storage_duration_hours=inherited_batch_age,
                 start_first_piece=False,
             )
-        ident = self.hierarchy.select_physical_bag(
-            physical_bag_id, storage_duration_hours=storage_duration_hours
-        )
+        try:
+            ident = self.hierarchy.select_physical_bag(
+                physical_bag_id, storage_duration_hours=storage_duration_hours
+            )
+        except MissingSpecimenAgeError as exc:
+            self._age_required_bag_id = str(physical_bag_id).strip()
+            self.audio.play("error")
+            self._set_guidance("specimen_age_required_detail", piece=self._age_required_bag_id)
+            self._show_feedback("warning", "specimen_age_required", t_now)
+            msg_en = t("specimen_age_required_detail", "en", piece=self._age_required_bag_id)
+            msg_id = t("specimen_age_required_detail", "id", piece=self._age_required_bag_id)
+            self._event(f"age required ({exc}) | EN: {msg_en} | ID: {msg_id}")
+            return None
+        self._age_required_bag_id = None
         if exploration_action is not None:
             self.set_exploration_action(exploration_action)
         if self.phase == WorkerPhase.READY:
@@ -2139,7 +2174,11 @@ class WorkerModeController:
                 except ValueError:
                     age_in_batch_qr = None
             action_in_batch_qr = kv2.get("action") or kv2.get("exploration_action")
-        out_sel = self._after_selection(sel, t_now)
+        out_sel = self._after_selection(
+            sel,
+            t_now,
+            batch_age_hours=(age_in_batch_qr if not bag_in_batch_qr else None),
+        )
         if bag_in_batch_qr:
             self.select_physical_bag(
                 bag_in_batch_qr,
@@ -2151,19 +2190,35 @@ class WorkerModeController:
             self.set_exploration_action(action_in_batch_qr)
         return out_sel
 
-    def _after_selection(self, sel: BatchSelection, t_now: float) -> BatchSelection:
+    def _after_selection(
+        self,
+        sel: BatchSelection,
+        t_now: float,
+        *,
+        batch_age_hours: Optional[float] = None,
+    ) -> BatchSelection:
+        self._age_required_bag_id = None
         if self.hierarchy is not None:
             task = sel.task
             active_b = self.hierarchy.active_batch()
-            if active_b is None or active_b.get("batch_id") != task.batch_id:
+            if (
+                active_b is None
+                or active_b.get("batch_id") != task.batch_id
+                or (batch_age_hours is not None and active_b.get("batch_age_hours") != batch_age_hours)
+            ):
                 try:
                     self.hierarchy.select_batch(
-                        bakery_id=task.site_id or "toko_default",
+                        bakery_id=(
+                            active_b.get("bakery_id")
+                            if active_b is not None and active_b.get("batch_id") == task.batch_id
+                            else (task.site_id or "toko_default")
+                        ),
                         batch_id=task.batch_id,
                         product_identity=task.product.product_id,
                         verified_condition=task.verified_condition.value,
                         target_pieces=task.target_specimens,
                         label_provenance=task.label_provenance.value,
+                        storage_duration_hours=batch_age_hours,
                         start_first_piece=False,
                     )
                 except Exception as exc:

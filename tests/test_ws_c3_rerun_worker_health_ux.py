@@ -363,10 +363,10 @@ def test_worker_controller_calibration_interleave_prompt_three_touch_limit_and_p
     assert ctrl.guidance_key == "single_class_interleave_warning"
     assert t("single_class_interleave_warning", lang, count=3) in format_worker_instruction_markdown(ctrl.hud_snapshot())
 
-    # Interleave a different freshness state (verified_stale) -> records cleanly and clears streak warning!
+    # Interleave a different freshness state (verified_stale with explicit AGE_H=24) -> records cleanly and clears streak warning!
     bag_stale = "toko_jkt-BKG02-L02-P01"
     ctrl.handle_scan("PROD=baguette|BATCH=B20261231-MIX2|COND=verified_stale|TARGET=20", now=now)
-    ctrl.select_physical_bag(bag_stale, now=now)
+    ctrl.select_physical_bag(bag_stale, storage_duration_hours=24.0, now=now)
     ctrl.tick(now + 0.1)
     now += 0.12
     now = _pinch(now, 1.2)
@@ -610,29 +610,30 @@ def test_finding2_hud_touch_counter_matches_persisted_limit_and_never_exceeds_ma
 
 
 def test_finding4_new_specimen_never_inherits_previous_specimen_stale_age_label(tmp_path: Path):
-    """Finding 4: a newly selected specimen with no explicit age MUST NOT inherit the previous
-    specimen's or previous session's stale age tag (e.g. 24h). Re-selecting the SAME physical
-    specimen preserves THAT specimen's own recorded age.
+    """Finding 4 (fresh batch isolation + same-specimen age preservation):
+    - After a 24h session on P01, starting a NEW fresh/0h batch and bare-scanning a new specimen
+      P02 MUST NOT inherit the previous specimen's 24h age (gets 0h + verified_fresh).
+    - Re-selecting the SAME physical specimen P01 (no explicit age) preserves THAT specimen's
+      own recorded 24h age.
     """
     fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Ring-Tip")
     hier_dir = tmp_path / "age_hier"
     batch_dir = tmp_path / "age_batch"
     bag_old_24h = "toko_jkt-BKG01-L01-P01"
-    bag_new_same_batch = "toko_jkt-BKG01-L01-P02"
     bag_new_fresh_batch = "toko_jkt-BKG02-L01-P01"
     zero_pts = [(0, 0, 0)] * 85
 
     def _pts(lsb: int) -> list[tuple[int, int, int]]:
         return [(0, 0, lsb)] * 10 + [(0, 0, 0)] * 75
 
-    def _start(sess: str):
+    def _start(sess: str, lang: str = "id"):
         bs = BatchCollectionSession(batch_dir, worker_id="op_age")
         hi = HierarchicalCollectionStateMachine(hier_dir, worker_id="op_age", session_id=sess, glove_id="glove_win_01")
         sink = WorkerDatasetSink(tmp_path / f"shift_{sess}", device_id="glove_win_01", run_qc=True)
         cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05)
         ctrl = WorkerModeController(
             bs,
-            lang="id",
+            lang=lang,
             calibration=cal,
             quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05),
             episode_sink=sink,
@@ -671,7 +672,7 @@ def test_finding4_new_specimen_never_inherits_previous_specimen_stale_age_label(
         ctrl.tick(cur_t + 0.1)
         return cur_t + 0.12
 
-    # Session 1: record piece P01 explicitly at 24h
+    # Session 1: record piece P01 explicitly at 24h in stale batch AGE1
     ctrl1, hi1, sink1, now1 = _start("age_sess_1_24h")
     ctrl1.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-AGE1|COND=verified_stale|TARGET=20", now=now1)
     ctrl1.select_physical_bag(bag_old_24h, storage_duration_hours=24.0, now=now1)
@@ -681,38 +682,170 @@ def test_finding4_new_specimen_never_inherits_previous_specimen_stale_age_label(
     assert sink1.last_saved_meta["storage_duration_hours"] == 24.0
     assert sink1.last_saved_meta["age_hours"] == 24.0
 
-    # Session 2 (launch AFTER a 24h session): select a NEW piece P02 with NO explicit age -> MUST be 0h, NOT 24h!
-    ctrl2, hi2, sink2, now2 = _start("age_sess_2_new_piece")
-    ctrl2.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-AGE1|COND=verified_stale|TARGET=20", now=now2)
-    ident_new = ctrl2.select_physical_bag(bag_new_same_batch, now=now2)
-    assert ident_new is not None
-    assert ident_new.storage_duration_hours == 0.0
-    assert ident_new.age_tag == "H000"
+    # Launch 2 with newly bought FRESH batch (no explicit age) -> MUST be 0h + verified_fresh (never copies 24h!)
+    ctrl2, hi2, sink2, now2 = _start("age_sess_2_fresh_bread")
+    ctrl2.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-FRESH|COND=verified_fresh|TARGET=20", now=now2)
+    ident_fresh = ctrl2.select_physical_bag(bag_new_fresh_batch, now=now2)
+    assert ident_fresh is not None
+    assert ident_fresh.storage_duration_hours == 0.0
+    assert ident_fresh.age_tag == "H000"
     ctrl2.tick(now2 + 0.1)
     now2 += 0.12
-    now2 = _pinch(ctrl2, now2, 1.15)
-    assert sink2.last_saved_meta["physical_specimen_id"] == bag_new_same_batch
+    now2 = _pinch(ctrl2, now2, 1.25)
+    assert sink2.last_saved_meta["physical_specimen_id"] == bag_new_fresh_batch
     assert sink2.last_saved_meta["storage_duration_hours"] == 0.0
+    assert sink2.last_saved_meta["verified_condition"] == "verified_fresh"
 
-    # Re-selecting the SAME 24h physical specimen (no explicit age) preserves THAT specimen's own 24h age!
+    # Re-selecting the SAME 24h physical specimen in its batch (bare scan, no AGE_H) keeps ITS OWN 24h age!
+    ctrl2.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-AGE1|COND=verified_stale|TARGET=20", now=now2)
     ident_same = ctrl2.select_physical_bag(bag_old_24h, now=now2)
     assert ident_same is not None
     assert ident_same.physical_specimen_id == bag_old_24h
     assert ident_same.storage_duration_hours == 24.0
     assert ident_same.age_tag == "H024"
 
-    # Launch 3 with newly bought fresh bread (no explicit age) -> 0h + verified_fresh (never relabelled stale!)
-    ctrl3, hi3, sink3, now3 = _start("age_sess_3_fresh_bread")
-    ctrl3.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-FRESH|COND=verified_fresh|TARGET=20", now=now3)
-    ident_fresh = ctrl3.select_physical_bag(bag_new_fresh_batch, now=now3)
-    assert ident_fresh is not None
-    assert ident_fresh.storage_duration_hours == 0.0
-    ctrl3.tick(now3 + 0.1)
-    now3 += 0.12
-    now3 = _pinch(ctrl3, now3, 1.25)
-    assert sink3.last_saved_meta["physical_specimen_id"] == bag_new_fresh_batch
-    assert sink3.last_saved_meta["storage_duration_hours"] == 0.0
-    assert sink3.last_saved_meta["verified_condition"] == "verified_fresh"
+
+@pytest.mark.parametrize("lang", ["en", "id"])
+def test_finding4_aged_batch_and_verified_stale_bare_scan_require_age_h_or_use_explicit_batch_age(
+    tmp_path: Path, lang: str
+):
+    """Finding 4 (24h batch & verified_stale bare-scan regression tests):
+    1. A batch with an explicit 24h age (`select_batch(..., age_hours=24.0)` or batch QR `AGE_H=24`):
+       bare-scanning a new specimen P02 uses the batch's explicit 24h (`H024`), NEVER silently 0h!
+    2. A `COND=verified_stale` batch with NO batch-level `AGE_H`: bare-scanning new specimen P02
+       MUST be refused, ask for `AGE_H` in EN and Bahasa Indonesia, and MUST NOT record.
+    3. After scanning `BAG=toko-BKG01-L01-P01|AGE_H=24` inside a batch with no batch-level age,
+       bare-scanning a new specimen P02 (no `AGE_H`) MUST be refused (ask for `AGE_H` in EN/ID,
+       do NOT silently label 0h, do NOT record), until re-scanned with explicit `AGE_H`.
+    """
+    fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Ring-Tip")
+    zero_pts = [(0, 0, 0)] * 85
+
+    def _pts(lsb: int) -> list[tuple[int, int, int]]:
+        return [(0, 0, lsb)] * 10 + [(0, 0, 0)] * 75
+
+    # --- Case 1: State machine batch explicitly at 24h -> bare scan of new bag P02 returns H024 ---
+    sm = HierarchicalCollectionStateMachine(tmp_path / f"sm_24h_{lang}", worker_id="op_24")
+    sm.select_batch(
+        bakery_id="toko_jkt",
+        batch_id="B20261231-24H",
+        product_identity="white_sandwich_bread",
+        verified_condition="verified_stale",
+        age_hours=24.0,
+        start_first_piece=False,
+    )
+    ident_p2 = sm.select_physical_bag("toko_jkt-BKG01-L01-P02")
+    assert ident_p2.storage_duration_hours == 24.0
+    assert ident_p2.age_tag == "H024"
+
+    # Helper for controller scenarios
+    def _make_ctrl(tag: str):
+        bs = BatchCollectionSession(tmp_path / f"bs_{tag}_{lang}", worker_id="op_4")
+        hi = HierarchicalCollectionStateMachine(tmp_path / f"hi_{tag}_{lang}", worker_id="op_4")
+        sink = WorkerDatasetSink(tmp_path / f"sh_{tag}_{lang}", device_id="glove_win_01", run_qc=True)
+        cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05)
+        ctrl = WorkerModeController(
+            bs,
+            lang=lang,
+            calibration=cal,
+            quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05),
+            episode_sink=sink,
+            hierarchy=hi,
+            expected_fingers=fingers,
+        )
+        ctrl.on_glove_connected(fingers, now=0.0)
+        now = 0.02
+        for _ in range(10):
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=now,
+                    forces_n={f: (0.0, 0.0, 0.01) for f in fingers},
+                    distributed_lsb={f: zero_pts for f in fingers},
+                ),
+                now=now,
+            )
+            now += 0.02
+        ctrl.tick(now + 0.1)
+        now += 0.12
+        return ctrl, hi, sink, now
+
+    def _pinch(ctrl: WorkerModeController, start_t: float, scale: float) -> float:
+        cur_t = start_t
+        for fz in [x * scale for x in (0.7, 1.3, 2.0, 2.5, 2.6, 2.4, 2.1, 1.6, 1.0, 0.5)] + [0.01] * 10:
+            pts = _pts(int(round(10 * scale))) if fz >= 0.4 else zero_pts
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=cur_t,
+                    forces_n={f: (0.05, 0.0, fz) for f in fingers},
+                    distributed_lsb={f: pts for f in fingers},
+                ),
+                now=cur_t,
+            )
+            cur_t += 0.03
+        ctrl.tick(cur_t + 0.1)
+        return cur_t + 0.12
+
+    # --- Case 1b: Controller batch QR with explicit AGE_H=24 -> bare scan of P02 uses 24h ---
+    ctrl_b24, hi_b24, sink_b24, now = _make_ctrl("batch_qr_24h")
+    ctrl_b24.handle_scan(
+        "PROD=white_sandwich_bread|BATCH=B20261231-QR24|COND=verified_stale|AGE_H=24|TARGET=20",
+        now=now,
+    )
+    ctrl_b24.handle_scan("toko_jkt-BKG01-L01-P02", now=now)
+    assert hi_b24.active_identity() is not None
+    assert hi_b24.active_identity().storage_duration_hours == 24.0
+    assert hi_b24.active_identity().age_tag == "H024"
+    ctrl_b24.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(ctrl_b24, now, 1.0)
+    assert sink_b24.last_saved_meta["storage_duration_hours"] == 24.0
+
+    # --- Case 2: COND=verified_stale batch WITHOUT AGE_H -> bare scan REFUSED, asks for AGE_H, 0 recordings ---
+    ctrl_st, hi_st, sink_st, now = _make_ctrl("stale_no_age")
+    ctrl_st.handle_scan(
+        "PROD=white_sandwich_bread|BATCH=B20261231-STALE|COND=verified_stale|TARGET=20",
+        now=now,
+    )
+    ctrl_st.handle_scan("toko_jkt-BKG01-L01-P02", now=now)
+    assert ctrl_st.instruction_key == "specimen_age_required"
+    assert ctrl_st.guidance_key == "specimen_age_required_detail"
+    instr_md = format_worker_instruction_markdown(ctrl_st.hud_snapshot())
+    assert "AGE_H" in instr_md
+    assert t("specimen_age_required", lang) in instr_md
+    assert t("specimen_age_required_detail", lang, piece="toko_jkt-BKG01-L01-P02") in instr_md
+    # Attempting to pinch MUST NOT record!
+    ctrl_st.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(ctrl_st, now, 1.1)
+    assert sink_st.last_saved_meta is None
+    assert hi_st.summary()["total_accepted_touches"] == 0
+
+    # --- Case 3: BAG=...P01|AGE_H=24 followed by bare scan of P02 -> REFUSED (asks AGE_H), does NOT record 0h! ---
+    ctrl_ag, hi_ag, sink_ag, now = _make_ctrl("aged_ckpt_bare_p02")
+    ctrl_ag.handle_scan(
+        "PROD=white_sandwich_bread|BATCH=B20261231-PAIRED|COND=verified_fresh|TARGET=20",
+        now=now,
+    )
+    ctrl_ag.handle_scan("BAG=toko_jkt-BKG01-L01-P01|AGE_H=24", now=now)
+    assert hi_ag.active_identity().storage_duration_hours == 24.0
+    # Now bare-scan new specimen P02 without AGE_H -> MUST refuse and block recording!
+    ctrl_ag.handle_scan("toko_jkt-BKG01-L01-P02", now=now)
+    assert ctrl_ag.instruction_key == "specimen_age_required"
+    assert "AGE_H" in format_worker_instruction_markdown(ctrl_ag.hud_snapshot())
+    ctrl_ag.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(ctrl_ag, now, 1.1)
+    assert sink_ag.last_saved_meta is None
+    # Once re-scanned with explicit AGE_H=24, P02 records cleanly at 24h!
+    ctrl_ag.handle_scan("BAG=toko_jkt-BKG01-L01-P02|AGE_H=24", now=now)
+    assert hi_ag.active_identity().physical_specimen_id == "toko_jkt-BKG01-L01-P02"
+    assert hi_ag.active_identity().storage_duration_hours == 24.0
+    ctrl_ag.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(ctrl_ag, now, 1.2)
+    assert sink_ag.last_saved_meta["physical_specimen_id"] == "toko_jkt-BKG01-L01-P02"
+    assert sink_ag.last_saved_meta["storage_duration_hours"] == 24.0
+
 
 
 

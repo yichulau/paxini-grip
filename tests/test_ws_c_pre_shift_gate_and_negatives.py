@@ -1093,7 +1093,9 @@ def test_finding3_negative_sample_qc_npz_arrays_and_isolated_public_dataset_sync
     assert rec_bad.training_eligible is False
     assert "failed_sensor_communication" in rec_bad.qc_reason_codes
     assert "excessive_sensor_saturation" in rec_bad.qc_reason_codes
-    assert "quarantine/rejected" in str(rec_bad.data_ref)
+    bad_npz = Path(rec_bad.data_ref)
+    assert bad_npz.is_file()
+    assert bad_npz.parts[-3:-1] == ("quarantine", "rejected")
 
     # 3. Duplicate negative recording MUST be caught by QC (REJECTED, not GOLD)
     rec_dup = neg_sess.record_negative_episode(
@@ -1141,6 +1143,7 @@ def test_finding3_negative_sample_qc_npz_arrays_and_isolated_public_dataset_sync
     assert list(paths.shifts_dir.rglob("*.npz")) == []
 
     # 5. Dry-run push check targeting existing public repo (no network, no private repo)
+    # Quarantined/rejected negatives (3) MUST be excluded so only training-eligible GOLD negatives (2) sync!
     dry = push_negative_dataset(
         neg_shift_dir,
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
@@ -1151,7 +1154,9 @@ def test_finding3_negative_sample_qc_npz_arrays_and_isolated_public_dataset_sync
     assert dry["dry_run"] is True and dry["uploaded"] is False
     assert dry["repo_id"] == DEFAULT_PUBLIC_DATASET_REPO
     assert dry["remote_path"].startswith("negatives/") and dry["remote_path"].endswith(".zip")
-    assert dry["episode_count"] == 5
+    assert dry["episode_count"] == 2
+    assert dry["excluded_quarantine_count"] == 3
+    assert dry["qc_status_counts"] == {"GOLD": 2}
 
     # 6. Local staging end-to-end sync through sync_worker_pending_shifts (public repo, separate from shifts/)
     staging = LocalStagingHFBackend(tmp_path / "hf_staging")
@@ -1175,7 +1180,7 @@ def test_finding3_negative_sample_qc_npz_arrays_and_isolated_public_dataset_sync
         push_negative_fn=_local_push_neg,
     )
     assert sync_res["ok"] is True
-    assert sync_res["discovered_untracked_negatives"] == 5
+    assert sync_res["discovered_untracked_negatives"] == 2
     assert sync_res["pending_after"] == 0
     # Repo stays public (visibility untouched) and archive lives strictly under negatives/, NOT shifts/
     assert staging.repo_info(repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset").private is False
@@ -1183,6 +1188,23 @@ def test_finding3_negative_sample_qc_npz_arrays_and_isolated_public_dataset_sync
     assert len(remote_files) == 1
     assert remote_files[0].startswith("negatives/") and remote_files[0].endswith(".zip")
     assert not any(rf.startswith("shifts/") for rf in remote_files)
+
+    # Verify the synced zip archive contains ZERO quarantine/rejected/review files!
+    import zipfile
+
+    uploaded_zip = staging.download_file(
+        repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset", filename=remote_files[0]
+    )
+    with zipfile.ZipFile(uploaded_zip, "r") as zf:
+        names_in_zip = zf.namelist()
+        assert not any("quarantine" in n.lower() for n in names_in_zip)
+        assert not any(rec_bad.negative_recording_id in n for n in names_in_zip)
+        assert not any(rec_dup.negative_recording_id in n for n in names_in_zip)
+        assert not any(rec_air_short.negative_recording_id in n for n in names_in_zip)
+        shift_meta_doc = json.loads(zf.read("negative_shift_meta.json").decode("utf-8"))
+        assert shift_meta_doc["episode_count"] == 2
+        assert shift_meta_doc["excluded_quarantine_count"] == 3
+        assert shift_meta_doc["qc_status_counts"] == {"GOLD": 2}
 
     # Bread shift downloader (pull_all_shifts) MUST NOT ingest negative archives as bread shifts!
     pulled = pull_all_shifts(
