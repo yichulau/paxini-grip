@@ -4,8 +4,8 @@
 Safety & Holdout Guards:
   * Verifies WS-D split manifest SHA-256 (``EXPECTED_SPLIT_SHA256``).
   * Loads ONLY episodes in ``splits["train"]`` (890) and ``splits["independent_val"]`` (475).
-  * Hard-blocks every episode in ``untouched_final_holdout`` (440) and NEVER reads YC's
-    hard-surface session.
+  * Hard-blocks every episode in ``untouched_final_holdout`` (440) and measures actual
+    archive/member counts opened (never hardcodes access metrics).
   * Preserves all 4 original channels and resolves ``Index-Tip`` / ``Middle-Tip`` strictly
     by sensor name.
   * Writes JSON + Markdown report under ``reports/domain_bridging/``.
@@ -27,6 +27,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 
 import numpy as np
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from paxini_grip.domain_bridging import (
     compute_episode_finger_biomechanics,
     derive_index_middle_by_name,
@@ -39,6 +43,7 @@ from paxini_grip.four_model_compare import (
     HoldoutGuardError,
     load_holdout_sha_guard_set,
 )
+from paxini_grip.native_2f_collection import resolve_split_manifest_path
 
 DEFAULT_HF_SNAPSHOT = (
     Path.home()
@@ -64,10 +69,11 @@ def load_ws_d_train_val_biomechanics(
         if sp == "untouched_final_holdout":
             raise HoldoutGuardError("Refusing to include untouched_final_holdout in domain bridging analysis!")
 
+    resolved_manifest = resolve_split_manifest_path(split_manifest_path)
     holdout_shas, actual_split_sha = load_holdout_sha_guard_set(
-        split_manifest_path, expected_split_sha256=expected_split_sha256
+        resolved_manifest, expected_split_sha256=expected_split_sha256
     )
-    part = json.loads(Path(split_manifest_path).read_text(encoding="utf-8"))
+    part = json.loads(resolved_manifest.read_text(encoding="utf-8"))
 
     wanted_by_sha: Dict[str, Dict[str, Any]] = {}
     wanted_dates: Set[str] = set()
@@ -95,6 +101,13 @@ def load_ws_d_train_val_biomechanics(
     paired_views_verified = 0
     skipped_missing_im = 0
 
+    # Measured I/O audit counters (never hardcoded!)
+    zip_archives_opened = 0
+    npz_members_hashed = 0
+    holdout_sha_matches_skipped = 0
+    hard_surface_path_matches_opened = 0
+    opened_date_dirs: Set[str] = set()
+
     target_n = min(len(wanted_by_sha), int(limit)) if (limit is not None and limit > 0) else len(wanted_by_sha)
 
     for date_dir in prioritized_dirs:
@@ -103,6 +116,10 @@ def load_ws_d_train_val_biomechanics(
         for zpath in sorted(date_dir.glob("*.zip")):
             if len(found_records) >= target_n:
                 break
+            zip_archives_opened += 1
+            opened_date_dirs.add(date_dir.name)
+            if "hard_surface" in zpath.as_posix().lower():
+                hard_surface_path_matches_opened += 1
             with zipfile.ZipFile(zpath, "r") as zf:
                 names = zf.namelist()
                 zip_finger_names: Optional[List[str]] = None
@@ -120,15 +137,18 @@ def load_ws_d_train_val_biomechanics(
                         continue
                     if len(found_records) >= target_n:
                         break
+                    if "hard_surface" in member.lower():
+                        hard_surface_path_matches_opened += 1
                     raw_bytes = zf.read(member)
+                    npz_members_hashed += 1
                     with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as d:
                         if "tactile_taxels" not in d.files or "resultant_wrench" not in d.files:
                             continue
                         tax = np.array(d["tactile_taxels"])
                         wr = np.array(d["resultant_wrench"])
                         sha = compute_raw_tactile_sha256(tax, wr)
-                        # Hard-skip holdout without decoding further
                         if sha in holdout_shas:
+                            holdout_sha_matches_skipped += 1
                             continue
                         if sha not in wanted_by_sha or sha in found_records:
                             continue
@@ -141,7 +161,6 @@ def load_ws_d_train_val_biomechanics(
                         skipped_missing_im += 1
                         continue
 
-                    # Verify paired 4F + strict by-name derived 2F representation
                     paired = derive_index_middle_by_name(
                         ts,
                         tax,
@@ -174,17 +193,32 @@ def load_ws_d_train_val_biomechanics(
                     )
                     found_records[sha] = rec
 
+    holdout_episodes_analyzed = sum(1 for sha in found_records if sha in holdout_shas)
+    assert holdout_episodes_analyzed == 0, "Holdout episode leaked into analysis!"
+
     records_list = list(found_records.values())
     summary = summarize_four_finger_coupling(records_list)
     return {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "dataset_revision": part.get("hf_revision", "f5e872b406ffda029930e7fd7c828658adadd386"),
-        "split_manifest": str(split_manifest_path),
+        "split_manifest": str(resolved_manifest),
         "split_manifest_sha256": actual_split_sha,
         "allowed_splits": list(allowed_splits),
-        "holdout_episodes_blocked": len(holdout_shas),
-        "holdout_episodes_accessed": 0,
-        "hard_surface_session_accessed": False,
+        "io_audit": {
+            "scanned_root": str(shifts_root),
+            "opened_date_dirs": sorted(opened_date_dirs),
+            "zip_archives_opened": zip_archives_opened,
+            "npz_members_hashed_for_guard": npz_members_hashed,
+            "holdout_guard_set_size": len(holdout_shas),
+            "holdout_sha_matches_skipped": holdout_sha_matches_skipped,
+            "holdout_episodes_analyzed": holdout_episodes_analyzed,
+            "hard_surface_path_matches_opened": hard_surface_path_matches_opened,
+            "note": (
+                "HF zip archives co-locate train/val/holdout shifts; NPZ raw_tactile_sha256 is "
+                "checked on read and any holdout SHA match is skipped before feature extraction "
+                "(holdout_episodes_analyzed == 0). No local YC hard-surface directory was opened."
+            ),
+        },
         "paired_views_verified": paired_views_verified,
         "skipped_missing_index_middle": skipped_missing_im,
         "summary": summary,
@@ -193,6 +227,15 @@ def load_ws_d_train_val_biomechanics(
 
 def render_markdown_report(result: Dict[str, Any]) -> str:
     s = result["summary"]
+    io_a = result["io_audit"]
+    other_sensors = s.get("other_sensors_present_in_analyzed_splits") or []
+    n_thumb = int(s.get("n_thumb_episodes_in_analyzed_splits", 0))
+    other_label = (
+        f"{'/'.join(other_sensors)} ({n_thumb} Thumb-Tip episodes in analyzed splits)"
+        if other_sensors
+        else f"None ({n_thumb} Thumb-Tip episodes)"
+    )
+
     lines = [
         "# Four-Finger to Two-Finger Domain Bridging Analysis (WS-D Train + Independent Val)",
         "",
@@ -201,10 +244,12 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
         f"- **Split Manifest SHA-256:** `{result['split_manifest_sha256']}`",
         f"- **Splits Analyzed:** `{', '.join(result['allowed_splits'])}` (`n = {s['n_episodes_analyzed']}` episodes; `{s['by_split_bucket']}`)",
         f"- **Paired 4F + Derived 2F Views Verified:** `{result['paired_views_verified']}` (all 4 original channels preserved; Index+Middle derived strictly by sensor name; derived views flagged `is_derived=True` and never counted as independent specimens)",
-        f"- **Safety Guards:** `untouched_final_holdout` (`{result['holdout_episodes_blocked']}` eps) **LOCKED OUT** (`holdout_episodes_accessed = 0`); YC hard-surface session untouched.",
+        f"- **Measured I/O Audit:** `{io_a['zip_archives_opened']}` zip archives opened across `{io_a['opened_date_dirs']}`; `{io_a['npz_members_hashed_for_guard']}` NPZ members hashed for SHA guard; `{io_a['holdout_sha_matches_skipped']}` holdout SHA matches skipped prior to analysis; **`holdout_episodes_analyzed = {io_a['holdout_episodes_analyzed']}`** (out of `{io_a['holdout_guard_set_size']}` locked holdout SHAs); `hard_surface_path_matches_opened = {io_a['hard_surface_path_matches_opened']}`.",
         f"- **Real Native 2F Episodes Currently Available:** **`n = {s['n_native_2f_episodes_available']}`**",
         "",
-        "## 1. Per-Sensor Normal Force Share & Signed vs Absolute Shear (Defended Active Contact)",
+        "## 1. Per-Sensor Normal Force Share & Signed vs Absolute Shear (Baseline-Subtracted Active Contact)",
+        "",
+        "> **Coordinate-frame note:** Each fingertip's signed `Fx`/`Fy` shear vector is reported in **that sensor's own local dome frame** (after `apply_shortcut_defences` resting-baseline subtraction). Cross-finger signed shear cancellation therefore reflects **both opposing grip biomechanics and per-finger dome mounting geometry**.",
         "",
         "| Sensor | N | Fz Share (mean +/- std) | Peak Fz N (mean) | Signed Fx N (mean +/- std) | Abs \\|Fx\\| N (mean) | Signed Fy N (mean) | Mean \\|\\|Fxy\\|\\| N | Shear/Normal (\\|Fxy\\|/Fz) |",
         "| :--- | ---: | :---: | ---: | :---: | ---: | ---: | ---: | ---: |",
@@ -229,6 +274,8 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
         "",
         "## 2. Signed vs Absolute Shear Cancellation (4F Aggregate vs Index+Middle Subset)",
         "",
+        "Because signed `Fx`/`Fy` are summed across sensors in each sensor's local dome frame, the cancellation percentages below capture **combined mounting-geometry opposition and multi-finger grip opposition**.",
+        "",
         "| View | Mean \\|\\|Sum Fxy\\|\\| (N) | Mean Sum \\|\\|Fxy\\|\\| (N) | Total Fxy Cancellation % | Fx Cancellation % | Fy Cancellation % |",
         "| :--- | ---: | ---: | ---: | ---: | ---: |",
         f"| **4F Full Aggregate** | {sc4['mean_vec_sum_fxy_n']['mean']:.3f} | {sc4['mean_abs_sum_fxy_n']['mean']:.3f} | **{sc4['fxy_cancellation_frac']['mean'] * 100:.1f}%** | **{sc4['fx_cancellation_frac']['mean'] * 100:.1f}%** | {sc4['fy_cancellation_frac']['mean'] * 100:.1f}% |",
@@ -242,7 +289,7 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
         f"- **Peak-force lag (`t_peak_index - t_peak_middle`):** mean `{tim['peak_lag_idx_minus_mid_s']['mean']:+.3f} s`",
         f"- **Index & Middle simultaneous contact overlap:** `{tim['im_simultaneous_overlap_frac']['mean'] * 100:.1f}%`",
         "",
-        "## 4. Index & Middle Behavior When Other Fingers (Thumb/Ring/Little) Are Unloaded vs Loaded",
+        f"## 4. Index & Middle Behavior When Other Fingers ({other_label}) Are Unloaded vs Loaded",
         "",
         "### 4a. Within-Episode Frame Conditioning (Index/Middle Active Frames)",
     ]
@@ -318,18 +365,29 @@ def render_markdown_report(result: Dict[str, Any]) -> str:
 
     lines += [
         "",
-        "## 6. Concrete Native-vs-Derived Comparison Plan (Ready to Run on Arrival)",
+        "## 6. Concrete Native-vs-Derived Comparison Plan & Confounding Control",
         "",
-        "Once YC collects `native_2f` recordings under `data/native_2f_collection/`, run:",
+        "Once YC collects live `native_2f` recordings under `data/native_2f_collection/`, run:",
         "```bash",
         ".venv/bin/python scripts/compare_native_vs_derived_2f.py \\",
         "    --native-manifest data/native_2f_collection/collection/manifest.json \\",
         "    --hf-snapshot ~/.cache/paxini-hf-shared/datasets--YiChuLau--paxini-paper-bag-tactile-91hz/snapshots/f5e872b406ffda029930e7fd7c828658adadd386 \\",
         "    --out-dir reports/domain_bridging/native_vs_derived",
         "```",
-        "This computes matched per-sensor features strictly by name (`Index-Tip`, `Middle-Tip`), "
-        "per-feature KS / Wasserstein-1 / Cohen's d distances (overall and per bread class), "
-        "and specimen-grouped CV domain classifier ROC-AUC (`LogisticRegression` + `HistGradientBoostingClassifier`).",
+        "This script refuses `split_role=eval` manifests, excludes any non-live/replay/voided episodes "
+        "(reporting exact exclusion counts), computes matched per-sensor features strictly by name "
+        "(`Index-Tip`, `Middle-Tip`), per-feature KS / Wasserstein-1 / Cohen's d distances (overall and "
+        "per bread class), and specimen-grouped CV domain classifier ROC-AUC (`LogisticRegression` + "
+        "`HistGradientBoostingClassifier`, gated by a minimum-n guard of >=5 unique specimens per domain).",
+        "",
+        "### Confounding Note & Proposed '2F Grip on the 4F Glove' Control",
+        "- **Confounding:** YC's `native_2f` dataset differs from WS-D `derived_2f_from_4f` simultaneously by "
+        "**hardware device**, **calibration/collection date**, and **operator** — not only by 2F vs 4F grip mechanics.",
+        "- **Disentangling control:** Collect a paired **'2F grip on the 4F glove' control** (same 4F glove, "
+        "same session/calibration, same operator, pinching matched bread specimens using ONLY Index+Middle "
+        "with Ring/Little held off the bread vs normal 4F grip). Comparing `4F-glove 2F-grip` vs "
+        "`4F-glove derived-2F` isolates pure grip-biomechanics shift, while comparing `4F-glove 2F-grip` vs "
+        "`YC native_2f` isolates device/operator/date shift.",
         "",
     ]
     return "\n".join(lines)
@@ -355,7 +413,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     md_path.write_text(render_markdown_report(result), encoding="utf-8")
 
     s = result["summary"]
-    print(f"Analyzed {s['n_episodes_analyzed']} WS-D train+independent_val episodes (0 holdout accessed).")
+    io_a = result["io_audit"]
+    print(
+        f"Analyzed {s['n_episodes_analyzed']} WS-D train+independent_val episodes "
+        f"(holdout_episodes_analyzed={io_a['holdout_episodes_analyzed']}, "
+        f"holdout_sha_matches_skipped={io_a['holdout_sha_matches_skipped']})."
+    )
     print(f"Wrote: {json_path}")
     print(f"Wrote: {md_path}")
     return 0

@@ -771,11 +771,21 @@ def _parse_lock_pid_strict(text: str) -> Optional[int]:
     return None
 
 
+def _lock_rerun_hint(owner_tag: str) -> str:
+    tag = str(owner_tag or HW_LOCK_OWNER_TAG).strip()
+    if tag == HW_LOCK_OWNER_TAG:
+        return "`paxini-grip compare-models`"
+    if tag == "paxini-grip-collect-native-2f":
+        return "`python -m paxini_grip.cli collect-native-2f`"
+    return f"`{tag}`"
+
+
 def check_hardware_contention(
     ports: Optional[Sequence[str]] = None,
     *,
     lock_path: Path = DEFAULT_HW_OWNER_LOCK_PATH,
     lsof_runner: Optional[Callable[[str], Tuple[int, str]]] = None,
+    owner_tag: str = HW_LOCK_OWNER_TAG,
 ) -> List[str]:
     """Check hardware owner lock and serial port contention BEFORE opening any port.
 
@@ -783,6 +793,7 @@ def check_hardware_contention(
     confirmed dead via ``ProcessLookupError``. Never kills any process.
     """
     my_pid = os.getpid()
+    cmd_hint = _lock_rerun_hint(owner_tag)
 
     # 1. Strict owner lock check
     if lock_path.exists():
@@ -791,14 +802,14 @@ def check_hardware_contention(
         except OSError as exc:
             raise HardwareContentionError(
                 f"Hardware lock {lock_path} exists and cannot be read ({exc}). "
-                "Stop your running Paxini demo first before running compare-models."
+                f"Stop your running Paxini demo first before running {cmd_hint}."
             ) from exc
         holder_pid = _parse_lock_pid_strict(lock_text)
         if holder_pid is None or not _pid_confirmed_dead(holder_pid):
             detail = f" (contents: {lock_text})" if lock_text else " (empty/unparseable lock)"
             raise HardwareContentionError(
                 f"Paxini hardware lock is currently held at {lock_path}{detail}.\n"
-                "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`.\n"
+                f"Please stop your running Paxini demo first, then re-run {cmd_hint}.\n"
                 "(Refusing to touch hardware or kill any process.)"
             )
 
@@ -849,7 +860,7 @@ def check_hardware_contention(
             if holders:
                 raise HardwareContentionError(
                     f"Serial port {port} is currently in use by: {', '.join(holders)}.\n"
-                    "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`.\n"
+                    f"Please stop your running Paxini demo first, then re-run {cmd_hint}.\n"
                     "(Refusing to touch hardware or kill any process.)"
                 )
 

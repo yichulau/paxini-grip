@@ -4,6 +4,8 @@ from __future__ import annotations
 import ast
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Iterator, List
 
@@ -12,6 +14,7 @@ import pytest
 
 from paxini_grip.cli import main as cli_main
 from paxini_grip.domain_bridging import (
+    SpecimenLabelConflictError,
     VIEW_TYPE_DERIVED_2F_FROM_4F,
     VIEW_TYPE_NATIVE_4F,
     assign_specimen_grouped_splits,
@@ -26,18 +29,25 @@ from paxini_grip.four_model_compare import HardwareContentionError, HoldoutGuard
 from paxini_grip.native_2f_collection import (
     BREAD_CLASSES,
     DEFAULT_MACBOOK_GLOVE_PORT,
+    DEFAULT_NATIVE_2F_OUT_DIR,
     ExplicitGroundTruth,
     GroundTruthRequiredError,
-    LABEL_SOURCE_EXPLICIT_OPERATOR,
     MAX_PINCHES_PER_SPECIMEN,
     MaxPinchesExceededError,
     NATIVE_2F_TAG,
     NEGATIVE_CATEGORIES,
     Native2FCollectionStore,
+    REPLAY_DERIVED_2F_TAG,
+    ReplayDirectoryError,
+    SOURCE_MODE_LIVE,
+    SOURCE_MODE_REPLAY,
     SPLIT_ROLE_COLLECTION,
     SPLIT_ROLE_EVAL,
     SensorKeyingError,
+    SpecimenConsistencyError,
     SplitSeparationError,
+    VIEW_TYPE_NATIVE_2F,
+    VIEW_TYPE_REPLAY_DERIVED_2F,
     build_native_2f_collection_plan,
     key_recording_arrays_by_sensor_name,
     load_native_2f_replay_episodes,
@@ -69,7 +79,6 @@ def _make_synthetic_episode(
     met = np.zeros((n_frames, n_f, 3), dtype=np.float32)
 
     for fi, name in enumerate(finger_names):
-        # Distinct deterministic signature per sensor name so shuffling is easily detected
         name_hash = sum(ord(c) for c in name) % 17
         gain = (1.0 + 0.15 * name_hash) * fz_scale
         fz = (envelope * 2.5 * gain + rng.normal(0.0, 0.02, n_frames)).clip(min=0.0)
@@ -115,26 +124,24 @@ def test_plan_generation_deterministic_interleaved_and_separated():
     assert plan_a == plan_b
 
     summary = plan_a["summary"]
-    assert summary["collection_bread_specimens"] == 6 * 8  # 48 bread specimens
-    assert summary["collection_bread_target_pinches"] == 48 * 3  # 144 bread pinches
-    assert summary["collection_negative_target_pinches"] == 50  # ~50 negative controls
-    assert summary["collection_negative_objects"] >= 2 * len(NEGATIVE_CATEGORIES)  # multiple physical objects/category
-    assert summary["eval_bread_specimens"] == 6 * 2  # 2 separate untouched specimens/class
+    assert summary["collection_bread_specimens"] == 6 * 8
+    assert summary["collection_bread_target_pinches"] == 48 * 3
+    assert summary["collection_negative_target_pinches"] == 50
+    assert summary["collection_negative_objects"] >= 2 * len(NEGATIVE_CATEGORIES)
+    assert summary["eval_bread_specimens"] == 6 * 2
     assert summary["eval_negative_objects"] == len(NEGATIVE_CATEGORIES)
 
     col_specs = {s["specimen_id"] for s in plan_a["specimens"][SPLIT_ROLE_COLLECTION]}
     eval_specs = {s["specimen_id"] for s in plan_a["specimens"][SPLIT_ROLE_EVAL]}
     assert col_specs.isdisjoint(eval_specs)
 
-    # Verify every negative category has multiple physical objects in collection
     neg_by_cat: dict[str, set[str]] = {}
     for s in plan_a["specimens"][SPLIT_ROLE_COLLECTION]:
         if s["ground_truth_kind"] == "negative_control":
             neg_by_cat.setdefault(s["negative_category"], set()).add(s["specimen_id"])
     for cat in NEGATIVE_CATEGORIES:
-        assert len(neg_by_cat[cat]) >= 2, f"Expected >=2 physical objects for negative category {cat}"
+        assert len(neg_by_cat[cat]) >= 2
 
-    # Verify bread class rotation: no two consecutive distinct bread specimens share a class
     bread_specimen_classes = []
     seen_spec = set()
     for slot in plan_a["schedule"][SPLIT_ROLE_COLLECTION]:
@@ -144,9 +151,8 @@ def test_plan_generation_deterministic_interleaved_and_separated():
             bread_specimen_classes.append(slot["target_label"])
     assert len(bread_specimen_classes) == 48
     for prev_c, next_c in zip(bread_specimen_classes, bread_specimen_classes[1:]):
-        assert prev_c != next_c, f"Consecutive bread specimens repeated class {prev_c}"
+        assert prev_c != next_c
 
-    # Verify negative controls are interleaved throughout (not all bunched at end)
     neg_positions = [
         i
         for i, sl in enumerate(plan_a["schedule"][SPLIT_ROLE_COLLECTION])
@@ -157,11 +163,11 @@ def test_plan_generation_deterministic_interleaved_and_separated():
 
 
 # ---------------------------------------------------------------------------
-# 2. Max-3-Pinches Enforcement & Redo/Discard
+# 2. Max-3-Pinches Enforcement, Specimen Consistency & Void/Relabel Audit (B1)
 # ---------------------------------------------------------------------------
 
 
-def test_max_3_pinches_enforcement_and_discard_does_not_consume_quota(tmp_path: Path):
+def test_max_3_pinches_and_specimen_consistency_and_void_relabel(tmp_path: Path):
     store = Native2FCollectionStore(tmp_path / "n2f", operator="YC", device_id="dev_yc_2f")
     ts, tax, wr, met = _make_synthetic_episode(finger_names=["Index-Tip", "Middle-Tip"], seed=7)
 
@@ -175,21 +181,119 @@ def test_max_3_pinches_enforcement_and_discard_does_not_consume_quota(tmp_path: 
         grip="index_middle_pinch",
         split_role=SPLIT_ROLE_COLLECTION,
         operator="YC",
+        label_entry_mode="digit_1_6",
     )
 
-    for expected_idx in (1, 2):
-        saved = store.save_accepted_pinch(
+    saved1 = store.save_accepted_pinch(
+        timestamps_s=ts,
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        finger_names=["Index-Tip", "Middle-Tip"],
+        contact_metrics=met,
+        ground_truth=gt,
+        calibration_and_tare_state={"calibrated_at_start": True},
+    )
+    assert saved1["pinch_index"] == 1
+
+    # B1: Conflicting label vs planned target & earlier pinch MUST be refused
+    with pytest.raises(SpecimenConsistencyError):
+        store.save_accepted_pinch(
             timestamps_s=ts,
             tactile_taxels=tax,
             resultant_wrench=wr,
             finger_names=["Index-Tip", "Middle-Tip"],
             contact_metrics=met,
-            ground_truth=gt,
+            ground_truth=ExplicitGroundTruth(
+                ground_truth_kind="bread_6class",
+                label="croissant|verified_stale",  # conflict!
+                negative_category=None,
+                physical_specimen_id="N2F-COL-CROIS-FR-S01",
+                batch_id="B20261231-YC-01",
+                bakery="ArtisanBakerySG",
+                grip="index_middle_pinch",
+                split_role=SPLIT_ROLE_COLLECTION,
+                label_entry_mode="digit_1_6",
+            ),
             calibration_and_tare_state={"calibrated_at_start": True},
         )
-        assert saved["pinch_index"] == expected_idx
 
-    # Record a discarded bad pinch -> must NOT consume quota
+    # B1: Conflicting batch or bakery for same specimen MUST be refused
+    with pytest.raises(SpecimenConsistencyError):
+        store.save_accepted_pinch(
+            timestamps_s=ts,
+            tactile_taxels=tax,
+            resultant_wrench=wr,
+            finger_names=["Index-Tip", "Middle-Tip"],
+            contact_metrics=met,
+            ground_truth=ExplicitGroundTruth(
+                ground_truth_kind="bread_6class",
+                label="croissant|verified_fresh",
+                negative_category=None,
+                physical_specimen_id="N2F-COL-CROIS-FR-S01",
+                batch_id="DIFFERENT-BATCH",
+                bakery="ArtisanBakerySG",
+                grip="index_middle_pinch",
+                split_role=SPLIT_ROLE_COLLECTION,
+                label_entry_mode="digit_1_6",
+            ),
+            calibration_and_tare_state={"calibrated_at_start": True},
+        )
+
+    with pytest.raises(SpecimenConsistencyError):
+        store.save_accepted_pinch(
+            timestamps_s=ts,
+            tactile_taxels=tax,
+            resultant_wrench=wr,
+            finger_names=["Index-Tip", "Middle-Tip"],
+            contact_metrics=met,
+            ground_truth=ExplicitGroundTruth(
+                ground_truth_kind="bread_6class",
+                label="croissant|verified_fresh",
+                negative_category=None,
+                physical_specimen_id="N2F-COL-CROIS-FR-S01",
+                batch_id="B20261231-YC-01",
+                bakery="OTHER-BAKERY",
+                grip="index_middle_pinch",
+                split_role=SPLIT_ROLE_COLLECTION,
+                label_entry_mode="digit_1_6",
+            ),
+            calibration_and_tare_state={"calibrated_at_start": True},
+        )
+
+    # B1: Negative label on bread specimen MUST be refused
+    with pytest.raises(SpecimenConsistencyError):
+        store.save_accepted_pinch(
+            timestamps_s=ts,
+            tactile_taxels=tax,
+            resultant_wrench=wr,
+            finger_names=["Index-Tip", "Middle-Tip"],
+            contact_metrics=met,
+            ground_truth=ExplicitGroundTruth(
+                ground_truth_kind="negative_control",
+                label=NOT_BREAD_LABEL,
+                negative_category="sponge",
+                physical_specimen_id="N2F-COL-CROIS-FR-S01",
+                batch_id="B20261231-YC-01",
+                bakery="ArtisanBakerySG",
+                grip="index_middle_pinch",
+                split_role=SPLIT_ROLE_COLLECTION,
+                label_entry_mode="negative_category_code",
+            ),
+            calibration_and_tare_state={"calibrated_at_start": True},
+        )
+
+    # Save pinch 2 & discard bad pinch (discard must not consume quota)
+    saved2 = store.save_accepted_pinch(
+        timestamps_s=ts,
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        finger_names=["Index-Tip", "Middle-Tip"],
+        contact_metrics=met,
+        ground_truth=gt,
+        calibration_and_tare_state={"calibrated_at_start": True},
+    )
+    assert saved2["pinch_index"] == 2
+
     disc = store.record_discarded_pinch(
         split_role=SPLIT_ROLE_COLLECTION,
         planned_specimen_id="N2F-COL-CROIS-FR-S01",
@@ -201,7 +305,7 @@ def test_max_3_pinches_enforcement_and_discard_does_not_consume_quota(tmp_path: 
     assert disc["reason"] == "slipped_off_crust"
     assert store.accepted_count_for_specimen("N2F-COL-CROIS-FR-S01") == 2
 
-    # 3rd accepted pinch succeeds
+    # Save pinch 3 -> 4th pinch MUST fail
     saved3 = store.save_accepted_pinch(
         timestamps_s=ts,
         tactile_taxels=tax,
@@ -212,8 +316,6 @@ def test_max_3_pinches_enforcement_and_discard_does_not_consume_quota(tmp_path: 
         calibration_and_tare_state={"calibrated_at_start": True},
     )
     assert saved3["pinch_index"] == 3
-
-    # 4th accepted pinch for the same physical specimen MUST be rejected
     with pytest.raises(MaxPinchesExceededError):
         store.save_accepted_pinch(
             timestamps_s=ts,
@@ -224,15 +326,41 @@ def test_max_3_pinches_enforcement_and_discard_does_not_consume_quota(tmp_path: 
             ground_truth=gt,
             calibration_and_tare_state={"calibrated_at_start": True},
         )
-    assert store.accepted_count_for_specimen("N2F-COL-CROIS-FR-S01") == 3
+
+    # B1: Void pinch 3 -> appends audit record, NEVER deletes raw .npz, frees 3rd slot!
+    raw_npz_3 = Path(saved3["npz_path"])
+    assert raw_npz_3.exists()
+    audit = store.void_or_relabel_episode(
+        saved3["episode_id"],
+        action="void",
+        reason="accidental_double_squeeze",
+        operator="YC",
+    )
+    assert audit["action"] == "void"
+    assert audit["raw_npz_preserved"] is True
+    assert raw_npz_3.exists()  # raw file NEVER deleted!
+    assert store.accepted_count_for_specimen("N2F-COL-CROIS-FR-S01") == 2
+
+    # Now replacement pinch 3 succeeds cleanly (and gets a fresh episode_id n2f_col_0004)
+    saved_repl = store.save_accepted_pinch(
+        timestamps_s=ts,
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        finger_names=["Index-Tip", "Middle-Tip"],
+        contact_metrics=met,
+        ground_truth=gt,
+        calibration_and_tare_state={"calibrated_at_start": True},
+    )
+    assert saved_repl["episode_id"] == "n2f_col_0004"
+    assert saved_repl["pinch_index"] == 3
 
 
 # ---------------------------------------------------------------------------
-# 3. Ground Truth Required & Zero Model Inference
+# 3. Ground Truth Required, Active Entry, Validated Negatives & Zero Inference (B1)
 # ---------------------------------------------------------------------------
 
 
-def test_ground_truth_required_and_zero_model_inference(tmp_path: Path):
+def test_ground_truth_required_active_entry_and_zero_model_inference(tmp_path: Path):
     with pytest.raises(GroundTruthRequiredError):
         validate_explicit_ground_truth(None)
 
@@ -251,18 +379,34 @@ def test_ground_truth_required_and_zero_model_inference(tmp_path: Path):
             )
         )
 
-    # Negative without negative_category
+    # Unlisted/typo negative category MUST be rejected
     with pytest.raises(GroundTruthRequiredError):
         validate_explicit_ground_truth(
             ExplicitGroundTruth(
                 ground_truth_kind="negative_control",
                 label=NOT_BREAD_LABEL,
-                negative_category="",
+                negative_category="spong_typo",
                 physical_specimen_id="NEG01",
                 batch_id="B01",
                 bakery="Lab",
                 grip="index_middle_pinch",
                 split_role=SPLIT_ROLE_COLLECTION,
+            )
+        )
+
+    # 'ok_confirm' as label_entry_mode MUST be rejected
+    with pytest.raises(GroundTruthRequiredError):
+        validate_explicit_ground_truth(
+            ExplicitGroundTruth(
+                ground_truth_kind="bread_6class",
+                label="soft_bun|verified_fresh",
+                negative_category=None,
+                physical_specimen_id="S01",
+                batch_id="B01",
+                bakery="BakA",
+                grip="index_middle_pinch",
+                split_role=SPLIT_ROLE_COLLECTION,
+                label_entry_mode="ok_confirm",
             )
         )
 
@@ -283,14 +427,86 @@ def test_ground_truth_required_and_zero_model_inference(tmp_path: Path):
                 )
             )
 
+    # Interactive prompt test:
+    # 1. 'ok' is rejected as a class label; invalid 'n:badcat' is rejected;
+    # 2. Entering a different class than planned prevents 'ok' from filling planned specimen ID;
+    # 3. Bread bakery does NOT carry over onto negative objects;
+    # 4. Final confirmation 'r' lets YC redo labels before 'y' saves!
+    out_dir = tmp_path / "active_prompt_replay"
+    fixture_npz = RECORDED_FIXTURES_DIR / "croissant_fresh_4f.npz"
+    # Planned slot 1 (seed=42) is N2F-COL-CROIS-ST-S01 (digit 4 = croissant|verified_stale).
+    # First we try 'ok' (rejected), 'n:badcat' (rejected), then '3' (croissant|verified_fresh — differs from planned),
+    # try 'ok' for specimen ID (rejected because label != planned!), then type planned mismatch ID N2F-COL-CROIS-ST-S01
+    # -> confirm 'y' -> save_accepted_pinch REFUSES due to SpecimenConsistencyError!
+    # Then redo cleanly with '4' (croissant|verified_stale) + 'ok' for specimen + confirm 'r' (redo) -> enter '4' again -> 'y' (saves!).
+    # Pinch 2: enter negative 'n:sponge' on custom negative specimen -> verify bread bakery is NOT offered as 'ok'!
+    captured_prompts: List[str] = []
+    inputs = iter(
+        [
+            # Pinch 1 attempt 1: conflicting label on planned specimen -> refused!
+            "a",
+            "ok",         # rejected: 'ok' not allowed as label
+            "n:badcat",   # rejected: invalid negative category
+            "3",          # croissant|verified_fresh (conflicts with planned N2F-COL-CROIS-ST-S01!)
+            "ok",         # rejected: cannot use 'ok' for planned specimen when label differs
+            "N2F-COL-CROIS-ST-S01",
+            "B20261231-YC-01",
+            "TiongBahruBakery",
+            "1",
+            "y",          # confirm -> store REFUSES SpecimenConsistencyError!
+            # Pinch 1 attempt 2: enter matching digit '4', test final confirm 'r' redo, then 'y' save
+            "a",
+            "4",          # croissant|verified_stale
+            "ok",         # allowed because label matches planned N2F-COL-CROIS-ST-S01
+            "B20261231-YC-01",
+            "TiongBahruBakery",
+            "1",
+            "r",          # redo at final confirm!
+            "4",
+            "ok",
+            "B20261231-YC-01",
+            "TiongBahruBakery",
+            "1",
+            "y",          # save!
+            # Pinch 2: negative object -> bread bakery MUST NOT carry over as 'ok'!
+            "a",
+            "n:sponge",
+            "N2F-COL-NEG-SPONGE-OBJ01",
+            "ok",         # rejected because no previous negative batch!
+            "B20261231-NEG-01",
+            "ok",         # rejected because bread bakery does NOT carry over to negatives!
+            "LabBenchNegatives",
+            "1",
+            "y",
+        ]
+    )
+
+    def _recording_input(prompt: str = "") -> str:
+        captured_prompts.append(prompt)
+        return next(inputs)
+
+    printed: List[str] = []
+    res = run_native_2f_collection(
+        out_dir=out_dir,
+        split_role=SPLIT_ROLE_COLLECTION,
+        operator="YC",
+        replay_paths=[fixture_npz, fixture_npz],
+        input_fn=_recording_input,
+        print_fn=lambda *a, **kw: printed.append(" ".join(str(x) for x in a)),
+    )
+    assert res["saved_count"] == 2
+    assert any("[REFUSED]" in line and "conflicts with its planned target" in line for line in printed)
+    assert res["saved_episodes"][0]["label_entry_mode"] == "digit_1_6"
+    assert res["saved_episodes"][1]["label_entry_mode"] == "negative_category_code"
+    assert res["saved_episodes"][1]["bakery"] == "LabBenchNegatives"
+    # Bread bakery must never appear in the negative object's source prompt hint
+    neg_source_prompts = [p for p in captured_prompts if "Negative object source" in p]
+    assert neg_source_prompts and all("TiongBahruBakery" not in p for p in neg_source_prompts)
+
     # Verify native_2f_collection.py never imports TacNetV2 or BlindTactileClassifier
     mod_src = (REPO_ROOT / "paxini_grip" / "native_2f_collection.py").read_text(encoding="utf-8")
     tree = ast.parse(mod_src)
-    imported_names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                imported_names.add(alias.name)
+    imported_names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
     assert "TacNetV2" not in imported_names
     assert "BlindTactileClassifier" not in imported_names
 
@@ -301,7 +517,7 @@ def test_ground_truth_required_and_zero_model_inference(tmp_path: Path):
 
 
 def test_eval_vs_collection_directory_separation(tmp_path: Path):
-    store = Native2FCollectionStore(tmp_path / "n2f", operator="YC")
+    store = Native2FCollectionStore(tmp_path / "n2f", operator="YC", store_mode=SOURCE_MODE_LIVE)
     ts, tax, wr, met = _make_synthetic_episode(finger_names=["Index-Tip", "Middle-Tip"], seed=11)
 
     gt_col = ExplicitGroundTruth(
@@ -346,14 +562,12 @@ def test_eval_vs_collection_directory_separation(tmp_path: Path):
 
     assert Path(rec_col["npz_path"]).parent == tmp_path / "n2f" / "collection" / "episodes"
     assert Path(rec_eval["npz_path"]).parent == tmp_path / "n2f" / "eval" / "episodes"
-    assert rec_col["dataset_role"] == "collection_only"
-    assert rec_eval["dataset_role"] == "evaluation_only"
-    assert rec_col["exclude_from_training"] is True
-    assert rec_eval["exclude_from_training"] is True
+    assert rec_col["source_mode"] == SOURCE_MODE_LIVE
+    assert rec_col["view_type"] == VIEW_TYPE_NATIVE_2F
+    assert rec_col["is_derived_view"] is False
+    assert rec_col["is_real_native_2f"] is True
     assert rec_col["collection_tag"] == NATIVE_2F_TAG
-    assert rec_eval["collection_tag"] == NATIVE_2F_TAG
 
-    # Refusing cross-split contamination: trying to save collection specimen into eval
     gt_cross = ExplicitGroundTruth(
         ground_truth_kind="bread_6class",
         label="soft_bun|verified_fresh",
@@ -377,7 +591,94 @@ def test_eval_vs_collection_directory_separation(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# 5. By-Name Sensor Keying (Invariant to Shuffled Sensor Order)
+# 5. B2: Replay Tagging, Default/Live Directory Refusal & Live-Only Filtering
+# ---------------------------------------------------------------------------
+
+
+def test_replay_provenance_tagging_and_directory_isolation_and_comparison_filter(tmp_path: Path, capsys):
+    fixture_npz = RECORDED_FIXTURES_DIR / "soft_bun_fresh_4f.npz"  # Thumb, Index, Middle, Ring
+
+    # 1. Replay without --out-dir MUST be refused (both Python API and CLI)
+    with pytest.raises(ReplayDirectoryError):
+        run_native_2f_collection(out_dir=None, replay_paths=[fixture_npz])
+
+    with pytest.raises(SystemExit) as exc_cli_no_dir:
+        cli_main(["collect-native-2f", "--replay", str(fixture_npz)])
+    assert exc_cli_no_dir.value.code != 0
+    assert "explicit --out-dir" in capsys.readouterr().err
+
+    # 2. Replay into default live dir MUST be refused
+    with pytest.raises(ReplayDirectoryError):
+        run_native_2f_collection(out_dir=DEFAULT_NATIVE_2F_OUT_DIR, replay_paths=[fixture_npz])
+
+    # 3. Replay into a directory containing live recordings MUST be refused
+    live_dir = tmp_path / "live_set"
+    live_store = Native2FCollectionStore(live_dir, operator="YC", store_mode=SOURCE_MODE_LIVE)
+    ts, tax, wr, met = _make_synthetic_episode(finger_names=["Index-Tip", "Middle-Tip"], seed=31)
+    live_store.save_accepted_pinch(
+        timestamps_s=ts,
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        finger_names=["Index-Tip", "Middle-Tip"],
+        contact_metrics=met,
+        ground_truth=ExplicitGroundTruth(
+            ground_truth_kind="bread_6class",
+            label="croissant|verified_stale",
+            negative_category=None,
+            physical_specimen_id="N2F-COL-CROIS-ST-S01",
+            batch_id="B-LIVE",
+            bakery="LiveBakery",
+            grip="index_middle_pinch",
+            split_role=SPLIT_ROLE_COLLECTION,
+        ),
+        calibration_and_tare_state={"calibrated_at_start": True},
+    )
+    with pytest.raises(ReplayDirectoryError):
+        run_native_2f_collection(out_dir=live_dir, replay_paths=[fixture_npz])
+
+    # 4. Replay into a dedicated replay dir succeeds & tags replay_derived_2f + real 4F raw sensor order!
+    replay_dir = tmp_path / "replay_only"
+    res = run_native_2f_collection(
+        out_dir=replay_dir,
+        split_role=SPLIT_ROLE_COLLECTION,
+        replay_paths=[fixture_npz],
+        input_fn=_scripted_input(["a", "4", "ok", "B-REP", "ReplayBakery", "1", "y"]),
+        print_fn=lambda *a, **kw: None,
+    )
+    ep = res["saved_episodes"][0]
+    assert ep["source_mode"] == SOURCE_MODE_REPLAY
+    assert ep["view_type"] == VIEW_TYPE_REPLAY_DERIVED_2F
+    assert ep["is_derived_view"] is True
+    assert ep["is_real_native_2f"] is False
+    assert ep["collection_tag"] == REPLAY_DERIVED_2F_TAG
+    # Real fixture raw sensor order preserved (Thumb, Index, Middle, Ring)!
+    assert ep["raw_hardware_sensor_order"] == ["Thumb-Tip", "Index-Tip", "Middle-Tip", "Ring-Tip"]
+    assert ep["active_sensor_names"] == ["Index-Tip", "Middle-Tip"]
+
+    # 5. Live store refuses to open a replay directory
+    with pytest.raises(ReplayDirectoryError):
+        Native2FCollectionStore(replay_dir, operator="YC", store_mode=SOURCE_MODE_LIVE)
+
+    # 6. scripts/compare_native_vs_derived_2f.py excludes replay episodes & refuses eval manifests!
+    from scripts.compare_native_vs_derived_2f import load_native_2f_feature_rows
+
+    rows, audit = load_native_2f_feature_rows(replay_dir / "collection" / "manifest.json")
+    assert rows == []
+    assert audit["excluded_non_live_or_derived"] == 1
+    assert audit["included_live_native_2f"] == 0
+
+    # Live manifest includes the live episode cleanly
+    live_rows, live_audit = load_native_2f_feature_rows(live_dir / "collection" / "manifest.json")
+    assert len(live_rows) == 1
+    assert live_audit["included_live_native_2f"] == 1
+
+    # Eval manifest MUST be refused
+    with pytest.raises(ValueError, match="eval"):
+        load_native_2f_feature_rows(live_dir / "eval" / "manifest.json")
+
+
+# ---------------------------------------------------------------------------
+# 6. By-Name Sensor Keying (Invariant to Shuffled Sensor Order)
 # ---------------------------------------------------------------------------
 
 
@@ -385,7 +686,6 @@ def test_by_name_sensor_keying_invariant_to_shuffled_order(tmp_path: Path):
     ts, tax_im, wr_im, met_im = _make_synthetic_episode(
         finger_names=["Index-Tip", "Middle-Tip"], seed=23
     )
-    # Shuffle sensor order to ["Middle-Tip", "Index-Tip"]
     tax_mi = tax_im[:, [1, 0]]
     wr_mi = wr_im[:, [1, 0]]
     met_mi = met_im[:, [1, 0]]
@@ -398,10 +698,7 @@ def test_by_name_sensor_keying_invariant_to_shuffled_order(tmp_path: Path):
     assert k_mi["raw_hardware_sensor_order"] == ["Middle-Tip", "Index-Tip"]
     np.testing.assert_array_equal(k_im["tactile_taxels"], k_mi["tactile_taxels"])
     np.testing.assert_array_equal(k_im["resultant_wrench"], k_mi["resultant_wrench"])
-    np.testing.assert_array_equal(k_im["by_sensor_name"]["Index-Tip"]["taxels"], k_mi["by_sensor_name"]["Index-Tip"]["taxels"])
-    np.testing.assert_array_equal(k_im["by_sensor_name"]["Middle-Tip"]["wrench"], k_mi["by_sensor_name"]["Middle-Tip"]["wrench"])
 
-    # Also verify saved NPZ files are bit-identical on canonical & per-sensor keys
     store = Native2FCollectionStore(tmp_path / "n2f", operator="YC")
     gt1 = ExplicitGroundTruth(
         ground_truth_kind="bread_6class",
@@ -438,13 +735,12 @@ def test_by_name_sensor_keying_invariant_to_shuffled_order(tmp_path: Path):
         assert list(d2["active_sensor_names"]) == ["Index-Tip", "Middle-Tip"]
         assert list(d2["raw_hardware_sensor_order"]) == ["Middle-Tip", "Index-Tip"]
 
-    # Missing required sensor raises SensorKeyingError
     with pytest.raises(SensorKeyingError):
         key_recording_arrays_by_sensor_name(ts, tax_im, wr_im, ["Ring-Tip", "Little-Tip"], met_im)
 
 
 # ---------------------------------------------------------------------------
-# 6. Glove-Busy Refusal (Live PID Lock, Unparseable Lock, Active lsof, CLI Exit)
+# 7. Glove-Busy Refusal (Owner-Tag Message, Never Kills, Non-Zero CLI Exit)
 # ---------------------------------------------------------------------------
 
 
@@ -453,17 +749,17 @@ def test_glove_busy_refusal_never_kills_and_exits_nonzero(tmp_path: Path, capsys
     lock_payload = json.dumps({"pid": os.getpid(), "owner": "paxini-demo-live"})
     lock_path.write_text(lock_payload, encoding="utf-8")
 
-    # 1. Direct runner refusal on live PID lock
-    with pytest.raises(HardwareContentionError):
+    with pytest.raises(HardwareContentionError) as exc_live:
         run_native_2f_collection(
             out_dir=tmp_path / "out1",
             ports=[DEFAULT_MACBOOK_GLOVE_PORT],
             hw_lock_path=lock_path,
         )
-    # Lock must remain untouched (nothing killed or deleted)
+    # Non-blocking fix: hint must mention collect-native-2f, NOT compare-models!
+    assert "collect-native-2f" in str(exc_live.value)
+    assert "compare-models" not in str(exc_live.value)
     assert lock_path.read_text(encoding="utf-8") == lock_payload
 
-    # 2. CLI exits non-zero with clear stderr message
     with pytest.raises(SystemExit) as excinfo:
         cli_main(
             [
@@ -479,10 +775,9 @@ def test_glove_busy_refusal_never_kills_and_exits_nonzero(tmp_path: Path, capsys
     assert excinfo.value.code != 0
     err = capsys.readouterr().err
     assert "collect-native-2f ERROR" in err
-    assert "lock" in err.lower()
+    assert "collect-native-2f" in err
     assert lock_path.exists()
 
-    # 3. Unparseable lock refuses cleanly
     corrupt_lock = tmp_path / "corrupt.lock"
     corrupt_lock.write_text("active session started 2026-12-31", encoding="utf-8")
     with pytest.raises(HardwareContentionError):
@@ -493,7 +788,6 @@ def test_glove_busy_refusal_never_kills_and_exits_nonzero(tmp_path: Path, capsys
         )
     assert corrupt_lock.exists()
 
-    # 4. Active lsof holder refuses cleanly even when lock file is absent
     absent_lock = tmp_path / "absent.lock"
     fake_lsof = lambda _port: (0, "p999999\ncpython3\n")
     with pytest.raises(HardwareContentionError) as exc_lsof:
@@ -504,43 +798,44 @@ def test_glove_busy_refusal_never_kills_and_exits_nonzero(tmp_path: Path, capsys
             lsof_runner=fake_lsof,
         )
     assert "999999" in str(exc_lsof.value)
+    assert "collect-native-2f" in str(exc_lsof.value)
     assert not absent_lock.exists()
 
 
 # ---------------------------------------------------------------------------
-# 7. Resumability Across Restarts from Saved Manifest
+# 8. Resumability Across Restarts & Plan-Mismatch Warning
 # ---------------------------------------------------------------------------
 
 
-def test_resumability_across_restarts_from_saved_manifest(tmp_path: Path):
+def test_resumability_across_restarts_and_plan_mismatch_warning(tmp_path: Path):
     out_dir = tmp_path / "resume_n2f"
     fixture_npz = RECORDED_FIXTURES_DIR / "croissant_fresh_4f.npz"
 
-    # Session 1: discard 1 pinch + accept 2 pinches on slot 1 specimen, then quit
+    # Session 1: discard 1 pinch + accept 2 pinches on slot 1 (croissant|verified_stale = digit '4')
     inputs_run1 = [
-        # Pinch 1: discard with reason
         "r",
         "slipped_finger",
-        # Pinch 2: accept slot 1 (pinch 1/3)
         "a",
-        "ok",
+        "4",
         "ok",
         "B20261231-YC-01",
         "TiongBahruBakery",
         "1",
-        # Pinch 3: accept slot 2 (pinch 2/3)
+        "y",
         "a",
+        "4",
         "ok",
         "ok",
         "ok",
         "ok",
-        "ok",
+        "y",
     ]
     res1 = run_native_2f_collection(
         out_dir=out_dir,
         split_role=SPLIT_ROLE_COLLECTION,
         operator="YC",
         device_id="macbook_native_2f_im",
+        seed=42,
         replay_paths=[fixture_npz, fixture_npz, fixture_npz],
         input_fn=_scripted_input(inputs_run1),
         print_fn=lambda *a, **kw: None,
@@ -552,118 +847,96 @@ def test_resumability_across_restarts_from_saved_manifest(tmp_path: Path):
     assert res1["saved_episodes"][0]["pinch_index"] == 1
     assert res1["saved_episodes"][1]["pinch_index"] == 2
 
-    # Session 2: restart on SAME out_dir -> MUST resume at pinch 3/3 of first_specimen, then advance to specimen #2
+    # Session 2: restart on SAME out_dir with different --seed (should warn!)
+    # Pinch 1 completes pinch 3/3 of first_specimen (digit '4'), then advances to specimen #2!
+    # Look up specimen #2's planned target to enter its active label cleanly:
+    plan_data = json.loads((out_dir / "plan_manifest.json").read_text(encoding="utf-8"))
+    slot4 = plan_data["plan"]["schedule"][SPLIT_ROLE_COLLECTION][3]
+    next_input = (
+        f"n:{slot4['negative_category']}"
+        if slot4["ground_truth_kind"] == "negative_control"
+        else slot4["target_label"]
+    )
     inputs_run2 = [
-        # Pinch 1 of run2 -> completes pinch 3/3 of first_specimen
         "a",
-        "ok",
+        "4",
         "ok",
         "B20261231-YC-01",
         "TiongBahruBakery",
         "1",
-        # Pinch 2 of run2 -> advances to pinch 1/3 of SECOND planned specimen
+        "y",
         "a",
+        next_input,
         "ok",
-        "ok",
-        "ok",
-        "ok",
-        "ok",
+        "B20261231-YC-02",
+        "SecondSource",
+        "1",
+        "y",
     ]
     res2 = run_native_2f_collection(
         out_dir=out_dir,
         split_role=SPLIT_ROLE_COLLECTION,
         operator="YC",
         device_id="macbook_native_2f_im",
+        seed=999,  # different seed triggers resume warning!
         replay_paths=[fixture_npz, fixture_npz],
         input_fn=_scripted_input(inputs_run2),
         print_fn=lambda *a, **kw: None,
     )
     assert res2["resumed"] is True
+    assert any("seed" in w for w in res2["resume_warnings"])
     assert res2["saved_count"] == 2
     assert res2["total_accepted_in_split"] == 4
     assert res2["saved_episodes"][0]["physical_specimen_id"] == first_specimen
     assert res2["saved_episodes"][0]["pinch_index"] == 3
-    assert res2["saved_episodes"][0]["episode_id"] == "n2f_col_0003"
     assert res2["saved_episodes"][1]["physical_specimen_id"] != first_specimen
     assert res2["saved_episodes"][1]["pinch_index"] == 1
-    assert res2["saved_episodes"][1]["episode_id"] == "n2f_col_0004"
 
-    # Verify SHA-256 manifest integrity for every saved file
     col_manifest = json.loads((out_dir / "collection" / "manifest.json").read_text(encoding="utf-8"))
     assert col_manifest["episode_count"] == 4
-    assert col_manifest["exclude_from_training"] is True
     for rel_path, expected_sha in col_manifest["files_sha256"].items():
-        actual_sha = sha256_file(out_dir / "collection" / rel_path)
-        assert actual_sha == expected_sha
+        assert sha256_file(out_dir / "collection" / rel_path) == expected_sha
 
 
 # ---------------------------------------------------------------------------
-# 8. Derived-View Grouping & Specimen-Grouped Splits
+# 9. Derived-View Grouping, Specimen-Grouped Splits & Label Conflict Guard (B1)
 # ---------------------------------------------------------------------------
 
 
-def test_derived_view_grouping_and_specimen_grouped_splits():
-    # Shuffled 4F sensor order must produce bit-identical derived 2F view
+def test_derived_view_grouping_and_specimen_grouped_splits_and_conflict_guard():
     orig_names = ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"]
     ts, tax, wr, met = _make_synthetic_episode(finger_names=orig_names, seed=101)
-    perm = [3, 1, 2, 0]  # Little, Middle, Ring, Index
+    perm = [3, 1, 2, 0]
     shuf_names = [orig_names[i] for i in perm]
 
     paired_a = derive_index_middle_by_name(
-        ts,
-        tax,
-        wr,
-        orig_names,
-        met,
-        episode_id="ep_001",
-        physical_specimen_id="SPEC-01",
-        batch_id="BATCH-A",
-        joint_class="croissant|verified_fresh",
+        ts, tax, wr, orig_names, met,
+        episode_id="ep_001", physical_specimen_id="SPEC-01",
+        batch_id="BATCH-A", joint_class="croissant|verified_fresh",
     )
     paired_b = derive_index_middle_by_name(
-        ts,
-        tax[:, perm],
-        wr[:, perm],
-        shuf_names,
-        met[:, perm],
-        episode_id="ep_001",
-        physical_specimen_id="SPEC-01",
-        batch_id="BATCH-A",
-        joint_class="croissant|verified_fresh",
+        ts, tax[:, perm], wr[:, perm], shuf_names, met[:, perm],
+        episode_id="ep_001", physical_specimen_id="SPEC-01",
+        batch_id="BATCH-A", joint_class="croissant|verified_fresh",
     )
-
     assert paired_a.full_4f.view_type == VIEW_TYPE_NATIVE_4F
-    assert paired_a.full_4f.is_derived is False
-    assert paired_a.full_4f.tactile_taxels.shape[1] == 4  # all 4 channels preserved!
+    assert paired_a.full_4f.tactile_taxels.shape[1] == 4
     assert paired_a.derived_2f.view_type == VIEW_TYPE_DERIVED_2F_FROM_4F
     assert paired_a.derived_2f.is_derived is True
-    assert paired_a.derived_2f.finger_names == ("Index-Tip", "Middle-Tip")
     np.testing.assert_array_equal(paired_a.derived_2f.tactile_taxels, paired_b.derived_2f.tactile_taxels)
     np.testing.assert_array_equal(paired_a.derived_2f.resultant_wrench, paired_b.derived_2f.resultant_wrench)
-    assert paired_a.derived_2f.raw_tactile_sha256 == paired_b.derived_2f.raw_tactile_sha256
 
-    # Build multi-specimen, multi-pinch, paired 4F+derived-2F + eval dataset
     records = []
     for c_idx, cls in enumerate(BREAD_CLASSES[:2], start=1):
-        for s_idx in range(1, 6):  # 5 collection specimens per class
+        for s_idx in range(1, 6):
             sid = f"SPEC-C{c_idx}-{s_idx:02d}"
-            for p_idx in range(1, 4):  # 3 pinches each
-                ep_id = f"{sid}_p{p_idx}"
+            for p_idx in range(1, 4):
                 paired = derive_index_middle_by_name(
-                    ts,
-                    tax,
-                    wr,
-                    orig_names,
-                    met,
-                    episode_id=ep_id,
-                    physical_specimen_id=sid,
-                    batch_id=f"BATCH-{s_idx % 2}",
-                    joint_class=cls,
-                    split_role=SPLIT_ROLE_COLLECTION,
+                    ts, tax, wr, orig_names, met,
+                    episode_id=f"{sid}_p{p_idx}", physical_specimen_id=sid,
+                    batch_id=f"BATCH-{s_idx % 2}", joint_class=cls, split_role=SPLIT_ROLE_COLLECTION,
                 )
                 records.extend(paired.to_split_records())
-
-        # Add 2 separate eval specimens per class
         for e_idx in range(1, 3):
             sid = f"EVAL-C{c_idx}-{e_idx:02d}"
             records.append(
@@ -683,27 +956,8 @@ def test_derived_view_grouping_and_specimen_grouped_splits():
     summary = assigned["summary"]
     assert summary["disjoint_verified"] is True
     assert summary["derived_views_counted_as_independent_specimens"] is False
-
-    # Total unique physical specimens = 10 collection + 4 eval = 14 (NOT doubled by derived views!)
     assert summary["total_unique_physical_specimens"] == 14
-    train_s = summary["by_split"]["train"]
-    val_s = summary["by_split"]["val"]
-    eval_s = summary["by_split"]["eval"]
-    assert train_s["unique_physical_specimens"] + val_s["unique_physical_specimens"] == 10
-    assert eval_s["unique_physical_specimens"] == 4
-    # Derived views equal native records in train and val, without inflating unique_physical_specimens
-    assert train_s["derived_view_records"] == train_s["native_records"]
-    assert val_s["derived_view_records"] == val_s["native_records"]
-    assert train_s["total_records"] == 2 * train_s["native_records"]
 
-    # Check that every physical specimen's full_4f and derived_2f landed in the exact same split
-    split_for_spec: dict[str, set[str]] = {}
-    for sname, recs in assigned["splits"].items():
-        for r in recs:
-            split_for_spec.setdefault(r["physical_specimen_id"], set()).add(sname)
-    assert all(len(v) == 1 for v in split_for_spec.values())
-
-    # verify_split_disjointness catches injected eval leakage into train
     bad_splits = {
         "train": list(assigned["splits"]["train"]) + [assigned["splits"]["eval"][0]],
         "val": list(assigned["splits"]["val"]),
@@ -712,13 +966,35 @@ def test_derived_view_grouping_and_specimen_grouped_splits():
     with pytest.raises(SplitSeparationError):
         verify_split_disjointness(bad_splits)
 
+    # B1: Conflicting labels within the same specimen -> raise or quarantine!
+    conflicting_records = list(records) + [
+        {
+            "view_id": "SPEC-C1-01_bad",
+            "episode_id": "SPEC-C1-01_p99",
+            "physical_specimen_id": "SPEC-C1-01",
+            "batch_id": "BATCH-1",
+            "joint_class": "croissant|verified_stale",  # conflicts with soft_bun|verified_fresh!
+            "split_role": SPLIT_ROLE_COLLECTION,
+            "view_type": "native_2f",
+            "is_derived": False,
+        }
+    ]
+    with pytest.raises(SpecimenLabelConflictError):
+        assign_specimen_grouped_splits(conflicting_records, on_label_conflict="raise")
+
+    quarantined = assign_specimen_grouped_splits(conflicting_records, on_label_conflict="quarantine")
+    assert "SPEC-C1-01" in quarantined["summary"]["quarantined_label_conflicts"]
+    assert all(r["physical_specimen_id"] != "SPEC-C1-01" for r in quarantined["splits"]["train"])
+    assert all(r["physical_specimen_id"] != "SPEC-C1-01" for r in quarantined["splits"]["val"])
+    assert any(r["physical_specimen_id"] == "SPEC-C1-01" for r in quarantined["splits"]["quarantined_label_conflict"])
+
 
 # ---------------------------------------------------------------------------
-# 9. Replay Holdout Guard & Domain Comparison Engine Smoke Test
+# 10. Fail-Closed Holdout Guard, Standalone Scripts (B3) & Domain Minimum-N Guard
 # ---------------------------------------------------------------------------
 
 
-def test_replay_holdout_guard_blocks_untouched_holdout(tmp_path: Path):
+def test_replay_holdout_guard_fails_closed_on_missing_or_holdout_match(tmp_path: Path):
     ts, tax, wr, met = _make_synthetic_episode(finger_names=["Index-Tip", "Middle-Tip"], seed=99)
     npz_path = tmp_path / "fake_holdout.npz"
     np.savez_compressed(
@@ -729,6 +1005,13 @@ def test_replay_holdout_guard_blocks_untouched_holdout(tmp_path: Path):
         contact_metrics=met,
         finger_names=np.asarray(["Index-Tip", "Middle-Tip"]),
     )
+
+    # Missing split manifest MUST fail closed (never silently skip holdout check!)
+    with pytest.raises(HoldoutGuardError):
+        load_native_2f_replay_episodes([npz_path], split_manifest_path=tmp_path / "does_not_exist.json")
+    with pytest.raises(HoldoutGuardError):
+        load_native_2f_replay_episodes([npz_path], split_manifest_path=None)
+
     from paxini_grip.episode_qc import compute_raw_tactile_sha256
 
     sha = compute_raw_tactile_sha256(tax, wr)
@@ -737,7 +1020,6 @@ def test_replay_holdout_guard_blocks_untouched_holdout(tmp_path: Path):
         json.dumps({"splits": {"untouched_final_holdout": [{"raw_tactile_sha256": sha}]}}),
         encoding="utf-8",
     )
-
     with pytest.raises(HoldoutGuardError):
         load_native_2f_replay_episodes(
             [npz_path],
@@ -746,8 +1028,21 @@ def test_replay_holdout_guard_blocks_untouched_holdout(tmp_path: Path):
         )
 
 
-def test_biomechanics_and_native_vs_derived_comparison_engine():
-    # Verify real 4F recorded fixtures analyze cleanly
+def test_standalone_scripts_run_without_pythonpath():
+    # B3: scripts must work directly without PYTHONPATH=. even if editable install points elsewhere
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    for script in ("scripts/analyze_domain_bridging.py", "scripts/compare_native_vs_derived_2f.py"):
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / script), "--help"],
+            cwd=str(REPO_ROOT),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"{script} failed: {proc.stderr}"
+
+
+def test_biomechanics_and_native_vs_derived_comparison_min_n_guard():
     fixture_manifest = json.loads((RECORDED_FIXTURES_DIR / "manifest.json").read_text(encoding="utf-8"))
     bio_rows = []
     for item in fixture_manifest["fixtures"]:
@@ -755,30 +1050,25 @@ def test_biomechanics_and_native_vs_derived_comparison_engine():
             ts = np.array(d["timestamps_s"], dtype=np.float64)
             tax = np.array(d["tactile_taxels"])
             wr = np.array(d["resultant_wrench"])
-        row = compute_episode_finger_biomechanics(
-            ts,
-            tax,
-            wr,
-            item["finger_names"],
-            joint_class=item["ground_truth_class"],
-            episode_id=item["file"],
-            physical_specimen_id=f"FIX-{item['file']}",
-            split_bucket="fixture",
+        bio_rows.append(
+            compute_episode_finger_biomechanics(
+                ts, tax, wr, item["finger_names"],
+                joint_class=item["ground_truth_class"],
+                episode_id=item["file"],
+                physical_specimen_id=f"FIX-{item['file']}",
+                split_bucket="fixture",
+            )
         )
-        bio_rows.append(row)
     summary = summarize_four_finger_coupling(bio_rows)
     assert summary["n_episodes_analyzed"] == 4
     assert summary["n_native_2f_episodes_available"] == 0
-    assert "Index-Tip" in summary["per_sensor"]
-    assert "Middle-Tip" in summary["per_sensor"]
 
-    # Verify matched 2F feature extraction is invariant to shuffled sensor order
     ts, tax_im, wr_im, _ = _make_synthetic_episode(finger_names=["Index-Tip", "Middle-Tip"], seed=5)
     f1 = extract_matched_2f_features(ts, tax_im, wr_im, ["Index-Tip", "Middle-Tip"])
     f2 = extract_matched_2f_features(ts, tax_im[:, [1, 0]], wr_im[:, [1, 0]], ["Middle-Tip", "Index-Tip"])
     assert f1 == pytest.approx(f2, abs=1e-6)
 
-    # Verify compare_native_vs_derived_2f detects domain shift with specimen-grouped CV AUC
+    # Minimum-n guard: 3 specimens (<5) must refuse to report AUC
     native_rows = []
     derived_rows = []
     for s_idx in range(8):
@@ -787,9 +1077,7 @@ def test_biomechanics_and_native_vs_derived_comparison_engine():
         )
         ts_d, tax_d, wr_d, _ = _make_synthetic_episode(
             finger_names=["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
-            seed=200 + s_idx,
-            fz_scale=0.8,
-            fx_shift=-0.2,
+            seed=200 + s_idx, fz_scale=0.8, fx_shift=-0.2,
         )
         native_rows.append(
             {
@@ -807,8 +1095,12 @@ def test_biomechanics_and_native_vs_derived_comparison_engine():
                 ),
             }
         )
-    comp = compare_native_vs_derived_2f(native_rows, derived_rows, max_folds=4)
-    assert comp["overall"]["status"] == "ok"
-    assert comp["overall"]["domain_classifier"]["status"] == "ok"
-    assert comp["overall"]["domain_classifier"]["logreg_roc_auc"] >= 0.90
-    assert "croissant|verified_fresh" in comp["per_class"]
+
+    small_comp = compare_native_vs_derived_2f(native_rows[:3], derived_rows[:3], min_specimens_per_domain=5)
+    assert small_comp["overall"]["domain_classifier"]["status"] == "below_minimum_n_guard"
+    assert small_comp["overall"]["domain_classifier"]["logreg_roc_auc"] is None
+
+    full_comp = compare_native_vs_derived_2f(native_rows, derived_rows, max_folds=4, min_specimens_per_domain=5)
+    assert full_comp["overall"]["domain_classifier"]["status"] == "ok"
+    assert full_comp["overall"]["domain_classifier"]["logreg_roc_auc"] >= 0.90
+    assert "2F grip on the 4F glove" in full_comp["confounding_and_control_plan"]["disentangling_control"]

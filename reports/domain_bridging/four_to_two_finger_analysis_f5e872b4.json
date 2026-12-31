@@ -1,20 +1,36 @@
 {
-  "generated_at_utc": "2026-12-31T13:13:25.547692+00:00",
+  "generated_at_utc": "2026-12-31T13:35:19.350914+00:00",
   "dataset_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
-  "split_manifest": "reports/ws_d/round2_verified/splits/partition_6class_conservative_f5e872b4.json",
+  "split_manifest": "/Users/yclau/.t3/worktrees/paxini-grip/feat-native-2f-collecti-f1aa07f011169c7a/reports/ws_d/round2_verified/splits/partition_6class_conservative_f5e872b4.json",
   "split_manifest_sha256": "2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282",
   "allowed_splits": [
     "train",
     "independent_val"
   ],
-  "holdout_episodes_blocked": 440,
-  "holdout_episodes_accessed": 0,
-  "hard_surface_session_accessed": false,
+  "io_audit": {
+    "scanned_root": "/Users/yclau/.cache/paxini-hf-shared/datasets--YiChuLau--paxini-paper-bag-tactile-91hz/snapshots/f5e872b406ffda029930e7fd7c828658adadd386/shifts",
+    "opened_date_dirs": [
+      "2026-12-29",
+      "2026-12-30"
+    ],
+    "zip_archives_opened": 49,
+    "npz_members_hashed_for_guard": 27672,
+    "holdout_guard_set_size": 440,
+    "holdout_sha_matches_skipped": 968,
+    "holdout_episodes_analyzed": 0,
+    "hard_surface_path_matches_opened": 0,
+    "note": "HF zip archives co-locate train/val/holdout shifts; NPZ raw_tactile_sha256 is checked on read and any holdout SHA match is skipped before feature extraction (holdout_episodes_analyzed == 0). No local YC hard-surface directory was opened."
+  },
   "paired_views_verified": 1365,
   "skipped_missing_index_middle": 0,
   "summary": {
     "n_episodes_analyzed": 1365,
     "n_native_2f_episodes_available": 0,
+    "other_sensors_present_in_analyzed_splits": [
+      "Little-Tip",
+      "Ring-Tip"
+    ],
+    "n_thumb_episodes_in_analyzed_splits": 0,
     "by_split_bucket": {
       "independent_val": 475,
       "train": 890
@@ -1702,8 +1718,8 @@
       "real_native_2f_episodes": 0,
       "what_can_be_concluded_now": [
         "Exact within-4F per-sensor force share, Middle dominance, and Index/Middle onset lead/lag.",
-        "Exact signed vs absolute tangential shear cancellation across 4F vs I+M channels.",
-        "How Index-Tip and Middle-Tip force, signed shear, and shear-to-normal ratio shift inside 4F pinches when Ring/Little/Thumb are loaded vs unloaded."
+        "Combined mounting-geometry and biomechanical signed vs absolute tangential shear cancellation across 4F vs I+M local sensor frames.",
+        "How Index-Tip and Middle-Tip force, signed shear, and shear-to-normal ratio shift inside 4F pinches when Little-Tip/Ring-Tip are loaded vs unloaded (0 Thumb-Tip episodes present in analyzed splits)."
       ],
       "what_cannot_be_concluded_until_native_2f_arrives": [
         "True native-2F vs derived-2F distribution shift (KS, Wasserstein-1, domain classifier AUC).",

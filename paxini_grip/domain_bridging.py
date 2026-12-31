@@ -56,6 +56,13 @@ VIEW_TYPE_NATIVE_4F = "native_4f"
 VIEW_TYPE_DERIVED_2F_FROM_4F = "derived_2f_from_4f"
 VIEW_TYPE_NATIVE_2F = "native_2f"
 
+DEFAULT_MIN_SPECIMENS_FOR_DOMAIN_AUC = 5
+DEFAULT_MIN_EPISODES_FOR_DOMAIN_AUC = 5
+
+
+class SpecimenLabelConflictError(ValueError):
+    """Raised when records for the same physical specimen carry conflicting labels or categories."""
+
 
 # ---------------------------------------------------------------------------
 # 1. Paired 4F + Derived Index-Tip/Middle-Tip Representation (Strictly By Name)
@@ -246,6 +253,7 @@ def assign_specimen_grouped_splits(
     val_fraction: float = 0.20,
     seed: int = 42,
     group_by: str = "specimen",
+    on_label_conflict: str = "raise",
 ) -> Dict[str, Any]:
     """Assign records to ``train``, ``val``, and ``eval`` strictly grouped by physical specimen (or batch).
 
@@ -254,23 +262,40 @@ def assign_specimen_grouped_splits(
          enter ``"train"`` or ``"val"``.
       2. Any ``physical_specimen_id`` appearing in both ``collection`` and ``eval`` raises
          ``SplitSeparationError``.
-      3. All pinches AND all derived views of one physical specimen (and one batch when
+      3. Conflicting labels/kinds/negative categories within the same ``physical_specimen_id``
+         raise ``SpecimenLabelConflictError`` (``on_label_conflict="raise"``) or route all
+         records of that specimen to ``splits["quarantined_label_conflict"]``
+         (``on_label_conflict="quarantine"``). Voided records (``voided=True``) are excluded
+         from active splits and placed in ``splits["voided"]`` when present.
+      4. All pinches AND all derived views of one physical specimen (and one batch when
          ``group_by="batch"``) land in the EXACT SAME split.
-      4. Derived views (``is_derived=True`` or ``view_type="derived_*"``) are NEVER counted
+      5. Derived views (``is_derived=True`` or ``view_type="derived_*"``) are NEVER counted
          as independent physical specimens.
     """
     if not (0.0 <= float(val_fraction) < 1.0):
         raise ValueError(f"val_fraction must be in [0, 1), got {val_fraction}")
     if group_by not in ("specimen", "batch"):
         raise ValueError(f"group_by must be 'specimen' or 'batch', got {group_by!r}")
+    if on_label_conflict not in ("raise", "quarantine"):
+        raise ValueError(f"on_label_conflict must be 'raise' or 'quarantine', got {on_label_conflict!r}")
 
-    # Validate specimen split_role consistency first
+    # Validate specimen split_role consistency & detect conflicting labels within any physical specimen
     specimen_roles: Dict[str, str] = {}
+    specimen_label_sigs: Dict[str, Set[Tuple[str, str, Optional[str]]]] = {}
+    active_records: List[Dict[str, Any]] = []
+    voided_records: List[Dict[str, Any]] = []
+
     for rec in records:
-        sid = str(rec.get("physical_specimen_id", "")).strip()
+        rec_copy = dict(rec)
+        sid = str(rec_copy.get("physical_specimen_id", "")).strip()
         if not sid:
             raise ValueError(f"Record missing physical_specimen_id: {rec!r}")
-        role = str(rec.get("split_role", SPLIT_ROLE_COLLECTION)).strip().lower()
+        if bool(rec_copy.get("voided", False)):
+            rec_copy["assigned_split"] = "voided"
+            voided_records.append(rec_copy)
+            continue
+
+        role = str(rec_copy.get("split_role", SPLIT_ROLE_COLLECTION)).strip().lower()
         if role not in (SPLIT_ROLE_COLLECTION, SPLIT_ROLE_EVAL):
             raise ValueError(f"Invalid split_role={role!r} for specimen {sid!r}")
         if sid in specimen_roles and specimen_roles[sid] != role:
@@ -279,14 +304,41 @@ def assign_specimen_grouped_splits(
             )
         specimen_roles[sid] = role
 
-    # Partition into locked eval vs assignable collection groups
+        cls = str(
+            rec_copy.get("joint_class")
+            or rec_copy.get("ground_truth_label")
+            or "unknown"
+        ).strip()
+        kind = str(rec_copy.get("ground_truth_kind") or "").strip()
+        neg_cat = str(rec_copy.get("negative_category") or "").strip() or None
+        specimen_label_sigs.setdefault(sid, set()).add((cls, kind, neg_cat))
+        active_records.append(rec_copy)
+
+    conflicting_specimens: Dict[str, List[Dict[str, Any]]] = {}
+    for sid, sigs in sorted(specimen_label_sigs.items()):
+        if len(sigs) > 1:
+            conflicting_specimens[sid] = [
+                {"label": s[0], "ground_truth_kind": s[1], "negative_category": s[2]}
+                for s in sorted(sigs)
+            ]
+
+    if conflicting_specimens and on_label_conflict == "raise":
+        raise SpecimenLabelConflictError(
+            f"Conflicting labels detected within physical specimen(s): {conflicting_specimens}"
+        )
+
+    quarantined_records: List[Dict[str, Any]] = []
     eval_records: List[Dict[str, Any]] = []
     col_groups: Dict[str, List[Dict[str, Any]]] = {}
     group_class_map: Dict[str, str] = {}
 
-    for rec in records:
-        rec_copy = dict(rec)
+    for rec_copy in active_records:
         sid = str(rec_copy["physical_specimen_id"]).strip()
+        if sid in conflicting_specimens:
+            rec_copy["assigned_split"] = "quarantined_label_conflict"
+            quarantined_records.append(rec_copy)
+            continue
+
         bid = str(rec_copy.get("batch_id") or "default_batch").strip()
         role = str(rec_copy.get("split_role", SPLIT_ROLE_COLLECTION)).strip().lower()
         cls = str(
@@ -302,7 +354,6 @@ def assign_specimen_grouped_splits(
 
         gkey = sid if group_by == "specimen" else f"{bid}"
         col_groups.setdefault(gkey, []).append(rec_copy)
-        # Track primary class label for stratified specimen assignment
         if gkey not in group_class_map:
             group_class_map[gkey] = cls
 
@@ -343,17 +394,26 @@ def assign_specimen_grouped_splits(
             train_groups.add(gk)
 
     splits: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": [], "eval": eval_records}
+    if quarantined_records:
+        splits["quarantined_label_conflict"] = quarantined_records
+    if voided_records:
+        splits["voided"] = voided_records
+
     for gk, grp in col_groups.items():
         target = "val" if gk in val_groups else "train"
         for rec in grp:
             rec["assigned_split"] = target
             splits[target].append(rec)
 
-    summary = verify_split_disjointness(splits)
+    active_splits_for_check = {k: v for k, v in splits.items() if k in ("train", "val", "eval")}
+    summary = verify_split_disjointness(active_splits_for_check)
+    summary["quarantined_label_conflicts"] = conflicting_specimens
+    summary["voided_records_excluded"] = len(voided_records)
     return {
         "group_by": group_by,
         "seed": int(seed),
         "val_fraction": float(val_fraction),
+        "on_label_conflict": on_label_conflict,
         "splits": splits,
         "summary": summary,
     }
@@ -435,9 +495,10 @@ def compute_episode_finger_biomechanics(
 ) -> Dict[str, Any]:
     """Compute per-sensor normal force share, signed vs abs shear, timing, and cross-finger conditioning.
 
-    Runs on resting-baseline-subtracted (``apply_shortcut_defences``) AND raw wrenches so
-    both absolute biomechanical forces and baseline-free contact dynamics are reported.
-    Strictly keyed by sensor name (never positional).
+    Runs on resting-baseline-subtracted, active-contact-trimmed (``apply_shortcut_defences``)
+    wrenches strictly keyed by sensor name (never positional). Note that each sensor's ``Fx``/``Fy``
+    shear vector is expressed in that sensor's own local dome coordinate frame, so cross-finger
+    signed shear summation reflects both opposing grip biomechanics and dome mounting geometry.
     """
     ts_raw = np.asarray(timestamps_s, dtype=np.float64)
     tax_raw = np.asarray(tactile_taxels, dtype=np.float64)
@@ -778,9 +839,15 @@ def summarize_four_finger_coupling(episode_records: Sequence[Mapping[str, Any]])
         c_recs = [r for r in episode_records if str(r["joint_class"]) == cls]
         per_class[cls] = _group_im_metrics(c_recs)
 
+    other_sensors_present = sorted(
+        {sn for r in episode_records for sn in r.get("other_finger_names", [])}
+    )
+
     return {
         "n_episodes_analyzed": len(episode_records),
         "n_native_2f_episodes_available": 0,
+        "other_sensors_present_in_analyzed_splits": other_sensors_present,
+        "n_thumb_episodes_in_analyzed_splits": len(with_thumb),
         "by_split_bucket": {
             b: sum(1 for r in episode_records if r.get("split_bucket") == b)
             for b in sorted({str(r.get("split_bucket", "")) for r in episode_records})
@@ -808,8 +875,12 @@ def summarize_four_finger_coupling(episode_records: Sequence[Mapping[str, Any]])
             "real_native_2f_episodes": 0,
             "what_can_be_concluded_now": [
                 "Exact within-4F per-sensor force share, Middle dominance, and Index/Middle onset lead/lag.",
-                "Exact signed vs absolute tangential shear cancellation across 4F vs I+M channels.",
-                "How Index-Tip and Middle-Tip force, signed shear, and shear-to-normal ratio shift inside 4F pinches when Ring/Little/Thumb are loaded vs unloaded.",
+                "Combined mounting-geometry and biomechanical signed vs absolute tangential shear cancellation across 4F vs I+M local sensor frames.",
+                (
+                    f"How Index-Tip and Middle-Tip force, signed shear, and shear-to-normal ratio shift "
+                    f"inside 4F pinches when {'/'.join(other_sensors_present) or 'other fingers'} "
+                    f"are loaded vs unloaded ({len(with_thumb)} Thumb-Tip episodes present in analyzed splits)."
+                ),
             ],
             "what_cannot_be_concluded_until_native_2f_arrives": [
                 "True native-2F vs derived-2F distribution shift (KS, Wasserstein-1, domain classifier AUC).",
@@ -973,6 +1044,8 @@ def _evaluate_domain_subset(
     feature_names: Sequence[str],
     *,
     max_folds: int = 5,
+    min_specimens_per_domain: int = DEFAULT_MIN_SPECIMENS_FOR_DOMAIN_AUC,
+    min_episodes_per_domain: int = DEFAULT_MIN_EPISODES_FOR_DOMAIN_AUC,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """Compute feature distribution distances & specimen-grouped domain classifier AUC."""
@@ -1020,17 +1093,26 @@ def _evaluate_domain_subset(
     # Specimen-grouped CV domain classifier (y=1 native_2f, y=0 derived_2f_from_4f)
     X = np.vstack([x_nat, x_der])
     y = np.concatenate([np.ones(n_nat, dtype=np.int64), np.zeros(n_der, dtype=np.int64)])
-    # Prefix specimen IDs with domain so accidental same-string IDs never merge across domains
     groups = [f"native::{r['physical_specimen_id']}" for r in native_rows] + [
         f"derived::{r['physical_specimen_id']}" for r in derived_rows
     ]
     n_folds = min(int(max_folds), len(nat_specs), len(der_specs))
     domain_clf: Dict[str, Any]
-    if n_folds < 2:
+    if (
+        len(nat_specs) < int(min_specimens_per_domain)
+        or len(der_specs) < int(min_specimens_per_domain)
+        or n_nat < int(min_episodes_per_domain)
+        or n_der < int(min_episodes_per_domain)
+        or n_folds < 2
+    ):
         domain_clf = {
-            "status": "too_few_specimens_for_grouped_cv",
+            "status": "below_minimum_n_guard",
+            "min_specimens_per_domain": int(min_specimens_per_domain),
+            "min_episodes_per_domain": int(min_episodes_per_domain),
             "n_native_specimens": len(nat_specs),
             "n_derived_specimens": len(der_specs),
+            "n_native_episodes": n_nat,
+            "n_derived_episodes": n_der,
             "logreg_roc_auc": None,
             "hgbdt_roc_auc": None,
         }
@@ -1052,6 +1134,8 @@ def _evaluate_domain_subset(
         domain_clf = {
             "status": "ok",
             "cv_strategy": f"StratifiedGroupKFold(n_splits={n_folds}, group=physical_specimen_id)",
+            "min_specimens_per_domain": int(min_specimens_per_domain),
+            "min_episodes_per_domain": int(min_episodes_per_domain),
             "logreg_roc_auc": round(float(roc_auc_score(y, oof_lr)), 4),
             "hgbdt_roc_auc": round(float(roc_auc_score(y, oof_gb)), 4),
         }
@@ -1075,13 +1159,11 @@ def compare_native_vs_derived_2f(
     derived_records: Sequence[Mapping[str, Any]],
     *,
     max_folds: int = 5,
+    min_specimens_per_domain: int = DEFAULT_MIN_SPECIMENS_FOR_DOMAIN_AUC,
+    min_episodes_per_domain: int = DEFAULT_MIN_EPISODES_FOR_DOMAIN_AUC,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Compare matched native 2F vs derived 2F feature distributions overall and per bread class.
-
-    Each input record must carry ``physical_specimen_id``, ``joint_class`` (or
-    ``ground_truth_label``), and ``features`` (from ``extract_matched_2f_features``).
-    """
+    """Compare matched native 2F vs derived 2F feature distributions overall and per bread class."""
     all_feat_names: List[str] = []
     for r in list(native_records) + list(derived_records):
         for k in r.get("features", {}).keys():
@@ -1090,7 +1172,13 @@ def compare_native_vs_derived_2f(
     all_feat_names.sort()
 
     overall = _evaluate_domain_subset(
-        native_records, derived_records, all_feat_names, max_folds=max_folds, seed=seed
+        native_records,
+        derived_records,
+        all_feat_names,
+        max_folds=max_folds,
+        min_specimens_per_domain=min_specimens_per_domain,
+        min_episodes_per_domain=min_episodes_per_domain,
+        seed=seed,
     )
     classes = sorted(
         {
@@ -1111,7 +1199,13 @@ def compare_native_vs_derived_2f(
             if str(r.get("joint_class") or r.get("ground_truth_label") or "unknown") == cls
         ]
         per_class[cls] = _evaluate_domain_subset(
-            nat_c, der_c, all_feat_names, max_folds=max_folds, seed=seed
+            nat_c,
+            der_c,
+            all_feat_names,
+            max_folds=max_folds,
+            min_specimens_per_domain=min_specimens_per_domain,
+            min_episodes_per_domain=min_episodes_per_domain,
+            seed=seed,
         )
 
     return {
@@ -1119,14 +1213,28 @@ def compare_native_vs_derived_2f(
         "feature_names": all_feat_names,
         "overall": overall,
         "per_class": per_class,
+        "confounding_and_control_plan": {
+            "confounders": [
+                "YC's native_2f device vs WS-D glove_win_02 differ simultaneously in hardware device, calibration/mounting, collection date, and operator — not just 2F vs 4F grip mechanics.",
+            ],
+            "disentangling_control": (
+                "Collect a paired '2F grip on the 4F glove' control (same 4F glove, same calibration/date, "
+                "same operator: pinch bread using ONLY Index-Tip + Middle-Tip with Ring/Little held clear "
+                "vs normal 4F grip on matched specimens) to separate pure 2F-vs-4F grip biomechanics shift "
+                "from device/operator/date shift."
+            ),
+        },
         "decision_thresholds": {
             "domain_auc_low_shift_lt": 0.65,
             "domain_auc_moderate_shift_065_080": [0.65, 0.80],
             "domain_auc_high_shift_ge": 0.80,
+            "min_specimens_per_domain": int(min_specimens_per_domain),
+            "min_episodes_per_domain": int(min_episodes_per_domain),
             "interpretation": (
-                "AUC < 0.65: derived 2F is biomechanically close to native 2F; "
+                "AUC < 0.65: derived 2F is close to native 2F; "
                 "0.65-0.80: moderate domain shift (co-train paired 4F+derived-2F+native-2F with specimen grouping); "
-                ">= 0.80: strong domain shift (requires native-2F fine-tuning / domain-invariant feature normalization)."
+                ">= 0.80: strong domain shift (requires native-2F fine-tuning / domain-invariant feature normalization; "
+                "run the '2F grip on the 4F glove' control to attribute shift between grip vs device/operator/date)."
             ),
         },
     }

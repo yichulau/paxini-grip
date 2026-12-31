@@ -1,14 +1,16 @@
 # Four-Finger to Two-Finger Domain Bridging Analysis (WS-D Train + Independent Val)
 
-- **Generated UTC:** `2026-12-31T13:13:25.547692+00:00`
+- **Generated UTC:** `2026-12-31T13:35:19.350914+00:00`
 - **Dataset Revision:** `f5e872b406ffda029930e7fd7c828658adadd386`
 - **Split Manifest SHA-256:** `2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282`
 - **Splits Analyzed:** `train, independent_val` (`n = 1365` episodes; `{'independent_val': 475, 'train': 890}`)
 - **Paired 4F + Derived 2F Views Verified:** `1365` (all 4 original channels preserved; Index+Middle derived strictly by sensor name; derived views flagged `is_derived=True` and never counted as independent specimens)
-- **Safety Guards:** `untouched_final_holdout` (`440` eps) **LOCKED OUT** (`holdout_episodes_accessed = 0`); YC hard-surface session untouched.
+- **Measured I/O Audit:** `49` zip archives opened across `['2026-12-29', '2026-12-30']`; `27672` NPZ members hashed for SHA guard; `968` holdout SHA matches skipped prior to analysis; **`holdout_episodes_analyzed = 0`** (out of `440` locked holdout SHAs); `hard_surface_path_matches_opened = 0`.
 - **Real Native 2F Episodes Currently Available:** **`n = 0`**
 
-## 1. Per-Sensor Normal Force Share & Signed vs Absolute Shear (Defended Active Contact)
+## 1. Per-Sensor Normal Force Share & Signed vs Absolute Shear (Baseline-Subtracted Active Contact)
+
+> **Coordinate-frame note:** Each fingertip's signed `Fx`/`Fy` shear vector is reported in **that sensor's own local dome frame** (after `apply_shortcut_defences` resting-baseline subtraction). Cross-finger signed shear cancellation therefore reflects **both opposing grip biomechanics and per-finger dome mounting geometry**.
 
 | Sensor | N | Fz Share (mean +/- std) | Peak Fz N (mean) | Signed Fx N (mean +/- std) | Abs \|Fx\| N (mean) | Signed Fy N (mean) | Mean \|\|Fxy\|\| N | Shear/Normal (\|Fxy\|/Fz) |
 | :--- | ---: | :---: | ---: | :---: | ---: | ---: | ---: | ---: |
@@ -18,6 +20,8 @@
 | `Little-Tip` | 1365 | 0.218 +/- 0.128 | 1.56 | +1.360 +/- 1.529 | 1.811 | +0.070 | 1.956 | 2.256 |
 
 ## 2. Signed vs Absolute Shear Cancellation (4F Aggregate vs Index+Middle Subset)
+
+Because signed `Fx`/`Fy` are summed across sensors in each sensor's local dome frame, the cancellation percentages below capture **combined mounting-geometry opposition and multi-finger grip opposition**.
 
 | View | Mean \|\|Sum Fxy\|\| (N) | Mean Sum \|\|Fxy\|\| (N) | Total Fxy Cancellation % | Fx Cancellation % | Fy Cancellation % |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -32,7 +36,7 @@
 - **Peak-force lag (`t_peak_index - t_peak_middle`):** mean `-0.196 s`
 - **Index & Middle simultaneous contact overlap:** `54.8%`
 
-## 4. Index & Middle Behavior When Other Fingers (Thumb/Ring/Little) Are Unloaded vs Loaded
+## 4. Index & Middle Behavior When Other Fingers (Little-Tip/Ring-Tip (0 Thumb-Tip episodes in analyzed splits)) Are Unloaded vs Loaded
 
 ### 4a. Within-Episode Frame Conditioning (Index/Middle Active Frames)
 Episodes with >=3 frames in BOTH states: **`n = 661`**
@@ -71,8 +75,8 @@ Episodes with >=3 frames in BOTH states: **`n = 661`**
 
 ### What CAN be concluded from existing 4F WS-D data
 - Exact within-4F per-sensor force share, Middle dominance, and Index/Middle onset lead/lag.
-- Exact signed vs absolute tangential shear cancellation across 4F vs I+M channels.
-- How Index-Tip and Middle-Tip force, signed shear, and shear-to-normal ratio shift inside 4F pinches when Ring/Little/Thumb are loaded vs unloaded.
+- Combined mounting-geometry and biomechanical signed vs absolute tangential shear cancellation across 4F vs I+M local sensor frames.
+- How Index-Tip and Middle-Tip force, signed shear, and shear-to-normal ratio shift inside 4F pinches when Little-Tip/Ring-Tip are loaded vs unloaded (0 Thumb-Tip episodes present in analyzed splits).
 
 ### What CANNOT be concluded until YC's `native_2f` data arrives
 - True native-2F vs derived-2F distribution shift (KS, Wasserstein-1, domain classifier AUC).
@@ -80,13 +84,17 @@ Episodes with >=3 frames in BOTH states: **`n = 661`**
 - Device-level calibration, dome mounting, and baseline offset differences on YC's separate MacBook 2-sensor board.
 - Whether models trained on 4F+derived-2F generalize without domain adaptation to real native_2f bread & negative pinches.
 
-## 6. Concrete Native-vs-Derived Comparison Plan (Ready to Run on Arrival)
+## 6. Concrete Native-vs-Derived Comparison Plan & Confounding Control
 
-Once YC collects `native_2f` recordings under `data/native_2f_collection/`, run:
+Once YC collects live `native_2f` recordings under `data/native_2f_collection/`, run:
 ```bash
 .venv/bin/python scripts/compare_native_vs_derived_2f.py \
     --native-manifest data/native_2f_collection/collection/manifest.json \
     --hf-snapshot ~/.cache/paxini-hf-shared/datasets--YiChuLau--paxini-paper-bag-tactile-91hz/snapshots/f5e872b406ffda029930e7fd7c828658adadd386 \
     --out-dir reports/domain_bridging/native_vs_derived
 ```
-This computes matched per-sensor features strictly by name (`Index-Tip`, `Middle-Tip`), per-feature KS / Wasserstein-1 / Cohen's d distances (overall and per bread class), and specimen-grouped CV domain classifier ROC-AUC (`LogisticRegression` + `HistGradientBoostingClassifier`).
+This script refuses `split_role=eval` manifests, excludes any non-live/replay/voided episodes (reporting exact exclusion counts), computes matched per-sensor features strictly by name (`Index-Tip`, `Middle-Tip`), per-feature KS / Wasserstein-1 / Cohen's d distances (overall and per bread class), and specimen-grouped CV domain classifier ROC-AUC (`LogisticRegression` + `HistGradientBoostingClassifier`, gated by a minimum-n guard of >=5 unique specimens per domain).
+
+### Confounding Note & Proposed '2F Grip on the 4F Glove' Control
+- **Confounding:** YC's `native_2f` dataset differs from WS-D `derived_2f_from_4f` simultaneously by **hardware device**, **calibration/collection date**, and **operator** — not only by 2F vs 4F grip mechanics.
+- **Disentangling control:** Collect a paired **'2F grip on the 4F glove' control** (same 4F glove, same session/calibration, same operator, pinching matched bread specimens using ONLY Index+Middle with Ring/Little held off the bread vs normal 4F grip). Comparing `4F-glove 2F-grip` vs `4F-glove derived-2F` isolates pure grip-biomechanics shift, while comparing `4F-glove 2F-grip` vs `YC native_2f` isolates device/operator/date shift.

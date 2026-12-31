@@ -851,17 +851,55 @@ def cmd_compare_models(a):
 def cmd_collect_native_2f(a):
     from .four_model_compare import HardwareContentionError, HoldoutGuardError
     from .native_2f_collection import (
+        DEFAULT_NATIVE_2F_OUT_DIR,
         GroundTruthRequiredError,
         MaxPinchesExceededError,
+        Native2FCollectionStore,
+        ReplayDirectoryError,
         SensorKeyingError,
+        SpecimenConsistencyError,
         SplitSeparationError,
         run_native_2f_collection,
     )
 
+    if a.void_episode:
+        try:
+            target_dir = Path(a.out_dir) if a.out_dir is not None else DEFAULT_NATIVE_2F_OUT_DIR
+            if not (target_dir / "plan_manifest.json").exists():
+                raise FileNotFoundError(f"No plan_manifest.json found in {target_dir}")
+            raw_plan = json.loads((target_dir / "plan_manifest.json").read_text(encoding="utf-8"))
+            store = Native2FCollectionStore(
+                out_dir=target_dir,
+                operator=str(a.operator),
+                device_id=str(a.device_id),
+                store_mode=str(raw_plan.get("store_mode", "live_hardware")),
+            )
+            audit_rec = store.void_or_relabel_episode(
+                str(a.void_episode),
+                action="void",
+                reason=str(a.audit_reason or ""),
+                operator=str(a.operator),
+            )
+            print(
+                f"[VOIDED {audit_rec['episode_id']}] audit_seq={audit_rec['audit_seq']} | "
+                f"reason={audit_rec['reason']!r} | raw_npz_preserved={audit_rec['raw_npz_preserved']}"
+            )
+            return
+        except (
+            KeyError,
+            FileNotFoundError,
+            ValueError,
+            SpecimenConsistencyError,
+            SplitSeparationError,
+            ReplayDirectoryError,
+        ) as exc:
+            print(f"[collect-native-2f ERROR] {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
+
     ports = [p.strip() for p in a.ports.split(",") if p.strip()] if a.ports else None
     try:
         run_native_2f_collection(
-            out_dir=Path(a.out_dir),
+            out_dir=(Path(a.out_dir) if a.out_dir is not None else None),
             split_role=str(a.split_role),
             operator=str(a.operator),
             device_id=str(a.device_id),
@@ -889,8 +927,10 @@ def cmd_collect_native_2f(a):
         HardwareContentionError,
         HoldoutGuardError,
         GroundTruthRequiredError,
+        SpecimenConsistencyError,
         MaxPinchesExceededError,
         SplitSeparationError,
+        ReplayDirectoryError,
         SensorKeyingError,
         FileNotFoundError,
         ValueError,
@@ -1584,8 +1624,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("data/native_2f_collection"),
-        help="output root containing plan_manifest.json, collection/, and eval/ (resumes automatically if present)",
+        default=None,
+        help="output root containing plan_manifest.json, collection/, and eval/ (defaults to data/native_2f_collection in live mode; REQUIRED explicitly for --replay)",
     )
     p.add_argument(
         "--split-role",
@@ -1665,6 +1705,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path.home() / ".paxini-hw" / "owner.lock",
         help="hardware owner lock file checked and acquired atomically before opening serial ports in live mode",
+    )
+    p.add_argument(
+        "--void-episode",
+        default=None,
+        help="append-only audit action: void a previously saved episode ID (never deletes raw .npz) without opening hardware",
+    )
+    p.add_argument(
+        "--audit-reason",
+        default="",
+        help="required audit reason when using --void-episode",
     )
     p.set_defaults(func=cmd_collect_native_2f)
 
