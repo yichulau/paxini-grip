@@ -165,20 +165,6 @@
     },
     {
       "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
-      "rule": "min-font-size",
-      "selector": "svg[3] text('charge-only')",
-      "detail": "svg font-size: 7 < 8",
-      "count": 1
-    },
-    {
-      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
-      "rule": "min-font-size",
-      "selector": "svg[3] text('数据线 · kabel data')",
-      "detail": "svg font-size: 7.6 < 8",
-      "count": 1
-    },
-    {
-      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
       "rule": "negative-margin",
       "selector": ".meta",
       "detail": "margin-top: -1mm",

@@ -211,6 +211,7 @@ def test_finding2_stale_or_inflated_baseline_entries_fail_until_shrunk(tmp_path)
         en_sheet.read_text(encoding="utf-8")
         .replace("#17864a", "#1d9e55")
         .replace("#c84500", "#e65100")
+        .replace("color: #666666;", "color: #888;")
         .replace("color: #666;", "color: #888;"),
         encoding="utf-8",
     )
@@ -569,7 +570,7 @@ def test_m2_extra_color_props_html_attrs_alpha_and_opacity_fail_closed(tmp_path)
     assert any(nv["rule"] == "low-contrast-text" and nv["selector"] == ".meta" for nv in rep_op["new_violations"])
 
     sheet.write_text(
-        src.replace('<text x="182" y="113"', '<text x="182" y="113" fill-opacity="0.15"'),
+        src.replace('fill="#1d7a43">HIJAU = SIAP', 'fill="#1d7a43" fill-opacity="0.15">HIJAU = SIAP', 1),
         encoding="utf-8",
     )
     rep_fop = lint_worker_sheets.run_lint(repo_root=repo)
@@ -676,9 +677,9 @@ def test_l2_cascade_specificity_important_attr_inherited_bg_and_svg_currentcolor
     # 6. SVG <tspan> text contrast & percentage font-size checked
     sheet.write_text(
         src.replace(
-            '<text x="182" y="113" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="900" text-anchor="middle" fill="#1d7a43">HIJAU = SIAP</text>',
-            '<text x="182" y="113" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="900" text-anchor="middle" fill="#1d7a43">HIJAU = SIAP'
-            '<tspan fill="#ffecb3" font-size="50%">sub</tspan></text>',
+            'HIJAU = SIAP</text>',
+            'HIJAU = SIAP<tspan fill="#ffecb3" font-size="50%">sub</tspan></text>',
+            1,
         ),
         encoding="utf-8",
     )
@@ -932,7 +933,7 @@ def test_re_review_8_em_parent_scaling_zoom_transform_viewbox_and_svg_path_polyg
     # 8c. SVG viewBox scaling shrinks font-size below readability floor
     sheet.write_text(
         src.replace(
-            '<svg viewBox="0 0 240 120" aria-hidden="true">',
+            '<svg viewBox="0 0 326 68" aria-hidden="true">',
             '<svg viewBox="0 0 1200 600" aria-hidden="true">',
             1,
         ),
@@ -1600,6 +1601,163 @@ def test_allowlist_rereview2_svg_text_no_font_size_and_negative_rect_radii_fail_
             nv["rule"] == "unsupported-svg-construct" and "negative" in nv["detail"]
             for nv in rep_neg["new_violations"]
         ), (rect_frag, rep_neg["new_violations"])
+
+
+def test_svg_relative_font_size_html_floor_ua_default_percentages_and_inherited_g(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1. <div class="meta"><small><svg><text font-size="1em"> must trigger BOTH <small> UA default AND 10.67px floor
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<div class="meta"><small><svg viewBox="0 0 240 60"><text x="10" y="30" font-size="1em" fill="#111">metasmall1em</text></svg></small>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_ms = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_ms["ok"] is False
+    assert any(
+        nv["rule"] == "undeclared-font-size" and "metasmall1em" in nv["selector"] and "<small>" in nv["detail"]
+        for nv in rep_ms["new_violations"]
+    ), rep_ms["new_violations"]
+    assert any(
+        nv["rule"] == "min-font-size" and "metasmall1em" in nv["selector"] and "10.67px" in nv["detail"]
+        for nv in rep_ms["new_violations"]
+    ), rep_ms["new_violations"]
+
+    # 2. .meta (7.2pt = 9.60px) + font-size="1em" must fail against 10.67px (not 8-unit SVG floor)
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<div class="meta"><svg viewBox="0 0 240 60"><text x="10" y="30" font-size="1em" fill="#111">meta1em</text></svg>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_m1 = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_m1["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "meta1em" in nv["selector"] and "9.60px" in nv["detail"] and "10.67px" in nv["detail"]
+        for nv in rep_m1["new_violations"]
+    ), rep_m1["new_violations"]
+
+    # 3. Relative rem (0.6rem = 9.60px < 10.67px) must fail against 10.67px floor
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 60"><text x="10" y="30" font-size="0.6rem" fill="#111">rem06</text></svg><div class="meta">',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_rem = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_rem["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "rem06" in nv["selector"] and "9.60px" in nv["detail"] and "10.67px" in nv["detail"]
+        for nv in rep_rem["new_violations"]
+    ), rep_rem["new_violations"]
+
+    # 4. Percentages: .meta + 100% and .meta <small> + 100% must fail closed AND check 10.67px floor
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<div class="meta"><svg viewBox="0 0 240 60"><text x="10" y="30" font-size="100%" fill="#111">metapct</text></svg>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_pct = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_pct["ok"] is False
+    assert any(
+        nv["rule"] == "undeclared-font-size" and "100%" in nv["detail"]
+        for nv in rep_pct["new_violations"]
+    ), rep_pct["new_violations"]
+    assert any(
+        nv["rule"] == "min-font-size" and "metapct" in nv["selector"] and "10.67px" in nv["detail"]
+        for nv in rep_pct["new_violations"]
+    ), rep_pct["new_violations"]
+
+    # 5. Inherited <g> cases: <g font-size="1em"><text>, <small><svg><g font-size="1em"><text>,
+    #    <small><svg><g font-size="1em"><text font-size="1.2em">, and <g font-size="12"><text font-size="0.8em">
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<div class="meta"><svg viewBox="0 0 240 60"><g font-size="1em"><text x="10" y="30" fill="#111">gmeta1em</text></g></svg>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_g1 = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_g1["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "gmeta1em" in nv["selector"] and "10.67px" in nv["detail"]
+        for nv in rep_g1["new_violations"]
+    ), rep_g1["new_violations"]
+
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<div class="meta"><small><svg viewBox="0 0 240 60"><g font-size="1em">'
+            '<text x="10" y="30" fill="#111">gsmallplain</text>'
+            '<text x="10" y="50" font-size="1.2em" fill="#111">gsmall12em</text>'
+            '</g></svg></small>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_g2 = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_g2["ok"] is False
+    for label in ("gsmallplain", "gsmall12em"):
+        assert any(
+            nv["rule"] == "undeclared-font-size" and label in nv["selector"] and "<small>" in nv["detail"]
+            for nv in rep_g2["new_violations"]
+        ), (label, rep_g2["new_violations"])
+        assert any(
+            nv["rule"] == "min-font-size" and label in nv["selector"] and "10.67px" in nv["detail"]
+            for nv in rep_g2["new_violations"]
+        ), (label, rep_g2["new_violations"])
+
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 60"><g font-size="12"><text x="10" y="30" font-size="0.8em" fill="#111">g12em08</text></g></svg><div class="meta">',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_g3 = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_g3["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "g12em08" in nv["selector"] and "9.60px" in nv["detail"] and "10.67px" in nv["detail"]
+        for nv in rep_g3["new_violations"]
+    ), rep_g3["new_violations"]
+
+
+def test_rendered_svg_font_size_check_catches_flex_shrunk_label(tmp_path):
+    if lint_worker_sheets._find_chrome_binary() is None:
+        pytest.skip("Chrome not available")
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+    # Inject a tiny flex-shrunk SVG label inside .art where static max-height would not catch it
+    sheet.write_text(
+        src.replace(
+            '</svg>\n      </div>\n      <div class="say">Colokkan',
+            '<text x="12" y="18" font-size="9" fill="#111">tinyflexlabel</text></svg>\n      </div>\n      <div class="say">Colokkan',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep = lint_worker_sheets.run_lint(repo_root=repo, check_rendered_svg=True)
+    assert rep["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "tinyflexlabel" in nv["selector"] and "rendered svg font-size" in nv["detail"]
+        for nv in rep["new_violations"]
+    ), rep["new_violations"]
+
 
 
 
