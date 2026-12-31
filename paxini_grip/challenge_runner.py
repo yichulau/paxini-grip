@@ -2574,6 +2574,9 @@ def run_paper_bag_challenge(
         latest_gap_pp = 0.0
         latest_faults: Tuple[str, ...] = ()
         latest_explore_status: Optional[ExplorationStatus] = None
+        pending_pred: Optional[BlindPrediction] = None
+        pending_not_bread = False
+        pending_uncertain = False
         last_captured: Optional[_CapturedEpisode] = None
         last_exploration_caps: List[Tuple[_CapturedEpisode, str, str]] = []
         active_explore_caps: List[Tuple[_CapturedEpisode, str, str]] = []
@@ -2625,7 +2628,7 @@ def run_paper_bag_challenge(
                         is_blind=(is_blind_now or blind),
                         status_banner=status_banner,
                         enroll_state=e_state,
-                        pending_feedback=(last_captured is not None and not last_feedback_applied),
+                        pending_feedback=(last_captured is not None and pending_pred is not None and not last_feedback_applied),
                         is_uncertain=latest_uncertain,
                         is_not_bread=latest_not_bread,
                         abstention_reasons=latest_abstention_reasons,
@@ -2733,9 +2736,9 @@ def run_paper_bag_challenge(
                             in_contact = False
                             release_start_t = None
                             last_feedback_applied = True
-                            latest_pred = last_captured = latest_explore_status = None
-                            latest_uncertain = False
-                            latest_not_bread = False
+                            latest_pred = pending_pred = last_captured = latest_explore_status = None
+                            latest_uncertain = pending_uncertain = False
+                            latest_not_bread = pending_not_bread = False
                             latest_abstention_reasons = ()
                             latest_eff_ood_thr = None
                             latest_runner_up, latest_gap_pp = "", 0.
@@ -2802,9 +2805,9 @@ def run_paper_bag_challenge(
                         print(f"  [RESET] {status_banner}")
                         _refresh_rerun_cards(t_now)
                     elif ch in ("\r", "\n", "y", "Y"):
-                        if last_captured is not None and latest_pred is not None and not last_feedback_applied:
-                            if latest_not_bread or latest_pred.is_ood or latest_uncertain:
-                                if latest_not_bread or latest_pred.is_ood:
+                        if last_captured is not None and pending_pred is not None and not last_feedback_applied:
+                            if pending_not_bread or pending_pred.is_ood or pending_uncertain:
+                                if pending_not_bread or pending_pred.is_ood:
                                     status_banner = (
                                         "🚫 Cannot confirm NOT BREAD as a bread label — press `1`-`9` to assign a real "
                                         "bread class, or `n` in learn mode to enroll a new material."
@@ -2818,17 +2821,17 @@ def run_paper_bag_challenge(
                                 announcer.chime("reject")
                                 _refresh_rerun_cards(t_now)
                                 continue
-                            lbl = latest_pred.predicted_class
+                            lbl = pending_pred.predicted_class
                             disp = adapter.display_names.get(lbl, lbl)
                             if is_eval_mode and eval_tracker is not None:
                                 eval_tracker.record(
                                     true_label=lbl,
                                     predicted_label=lbl,
-                                    confidence=latest_pred.confidence,
+                                    confidence=pending_pred.confidence,
                                     recognition_time_s=last_trial_elapsed_s,
                                     n_touches=last_trial_touches,
                                     used_retry=last_trial_retry,
-                                    is_uncertain=latest_uncertain,
+                                    is_uncertain=pending_uncertain,
                                     is_ood=False,
                                     exploration_id=last_exploration_id,
                                 )
@@ -2883,26 +2886,26 @@ def run_paper_bag_challenge(
                     elif ch in "123456789":
                         idx = int(ch) - 1
                         cls_list = adapter.class_names
-                        if idx < len(cls_list) and last_captured is not None:
+                        if idx < len(cls_list) and last_captured is not None and pending_pred is not None:
                             target_cls = cls_list[idx]
                             disp = adapter.display_names.get(target_cls, target_cls)
-                            if is_eval_mode and eval_tracker is not None and latest_pred is not None and not last_feedback_applied:
-                                eff_ood_eval = bool(latest_pred.is_ood or latest_not_bread)
-                                eff_abstained_eval = bool(eff_ood_eval or latest_uncertain)
+                            if is_eval_mode and eval_tracker is not None and not last_feedback_applied:
+                                eff_ood_eval = bool(pending_pred.is_ood or pending_not_bread)
+                                eff_abstained_eval = bool(eff_ood_eval or pending_uncertain)
                                 if eff_ood_eval:
                                     eff_pred_lbl = "not_bread"
-                                elif latest_uncertain:
+                                elif pending_uncertain:
                                     eff_pred_lbl = "uncertain"
                                 else:
-                                    eff_pred_lbl = latest_pred.predicted_class
+                                    eff_pred_lbl = pending_pred.predicted_class
                                 eval_tracker.record(
                                     true_label=target_cls,
                                     predicted_label=eff_pred_lbl,
-                                    confidence=latest_pred.confidence,
+                                    confidence=pending_pred.confidence,
                                     recognition_time_s=last_trial_elapsed_s,
                                     n_touches=last_trial_touches,
                                     used_retry=last_trial_retry,
-                                    is_uncertain=latest_uncertain,
+                                    is_uncertain=pending_uncertain,
                                     is_ood=eff_ood_eval,
                                     exploration_id=last_exploration_id,
                                 )
@@ -3371,6 +3374,14 @@ def run_paper_bag_challenge(
                                 or exp_status.fused_prediction.is_ood
                                 or interim_abst.is_uncertain
                             )
+                            # Clear any unconfirmed pending feedback from the previous trial as soon as a new
+                            # trial's interim touch arrives so Enter/y and 1-9 never cross-wire trials.
+                            pending_pred = None
+                            pending_not_bread = False
+                            pending_uncertain = False
+                            last_captured = None
+                            last_exploration_caps = []
+                            last_feedback_applied = True
                             latest_pred = exp_status.fused_prediction
                             latest_not_bread = interim_abst.is_not_bread
                             latest_uncertain = interim_abst.is_uncertain
@@ -3444,6 +3455,14 @@ def run_paper_bag_challenge(
                                 peak_area_mm2=vote_area,
                             )
                             vote_abstained = bool(vote_abst.is_not_bread or raw_pred.is_ood or vote_abst.is_uncertain)
+                            # Clear any unconfirmed pending feedback from the previous trial as soon as a new
+                            # vote trial's interim touch arrives so Enter/y and 1-9 never cross-wire trials.
+                            pending_pred = None
+                            pending_not_bread = False
+                            pending_uncertain = False
+                            last_captured = None
+                            last_exploration_caps = []
+                            last_feedback_applied = True
                             latest_pred = raw_pred
                             latest_not_bread = vote_abst.is_not_bread
                             latest_uncertain = vote_abst.is_uncertain
@@ -3544,6 +3563,9 @@ def run_paper_bag_challenge(
                     latest_eff_ood_thr = abstention.effective_ood_threshold
                     latest_runner_up = runner_up
                     latest_gap_pp = gap_pp
+                    pending_pred = pred
+                    pending_not_bread = is_not_bread
+                    pending_uncertain = is_uncertain
                     last_captured = cap
                     last_feedback_applied = False
                     if game and not game.dev:
