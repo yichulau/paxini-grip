@@ -34,7 +34,7 @@ from pathlib import Path
 import queue
 import random
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 import zipfile
 
 import numpy as np
@@ -1107,6 +1107,35 @@ def _resolve_meta_path(npz_path: Path, meta_path: Optional[Path | str] = None) -
     return npz_path.with_name(f"{npz_path.stem}_meta.json")
 
 
+@runtime_checkable
+class TactileBackbone(Protocol):
+    """Canonical runtime contract for every pure-NumPy tactile backbone wrapped by OnlineRecursiveAdapter."""
+
+    schema: str
+    architecture: str
+    model_generation: int
+    class_names: List[str]
+    display_names: Dict[str, str]
+    qa_status_map: Dict[str, str]
+    spoken_templates: Dict[str, str]
+    total_episodes: int
+    holdout_accuracy: Optional[float]
+    accuracy_history: List[Dict[str, Any]]
+    class_centroids: np.ndarray
+    ood_inv_cov: np.ndarray
+    ood_threshold: np.ndarray
+
+    def backbone_fingerprint(self) -> str: ...
+    def standardize_phys(self, x_phys: np.ndarray) -> np.ndarray: ...
+    def forward_episode(
+        self,
+        ep: EpisodeTensors,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, bool]: ...
+    def mahalanobis_distance(self, z: np.ndarray, centroids: Optional[np.ndarray] = None) -> float: ...
+    def predict(self, ep: EpisodeTensors) -> BlindPrediction: ...
+    def save(self, npz_path: Path | str, meta_path: Optional[Path | str] = None) -> Tuple[Path, Path]: ...
+
+
 class TacNet91Hz:
     """Pure-NumPy two-branch tactile classifier with exact PyTorch parity (< 2 ms CPU).
 
@@ -1150,6 +1179,7 @@ class TacNet91Hz:
         self._validate_shapes(n_classes)
 
         self.schema = str(meta.get("schema", MODEL_SCHEMA))
+        self.architecture = str(meta.get("architecture", "tacnet91_1d"))
         self.model_generation = int(meta.get("model_generation", 0))
         raw_classes = meta.get("class_names")
         if isinstance(raw_classes, list) and len(raw_classes) == n_classes:
@@ -1297,7 +1327,8 @@ class TacNet91Hz:
 
     def metadata_dict(self) -> Dict[str, Any]:
         return {
-            "schema": MODEL_SCHEMA,
+            "schema": self.schema,
+            "architecture": self.architecture,
             "model_generation": self.model_generation,
             "class_names": list(self.class_names),
             "display_names": dict(self.display_names),
@@ -1360,9 +1391,18 @@ class TacNet91Hz:
                 m_path = alt
         meta: Dict[str, Any] = {}
         if m_path.exists():
-            meta = json.loads(m_path.read_text(encoding="utf-8"))
-        with np.load(w_path) as data:
-            weights = {k: np.array(data[k]) for k in data.files}
+            try:
+                loaded_meta = json.loads(m_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Invalid TacNet91Hz metadata JSON at {m_path}: {exc}") from exc
+            if not isinstance(loaded_meta, dict):
+                raise ValueError(f"TacNet91Hz metadata at {m_path} must be a JSON object")
+            meta = loaded_meta
+        try:
+            with np.load(w_path, allow_pickle=False) as data:
+                weights = {k: np.array(data[k]) for k in data.files}
+        except Exception as exc:
+            raise ValueError(f"Invalid or corrupted TacNet91Hz checkpoint {w_path}: {exc}") from exc
         return cls(weights=weights, meta=meta)
 
     @classmethod
@@ -1786,7 +1826,7 @@ class OnlineRecursiveAdapter:
     RIDGE_LAMBDA = 1.0
     MAX_UNDO_STACK = 64
 
-    def __init__(self, backbone: TacNet91Hz, *, shadow_mode: bool = False):
+    def __init__(self, backbone: TactileBackbone, *, shadow_mode: bool = False):
         self.backbone = backbone
         self.shadow_mode = bool(shadow_mode)
         self._lock = threading.RLock()
@@ -2064,21 +2104,49 @@ class OnlineRecursiveAdapter:
                 summary=ep.summary,
                 is_ood=is_ood,
             )
-            source = "online_enrolled" if best_cls in self.enrolled_classes else "tacnet91+online"
+            prob_map = {c: float(probs[i]) for i, c in enumerate(all_cls)}
+            summary = dict(ep.summary)
+            marg_fn = getattr(self.backbone, "marginal_freshness_probs", None)
+            if callable(marg_fn):
+                marg_fr = marg_fn(prob_map)
+                if marg_fr:
+                    summary["fresh_prob_pct"] = round(float(marg_fr.get("verified_fresh", 0.0)) * 100.0, 1)
+                    summary["stale_prob_pct"] = round(float(marg_fr.get("verified_stale", 0.0)) * 100.0, 1)
+            arch_name = str(getattr(self.backbone, "architecture", "") or "")
+            base_online_src = "tacnet_v2+online" if arch_name.startswith("tacnet_v2") else "tacnet91+online"
+            source = "online_enrolled" if best_cls in self.enrolled_classes else base_online_src
             return BlindPrediction(
                 predicted_class=best_cls,
                 display_name=display,
                 confidence=conf,
-                probabilities={c: float(probs[i]) for i, c in enumerate(all_cls)},
+                probabilities=prob_map,
                 is_ood=is_ood,
                 ood_distance=ood_dist,
                 ood_threshold=ood_thr,
                 qa_status=qa,
                 spoken_text=spoken,
                 embedding=z,
-                summary=dict(ep.summary),
+                summary=summary,
                 source=source,
             )
+
+    def _canonicalize_label(self, raw_label: str) -> str:
+        """Resolve ``raw_label`` to the exact active vocabulary entry (preserving pipe-delimited classes)."""
+        raw = str(raw_label or "").strip()
+        if not raw:
+            return ""
+        all_cls = self.class_names
+        if raw in all_cls:
+            return raw
+        raw_lower = raw.lower()
+        for cls_name in all_cls:
+            if cls_name.lower() == raw_lower:
+                return cls_name
+        slug = _sanitize_slug(raw)
+        for cls_name in all_cls:
+            if _sanitize_slug(cls_name) == slug:
+                return cls_name
+        return slug
 
     def _validate_update_vocabulary(self, label: str, *, episode_id: str = "") -> Tuple[bool, str]:
         """Fail-closed vocabulary guard against mutating weights with incompatible labels."""
@@ -2160,7 +2228,7 @@ class OnlineRecursiveAdapter:
         if tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
             return False
 
-        label = _sanitize_slug(true_label)
+        label = self._canonicalize_label(true_label)
         weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
 
         with self._lock:
@@ -2226,7 +2294,7 @@ class OnlineRecursiveAdapter:
         if not episodes or tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
             return 0
 
-        label = _sanitize_slug(true_label)
+        label = self._canonicalize_label(true_label)
         weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
 
         with self._lock:
@@ -2397,8 +2465,20 @@ class OnlineRecursiveAdapter:
         try:
             with np.load(p, allow_pickle=False) as data:
                 meta = json.loads(str(data["state_json"].item()))
+                phis = np.asarray(data["sample_phis"])
+                zs = np.asarray(data["sample_zs"])
         except Exception as exc:
             return {"compatible": False, "reason": f"Corrupted/unreadable online state: {exc}"}
+
+        d_phi = EMBED_DIM + PHYS_FEATURE_DIM
+        if phis.ndim != 2 or phis.shape[1] != d_phi or zs.ndim != 2 or zs.shape[1] != EMBED_DIM:
+            return {
+                "compatible": False,
+                "reason": (
+                    f"Incompatible persisted tensor shapes: sample_phis={phis.shape}, sample_zs={zs.shape} "
+                    f"(expected (*, {d_phi}) and (*, {EMBED_DIM}))"
+                ),
+            }
 
         saved_fp = str(meta.get("backbone_fingerprint") or "").strip()
         cur_fp = self.backbone.backbone_fingerprint()
@@ -2433,11 +2513,14 @@ class OnlineRecursiveAdapter:
         bad_sample_cond: List[str] = []
         bad_sample_oob: List[str] = []
         for sm in sample_meta:
-            lbl = _sanitize_slug(str((sm or {}).get("label") or "")) if isinstance(sm, dict) else ""
+            raw_lbl = str((sm or {}).get("label") or "").strip() if isinstance(sm, dict) else ""
+            if raw_lbl in allowed_vocab:
+                continue
+            lbl = _sanitize_slug(raw_lbl) if raw_lbl else ""
             if is_verified_condition_label(lbl) and lbl not in self.base_classes:
                 bad_sample_cond.append(lbl)
             elif not lbl or lbl not in allowed_vocab:
-                bad_sample_oob.append(lbl or "<empty>")
+                bad_sample_oob.append(raw_lbl or "<empty>")
         if bad_sample_cond:
             return {
                 "compatible": False,
@@ -2574,6 +2657,8 @@ class OnlineRecursiveAdapter:
         """Return structured live recursive-learning telemetry for Rerun UI & logs."""
         return {
             "model_generation": self.backbone.model_generation,
+            "architecture": str(getattr(self.backbone, "architecture", type(self.backbone).__name__)),
+            "backbone_class": type(self.backbone).__name__,
             "online_updates": self.online_updates,
             "gold_updates": self.gold_updates,
             "silver_updates": self.silver_updates,
