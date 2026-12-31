@@ -32,14 +32,18 @@ from paxini_grip.four_model_compare import (
     HardwareContentionError,
     HardwareOwnerLock,
     HoldoutGuardError,
+    LivePinchCaptureBuffer,
     ManifestVerificationError,
     ModelPinchEvaluation,
     RawCapturedPinch,
     SessionExistsError,
     _parse_lock_pid_strict,
+    _pid_confirmed_dead,
     check_hardware_contention,
     compute_file_sha256,
+    evaluate_pinch_across_models,
     evaluate_single_model_on_pinch,
+    format_manifest_table_markdown,
     format_model_panel_markdown,
     format_terminal_comparison_table,
     load_holdout_sha_guard_set,
@@ -130,11 +134,18 @@ def test_verified_four_model_manifest_loads_all_four_and_freezes_weights():
         with pytest.raises(ValueError):
             lm.model.head_w[0, 0] = 0.0
 
-    # P2 #8: Caveat banner must cover both pretrain overlap/n=0 real 2F AND gate transparency
-    assert "pretraining overlap contamination" in CAVEAT_BANNER_MARKDOWN
+    # P2 #8 & Root-Cause Audit 62af605: Caveat banner & manifest must label 358/475 overlap,
+    # never call candidate sidecar holdout_accuracy "Locked Holdout Accuracy", and disclose tare/gates.
+    assert "358/475" in CAVEAT_BANNER_MARKDOWN
     assert "n = 0" in CAVEAT_BANNER_MARKDOWN
-    assert "per-class Gen 5 bread plausibility envelopes" in CAVEAT_BANNER_MARKDOWN
-    assert "global Mahalanobis OOD threshold" in CAVEAT_BANNER_MARKDOWN
+    assert "NOT locked" in CAVEAT_BANNER_MARKDOWN
+    assert "per-class bread envelopes" in CAVEAT_BANNER_MARKDOWN
+    assert "global Mahalanobis OOD" in CAVEAT_BANNER_MARKDOWN
+    assert "RAW untared taxels & RAW untared wrench" in CAVEAT_BANNER_MARKDOWN
+    manifest_md = format_manifest_table_markdown(loaded)
+    assert "358/475" in manifest_md
+    assert "NOT locked" in manifest_md
+    assert "Locked Holdout Accuracy" not in manifest_md
 
 
 def test_manifest_fails_loudly_on_missing_tampered_sidecar_or_null_custom_hashes(tmp_path: Path):
@@ -382,11 +393,12 @@ def test_p1_strict_lock_parser_and_atomic_acquire_release(tmp_path: Path):
         check_hardware_contention(["/dev/cu.usbmodem9999"], lock_path=lock_file)
 
     # Lock with a live PID (parent PID) MUST be refused and NEVER killed
+    # (Use _pid_confirmed_dead rather than raw os.kill(pid, 0) which sends CTRL_C_EVENT on Windows!)
     live_other_pid = os.getppid()
     lock_file.write_text(json.dumps({"pid": live_other_pid, "owner": "demo_runner"}), encoding="utf-8")
     with pytest.raises(HardwareContentionError, match="stop your running Paxini demo"):
         check_hardware_contention(["/dev/cu.usbmodem9999"], lock_path=lock_file)
-    os.kill(live_other_pid, 0)
+    assert _pid_confirmed_dead(live_other_pid) is False
 
     # Busy lsof port MUST be refused
     lock_file.unlink()
@@ -684,6 +696,168 @@ def test_p0_real_independent_val_parity_against_original_hf_4f_zips(tmp_path: Pa
             assert abs(float(got["ood_distance"]) - float(ref_ood)) <= 1e-5
 
 
+def test_live_pinch_buffer_eliminates_tare_mismatch_and_loading_ramp_clipping():
+    """Audit 62af605 regression: unclipped pre-contact + post-release raw taxels/wrench + tared metrics."""
+    fnames = ("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
+    n_f = 4
+    n_frames = 140
+    ts = np.linspace(0.0, (n_frames - 1) / 91.0, n_frames, dtype=np.float64)
+
+    # Gradual asymmetric loading ramp (0.0 -> 3.8 N over 45 frames) + faster unload (25 frames)
+    # with realistic non-zero resting baseline offset on BOTH taxels & wrench!
+    load_ramp = np.linspace(0.0, 1.0, 45) ** 1.6
+    unload_ramp = np.linspace(1.0, 0.0, 25) ** 1.2
+    prof = np.zeros(n_frames, dtype=np.float64)
+    prof[25:70] = load_ramp
+    prof[70:95] = unload_ramp
+
+    rng = np.random.default_rng(314)
+    raw_tax = np.zeros((n_frames, n_f, 85, 3), dtype=np.int16)
+    raw_wr = np.zeros((n_frames, n_f, 3), dtype=np.float32)
+    tared_met = np.zeros((n_frames, n_f, 3), dtype=np.float32)
+    wr_baseline = np.array([0.04, -0.03, 0.18], dtype=np.float32)
+
+    for fi in range(n_f):
+        raw_tax[:, fi, :, 2] = 2  # resting LSB offset
+        active_ids = np.arange(10 + fi * 4, 32 + fi * 4) % 85
+        for tid in active_ids:
+            raw_tax[:, fi, tid, 2] += np.round(prof * (35.0 + rng.uniform(0.0, 12.0))).astype(np.int16)
+            raw_tax[:, fi, tid, 0] = np.round(prof * rng.uniform(-6.0, 6.0)).astype(np.int16)
+            raw_tax[:, fi, tid, 1] = np.round(prof * rng.uniform(-6.0, 6.0)).astype(np.int16)
+        raw_wr[:, fi, 0] = wr_baseline[0] + (prof * 0.4).astype(np.float32)
+        raw_wr[:, fi, 1] = wr_baseline[1] + (prof * -0.15).astype(np.float32)
+        raw_wr[:, fi, 2] = wr_baseline[2] + (prof * 3.8).astype(np.float32)
+        tared_met[:, fi, 0] = (prof * 140.0).astype(np.float32)
+        tared_met[:, fi, 1] = (prof * 42.0).astype(np.float32)
+        tared_met[:, fi, 2] = (prof * 0.42).astype(np.float32)
+
+    # Stream frames into LivePinchCaptureBuffer using realistic 0.35 N contact trigger on tared Fz
+    buf = LivePinchCaptureBuffer(fnames, pre_contact_frames=16, release_debounce_s=0.15)
+    completed = None
+    for i in range(n_frames):
+        tared_fz = float(raw_wr[i, 0, 2] - wr_baseline[2])
+        any_contact = tared_fz >= 0.35
+        status, payload = buf.push_frame(
+            t_now=float(ts[i]),
+            raw_taxels=[[(int(p[0]), int(p[1]), int(p[2])) for p in raw_tax[i, fi]] for fi in range(n_f)],
+            raw_wrench=[(float(raw_wr[i, fi, 0]), float(raw_wr[i, fi, 1]), float(raw_wr[i, fi, 2])) for fi in range(n_f)],
+            tared_metrics=[(float(tared_met[i, fi, 0]), float(tared_met[i, fi, 1]), float(tared_met[i, fi, 2])) for fi in range(n_f)],
+            any_contact=any_contact,
+        )
+        if status == "completed":
+            completed = payload
+            break
+
+    assert completed is not None
+    assert completed["pre_contact_frames"] == 16  # unclipped pre-contact resting buffer + sub-0.35N loading ramp!
+    assert completed["post_release_frames"] >= 10  # post-release tail preserved!
+
+    # Verify stored wrench is RAW untared (retains wr_baseline[2] == 0.18 in resting frames!)
+    assert float(np.median(completed["resultant_wrench"][:8, 0, 2])) == pytest.approx(float(wr_baseline[2]), abs=1e-4)
+
+    # Verify hysteresis_pct is NOT clipped to 100% and matches the full unclipped episode!
+    ep_buf = extract_episode_tensors(
+        completed["timestamps_s"],
+        completed["tactile_taxels"],
+        completed["resultant_wrench"],
+        completed["contact_metrics"],
+        finger_names=fnames,
+    )
+    ep_full = extract_episode_tensors(ts, raw_tax, raw_wr, tared_met, finger_names=fnames)
+    assert ep_buf.summary["hysteresis_pct"] < 90.0
+    assert abs(ep_buf.summary["hysteresis_pct"] - ep_full.summary["hysteresis_pct"]) <= 1e-3
+
+    # Verify Round 2 shortcut-defended models (B', C', E') match direct full-stream evaluation within <= 1e-5
+    # (invariant to extra idle pre/post frames!), and Gen5_Prod matches its exact captured raw+tared-metrics window!
+    loaded = verify_and_load_model_manifest(load_manifest_specs())
+    pinch_buf = RawCapturedPinch(
+        timestamps_s=completed["timestamps_s"],
+        tactile_taxels=completed["tactile_taxels"],
+        resultant_wrench=completed["resultant_wrench"],
+        contact_metrics=completed["contact_metrics"],
+        finger_names=fnames,
+        pinch_mode="4F",
+    )
+    pinch_full = RawCapturedPinch(
+        timestamps_s=ts,
+        tactile_taxels=raw_tax,
+        resultant_wrench=raw_wr,
+        contact_metrics=tared_met,
+        finger_names=fnames,
+        pinch_mode="4F",
+    )
+    ev_buf = evaluate_pinch_across_models(pinch_buf, loaded)
+    ev_full = evaluate_pinch_across_models(pinch_full, loaded)
+    for mid in ("B_prime_finetune", "C_prime_finetune", "E_prime_finetune"):
+        assert float(np.max(np.abs(np.array(ev_buf[mid].raw_logits) - np.array(ev_full[mid].raw_logits)))) <= 1e-5
+        assert abs(ev_buf[mid].ood_distance - ev_full[mid].ood_distance) <= 1e-5
+    # Gen5_Prod on the captured buffer matches direct raw+tared-metrics evaluation on that exact window bit-for-bit
+    g5 = next(lm for lm in loaded if lm.record.model_id == "Gen5_Prod")
+    g5_ref_logits, _, _, g5_ref_ood, _ = g5.model.forward_episode(ep_buf)
+    assert float(np.max(np.abs(np.array(ev_buf["Gen5_Prod"].raw_logits) - g5_ref_logits))) <= 1e-5
+    assert abs(ev_buf["Gen5_Prod"].ood_distance - float(g5_ref_ood)) <= 1e-5
+
+
+def test_pid_confirmed_dead_never_calls_os_kill_on_windows(monkeypatch):
+    """Regression guard for Windows CI: os.kill(pid, 0) sends CTRL_C_EVENT (KeyboardInterrupt) on win32."""
+    import ctypes
+    import paxini_grip.four_model_compare as fmc
+
+    def _forbid_os_kill(*_args, **_kwargs):
+        raise AssertionError("os.kill must NEVER be called on Windows!")
+
+    class _FakeFunc:
+        def __init__(self, fn):
+            self._fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
+
+    class _FakeKernel32:
+        def __init__(self, *, handle: int, exit_code: int):
+            self._handle = handle
+            self._exit_code = exit_code
+            self.closed = False
+            self.OpenProcess = _FakeFunc(lambda _access, _inherit, _pid: self._handle)
+            self.GetExitCodeProcess = _FakeFunc(self._get_exit)
+            self.CloseHandle = _FakeFunc(self._close)
+
+        def _get_exit(self, _handle, code_ref):
+            code_ref._obj.value = self._exit_code
+            return 1
+
+        def _close(self, _handle):
+            self.closed = True
+            return 1
+
+    monkeypatch.setattr(fmc.sys, "platform", "win32")
+    monkeypatch.setattr(fmc.os, "kill", _forbid_os_kill)
+
+    # Case 1: STILL_ACTIVE (259) -> alive (False)
+    k_alive = _FakeKernel32(handle=1234, exit_code=259)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: k_alive, raising=False)
+    assert _pid_confirmed_dead(4242) is False
+    assert k_alive.closed is True
+
+    # Case 2: terminated (exit_code == 0) -> confirmed dead (True)
+    k_dead = _FakeKernel32(handle=1234, exit_code=0)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: k_dead, raising=False)
+    assert _pid_confirmed_dead(4242) is True
+    assert k_dead.closed is True
+
+    # Case 3: OpenProcess == 0, ERROR_INVALID_PARAMETER (87) -> confirmed dead (True)
+    k_missing = _FakeKernel32(handle=0, exit_code=0)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: k_missing, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87, raising=False)
+    assert _pid_confirmed_dead(4242) is True
+
+    # Case 4: OpenProcess == 0, ERROR_ACCESS_DENIED (5) -> alive (False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    assert _pid_confirmed_dead(4242) is False
+
+
 def test_cli_compare_models_help_and_lock_exit(tmp_path: Path):
     parser = build_parser()
     args = parser.parse_args(["compare-models", "--headless", "--replay-limit", "3", "--replay-view", "sim2f-im"])
@@ -693,7 +867,7 @@ def test_cli_compare_models_help_and_lock_exit(tmp_path: Path):
     assert args.replay_view == "sim2f-im"
 
     lock_file = tmp_path / "owner.lock"
-    lock_file.write_text(json.dumps({"pid": os.getppid(), "owner": "demo"}), encoding="utf-8")
+    lock_file.write_text(json.dumps({"pid": os.getpid(), "owner": "demo"}), encoding="utf-8")
     proc = subprocess.run(
         [sys.executable, "-m", "paxini_grip.cli", "compare-models", "--hw-lock", str(lock_file), "--no-viewer"],
         capture_output=True,
