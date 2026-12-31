@@ -864,9 +864,16 @@ class HardwareOwnerLock:
     and releases ONLY its own PID lock in ``release()`` / ``__exit__()``.
     """
 
-    def __init__(self, lock_path: Path = DEFAULT_HW_OWNER_LOCK_PATH, *, ports: Sequence[str] = ()):
+    def __init__(
+        self,
+        lock_path: Path = DEFAULT_HW_OWNER_LOCK_PATH,
+        *,
+        ports: Sequence[str] = (),
+        owner_tag: str = HW_LOCK_OWNER_TAG,
+    ):
         self.lock_path = Path(lock_path)
         self.ports = list(ports)
+        self.owner_tag = str(owner_tag or HW_LOCK_OWNER_TAG)
         self.pid = os.getpid()
         self._acquired = False
 
@@ -884,7 +891,7 @@ class HardwareOwnerLock:
             if holder_pid is None or not _pid_confirmed_dead(holder_pid):
                 raise HardwareContentionError(
                     f"Paxini hardware lock is currently held at {self.lock_path} (contents: {lock_text}).\n"
-                    "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`."
+                    "Please stop your running Paxini demo first, then re-run."
                 )
             try:
                 self.lock_path.unlink()
@@ -894,7 +901,7 @@ class HardwareOwnerLock:
         payload = json.dumps(
             {
                 "pid": self.pid,
-                "owner": HW_LOCK_OWNER_TAG,
+                "owner": self.owner_tag,
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "ports": self.ports,
             },
@@ -905,7 +912,7 @@ class HardwareOwnerLock:
         except FileExistsError as exc:
             raise HardwareContentionError(
                 f"Hardware lock {self.lock_path} was acquired concurrently by another process.\n"
-                "Please stop your running Paxini demo first, then re-run `paxini-grip compare-models`."
+                "Please stop your running Paxini demo first, then re-run."
             ) from exc
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -930,7 +937,7 @@ class HardwareOwnerLock:
                 return
             raw = self.lock_path.read_text(encoding="utf-8", errors="replace").strip()
             data = json.loads(raw)
-            if isinstance(data, dict) and data.get("pid") == self.pid and data.get("owner") == HW_LOCK_OWNER_TAG:
+            if isinstance(data, dict) and data.get("pid") == self.pid and data.get("owner") == self.owner_tag:
                 self.lock_path.unlink()
         except Exception:
             # Never remove a lock file we cannot confirm belongs to us
