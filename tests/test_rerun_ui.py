@@ -54,49 +54,90 @@ def test_score_press_episode_and_markdown():
 
 
 def test_ensure_rerun_on_path_preserves_symlinked_venv_bin_dir(tmp_path):
-    """When .venv/bin/python symlinks to Homebrew Python, ensure_rerun_on_path must still find .venv/bin/rerun."""
+    """When a venv python symlinks to a base interpreter, ensure_rerun_on_path must still find the venv rerun binary."""
     import os
     import shutil
+    import sys
 
-    brew_bin = tmp_path / "homebrew" / "bin"
-    brew_bin.mkdir(parents=True)
-    brew_py = brew_bin / "python3.14"
-    brew_py.write_text("#!/bin/sh\n", encoding="utf-8")
-    brew_py.chmod(0o755)
+    is_win = sys.platform == "win32"
+    base_bin = tmp_path / ("python_base" if is_win else "homebrew") / ("Scripts" if is_win else "bin")
+    base_bin.mkdir(parents=True)
+    base_py = base_bin / ("python.exe" if is_win else "python3.14")
+    base_py.write_text("" if is_win else "#!/bin/sh\n", encoding="utf-8")
+    if not is_win:
+        base_py.chmod(0o755)
 
-    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin = tmp_path / ".venv" / ("Scripts" if is_win else "bin")
     venv_bin.mkdir(parents=True)
-    venv_py = venv_bin / "python"
-    venv_py.symlink_to(brew_py)
-    venv_rerun = venv_bin / "rerun"
-    venv_rerun.write_text("#!/bin/sh\n", encoding="utf-8")
-    venv_rerun.chmod(0o755)
+    venv_py = venv_bin / ("python.exe" if is_win else "python")
+    try:
+        venv_py.symlink_to(base_py)
+    except OSError:
+        if not is_win:
+            raise
+        venv_py.write_text("", encoding="utf-8")
 
-    env = {"PATH": "/usr/bin:/bin"}
+    rerun_name = "rerun.exe" if is_win else "rerun"
+    venv_rerun = venv_bin / rerun_name
+    venv_rerun.write_text("" if is_win else "#!/bin/sh\n", encoding="utf-8")
+    if not is_win:
+        venv_rerun.chmod(0o755)
+
+    minimal_path = str(tmp_path / "empty_sys_bin") if is_win else "/usr/bin:/bin"
+    env = {"PATH": minimal_path}
     added = rerun_ui.ensure_rerun_on_path(executable=venv_py, env=env)
-    assert str(venv_bin) in env["PATH"].split(os.pathsep) or str(venv_bin.resolve()) in env["PATH"].split(os.pathsep)
+    path_entries = [os.path.normcase(p) for p in env["PATH"].split(os.pathsep) if p]
+    assert os.path.normcase(str(venv_bin)) in path_entries or os.path.normcase(str(venv_bin.resolve())) in path_entries
     assert added
     found = shutil.which("rerun", path=env["PATH"])
     assert found is not None
     assert os.path.samefile(found, venv_rerun)
 
-    resolved = rerun_ui.resolve_rerun_executable(executable=venv_py, env={"PATH": "/usr/bin:/bin"})
+    resolved = rerun_ui.resolve_rerun_executable(executable=venv_py, env={"PATH": minimal_path})
     assert resolved is not None
     assert os.path.samefile(resolved, venv_rerun)
 
 
+def test_resolve_rerun_executable_prefers_windows_exe_in_scripts_dir(monkeypatch, tmp_path):
+    """On Windows, resolve_rerun_executable prioritizes Scripts/rerun.exe over extensionless shims."""
+    venv_scripts = tmp_path / ".venv" / "Scripts"
+    venv_scripts.mkdir(parents=True)
+    venv_py = venv_scripts / "python.exe"
+    venv_py.write_text("", encoding="utf-8")
+    shim = venv_scripts / "rerun"
+    shim.write_text("#!/bin/sh\n", encoding="utf-8")
+    win_exe = venv_scripts / "rerun.exe"
+    win_exe.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(rerun_ui.sys, "platform", "win32")
+    assert rerun_ui._rerun_executable_names()[0] == "rerun.exe"
+    resolved = rerun_ui.resolve_rerun_executable(
+        executable=venv_py,
+        env={"PATH": str(tmp_path / "nonexistent")},
+        include_rerun_cli=False,
+    )
+    assert resolved is not None
+    assert resolved.name == "rerun.exe"
+    assert resolved == win_exe
+
+
 def test_resolve_rerun_executable_env_override_and_missing_error(tmp_path):
     """RERUN_CLI_PATH override wins; missing executable produces a clear actionable FileNotFoundError."""
-    custom_bin = tmp_path / "custom" / "rerun"
-    custom_bin.parent.mkdir(parents=True)
-    custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
-    custom_bin.chmod(0o755)
+    import sys
 
-    empty_bin = tmp_path / "empty_venv" / "bin"
+    is_win = sys.platform == "win32"
+    custom_bin = tmp_path / "custom" / ("rerun.exe" if is_win else "rerun")
+    custom_bin.parent.mkdir(parents=True)
+    custom_bin.write_text("" if is_win else "#!/bin/sh\n", encoding="utf-8")
+    if not is_win:
+        custom_bin.chmod(0o755)
+
+    empty_bin = tmp_path / "empty_venv" / ("Scripts" if is_win else "bin")
     empty_bin.mkdir(parents=True)
-    fake_py = empty_bin / "python"
-    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
-    fake_py.chmod(0o755)
+    fake_py = empty_bin / ("python.exe" if is_win else "python")
+    fake_py.write_text("" if is_win else "#!/bin/sh\n", encoding="utf-8")
+    if not is_win:
+        fake_py.chmod(0o755)
 
     # 1. Explicit RERUN_CLI_PATH wins even with minimal PATH
     found = rerun_ui.resolve_rerun_executable(
