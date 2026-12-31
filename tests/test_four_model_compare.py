@@ -858,6 +858,18 @@ def test_pid_confirmed_dead_never_calls_os_kill_on_windows(monkeypatch):
     assert _pid_confirmed_dead(4242) is False
 
 
+def test_gitattributes_enforces_lf_for_pinned_split_manifest():
+    """Regression guard for Windows CI (core.autocrlf=true): keep split manifest strictly LF so SHA-256 matches."""
+    gitattributes = Path(".gitattributes")
+    assert gitattributes.exists(), ".gitattributes must exist to enforce LF line endings on Windows"
+    txt = gitattributes.read_text(encoding="utf-8")
+    assert "reports/ws_d/round2_verified/splits/*.json text eol=lf" in txt
+
+    raw = DEFAULT_SPLIT_MANIFEST_PATH.read_bytes()
+    assert b"\r\n" not in raw, f"{DEFAULT_SPLIT_MANIFEST_PATH} must not contain CRLF bytes"
+    assert compute_file_sha256(DEFAULT_SPLIT_MANIFEST_PATH) == "2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282"
+
+
 def test_cli_compare_models_help_and_lock_exit(tmp_path: Path):
     parser = build_parser()
     args = parser.parse_args(["compare-models", "--headless", "--replay-limit", "3", "--replay-view", "sim2f-im"])
