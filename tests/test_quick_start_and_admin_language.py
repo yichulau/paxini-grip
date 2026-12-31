@@ -53,7 +53,7 @@ def test_indonesian_quick_start_template_is_complete_natural_indonesian():
     # Covers connection, language choice, calibration, batch, pinch / hold / release, retry, finish,
     # colours, offline, troubleshooting — each with an inline SVG illustration.
     for word in ("Hubungkan sarung tangan", "pilih bahasa", "Buka tangan", "Tugas berikutnya", "tahan 1,5 detik",
-                 "Coba lagi", "Selesai", "Warna di layar", "Tanpa internet", "Ada masalah", "Panggil supervisor"):
+                 "Peringatan", "Selesai", "Warna di layar", "Tanpa internet", "Ada masalah", "Panggil supervisor"):
         assert word in text, word
     assert src.count('<section class="step"') == 6 and src.count("<svg") >= 8
     assert not MALAY_IN_GUIDE.search(text), MALAY_IN_GUIDE.findall(text)

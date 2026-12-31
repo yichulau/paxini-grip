@@ -40,18 +40,18 @@ flowchart LR
 | 🟢 Green | Connected / Ready / Sample recorded / Synced | Keep going |
 | 🔵 Blue | Working (calibrating, syncing) or next instruction | Follow the big instruction |
 | 🟡 Amber | Warning: reconnecting, drift warning, queued offline, rejected sample | During the pilot: stop immediately and call the supervisor. Do not recalibrate. |
-| 🔴 Red | Glove disconnected, recalibration required, no batch selected, error | See below; ask a supervisor if it stays red |
+| 🔴 Red | Glove disconnected, recalibration required, no batch selected, error | Pilot: stop immediately and call the supervisor. Do not recalibrate. |
 | ⚪ Grey | Saved on this computer only (no cloud configured) | Nothing — data is safe |
 
 ## When you see amber or red
 
 | Message | Do this |
 | :--- | :--- |
-| **Please connect your glove.** / **Reconnecting** | Re-seat the glove USB cable for 2 seconds. The app reconnects by itself. |
-| **Please release the bread.** + *Pressure detected* | Open your hand completely, put the bread down, keep still. |
+| **Please connect your glove.** / **Reconnecting** | Pilot: stop immediately and call the supervisor. Do not recalibrate. |
+| **Please release the bread.** + *Pressure detected* | Pilot: stop immediately and call the supervisor. Do not recalibrate. |
 | **Recalibration refused: the glove is under pressure** | Stop immediately and call the supervisor. Do not recalibrate. |
-| **Hand moved during calibration** | Hold your hand open and still for one second. |
-| **A fingertip sensor is missing** / *Sensor problem* | Check the glove cables are clicked in. Tell your supervisor if it repeats. |
+| **Hand moved during calibration** | Pilot: stop immediately and call the supervisor. Do not recalibrate. |
+| **A fingertip sensor is missing** / *Sensor problem* | Pilot: stop immediately and call the supervisor. Do not recalibrate. |
 | **Sensor baseline has drifted** (amber *Drift warning*) | Stop immediately and call the supervisor. Do not recalibrate. |
 | **The pinch was too light / too short / too hard / one fingertip** | During the pilot: stop immediately and call the supervisor. Do not recalibrate. |
 | **Scan the batch QR code** / *No batch selected* | Click **Next task** (`.app` mode with preassigned `batch_tasks.json`), or scan the rack tag in a focused terminal (`paxini-grip worker`). Pinches without a batch are not saved. |
@@ -69,7 +69,7 @@ flowchart LR
 | **S** | Scan / type a batch code (a USB HID scanner works directly when the terminal has focus) |
 | **N** | Next assigned task |
 | **U** | **Undo** the last sample (it will be recorded again) |
-| **R** | Recalibrate (hand open, no bread) |
+| **R** | Recalibrate — do not use during the pilot; stop and call the supervisor |
 | **P** | Pause / continue |
 | **L** | Language: English → 中文 → Bahasa Melayu → Bahasa Indonesia |
 | **1**–**4** | Choose a language directly, anytime (first-launch screen and during work): 1 Bahasa Indonesia · 2 English · 3 中文 · 4 Bahasa Melayu. The same four tiles are always shown on screen — tap one. |
