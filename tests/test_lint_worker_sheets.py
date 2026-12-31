@@ -77,19 +77,31 @@ def test_committed_baseline_passes_and_records_legacy_low_contrast_and_inline_st
 
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     rules_seen = {v["rule"] for v in baseline["violations"]}
-    assert "low-contrast-text" in rules_seen
     assert "inline-style" in rules_seen
     assert "undeclared-color" in rules_seen
     assert "min-font-size" in rules_seen
     assert "negative-margin" in rules_seen
     assert "forbidden-overflow-hidden" in rules_seen
 
+    # Legacy low-contrast colours must be recorded in baseline whenever still present in the sheets,
+    # and absent from the baseline once fixed to WCAG AA colours (never hidden, never left stale).
+    id_src = (REPO_ROOT / ID_SHEET_REL).read_text(encoding="utf-8")
+    en_src = (REPO_ROOT / EN_SHEET_REL).read_text(encoding="utf-8")
     low_contrast_details = [
         v["detail"] for v in baseline["violations"] if v["rule"] == "low-contrast-text"
     ]
-    assert any("#1d9e55" in d for d in low_contrast_details)
-    assert any("#e65100" in d for d in low_contrast_details)
-    assert any("#888888" in d for d in low_contrast_details)
+    if "#1d9e55" in id_src or "#1d9e55" in en_src:
+        assert any("#1d9e55" in d for d in low_contrast_details)
+    else:
+        assert not any("#1d9e55" in d for d in low_contrast_details)
+    if "#e65100" in id_src or "#e65100" in en_src:
+        assert any("#e65100" in d for d in low_contrast_details)
+    else:
+        assert not any("#e65100" in d for d in low_contrast_details)
+    if "#888" in en_src:
+        assert any("#888888" in d for d in low_contrast_details)
+    else:
+        assert not any("#888888" in d for d in low_contrast_details)
 
 
 def test_new_undeclared_color_in_css_or_svg_fails(tmp_path):
@@ -186,16 +198,35 @@ def test_finding2_stale_or_inflated_baseline_entries_fail_until_shrunk(tmp_path)
     assert len(rep_inflated["stale_baseline_entries"]) == 1
     assert rep_inflated["stale_baseline_entries"][0]["stale_count"] == 1
 
-    # Restore baseline, then fix legacy contrast violations -> MUST FAIL as stale until baseline shrinks
-    shutil.copy2(BASELINE_PATH, bpath)
+    # 2b. Seed the old low-contrast colours into the temporary copies (works whether or not
+    # the repo sheets have already migrated to #17864a/#c84500/#666), snapshot the temp
+    # baseline, then fix those colours -> MUST FAIL as stale until the baseline shrinks.
     sheet = repo / ID_SHEET_REL
+    en_sheet = repo / EN_SHEET_REL
+    sheet.write_text(
+        sheet.read_text(encoding="utf-8").replace("#17864a", "#1d9e55").replace("#c84500", "#e65100"),
+        encoding="utf-8",
+    )
+    en_sheet.write_text(
+        en_sheet.read_text(encoding="utf-8")
+        .replace("#17864a", "#1d9e55")
+        .replace("#c84500", "#e65100")
+        .replace("color: #666;", "color: #888;"),
+        encoding="utf-8",
+    )
+    rep_seeded = lint_worker_sheets.run_lint(repo_root=repo, write_baseline=True)
+    assert rep_seeded["ok"] is True, rep_seeded
+    seeded_total = rep_seeded["total_violations"]
+
     sheet.write_text(
         sheet.read_text(encoding="utf-8").replace("#1d9e55", "#17864a").replace("#e65100", "#c84500"),
         encoding="utf-8",
     )
-    en_sheet = repo / EN_SHEET_REL
     en_sheet.write_text(
-        en_sheet.read_text(encoding="utf-8").replace("#1d9e55", "#17864a").replace("#e65100", "#c84500").replace("#888", "#666"),
+        en_sheet.read_text(encoding="utf-8")
+        .replace("#1d9e55", "#17864a")
+        .replace("#e65100", "#c84500")
+        .replace("color: #888;", "color: #666;"),
         encoding="utf-8",
     )
     rep_stale = lint_worker_sheets.run_lint(repo_root=repo)
@@ -211,7 +242,19 @@ def test_finding2_stale_or_inflated_baseline_entries_fail_until_shrunk(tmp_path)
     assert rep_shrunk["ok"] is True, rep_shrunk
     assert rep_shrunk["new_violations"] == []
     assert rep_shrunk["stale_baseline_entries"] == []
-    assert rep_shrunk["total_violations"] < 56
+    assert rep_shrunk["total_violations"] < seeded_total
+
+    # Reintroducing a fixed low-contrast colour after shrinking MUST FAIL
+    sheet.write_text(
+        sheet.read_text(encoding="utf-8").replace("background: #17864a;", "background: #1d9e55;", 1),
+        encoding="utf-8",
+    )
+    rep_reintro = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_reintro["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and nv["selector"] == ".lang"
+        for nv in rep_reintro["new_violations"]
+    ), rep_reintro["new_violations"]
 
 
 def test_finding3_font_shorthand_checked_against_font_size_and_floor(tmp_path):
@@ -925,12 +968,19 @@ def test_re_review_8_em_parent_scaling_zoom_transform_viewbox_and_svg_path_polyg
 def test_re_review2_1_per_element_counting_catches_duplicated_lang_and_meta(tmp_path):
     repo = _stage_repo_fixture(tmp_path)
     sheet = repo / ID_SHEET_REL
-    src = sheet.read_text(encoding="utf-8")
+    orig_src = sheet.read_text(encoding="utf-8")
+
+    # Seed low-contrast #1d9e55 on `.lang` in the temporary copy so this test exercises
+    # per-element contrast counting both before and after PR #25's contrast fix.
+    bad_lang_src = orig_src.replace("background: #17864a;", "background: #1d9e55;", 1)
+    sheet.write_text(bad_lang_src, encoding="utf-8")
+    rep_base = lint_worker_sheets.run_lint(repo_root=repo, write_baseline=True)
+    assert rep_base["ok"] is True, rep_base
 
     # Duplicating <div class="lang">Bahasa Indonesia</div> increases low-contrast-text count 1 -> 2 -> MUST FAIL
     needle = '<div class="lang">Bahasa Indonesia</div>'
-    assert needle in src
-    sheet.write_text(src.replace(needle, needle + "\n    " + needle, 1), encoding="utf-8")
+    assert needle in bad_lang_src
+    sheet.write_text(bad_lang_src.replace(needle, needle + "\n    " + needle, 1), encoding="utf-8")
     rep_lang = lint_worker_sheets.run_lint(repo_root=repo)
     assert rep_lang["ok"] is False
     assert any(
@@ -941,8 +991,9 @@ def test_re_review2_1_per_element_counting_catches_duplicated_lang_and_meta(tmp_
         for nv in rep_lang["new_violations"]
     ), rep_lang["new_violations"]
 
-    # Duplicating <div class="meta"> increases min-font-size count 1 -> 2 -> MUST FAIL
-    sheet.write_text(src.replace('<div class="meta">', '<div class="meta">extra</div>\n  <div class="meta">', 1), encoding="utf-8")
+    # Restore original sheet + baseline, then duplicating <div class="meta"> increases min-font-size 1 -> 2 -> MUST FAIL
+    shutil.copy2(BASELINE_PATH, repo / ".aevo" / "worker-sheets-lint-baseline.json")
+    sheet.write_text(orig_src.replace('<div class="meta">', '<div class="meta">extra</div>\n  <div class="meta">', 1), encoding="utf-8")
     rep_meta = lint_worker_sheets.run_lint(repo_root=repo)
     assert rep_meta["ok"] is False
     assert any(
