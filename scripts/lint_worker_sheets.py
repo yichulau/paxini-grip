@@ -49,6 +49,7 @@ import fnmatch
 import hashlib
 from html.parser import HTMLParser
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -452,7 +453,170 @@ GRADIENT_NON_COLOR_KEYWORDS = frozenset(
 )
 
 NESTED_AT_RULES = ("@media", "@supports", "@layer", "@container", "@scope")
+ALLOWED_BLOCK_AT_RULES = frozenset({"@page", "@media"})
 BENIGN_STATEMENT_AT_RULES = ("@charset", "@namespace")
+
+# Unified fail-closed allowlist of supported CSS properties.
+# Any CSS property not on this allowlist is unmodelled and fails closed with `unsupported-css-construct`
+# (while still running colour/contrast/font diagnostics for detailed reporting).
+ALLOWED_CSS_PROPERTIES = frozenset(
+    {
+        # Layout & box model (cannot overlay text or alter font size / contrast)
+        "align-items",
+        "box-sizing",
+        "display",
+        "flex",
+        "flex-direction",
+        "gap",
+        "grid-column",
+        "grid-template-columns",
+        "grid-template-rows",
+        "height",
+        "justify-content",
+        "margin",
+        "margin-bottom",
+        "margin-left",
+        "margin-right",
+        "margin-top",
+        "max-height",
+        "min-height",
+        "overflow",
+        "padding",
+        "padding-bottom",
+        "padding-left",
+        "padding-right",
+        "padding-top",
+        "print-color-adjust",
+        "-webkit-print-color-adjust",
+        "size",
+        "width",
+        # Typography (modelled by font-size / font-weight / min-font-size checks)
+        "font",
+        "font-family",
+        "font-size",
+        "font-style",
+        "font-weight",
+        "letter-spacing",
+        "line-height",
+        "text-align",
+        "text-transform",
+        "white-space",
+        # Colour, background & borders (modelled by token + cascade + WCAG AA contrast)
+        "background",
+        "background-color",
+        "border",
+        "border-bottom",
+        "border-left",
+        "border-radius",
+        "border-right",
+        "border-top",
+        "border-color",
+        "border-bottom-color",
+        "border-left-color",
+        "border-right-color",
+        "border-top-color",
+        "color",
+        "fill",
+        "opacity",
+        "fill-opacity",
+    }
+)
+
+# Modelled `display` property values (only those used & modelled on worker sheets)
+ALLOWED_DISPLAY_VALUES = frozenset({"block", "flex", "grid", "inline-block"})
+
+# Browser UA default font-size multipliers for tags that shrink text when no explicit font-size is set
+UA_SHRUNK_FONT_TAGS: Dict[str, float] = {
+    "small": 5.0 / 6.0,
+    "h5": 0.83,
+    "h6": 0.67,
+}
+
+# Unified fail-closed allowlist of supported HTML tags & attributes (outside <svg>)
+ALLOWED_HTML_TAGS = frozenset(
+    {
+        "html",
+        "head",
+        "meta",
+        "title",
+        "style",
+        "body",
+        "header",
+        "main",
+        "section",
+        "footer",
+        "div",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "p",
+        "span",
+        "b",
+        "strong",
+        "i",
+        "em",
+        "small",
+        "br",
+        "ul",
+        "ol",
+        "li",
+        "svg",
+    }
+)
+ALLOWED_HTML_ATTRS = frozenset(
+    {
+        "lang",
+        "charset",
+        "class",
+        "id",
+        "style",
+        "role",
+        "aria-hidden",
+        "aria-label",
+        "title",
+        "name",
+        "content",
+    }
+)
+
+# Unified fail-closed allowlist of supported SVG elements, attributes, transforms, and linear path commands
+_SVG_COMMON_ATTRS = frozenset(
+    {
+        "id",
+        "class",
+        "style",
+        "fill",
+        "fill-opacity",
+        "stroke",
+        "stroke-width",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-dasharray",
+        "opacity",
+        "transform",
+    }
+)
+ALLOWED_SVG_ATTRS_BY_TAG: Dict[str, frozenset[str]] = {
+    "svg": frozenset(
+        {"id", "class", "style", "viewbox", "width", "height", "aria-hidden", "role", "xmlns", "fill", "stroke", "opacity"}
+    ),
+    "g": _SVG_COMMON_ATTRS | frozenset({"font-family", "font-size", "font-weight", "text-anchor"}),
+    "rect": _SVG_COMMON_ATTRS | frozenset({"x", "y", "width", "height", "rx", "ry"}),
+    "circle": _SVG_COMMON_ATTRS | frozenset({"cx", "cy", "r"}),
+    "ellipse": _SVG_COMMON_ATTRS | frozenset({"cx", "cy", "rx", "ry"}),
+    "polygon": _SVG_COMMON_ATTRS | frozenset({"points"}),
+    "path": _SVG_COMMON_ATTRS | frozenset({"d"}),
+    "text": _SVG_COMMON_ATTRS | frozenset({"x", "y", "dx", "dy", "font-family", "font-size", "font-weight", "text-anchor"}),
+    "tspan": _SVG_COMMON_ATTRS | frozenset({"x", "y", "dx", "dy", "font-family", "font-size", "font-weight", "text-anchor"}),
+}
+ALLOWED_SVG_TAGS = frozenset(ALLOWED_SVG_ATTRS_BY_TAG.keys())
+ALLOWED_SVG_TRANSFORM_FUNCTIONS = frozenset({"translate", "scale", "rotate"})
+SVG_LINEAR_PATH_COMMANDS = frozenset({"M", "m", "L", "l", "H", "h", "V", "v", "Z", "z"})
+SVG_CURVED_PATH_COMMANDS = frozenset({"C", "c", "S", "s", "Q", "q", "T", "t", "A", "a"})
+SVG_ALL_PATH_COMMANDS = SVG_LINEAR_PATH_COMMANDS | SVG_CURVED_PATH_COMMANDS
 
 SPACING_PROPERTIES = frozenset(
     {
@@ -1027,6 +1191,16 @@ def parse_css_stylesheet(
             lower_p = prelude.lower()
             at_head = lower_p.split(None, 1)[0].split("(", 1)[0]
             if at_head in NESTED_AT_RULES:
+                if at_head not in ALLOWED_BLOCK_AT_RULES:
+                    rules.append(
+                        CSSRule(
+                            selectors=[prelude],
+                            declarations=[],
+                            at_rule=prelude,
+                            line=rule_line,
+                            unsupported_reason=f"unsupported block at-rule not on allowlist: {prelude}",
+                        )
+                    )
                 nested = parse_css_stylesheet(body, at_rule=prelude, base_line=body_base_line)
                 if not nested and body.strip():
                     rules.append(
@@ -2032,6 +2206,7 @@ def _compute_node_styles(
             "mask_indeterminate": False,
             "inset_shadow_indeterminate": False,
             "font_size_px": None,
+            "ua_scaled_font": False,
             "font_weight": None,
             "zoom": 1.0,
             "css_scale": 1.0,
@@ -2101,19 +2276,23 @@ def _compute_node_styles(
                     if cols:
                         st["fill"] = cols[0]
             elif decl.prop == "opacity":
-                if low_val in ("initial", "unset", "revert", "revert-layer"):
+                if low_val in ("initial", "unset", "inherit", "revert", "revert-layer"):
                     st["opacity"] = 1.0
                 else:
                     parsed_op = _parse_alpha_token(decl.value)
                     if parsed_op is not None:
                         st["opacity"] = parsed_op
+                    else:
+                        st["filter_indeterminate"] = True
             elif decl.prop == "fill-opacity":
-                if low_val in ("initial", "unset", "revert", "revert-layer"):
+                if low_val in ("initial", "unset", "inherit", "revert", "revert-layer"):
                     st["fill_opacity"] = 1.0
                 else:
                     parsed_fo = _parse_alpha_token(decl.value)
                     if parsed_fo is not None:
                         st["fill_opacity"] = parsed_fo
+                    else:
+                        st["filter_indeterminate"] = True
             elif decl.prop in ("filter", "-webkit-filter", "backdrop-filter"):
                 if low_val in ("none", "initial", "unset", "revert", "revert-layer"):
                     st["filter_opacity"] = 1.0
@@ -2184,6 +2363,10 @@ def _compute_node_styles(
                 p_h = parse_length_px(decl.tokens[0], parent_font_size_px=parent_fs)
                 if p_h is not None:
                     st["height_px"] = p_h[0]
+
+        if st["font_size_px"] is None and node.tag in UA_SHRUNK_FONT_TAGS:
+            st["font_size_px"] = parent_fs * UA_SHRUNK_FONT_TAGS[node.tag]
+            st["ua_scaled_font"] = True
 
         st["background_indeterminate"] = (
             st["background_color_indeterminate"]
@@ -2282,95 +2465,419 @@ def _resolve_inherited_font(
 
 
 # ---------------------------------------------------------------------------
-# SVG Path / Polygon Backdrop Geometry Helpers
+# SVG 2D Affine Transform Matrix & Exact Path Geometry Helpers
 # ---------------------------------------------------------------------------
 
+AffineMatrix = Tuple[float, float, float, float, float, float]
+IDENTITY_MATRIX: AffineMatrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def _mat_mul(m1: AffineMatrix, m2: AffineMatrix) -> AffineMatrix:
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    )
+
+
+def _mat_apply(m: AffineMatrix, x: float, y: float) -> Tuple[float, float]:
+    a, b, c, d, e, f = m
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def _mat_inv(m: AffineMatrix) -> Optional[AffineMatrix]:
+    a, b, c, d, e, f = m
+    det = a * d - b * c
+    if abs(det) <= 1e-12:
+        return None
+    inv_det = 1.0 / det
+    return (
+        d * inv_det,
+        -b * inv_det,
+        -c * inv_det,
+        a * inv_det,
+        (c * f - d * e) * inv_det,
+        (b * e - a * f) * inv_det,
+    )
+
+
+def _mat_is_positive_axis_aligned(m: AffineMatrix) -> bool:
+    a, b, c, d, _, _ = m
+    return abs(b) <= 1e-6 and abs(c) <= 1e-6 and a > 1e-6 and d > 1e-6
+
+
+def _mat_axis_scales(m: AffineMatrix) -> Tuple[float, float]:
+    a, b, c, d, _, _ = m
+    return (math.hypot(a, b), math.hypot(c, d))
+
+
+_SVG_TRANSFORM_ITEM_RE = re.compile(r"([a-zA-Z]+)\s*\(([^)]*)\)")
+_SVG_NUM_TOKEN_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _parse_svg_transform_matrix(raw: str) -> Tuple[AffineMatrix, Optional[str]]:
+    """Parse SVG transform list strictly left-to-right into a 2D affine matrix.
+
+    Only `translate`, `scale`, and `rotate` are on the allowlist; any other
+    transform (`matrix`, `skewX`, `skewY`, syntax errors, or singular scale)
+    returns a non-None error reason so callers fail closed.
+    """
+    s = raw.strip()
+    if not s:
+        return (IDENTITY_MATRIX, None)
+    mat: AffineMatrix = IDENTITY_MATRIX
+    pos = 0
+    n = len(s)
+    found_any = False
+    while pos < n:
+        while pos < n and (s[pos].isspace() or s[pos] == ","):
+            pos += 1
+        if pos >= n:
+            break
+        m = _SVG_TRANSFORM_ITEM_RE.match(s, pos)
+        if not m:
+            return (mat, f"unparseable SVG transform syntax: {s[pos:][:60]}")
+        pos = m.end()
+        found_any = True
+        fn = m.group(1)
+        fn_low = fn.lower()
+        if fn_low not in ALLOWED_SVG_TRANSFORM_FUNCTIONS:
+            return (mat, f"unsupported SVG transform function '{fn}(...)' not on allowlist")
+        arg_str = m.group(2).strip()
+        raw_parts = [p for p in re.split(r"[\s,]+", arg_str) if p]
+        if not raw_parts:
+            return (mat, f"SVG transform '{fn}()' missing arguments")
+        nums: List[float] = []
+        for p in raw_parts:
+            if not _SVG_NUM_TOKEN_RE.fullmatch(p):
+                return (mat, f"unparseable argument '{p}' in SVG transform '{fn}(...)'")
+            nums.append(float(p))
+        if fn_low == "translate":
+            if len(nums) not in (1, 2):
+                return (mat, f"invalid argument count for translate(): {raw_parts}")
+            tx = nums[0]
+            ty = nums[1] if len(nums) == 2 else 0.0
+            mat = _mat_mul(mat, (1.0, 0.0, 0.0, 1.0, tx, ty))
+        elif fn_low == "scale":
+            if len(nums) not in (1, 2):
+                return (mat, f"invalid argument count for scale(): {raw_parts}")
+            sx = nums[0]
+            sy = nums[1] if len(nums) == 2 else sx
+            mat = _mat_mul(mat, (sx, 0.0, 0.0, sy, 0.0, 0.0))
+        elif fn_low == "rotate":
+            if len(nums) not in (1, 3):
+                return (mat, f"invalid argument count for rotate(): {raw_parts}")
+            rad = math.radians(nums[0])
+            cos_a = math.cos(rad)
+            sin_a = math.sin(rad)
+            rot: AffineMatrix = (cos_a, sin_a, -sin_a, cos_a, 0.0, 0.0)
+            if len(nums) == 3:
+                cx, cy = nums[1], nums[2]
+                rot = _mat_mul(_mat_mul((1.0, 0.0, 0.0, 1.0, cx, cy), rot), (1.0, 0.0, 0.0, 1.0, -cx, -cy))
+            mat = _mat_mul(mat, rot)
+    if not found_any:
+        return (mat, f"unparseable SVG transform: {raw}")
+    if _mat_inv(mat) is None:
+        return (mat, f"singular/zero-area SVG transform: {raw}")
+    return (mat, None)
+
+
 def _parse_svg_points(raw: str) -> List[Tuple[float, float]]:
-    nums = [float(m) for m in re.findall(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", raw)]
+    nums = [float(m) for m in _SVG_NUM_TOKEN_RE.findall(raw)]
     return [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
 
 
-def _parse_svg_path_vertices(d_attr: str) -> Tuple[List[Tuple[float, float]], bool]:
-    """Extract polyline/control vertices from SVG path `d` and whether the path is closed (`Z`)."""
-    tokens = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]|[+-]?(?:\d+(?:\.\d+)?|\.\d+)", d_attr)
-    pts: List[Tuple[float, float]] = []
-    closed = False
+def _svg_arc_sample_points(
+    x1: float,
+    y1: float,
+    rx_in: float,
+    ry_in: float,
+    phi_deg: float,
+    large_arc: int,
+    sweep: int,
+    x2: float,
+    y2: float,
+) -> List[Tuple[float, float]]:
+    """Compute exact SVG 1.1 Appendix F.6.5 elliptical arc points + exact axis extrema."""
+    if abs(x1 - x2) <= 1e-9 and abs(y1 - y2) <= 1e-9:
+        return [(x1, y1)]
+    rx = abs(rx_in)
+    ry = abs(ry_in)
+    if rx <= 1e-9 or ry <= 1e-9:
+        return [(x1, y1), (x2, y2)]
+
+    phi = math.radians(phi_deg % 360.0)
+    cos_phi = math.cos(phi)
+    sin_phi = math.sin(phi)
+    dx2 = (x1 - x2) / 2.0
+    dy2 = (y1 - y2) / 2.0
+    x1p = cos_phi * dx2 + sin_phi * dy2
+    y1p = -sin_phi * dx2 + cos_phi * dy2
+
+    lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0:
+        s = math.sqrt(lam)
+        rx *= s
+        ry *= s
+
+    rx2, ry2 = rx * rx, ry * ry
+    x1p2, y1p2 = x1p * x1p, y1p * y1p
+    num = max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2)
+    den = rx2 * y1p2 + ry2 * x1p2
+    coef = math.sqrt(num / den) if den > 1e-12 else 0.0
+    if large_arc == sweep:
+        coef = -coef
+    cxp = coef * (rx * y1p / ry)
+    cyp = coef * (-ry * x1p / rx)
+
+    cx = cos_phi * cxp - sin_phi * cyp + (x1 + x2) / 2.0
+    cy = sin_phi * cxp + cos_phi * cyp + (y1 + y2) / 2.0
+
+    def _vec_angle(ux: float, uy: float, vx: float, vy: float) -> float:
+        dot = ux * vx + uy * vy
+        mag = math.hypot(ux, uy) * math.hypot(vx, vy)
+        cos_v = max(-1.0, min(1.0, dot / (mag or 1e-12)))
+        ang = math.acos(cos_v)
+        return -ang if (ux * vy - uy * vx) < 0 else ang
+
+    ux, uy = (x1p - cxp) / rx, (y1p - cyp) / ry
+    vx, vy = (-x1p - cxp) / rx, (-y1p - cyp) / ry
+    theta1 = _vec_angle(1.0, 0.0, ux, uy)
+    dtheta = _vec_angle(ux, uy, vx, vy)
+    if not sweep and dtheta > 0:
+        dtheta -= 2.0 * math.pi
+    elif sweep and dtheta < 0:
+        dtheta += 2.0 * math.pi
+
+    def _pt_at(t: float) -> Tuple[float, float]:
+        ct, st = math.cos(t), math.sin(t)
+        return (
+            cx + rx * ct * cos_phi - ry * st * sin_phi,
+            cy + rx * ct * sin_phi + ry * st * cos_phi,
+        )
+
+    pts: List[Tuple[float, float]] = [(x1, y1), (x2, y2)]
+    steps = 16
+    for k in range(1, steps):
+        pts.append(_pt_at(theta1 + dtheta * (k / steps)))
+
+    # Include exact analytical x/y extrema that lie within the swept angle [theta1, theta1 + dtheta]
+    t_candidates = [
+        math.atan2(-ry * sin_phi, rx * cos_phi),
+        math.atan2(ry * cos_phi, rx * sin_phi),
+    ]
+    lo_t, hi_t = (theta1, theta1 + dtheta) if dtheta >= 0 else (theta1 + dtheta, theta1)
+    for base_t in t_candidates:
+        for k in range(-4, 5):
+            cand = base_t + k * math.pi
+            if lo_t - 1e-9 <= cand <= hi_t + 1e-9:
+                pts.append(_pt_at(cand))
+    return pts
+
+
+def _parse_svg_path_geometry(
+    d_attr: str,
+) -> Tuple[List[List[Tuple[float, float]]], List[Tuple[float, float]], bool, Optional[str]]:
+    """Strictly parse SVG path `d` attribute.
+
+    Returns `(subpaths, conservative_points, has_curves_or_arcs, error_reason)`.
+    - Linear-only single-subpath paths (`M/m/L/l/H/h/V/v/Z/z`) yield exact polygon vertices.
+    - Curved/arc commands (`C/c/S/s/Q/q/T/t/A/a`) set `has_curves_or_arcs=True` and record
+      mathematically conservative envelope points (control points + exact elliptical arc extrema).
+    - Unknown commands or malformed numbers return a non-None `error_reason` (fail closed).
+    """
+    s = d_attr
+    n = len(s)
+    pos = 0
+
+    def _skip_sep() -> None:
+        nonlocal pos
+        while pos < n and (s[pos].isspace() or s[pos] == ","):
+            pos += 1
+
+    def _read_num() -> Optional[float]:
+        nonlocal pos
+        _skip_sep()
+        m = _SVG_NUM_TOKEN_RE.match(s, pos)
+        if not m:
+            return None
+        pos = m.end()
+        return float(m.group(0))
+
+    def _read_flag() -> Optional[int]:
+        nonlocal pos
+        _skip_sep()
+        if pos < n and s[pos] in ("0", "1"):
+            val = int(s[pos])
+            pos += 1
+            return val
+        return None
+
+    subpaths: List[List[Tuple[float, float]]] = []
+    cur_subpath: List[Tuple[float, float]] = []
+    conservative_pts: List[Tuple[float, float]] = []
+    has_curves_or_arcs = False
+
     cmd = ""
+    prev_cmd = ""
     cx, cy = 0.0, 0.0
     sx, sy = 0.0, 0.0
-    i = 0
-    n = len(tokens)
-    while i < n:
-        tok = tokens[i]
-        if tok.isalpha():
-            cmd = tok
-            i += 1
+    last_ctrl_x, last_ctrl_y = 0.0, 0.0
+
+    def _start_subpath(x: float, y: float) -> None:
+        nonlocal cur_subpath, sx, sy
+        if cur_subpath:
+            subpaths.append(cur_subpath)
+        cur_subpath = [(x, y)]
+        conservative_pts.append((x, y))
+        sx, sy = x, y
+
+    while True:
+        _skip_sep()
+        if pos >= n:
+            break
+        ch = s[pos]
+        if ch.isalpha():
+            if ch not in SVG_ALL_PATH_COMMANDS:
+                return ([], [], True, f"unsupported SVG path command '{ch}' in d={d_attr[:60]!r}")
+            cmd = ch
+            pos += 1
             if cmd in ("Z", "z"):
-                closed = True
                 cx, cy = sx, sy
-            continue
-        if cmd in ("M", "L", "T") and i + 1 < n:
-            cx, cy = float(tokens[i]), float(tokens[i + 1])
-            if cmd == "M":
-                sx, sy = cx, cy
-                cmd = "L"
-            pts.append((cx, cy))
-            i += 2
-        elif cmd in ("m", "l", "t") and i + 1 < n:
-            cx, cy = cx + float(tokens[i]), cy + float(tokens[i + 1])
-            if cmd == "m":
-                sx, sy = cx, cy
-                cmd = "l"
-            pts.append((cx, cy))
-            i += 2
-        elif cmd == "H":
-            cx = float(tokens[i])
-            pts.append((cx, cy))
-            i += 1
-        elif cmd == "h":
-            cx += float(tokens[i])
-            pts.append((cx, cy))
-            i += 1
-        elif cmd == "V":
-            cy = float(tokens[i])
-            pts.append((cx, cy))
-            i += 1
-        elif cmd == "v":
-            cy += float(tokens[i])
-            pts.append((cx, cy))
-            i += 1
-        elif cmd in ("Q", "S") and i + 3 < n:
-            pts.append((float(tokens[i]), float(tokens[i + 1])))
-            cx, cy = float(tokens[i + 2]), float(tokens[i + 3])
-            pts.append((cx, cy))
-            i += 4
-        elif cmd in ("q", "s") and i + 3 < n:
-            pts.append((cx + float(tokens[i]), cy + float(tokens[i + 1])))
-            cx, cy = cx + float(tokens[i + 2]), cy + float(tokens[i + 3])
-            pts.append((cx, cy))
-            i += 4
-        elif cmd == "C" and i + 5 < n:
-            pts.append((float(tokens[i]), float(tokens[i + 1])))
-            pts.append((float(tokens[i + 2]), float(tokens[i + 3])))
-            cx, cy = float(tokens[i + 4]), float(tokens[i + 5])
-            pts.append((cx, cy))
-            i += 6
-        elif cmd == "c" and i + 5 < n:
-            pts.append((cx + float(tokens[i]), cy + float(tokens[i + 1])))
-            pts.append((cx + float(tokens[i + 2]), cy + float(tokens[i + 3])))
-            cx, cy = cx + float(tokens[i + 4]), cy + float(tokens[i + 5])
-            pts.append((cx, cy))
-            i += 6
-        elif cmd in ("A", "a") and i + 6 < n:
-            if cmd == "A":
-                cx, cy = float(tokens[i + 5]), float(tokens[i + 6])
+                if cur_subpath:
+                    subpaths.append(cur_subpath)
+                    cur_subpath = []
+                prev_cmd = cmd
+                continue
+        elif not cmd:
+            return ([], [], True, f"SVG path missing initial command in d={d_attr[:60]!r}")
+
+        if cmd in ("M", "m"):
+            x = _read_num()
+            y = _read_num()
+            if x is None or y is None:
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            cx, cy = (x, y) if cmd == "M" else (cx + x, cy + y)
+            _start_subpath(cx, cy)
+            prev_cmd = cmd
+            cmd = "L" if cmd == "M" else "l"
+        elif cmd in ("L", "l"):
+            x = _read_num()
+            y = _read_num()
+            if x is None or y is None:
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            cx, cy = (x, y) if cmd == "L" else (cx + x, cy + y)
+            cur_subpath.append((cx, cy))
+            conservative_pts.append((cx, cy))
+            prev_cmd = cmd
+        elif cmd in ("H", "h"):
+            x = _read_num()
+            if x is None:
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            cx = x if cmd == "H" else (cx + x)
+            cur_subpath.append((cx, cy))
+            conservative_pts.append((cx, cy))
+            prev_cmd = cmd
+        elif cmd in ("V", "v"):
+            y = _read_num()
+            if y is None:
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            cy = y if cmd == "V" else (cy + y)
+            cur_subpath.append((cx, cy))
+            conservative_pts.append((cx, cy))
+            prev_cmd = cmd
+        elif cmd in ("C", "c"):
+            has_curves_or_arcs = True
+            vals = [_read_num() for _ in range(6)]
+            if any(v is None for v in vals):
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            x1, y1, x2, y2, x, y = vals  # type: ignore[misc]
+            if cmd == "c":
+                x1, y1 = cx + x1, cy + y1
+                x2, y2 = cx + x2, cy + y2
+                x, y = cx + x, cy + y
+            conservative_pts.extend([(cx, cy), (x1, y1), (x2, y2), (x, y)])
+            last_ctrl_x, last_ctrl_y = x2, y2
+            cx, cy = x, y
+            cur_subpath.append((cx, cy))
+            prev_cmd = cmd
+        elif cmd in ("S", "s"):
+            has_curves_or_arcs = True
+            vals = [_read_num() for _ in range(4)]
+            if any(v is None for v in vals):
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            x2, y2, x, y = vals  # type: ignore[misc]
+            if cmd == "s":
+                x2, y2 = cx + x2, cy + y2
+                x, y = cx + x, cy + y
+            if prev_cmd in ("C", "c", "S", "s"):
+                x1, y1 = 2.0 * cx - last_ctrl_x, 2.0 * cy - last_ctrl_y
             else:
-                cx, cy = cx + float(tokens[i + 5]), cy + float(tokens[i + 6])
-            pts.append((cx, cy))
-            i += 7
+                x1, y1 = cx, cy
+            conservative_pts.extend([(cx, cy), (x1, y1), (x2, y2), (x, y)])
+            last_ctrl_x, last_ctrl_y = x2, y2
+            cx, cy = x, y
+            cur_subpath.append((cx, cy))
+            prev_cmd = cmd
+        elif cmd in ("Q", "q"):
+            has_curves_or_arcs = True
+            vals = [_read_num() for _ in range(4)]
+            if any(v is None for v in vals):
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            x1, y1, x, y = vals  # type: ignore[misc]
+            if cmd == "q":
+                x1, y1 = cx + x1, cy + y1
+                x, y = cx + x, cy + y
+            conservative_pts.extend([(cx, cy), (x1, y1), (x, y)])
+            last_ctrl_x, last_ctrl_y = x1, y1
+            cx, cy = x, y
+            cur_subpath.append((cx, cy))
+            prev_cmd = cmd
+        elif cmd in ("T", "t"):
+            has_curves_or_arcs = True
+            vals = [_read_num() for _ in range(2)]
+            if any(v is None for v in vals):
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            x, y = vals  # type: ignore[misc]
+            if cmd == "t":
+                x, y = cx + x, cy + y
+            if prev_cmd in ("Q", "q", "T", "t"):
+                x1, y1 = 2.0 * cx - last_ctrl_x, 2.0 * cy - last_ctrl_y
+            else:
+                x1, y1 = cx, cy
+            conservative_pts.extend([(cx, cy), (x1, y1), (x, y)])
+            last_ctrl_x, last_ctrl_y = x1, y1
+            cx, cy = x, y
+            cur_subpath.append((cx, cy))
+            prev_cmd = cmd
+        elif cmd in ("A", "a"):
+            has_curves_or_arcs = True
+            rx = _read_num()
+            ry = _read_num()
+            rot = _read_num()
+            la = _read_flag()
+            sw = _read_flag()
+            x = _read_num()
+            y = _read_num()
+            if any(v is None for v in (rx, ry, rot, la, sw, x, y)):
+                return ([], [], True, f"truncated '{cmd}' command in SVG path d={d_attr[:60]!r}")
+            nx, ny = (x, y) if cmd == "A" else (cx + x, cy + y)  # type: ignore[operator]
+            arc_pts = _svg_arc_sample_points(cx, cy, rx, ry, rot, la, sw, nx, ny)  # type: ignore[arg-type]
+            conservative_pts.extend(arc_pts)
+            cx, cy = nx, ny
+            cur_subpath.append((cx, cy))
+            prev_cmd = cmd
         else:
-            i += 1
-    return (pts, closed)
+            return ([], [], True, f"unhandled SVG path command '{cmd}' in d={d_attr[:60]!r}")
+
+    if cur_subpath:
+        subpaths.append(cur_subpath)
+    return (subpaths, conservative_pts, has_curves_or_arcs, None)
 
 
 def _point_in_polygon(px: float, py: float, poly: Sequence[Tuple[float, float]]) -> bool:
@@ -2487,18 +2994,73 @@ def _lint_declarations(
     for decl in decls:
         dline = decl.line or default_line
 
+        # Unified fail-closed CSS property allowlist (catches outline, outline-offset,
+        # -webkit-text-stroke, clip-path, position, z-index, unmodelled overlays, etc.)
+        if decl.prop not in ALLOWED_CSS_PROPERTIES:
+            violations.append(
+                Violation(
+                    file=rel_file,
+                    rule="unsupported-css-construct",
+                    selector=selector,
+                    detail=f"unsupported CSS property not on allowlist: {decl.prop}",
+                    line=dline,
+                )
+            )
+        elif decl.prop == "display":
+            low_disp = decl.value.strip().lower()
+            if low_disp not in ALLOWED_DISPLAY_VALUES:
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="unsupported-css-construct",
+                        selector=selector,
+                        detail=f"unsupported display value not on allowlist: {decl.value}",
+                        line=dline,
+                    )
+                )
+
         if decl.prop in CONTRAST_AFFECTING_PROPERTIES:
             has_contrast_affecting_decl = True
             contrast_decl_line = dline
 
         if decl.prop == "opacity":
-            p_op = _parse_alpha_token(decl.value)
-            if p_op is not None:
-                local_opacity = p_op
+            low_op = decl.value.strip().lower()
+            if low_op not in ("initial", "unset", "inherit", "revert", "revert-layer"):
+                p_op = _parse_alpha_token(decl.value)
+                if p_op is not None:
+                    local_opacity = p_op
+                else:
+                    local_filter_indet = True
+                    count_nodes = matched_nodes if matched_nodes else [None]
+                    for mnode in count_nodes:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="indeterminate-contrast",
+                                selector=selector,
+                                detail=f"opacity: {decl.value} (unparseable opacity value)",
+                                line=mnode.line if mnode is not None else dline,
+                            )
+                        )
         elif decl.prop == "fill-opacity":
-            p_fo = _parse_alpha_token(decl.value)
-            if p_fo is not None:
-                local_fill_opacity = p_fo
+            low_fo = decl.value.strip().lower()
+            if low_fo not in ("initial", "unset", "inherit", "revert", "revert-layer"):
+                p_fo = _parse_alpha_token(decl.value)
+                if p_fo is not None:
+                    local_fill_opacity = p_fo
+                else:
+                    local_filter_indet = True
+                    count_nodes = matched_nodes if matched_nodes else [None]
+                    for mnode in count_nodes:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="indeterminate-contrast",
+                                selector=selector,
+                                detail=f"fill-opacity: {decl.value} (unparseable fill-opacity value)",
+                                line=mnode.line if mnode is not None else dline,
+                            )
+                        )
         elif decl.prop in ("mix-blend-mode", "background-blend-mode"):
             low_bm = decl.value.strip().lower()
             if low_bm not in ("normal", "initial", "unset", "inherit", "revert", "revert-layer"):
@@ -3025,11 +3587,42 @@ def _lint_inherited_html_text_contrast(
     reported_contrast_nodes: set[Tuple[int, str, str]],
     violations: List[Violation],
 ) -> None:
-    """Re-check contrast on every visible HTML text node using cascaded fg, bg, opacity, and filters."""
+    """Re-check contrast and UA default font-size floor on every visible HTML text node."""
     def _walk(node: DOMNode, in_svg: bool) -> None:
         now_svg = in_svg or node.tag == "svg"
         if not now_svg and node.tag not in NON_VISIBLE_HTML_TAGS:
             if node.text.strip():
+                # Check if effective font-size comes from an unstyled <small>/<h5>/<h6> UA default
+                ua_source: Optional[DOMNode] = None
+                anc_f: Optional[DOMNode] = node
+                while anc_f is not None and anc_f.tag != "#document":
+                    st_f = node_styles.get(id(anc_f))
+                    if st_f and st_f["font_size_px"] is not None:
+                        if st_f.get("ua_scaled_font"):
+                            ua_source = anc_f
+                        break
+                    anc_f = anc_f.parent
+                if ua_source is not None:
+                    ua_size, _ = _resolve_inherited_font(node, node_styles)
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="undeclared-font-size",
+                            selector=ua_source.selector_label(),
+                            detail=f"<{ua_source.tag}> relies on browser default font-size (~{ua_size:.2f}px) without explicit font-size",
+                            line=ua_source.line,
+                        )
+                    )
+                    if ua_size < MIN_CSS_FONT_SIZE_PX - 1e-6:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="min-font-size",
+                                selector=ua_source.selector_label(),
+                                detail=f"<{ua_source.tag}> default font-size (~{ua_size:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px / 8pt)",
+                                line=ua_source.line,
+                            )
+                        )
                 fg_rgba, fg_indet = _resolve_inherited_color(node, node_styles)
                 eff_bg, bg_indet = _resolve_inherited_background(node, node_styles)
                 eff_op, op_indet = _resolve_effective_opacity(node, node_styles)
@@ -3086,20 +3679,6 @@ def _lint_inherited_html_text_contrast(
     _walk(dom, False)
 
 
-def _parse_svg_transform(raw: str) -> Tuple[float, float, float, float]:
-    """Return `(tx, ty, sx, sy)` from simple translate/scale SVG transform attributes."""
-    tx, ty, sx, sy = 0.0, 0.0, 1.0, 1.0
-    m_tr = _TRANSLATE_RE.search(raw)
-    if m_tr:
-        tx = float(m_tr.group(1))
-        ty = float(m_tr.group(2)) if m_tr.group(2) is not None else 0.0
-    m_sc = _SCALE_RE.search(raw)
-    if m_sc:
-        sx = float(m_sc.group(1))
-        sy = float(m_sc.group(2)) if m_sc.group(2) is not None else sx
-    return (tx, ty, sx, sy)
-
-
 def _float_attr(node: DOMNode, name: str, default: float = 0.0) -> float:
     raw = node.attrs.get(name, "").strip()
     if not raw or not _NUM_RE.match(raw):
@@ -3150,8 +3729,7 @@ def _lint_svg_subtree(
     node_styles: Dict[int, Dict[str, Any]],
     violations: List[Violation],
 ) -> None:
-    """Walk an SVG subtree checking colour tokens, alpha/opacity, currentColor, `<text>`/`<tspan>`, viewBox, and path/polygon backdrops."""
-    # Each backdrop entry: ("box", (x0,y0,x1,y1), fill_hex, alpha) or ("poly", [(x,y),...], fill_hex, alpha)
+    """Walk an SVG subtree with strict element/attribute/transform/path allowlists and exact 2D affine geometry."""
     backdrops: List[Tuple[str, Any, str, float]] = []
     svg_bg, svg_bg_indet = _resolve_inherited_background(svg_node, node_styles)
     default_svg_bg = svg_bg if (svg_bg is not None and not svg_bg_indet) else "#ffffff"
@@ -3170,18 +3748,77 @@ def _lint_svg_subtree(
         inherited_opacity: float,
         inherited_fill_opacity: float,
         inherited_effect_indet: bool,
-        ox: float,
-        oy: float,
-        sx: float,
-        sy: float,
+        mat: AffineMatrix,
+        inherited_transform_err: Optional[str],
         text_anchor_pos: Optional[Tuple[float, float]],
     ) -> None:
+        # 1. Unified fail-closed SVG element & attribute allowlist (also reject nested <svg>)
+        if node is not svg_node and node.tag == "svg":
+            violations.append(
+                Violation(
+                    file=rel_file,
+                    rule="unsupported-svg-construct",
+                    selector=f"svg[{svg_index}] svg",
+                    detail="nested <svg> element inside <svg> is not supported",
+                    line=node.line,
+                )
+            )
+            return
+        if node.tag not in ALLOWED_SVG_TAGS:
+            violations.append(
+                Violation(
+                    file=rel_file,
+                    rule="unsupported-svg-construct",
+                    selector=f"svg[{svg_index}] {node.tag}",
+                    detail=f"unsupported SVG element <{node.tag}> not on allowlist",
+                    line=node.line,
+                )
+            )
+        else:
+            allowed_attrs = ALLOWED_SVG_ATTRS_BY_TAG[node.tag]
+            for attr_key in sorted(node.attrs):
+                if attr_key not in allowed_attrs and not attr_key.startswith("data-"):
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="unsupported-svg-construct",
+                            selector=f"svg[{svg_index}] {node.tag}[{attr_key}]",
+                            detail=f"unsupported SVG attribute '{attr_key}' on <{node.tag}> not on allowlist",
+                            line=node.line,
+                        )
+                    )
+
+        # 2. Exact left-to-right 2D affine SVG transform composition (strict allowlist)
+        local_transform_err = inherited_transform_err
         if "transform" in node.attrs:
-            tx, ty, lsx, lsy = _parse_svg_transform(node.attrs["transform"])
-            ox = ox + tx * sx
-            oy = oy + ty * sy
-            sx = sx * lsx
-            sy = sy * lsy
+            local_mat, tr_err = _parse_svg_transform_matrix(node.attrs["transform"])
+            if tr_err is not None:
+                local_transform_err = tr_err
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="unsupported-svg-construct",
+                        selector=f"svg[{svg_index}] {node.tag}[transform]",
+                        detail=tr_err,
+                        line=node.line,
+                    )
+                )
+            else:
+                mat = _mat_mul(mat, local_mat)
+                if _mat_inv(mat) is None:
+                    local_transform_err = f"singular cumulative SVG transform: {node.attrs['transform']}"
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="unsupported-svg-construct",
+                            selector=f"svg[{svg_index}] {node.tag}[transform]",
+                            detail=local_transform_err,
+                            line=node.line,
+                        )
+                    )
+
+        sx_eff, sy_eff = _mat_axis_scales(mat)
+        mat_inv = _mat_inv(mat)
 
         if node.tag in ("use", "symbol"):
             violations.append(
@@ -3221,19 +3858,43 @@ def _lint_svg_subtree(
                     local_stroke_width = abs(p_sw[0])
 
         local_op = inherited_opacity
-        if "opacity" in node.attrs:
-            p_op = _parse_alpha_token(node.attrs["opacity"])
+        if "opacity" in node.attrs and node.attrs["opacity"].strip():
+            raw_op = node.attrs["opacity"].strip()
+            p_op = _parse_alpha_token(raw_op)
             if p_op is not None:
                 local_op = _clamp_alpha(local_op * p_op)
+            else:
+                local_effect_indet = True
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="indeterminate-contrast",
+                        selector=f"svg[{svg_index}] {node.tag}[opacity]",
+                        detail=f"opacity: {raw_op} (unparseable SVG opacity)",
+                        line=node.line,
+                    )
+                )
         css_st = node_styles.get(id(node))
         if css_st:
             local_op = _clamp_alpha(local_op * float(css_st["opacity"]) * float(css_st["filter_opacity"]))
 
         local_fill_op = inherited_fill_opacity
-        if "fill-opacity" in node.attrs:
-            p_fo = _parse_alpha_token(node.attrs["fill-opacity"])
+        if "fill-opacity" in node.attrs and node.attrs["fill-opacity"].strip():
+            raw_fo = node.attrs["fill-opacity"].strip()
+            p_fo = _parse_alpha_token(raw_fo)
             if p_fo is not None:
                 local_fill_op = p_fo
+            else:
+                local_effect_indet = True
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="indeterminate-contrast",
+                        selector=f"svg[{svg_index}] {node.tag}[fill-opacity]",
+                        detail=f"fill-opacity: {raw_fo} (unparseable SVG fill-opacity)",
+                        line=node.line,
+                    )
+                )
         if css_st and float(css_st["fill_opacity"]) < 1.0 - 1e-6:
             local_fill_op = float(css_st["fill_opacity"])
 
@@ -3296,7 +3957,16 @@ def _lint_svg_subtree(
             if _NUM_RE.match(raw_fs):
                 local_font_size = float(raw_fs)
             else:
-                parsed_len = parse_length_px(raw_fs, parent_font_size_px=inherited_font_size)
+                parent_fs_fallback = inherited_font_size
+                if parent_fs_fallback is None:
+                    anc_fb = svg_node.parent
+                    while anc_fb is not None and anc_fb.tag != "#document":
+                        st_fb = node_styles.get(id(anc_fb))
+                        if st_fb and st_fb["font_size_px"] is not None:
+                            parent_fs_fallback = float(st_fb["font_size_px"])
+                            break
+                        anc_fb = anc_fb.parent
+                parsed_len = parse_length_px(raw_fs, parent_font_size_px=parent_fs_fallback)
                 if parsed_len is not None:
                     local_font_size = parsed_len[0]
                 else:
@@ -3318,146 +3988,352 @@ def _lint_svg_subtree(
         if css_st and css_st["font_weight"] is not None:
             local_font_weight = css_st["font_weight"]
 
+        # Parse <path d="..."> once strictly so both fill & stroke handling share exact results
+        parsed_path: Optional[
+            Tuple[List[List[Tuple[float, float]]], List[Tuple[float, float]], bool, Optional[str]]
+        ] = None
+        if node.tag == "path" and "d" in node.attrs:
+            parsed_path = _parse_svg_path_geometry(node.attrs["d"])
+            if parsed_path[3] is not None:
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="unsupported-svg-construct",
+                        selector=f"svg[{svg_index}] path[d]",
+                        detail=parsed_path[3],
+                        line=node.line,
+                    )
+                )
+
+        # Validate <rect> corner radii `rx` / `ry` strictly (reject unparseable or negative values)
+        rect_rx_val: Optional[float] = None
+        rect_ry_val: Optional[float] = None
+        rect_r_err = False
+        if node.tag == "rect":
+            rx_raw = node.attrs.get("rx", "").strip()
+            ry_raw = node.attrs.get("ry", "").strip()
+            if rx_raw:
+                if _NUM_RE.match(rx_raw):
+                    rect_rx_val = float(rx_raw)
+                    if rect_rx_val < 0:
+                        rect_r_err = True
+                else:
+                    rect_r_err = True
+            if ry_raw:
+                if _NUM_RE.match(ry_raw):
+                    rect_ry_val = float(ry_raw)
+                    if rect_ry_val < 0:
+                        rect_r_err = True
+                else:
+                    rect_r_err = True
+            if rect_r_err:
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="unsupported-svg-construct",
+                        selector=f"svg[{svg_index}] rect[rx/ry]",
+                        detail=f"negative or unparseable SVG rect corner radius rx={rx_raw!r} ry={ry_raw!r}",
+                        line=node.line,
+                    )
+                )
+
         if local_fill is not None:
             f_hex, f_alpha = local_fill
             eff_shape_alpha = _clamp_alpha(f_alpha * local_op * local_fill_op)
-            if node.tag == "rect":
-                x = ox + _float_attr(node, "x") * sx
-                y = oy + _float_attr(node, "y") * sy
-                w = _float_attr(node, "width") * sx
-                h = _float_attr(node, "height") * sy
-                if w > 0 and h > 0:
-                    backdrops.append(("box", (x, y, x + w, y + h), f_hex, eff_shape_alpha))
-            elif node.tag == "circle":
-                cx = ox + _float_attr(node, "cx") * sx
-                cy = oy + _float_attr(node, "cy") * sy
-                r = _float_attr(node, "r") * min(sx, sy)
+            if node.tag == "rect" and mat_inv is not None:
+                x = _float_attr(node, "x")
+                y = _float_attr(node, "y")
+                w = _float_attr(node, "width")
+                h = _float_attr(node, "height")
+                if not rect_r_err and w > 0 and h > 0:
+                    if rect_rx_val is None and rect_ry_val is None:
+                        rx_eff, ry_eff = 0.0, 0.0
+                    elif rect_rx_val is not None and rect_ry_val is None:
+                        rx_eff = ry_eff = rect_rx_val
+                    elif rect_rx_val is None and rect_ry_val is not None:
+                        rx_eff = ry_eff = rect_ry_val
+                    else:
+                        rx_eff, ry_eff = rect_rx_val, rect_ry_val
+                    rx_eff = min(rx_eff, w / 2.0)
+                    ry_eff = min(ry_eff, h / 2.0)
+                    backdrops.append(
+                        ("affine_rounded_rect", (mat_inv, x, y, w, h, rx_eff, ry_eff), f_hex, eff_shape_alpha)
+                    )
+            elif node.tag == "circle" and mat_inv is not None:
+                cx = _float_attr(node, "cx")
+                cy = _float_attr(node, "cy")
+                r = _float_attr(node, "r")
                 if r > 0:
-                    backdrops.append(("ellipse", (cx, cy, r, r), f_hex, eff_shape_alpha))
-            elif node.tag == "ellipse":
-                cx = ox + _float_attr(node, "cx") * sx
-                cy = oy + _float_attr(node, "cy") * sy
-                rx = _float_attr(node, "rx") * sx
-                ry = _float_attr(node, "ry") * sy
+                    backdrops.append(("affine_ellipse", (mat_inv, cx, cy, r, r), f_hex, eff_shape_alpha))
+            elif node.tag == "ellipse" and mat_inv is not None:
+                cx = _float_attr(node, "cx")
+                cy = _float_attr(node, "cy")
+                rx = _float_attr(node, "rx")
+                ry = _float_attr(node, "ry")
                 if rx > 0 and ry > 0:
-                    backdrops.append(("ellipse", (cx, cy, rx, ry), f_hex, eff_shape_alpha))
+                    backdrops.append(("affine_ellipse", (mat_inv, cx, cy, rx, ry), f_hex, eff_shape_alpha))
             elif node.tag == "polygon" and "points" in node.attrs:
                 raw_pts = _parse_svg_points(node.attrs["points"])
                 if len(raw_pts) >= 3:
-                    tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
+                    tpts = [_mat_apply(mat, px, py) for px, py in raw_pts]
                     backdrops.append(("poly", tpts, f_hex, eff_shape_alpha))
             elif node.tag == "polyline" and "points" in node.attrs:
                 raw_pts = _parse_svg_points(node.attrs["points"])
                 if len(raw_pts) >= 2:
-                    tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
+                    tpts = [_mat_apply(mat, px, py) for px, py in raw_pts]
                     backdrops.append(("unmodelled_poly", tpts, f_hex, eff_shape_alpha))
-            elif node.tag == "path" and "d" in node.attrs:
-                raw_pts, _ = _parse_svg_path_vertices(node.attrs["d"])
-                if len(raw_pts) >= 3:
-                    tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
+            elif node.tag == "path" and parsed_path is not None and parsed_path[3] is None:
+                subpaths, conservative_pts, has_curves_or_arcs, _ = parsed_path
+                if not has_curves_or_arcs and len(subpaths) == 1 and len(subpaths[0]) >= 3:
+                    tpts = [_mat_apply(mat, px, py) for px, py in subpaths[0]]
                     backdrops.append(("poly", tpts, f_hex, eff_shape_alpha))
+                elif conservative_pts:
+                    tpts = [_mat_apply(mat, px, py) for px, py in conservative_pts]
+                    xs = [p[0] for p in tpts]
+                    ys = [p[1] for p in tpts]
+                    backdrops.append(
+                        ("unmodelled_curved_path", (min(xs), min(ys), max(xs), max(ys)), f_hex, eff_shape_alpha)
+                    )
 
-        # Unmodelled SVG backdrops: <image>, stroked <line>, and stroke-only shapes (<path>, <rect>, <circle>, <ellipse>, <polygon>, <polyline>)
+        # Unmodelled SVG backdrops: <image>, stroked <line>, and stroke-only shapes
         if node.tag == "image":
             has_w = "width" in node.attrs and _float_attr(node, "width") > 0
             has_h = "height" in node.attrs and _float_attr(node, "height") > 0
             if has_w and has_h:
-                ix = ox + _float_attr(node, "x") * sx
-                iy = oy + _float_attr(node, "y") * sy
-                iw = _float_attr(node, "width") * sx
-                ih = _float_attr(node, "height") * sy
-                backdrops.append(("unmodelled_image", (ix, iy, ix + iw, iy + ih), "", 1.0))
+                ix = _float_attr(node, "x")
+                iy = _float_attr(node, "y")
+                iw = _float_attr(node, "width")
+                ih = _float_attr(node, "height")
+                ic = [
+                    _mat_apply(mat, ix, iy),
+                    _mat_apply(mat, ix + iw, iy),
+                    _mat_apply(mat, ix + iw, iy + ih),
+                    _mat_apply(mat, ix, iy + ih),
+                ]
+                xs = [p[0] for p in ic]
+                ys = [p[1] for p in ic]
+                backdrops.append(("unmodelled_image", (min(xs), min(ys), max(xs), max(ys)), "", 1.0))
             else:
                 backdrops.append(("unmodelled_image", None, "", 1.0))
         elif local_stroke is not None and local_stroke_width > 0:
             s_hex, _ = local_stroke
-            radius = (local_stroke_width * min(sx, sy)) / 2.0
+            radius = (local_stroke_width * max(sx_eff, sy_eff)) / 2.0
             if node.tag == "line":
-                x1 = ox + _float_attr(node, "x1") * sx
-                y1 = oy + _float_attr(node, "y1") * sy
-                x2 = ox + _float_attr(node, "x2") * sx
-                y2 = oy + _float_attr(node, "y2") * sy
-                backdrops.append(("unmodelled_stroke", ([(x1, y1), (x2, y2)], radius), s_hex, 1.0))
+                p1 = _mat_apply(mat, _float_attr(node, "x1"), _float_attr(node, "y1"))
+                p2 = _mat_apply(mat, _float_attr(node, "x2"), _float_attr(node, "y2"))
+                backdrops.append(("unmodelled_stroke", ([p1, p2], radius), s_hex, 1.0))
             elif local_fill is None:
-                if node.tag == "path" and "d" in node.attrs:
-                    raw_pts, _ = _parse_svg_path_vertices(node.attrs["d"])
-                    if len(raw_pts) >= 2:
-                        tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
-                        backdrops.append(("unmodelled_stroke", (tpts, radius), s_hex, 1.0))
+                if node.tag == "path" and parsed_path is not None and parsed_path[3] is None:
+                    subpaths, conservative_pts, has_curves_or_arcs, _ = parsed_path
+                    if not has_curves_or_arcs:
+                        for sp in subpaths:
+                            if len(sp) >= 2:
+                                tpts = [_mat_apply(mat, px, py) for px, py in sp]
+                                backdrops.append(("unmodelled_stroke", (tpts, radius), s_hex, 1.0))
+                    elif conservative_pts:
+                        tpts = [_mat_apply(mat, px, py) for px, py in conservative_pts]
+                        xs = [p[0] for p in tpts]
+                        ys = [p[1] for p in tpts]
+                        backdrops.append(
+                            (
+                                "unmodelled_curved_path",
+                                (min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius),
+                                s_hex,
+                                1.0,
+                            )
+                        )
                 elif node.tag == "rect":
-                    rx0 = ox + _float_attr(node, "x") * sx
-                    ry0 = oy + _float_attr(node, "y") * sy
-                    rw = _float_attr(node, "width") * sx
-                    rh = _float_attr(node, "height") * sy
+                    rx0 = _float_attr(node, "x")
+                    ry0 = _float_attr(node, "y")
+                    rw = _float_attr(node, "width")
+                    rh = _float_attr(node, "height")
                     if rw > 0 and rh > 0:
-                        edges = [(rx0, ry0), (rx0 + rw, ry0), (rx0 + rw, ry0 + rh), (rx0, ry0 + rh), (rx0, ry0)]
+                        edges = [
+                            _mat_apply(mat, rx0, ry0),
+                            _mat_apply(mat, rx0 + rw, ry0),
+                            _mat_apply(mat, rx0 + rw, ry0 + rh),
+                            _mat_apply(mat, rx0, ry0 + rh),
+                            _mat_apply(mat, rx0, ry0),
+                        ]
                         backdrops.append(("unmodelled_stroke", (edges, radius), s_hex, 1.0))
                 elif node.tag in ("polygon", "polyline") and "points" in node.attrs:
                     raw_pts = _parse_svg_points(node.attrs["points"])
                     if len(raw_pts) >= 2:
-                        tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
+                        tpts = [_mat_apply(mat, px, py) for px, py in raw_pts]
                         if node.tag == "polygon" and len(tpts) >= 3:
                             tpts = tpts + [tpts[0]]
                         backdrops.append(("unmodelled_stroke", (tpts, radius), s_hex, 1.0))
-                elif node.tag == "circle":
-                    cx = ox + _float_attr(node, "cx") * sx
-                    cy = oy + _float_attr(node, "cy") * sy
-                    r = _float_attr(node, "r") * min(sx, sy)
+                elif node.tag == "circle" and mat_inv is not None:
+                    cx = _float_attr(node, "cx")
+                    cy = _float_attr(node, "cy")
+                    r = _float_attr(node, "r")
                     if r > 0:
-                        backdrops.append(("unmodelled_ellipse_stroke", (cx, cy, r, r, radius), s_hex, 1.0))
-                elif node.tag == "ellipse":
-                    cx = ox + _float_attr(node, "cx") * sx
-                    cy = oy + _float_attr(node, "cy") * sy
-                    rx = _float_attr(node, "rx") * sx
-                    ry = _float_attr(node, "ry") * sy
+                        backdrops.append(
+                            ("affine_ellipse_stroke", (mat_inv, cx, cy, r, r, local_stroke_width / 2.0), s_hex, 1.0)
+                        )
+                elif node.tag == "ellipse" and mat_inv is not None:
+                    cx = _float_attr(node, "cx")
+                    cy = _float_attr(node, "cy")
+                    rx = _float_attr(node, "rx")
+                    ry = _float_attr(node, "ry")
                     if rx > 0 and ry > 0:
-                        backdrops.append(("unmodelled_ellipse_stroke", (cx, cy, rx, ry, radius), s_hex, 1.0))
+                        backdrops.append(
+                            ("affine_ellipse_stroke", (mat_inv, cx, cy, rx, ry, local_stroke_width / 2.0), s_hex, 1.0)
+                        )
 
         cur_anchor = text_anchor_pos
         if node.tag in ("text", "tspan"):
             dx_dy_indet = False
-            if "x" in node.attrs or "y" in node.attrs or cur_anchor is None:
-                base_x = ox + _float_attr(node, "x", (cur_anchor[0] - ox) / sx if cur_anchor else 0.0) * sx
-                base_y = oy + _float_attr(node, "y", (cur_anchor[1] - oy) / sy if cur_anchor else 0.0) * sy
-                cur_anchor = (base_x, base_y)
-            for off_attr, axis in (("dx", 0), ("dy", 1)):
-                if off_attr in node.attrs and node.attrs[off_attr].strip():
-                    raw_off = node.attrs[off_attr].strip().split()[0]
-                    if _NUM_RE.match(raw_off):
-                        delta = float(raw_off) * (sx if axis == 0 else sy)
-                        cur_anchor = (
-                            cur_anchor[0] + (delta if axis == 0 else 0.0),
-                            cur_anchor[1] + (delta if axis == 1 else 0.0),
+            for coord_attr in ("x", "y"):
+                if coord_attr in node.attrs and node.attrs[coord_attr].strip():
+                    raw_coord = node.attrs[coord_attr].strip()
+                    if not _NUM_RE.match(raw_coord):
+                        dx_dy_indet = True
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="unsupported-svg-construct",
+                                selector=f"svg[{svg_index}] {node.tag}[{coord_attr}]",
+                                detail=f"multi-value or unparseable SVG {coord_attr}={raw_coord!r} is not supported",
+                                line=node.line,
+                            )
                         )
+            if "x" in node.attrs or "y" in node.attrs or cur_anchor is None:
+                if cur_anchor is not None and mat_inv is not None:
+                    def_lx, def_ly = _mat_apply(mat_inv, cur_anchor[0], cur_anchor[1])
+                else:
+                    def_lx, def_ly = (0.0, 0.0)
+                lx = _float_attr(node, "x", def_lx) if "x" in node.attrs else def_lx
+                ly = _float_attr(node, "y", def_ly) if "y" in node.attrs else def_ly
+                cur_anchor = _mat_apply(mat, lx, ly)
+            dx_local = 0.0
+            dy_local = 0.0
+            for off_attr in ("dx", "dy"):
+                if off_attr in node.attrs and node.attrs[off_attr].strip():
+                    raw_attr_val = node.attrs[off_attr].strip()
+                    parts = [p for p in re.split(r"[\s,]+", raw_attr_val) if p]
+                    if len(parts) != 1:
+                        dx_dy_indet = True
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="unsupported-svg-construct",
+                                selector=f"svg[{svg_index}] {node.tag}[{off_attr}]",
+                                detail=f"multi-value SVG {off_attr}={raw_attr_val!r} is not supported",
+                                line=node.line,
+                            )
+                        )
+                        continue
+                    raw_off = parts[0]
+                    if _NUM_RE.match(raw_off):
+                        val = float(raw_off)
                     else:
                         p_off = parse_length_px(raw_off, parent_font_size_px=local_font_size)
-                        if p_off is not None:
-                            delta = p_off[0] * (sx if axis == 0 else sy)
-                            cur_anchor = (
-                                cur_anchor[0] + (delta if axis == 0 else 0.0),
-                                cur_anchor[1] + (delta if axis == 1 else 0.0),
-                            )
-                        else:
-                            dx_dy_indet = True
+                        val = p_off[0] if p_off is not None else None  # type: ignore[assignment]
+                    if val is None:
+                        dx_dy_indet = True
+                    elif off_attr == "dx":
+                        dx_local += val
+                    else:
+                        dy_local += val
+            if dx_local != 0.0 or dy_local != 0.0:
+                a, b, c, d, _, _ = mat
+                cur_anchor = (
+                    cur_anchor[0] + a * dx_local + c * dy_local,
+                    cur_anchor[1] + b * dx_local + d * dy_local,
+                )
 
             direct_label = " ".join(node.text.split())
             if direct_label:
-                eff_size_units = (local_font_size * min(sx, sy) * vb_scale) if local_font_size is not None else None
-                if eff_size_units is not None and eff_size_units < MIN_SVG_FONT_SIZE_UNITS - 1e-6:
-                    detail_val = (
-                        f"svg font-size: {local_font_size:g} < {MIN_SVG_FONT_SIZE_UNITS:g}"
-                        if abs(vb_scale * min(sx, sy) - 1.0) < 1e-6
-                        else f"svg font-size: {local_font_size:g} scaled to {eff_size_units:.2f} < {MIN_SVG_FONT_SIZE_UNITS:g}"
-                    )
+                if local_transform_err is not None or not _mat_is_positive_axis_aligned(mat):
                     violations.append(
                         Violation(
                             file=rel_file,
-                            rule="min-font-size",
+                            rule="unsupported-svg-construct",
                             selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
-                            detail=detail_val,
+                            detail="svg text affected by non-axis-aligned, rotated, or unsupported transform",
                             line=node.line,
                         )
                     )
+                if local_stroke is not None:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="unsupported-svg-construct",
+                            selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                            detail="svg text stroke overlay is not supported",
+                            line=node.line,
+                        )
+                    )
+
+                scale_min = min(sx_eff, sy_eff)
+                resolved_font_size = local_font_size
+                if resolved_font_size is not None:
+                    eff_size_units = resolved_font_size * scale_min * vb_scale
+                    if eff_size_units < MIN_SVG_FONT_SIZE_UNITS - 1e-6:
+                        detail_val = (
+                            f"svg font-size: {resolved_font_size:g} < {MIN_SVG_FONT_SIZE_UNITS:g}"
+                            if abs(vb_scale * scale_min - 1.0) < 1e-6
+                            else f"svg font-size: {resolved_font_size:g} scaled to {eff_size_units:.2f} < {MIN_SVG_FONT_SIZE_UNITS:g}"
+                        )
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="min-font-size",
+                                selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                detail=detail_val,
+                                line=node.line,
+                            )
+                        )
+                else:
+                    # No SVG font-size resolved: inherit cascaded HTML font-size (including unstyled
+                    # <small>/<h5>/<h6>) and enforce floor, or fail closed if indeterminate.
+                    inh_html_px: Optional[float] = None
+                    inh_ua_tag: Optional[str] = None
+                    html_scale = 1.0
+                    anc_h: Optional[DOMNode] = svg_node.parent
+                    while anc_h is not None and anc_h.tag != "#document":
+                        st_h = node_styles.get(id(anc_h))
+                        if st_h:
+                            if inh_html_px is None and st_h["font_size_px"] is not None:
+                                inh_html_px = float(st_h["font_size_px"])
+                                if st_h.get("ua_scaled_font"):
+                                    inh_ua_tag = anc_h.tag
+                            html_scale *= float(st_h["zoom"]) * float(st_h["css_scale"]) * float(st_h["transform_scale"])
+                        anc_h = anc_h.parent
+                    if inh_html_px is None:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="undeclared-font-size",
+                                selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                detail="svg text has no resolvable SVG or inherited HTML font-size",
+                                line=node.line,
+                            )
+                        )
+                    else:
+                        resolved_font_size = inh_html_px * html_scale
+                        eff_html_size = resolved_font_size * scale_min * vb_scale
+                        if inh_ua_tag is not None:
+                            violations.append(
+                                Violation(
+                                    file=rel_file,
+                                    rule="undeclared-font-size",
+                                    selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                    detail=f"svg text inherits browser default font-size from <{inh_ua_tag}> (~{eff_html_size:.2f}px)",
+                                    line=node.line,
+                                )
+                            )
+                        if eff_html_size < MIN_CSS_FONT_SIZE_PX - 1e-6:
+                            violations.append(
+                                Violation(
+                                    file=rel_file,
+                                    rule="min-font-size",
+                                    selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                    detail=f"svg text inherited font-size {resolved_font_size:.2f}px scaled to {eff_html_size:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px",
+                                    line=node.line,
+                                )
+                            )
 
                 if svg_op_indet or local_effect_indet or (css_st and css_st["filter_indeterminate"]):
                     violations.append(
@@ -3497,21 +4373,29 @@ def _lint_svg_subtree(
                         fg_hex, fg_alpha = fg_source
 
                     tx_pos, ty_pos = cur_anchor
-                    probe_y = ty_pos - (local_font_size or 10.0) * 0.35
+                    probe_y = ty_pos - ((resolved_font_size or 10.0) * sy_eff) * 0.35
                     bg = default_svg_bg
                     covered_by_opaque_svg = False
                     backdrop_unmodelled_reason: Optional[str] = None
                     for kind, geom, fill_hex, b_alpha in backdrops:
-                        if kind == "box":
-                            bx0, by0, bx1, by1 = geom
-                            if bx0 <= tx_pos <= bx1 and by0 <= probe_y <= by1:
-                                bg = composite_over(fill_hex, b_alpha, bg)
-                                if b_alpha >= 1.0 - 1e-6:
-                                    covered_by_opaque_svg = True
-                                backdrop_unmodelled_reason = None
-                        elif kind == "ellipse":
-                            ecx, ecy, erx, ery = geom
-                            if ((tx_pos - ecx) / erx) ** 2 + ((probe_y - ecy) / ery) ** 2 <= 1.0:
+                        if kind == "affine_rounded_rect":
+                            r_inv, rx0, ry0, rw, rh, rrx, rry = geom
+                            rlx, rly = _mat_apply(r_inv, tx_pos, probe_y)
+                            inside_rr = False
+                            if rx0 <= rlx <= rx0 + rw and ry0 <= rly <= ry0 + rh:
+                                if rrx <= 0.0 or rry <= 0.0:
+                                    inside_rr = True
+                                elif rlx < rx0 + rrx and rly < ry0 + rry:
+                                    inside_rr = ((rlx - (rx0 + rrx)) / rrx) ** 2 + ((rly - (ry0 + rry)) / rry) ** 2 <= 1.0
+                                elif rlx > rx0 + rw - rrx and rly < ry0 + rry:
+                                    inside_rr = ((rlx - (rx0 + rw - rrx)) / rrx) ** 2 + ((rly - (ry0 + rry)) / rry) ** 2 <= 1.0
+                                elif rlx < rx0 + rrx and rly > ry0 + rh - rry:
+                                    inside_rr = ((rlx - (rx0 + rrx)) / rrx) ** 2 + ((rly - (ry0 + rh - rry)) / rry) ** 2 <= 1.0
+                                elif rlx > rx0 + rw - rrx and rly > ry0 + rh - rry:
+                                    inside_rr = ((rlx - (rx0 + rw - rrx)) / rrx) ** 2 + ((rly - (ry0 + rh - rry)) / rry) ** 2 <= 1.0
+                                else:
+                                    inside_rr = True
+                            if inside_rr:
                                 bg = composite_over(fill_hex, b_alpha, bg)
                                 if b_alpha >= 1.0 - 1e-6:
                                     covered_by_opaque_svg = True
@@ -3522,6 +4406,18 @@ def _lint_svg_subtree(
                                 if b_alpha >= 1.0 - 1e-6:
                                     covered_by_opaque_svg = True
                                 backdrop_unmodelled_reason = None
+                        elif kind == "affine_ellipse":
+                            e_inv, ecx, ecy, erx, ery = geom
+                            elx, ely = _mat_apply(e_inv, tx_pos, probe_y)
+                            if ((elx - ecx) / erx) ** 2 + ((ely - ecy) / ery) ** 2 <= 1.0:
+                                bg = composite_over(fill_hex, b_alpha, bg)
+                                if b_alpha >= 1.0 - 1e-6:
+                                    covered_by_opaque_svg = True
+                                backdrop_unmodelled_reason = None
+                        elif kind == "unmodelled_curved_path":
+                            bx0, by0, bx1, by1 = geom
+                            if bx0 <= tx_pos <= bx1 and by0 <= probe_y <= by1:
+                                backdrop_unmodelled_reason = "svg text overlaps unmodelled curved/arc <path> backdrop"
                         elif kind == "unmodelled_poly":
                             xs = [p[0] for p in geom]
                             ys = [p[1] for p in geom]
@@ -3536,13 +4432,14 @@ def _lint_svg_subtree(
                             pts, rad = geom
                             if _point_near_polyline(tx_pos, probe_y, pts, rad):
                                 backdrop_unmodelled_reason = "svg text over unmodelled stroked shape backdrop"
-                        elif kind == "unmodelled_ellipse_stroke":
-                            ecx, ecy, erx, ery, rad = geom
-                            outer_rx, outer_ry = erx + rad, ery + rad
-                            inner_rx, inner_ry = max(1e-6, erx - rad), max(1e-6, ery - rad)
-                            in_outer = ((tx_pos - ecx) / outer_rx) ** 2 + ((probe_y - ecy) / outer_ry) ** 2 <= 1.0
-                            in_inner = (erx > rad and ery > rad) and (
-                                ((tx_pos - ecx) / inner_rx) ** 2 + ((probe_y - ecy) / inner_ry) ** 2 < 1.0
+                        elif kind == "affine_ellipse_stroke":
+                            e_inv, ecx, ecy, erx, ery, lrad = geom
+                            elx, ely = _mat_apply(e_inv, tx_pos, probe_y)
+                            outer_rx, outer_ry = erx + lrad, ery + lrad
+                            inner_rx, inner_ry = max(1e-6, erx - lrad), max(1e-6, ery - lrad)
+                            in_outer = ((elx - ecx) / outer_rx) ** 2 + ((ely - ecy) / outer_ry) ** 2 <= 1.0
+                            in_inner = (erx > lrad and ery > lrad) and (
+                                ((elx - ecx) / inner_rx) ** 2 + ((ely - ecy) / inner_ry) ** 2 < 1.0
                             )
                             if in_outer and not in_inner:
                                 backdrop_unmodelled_reason = "svg text over unmodelled stroked circle/ellipse backdrop"
@@ -3563,7 +4460,7 @@ def _lint_svg_subtree(
                     else:
                         eff_fg_alpha = _clamp_alpha(fg_alpha * local_op * (local_fill_op if local_fill is not None else 1.0))
                         eff_fg = composite_over(fg_hex, eff_fg_alpha, bg)
-                        eff_size = (local_font_size or 10.0) * min(sx, sy) * vb_scale
+                        eff_size = (resolved_font_size or 10.0) * scale_min * vb_scale
                         required_ratio = 3.0 if _is_large_text(eff_size, local_font_weight) else 4.5
                         ratio = contrast_ratio(eff_fg, bg)
                         if ratio < required_ratio:
@@ -3588,14 +4485,25 @@ def _lint_svg_subtree(
                 local_op,
                 local_fill_op,
                 local_effect_indet,
-                ox,
-                oy,
-                sx,
-                sy,
+                mat,
+                local_transform_err,
                 cur_anchor,
             )
 
-    _walk(svg_node, ("#111111", 1.0), None, 1.0, None, 400, svg_base_op, 1.0, False, 0.0, 0.0, 1.0, 1.0, None)
+    _walk(
+        svg_node,
+        ("#111111", 1.0),
+        None,
+        1.0,
+        None,
+        400,
+        svg_base_op,
+        1.0,
+        False,
+        IDENTITY_MATRIX,
+        None,
+        None,
+    )
 
 
 def _check_component_anatomy(rel_file: str, dom: DOMNode, violations: List[Violation]) -> None:
@@ -3724,8 +4632,39 @@ def lint_html_file(
     violations: List[Violation] = []
     reported_contrast_nodes: set[Tuple[int, str, str]] = set()
 
-    # 0. Reject unlinted external stylesheets & check legacy HTML colour/background attributes
+    # 0. Reject unlinted external stylesheets, enforce HTML element/attribute allowlist, & check legacy HTML colour/background attributes
+    def _is_inside_svg(n: DOMNode) -> bool:
+        anc = n.parent
+        while anc is not None:
+            if anc.tag == "svg":
+                return True
+            anc = anc.parent
+        return False
+
     for node in all_nodes:
+        in_svg = _is_inside_svg(node)
+        if not in_svg and node.tag not in ("#document", "svg"):
+            if node.tag not in ALLOWED_HTML_TAGS:
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="unsupported-html-construct",
+                        selector=node.selector_label(),
+                        detail=f"unsupported HTML element <{node.tag}> not on allowlist",
+                        line=node.line,
+                    )
+                )
+            for attr_key in sorted(node.attrs):
+                if attr_key not in ALLOWED_HTML_ATTRS and not attr_key.startswith("data-"):
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="unsupported-html-construct",
+                            selector=f"{node.selector_label()}[{attr_key}]",
+                            detail=f"unsupported HTML attribute '{attr_key}' on <{node.tag}> not on allowlist",
+                            line=node.line,
+                        )
+                    )
         if node.tag == "link":
             rels = {r.lower() for r in node.attrs.get("rel", "").split()}
             as_attr = node.attrs.get("as", "").strip().lower()
@@ -3905,10 +4844,10 @@ def lint_html_file(
         violations=violations,
     )
 
-    # 5. Lint SVG subtrees (colors, alpha/opacity, currentColor, <text>/<tspan>, viewBox, path/polygon backdrops)
+    # 5. Lint top-level SVG subtrees (nested <svg> is explicitly rejected inside _lint_svg_subtree)
     svg_index = 0
     for node in all_nodes:
-        if node.tag == "svg":
+        if node.tag == "svg" and not _is_inside_svg(node):
             svg_index += 1
             _lint_svg_subtree(
                 rel_file=rel_file,

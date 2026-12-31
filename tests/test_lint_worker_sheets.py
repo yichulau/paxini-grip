@@ -1268,5 +1268,342 @@ def test_re_review3_svg_open_path_stroked_shapes_dx_dy_use_symbol_and_exact_circ
     ), rep_c["new_violations"]
 
 
+def test_allowlist_finding1_and_2_filled_arcs_and_curved_paths_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # Finding 1a: Filled absolute arc path with dark text on top fails closed
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 120"><path d="M0 60A120 60 0 0 1 240 60" fill="#111"/>'
+            '<text x="120" y="30" font-size="12" fill="#111">darkonarc</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_arc_abs = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_arc_abs["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and "darkonarc" in nv["selector"] and "curved/arc" in nv["detail"]
+        for nv in rep_arc_abs["new_violations"]
+    ), rep_arc_abs["new_violations"]
+
+    # Finding 1b: Filled relative arc path with dark text on top fails closed
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 120"><path d="M0 60a120 60 0 0 1 240 0" fill="#111"/>'
+            '<text x="120" y="30" font-size="12" fill="#111">darkonrelarc</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_arc_rel = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_arc_rel["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and "darkonrelarc" in nv["selector"] and "curved/arc" in nv["detail"]
+        for nv in rep_arc_rel["new_violations"]
+    ), rep_arc_rel["new_violations"]
+
+    # Finding 2: Cubic bezier curve NOT modelled by its control points — white text at (120, 15)
+    # where background is really white MUST FAIL CLOSED instead of passing as white-on-dark.
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 120"><path d="M0 100C0 0 240 0 240 100Z" fill="#111"/>'
+            '<text x="120" y="15" font-size="12" fill="#ffffff">whiteovercurve</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_curve = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_curve["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and "whiteovercurve" in nv["selector"] and "curved/arc" in nv["detail"]
+        for nv in rep_curve["new_violations"]
+    ), rep_curve["new_violations"]
+
+
+def test_allowlist_finding3_svg_transform_order_and_unsupported_transforms_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 3a. Exact transform order: `scale(0.5) translate(100 40)` moves (0,20) to (50,30), INSIDE dark rect [0..80, 0..60]
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 120"><rect x="0" y="0" width="80" height="60" fill="#10262c"/>'
+            '<g transform="scale(0.5) translate(100 40)">'
+            '<text x="0" y="20" font-size="20" fill="#111">orderedtx</text></g></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_order = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_order["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "orderedtx" in nv["selector"] and "#111111 on #10262c" in nv["detail"]
+        for nv in rep_order["new_violations"]
+    ), rep_order["new_violations"]
+
+    # 3b. rotate() affecting text fails closed; matrix() and skewX()/skewY() fail closed anywhere
+    for bad_tr in (
+        'rotate(45 50 50)',
+        'matrix(0.2 0 0 0.2 0 0)',
+        'skewX(30)',
+        'skewY(30)',
+        'scale(-1 1)',
+    ):
+        sheet.write_text(
+            src.replace(
+                '<div class="meta">',
+                f'<svg viewBox="0 0 240 120"><g transform="{bad_tr}">'
+                '<text x="40" y="40" font-size="12" fill="#111">trprobe</text></g></svg><div class="meta">',
+            ),
+            encoding="utf-8",
+        )
+        rep_tr = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_tr["ok"] is False, bad_tr
+        assert any(
+            nv["rule"] == "unsupported-svg-construct"
+            for nv in rep_tr["new_violations"]
+        ), (bad_tr, rep_tr["new_violations"])
+
+
+def test_allowlist_finding4_css_overlays_and_svg_textlength_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 4a. outline + negative outline-offset overlay on .notice p
+    sheet.write_text(
+        src.replace("</style>", "  .notice p { outline: 30mm solid #ffd400; outline-offset: -30mm; }\n</style>"),
+        encoding="utf-8",
+    )
+    rep_outline = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_outline["ok"] is False
+    assert any(
+        nv["rule"] == "unsupported-css-construct" and "outline" in nv["detail"]
+        for nv in rep_outline["new_violations"]
+    ), rep_outline["new_violations"]
+
+    # 4b. -webkit-text-stroke overlay on .notice p
+    sheet.write_text(
+        src.replace("</style>", "  .notice p { -webkit-text-stroke: 3px #ffd400; }\n</style>"),
+        encoding="utf-8",
+    )
+    rep_stroke = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_stroke["ok"] is False
+    assert any(
+        nv["rule"] == "unsupported-css-construct" and "-webkit-text-stroke" in nv["detail"]
+        for nv in rep_stroke["new_violations"]
+    ), rep_stroke["new_violations"]
+
+    # 4c. General allowlist rejects unmodelled CSS overlays (clip-path, position/z-index) and unmodelled HTML (<canvas>)
+    for bad_css in ("clip-path: inset(50%);", "position: absolute; z-index: 99;"):
+        sheet.write_text(src.replace("</style>", f"  .notice p {{ {bad_css} }}\n</style>"), encoding="utf-8")
+        rep_gen = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_gen["ok"] is False, bad_css
+        assert any(nv["rule"] == "unsupported-css-construct" for nv in rep_gen["new_violations"]), (bad_css, rep_gen["new_violations"])
+
+    # 4d. SVG textLength + lengthAdjust="spacingAndGlyphs" fails closed via SVG attribute allowlist
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 60"><text x="10" y="30" font-size="12" fill="#111" '
+            'textLength="20" lengthAdjust="spacingAndGlyphs">squished</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_tl = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_tl["ok"] is False
+    assert any(
+        nv["rule"] == "unsupported-svg-construct" and "textlength" in nv["detail"]
+        for nv in rep_tl["new_violations"]
+    ), rep_tl["new_violations"]
+    assert any(
+        nv["rule"] == "unsupported-svg-construct" and "lengthadjust" in nv["detail"]
+        for nv in rep_tl["new_violations"]
+    ), rep_tl["new_violations"]
+
+    # 4e. SVG <text> with stroke overlay fails closed
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 60"><text x="10" y="30" font-size="12" fill="#111" stroke="#ffd400" stroke-width="3">strokedtxt</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_svg_st = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_svg_st["ok"] is False
+    assert any(
+        nv["rule"] == "unsupported-svg-construct" and "stroke overlay" in nv["detail"]
+        for nv in rep_svg_st["new_violations"]
+    ), rep_svg_st["new_violations"]
+
+
+def test_allowlist_rereview_nested_svg_multivalue_dx_dy_display_rounded_rect_and_ua_fonts(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1. Nested <svg> inside <svg> fails closed
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 120"><svg width="40" height="20" viewBox="0 0 240 120">'
+            '<text x="10" y="30" font-size="12" fill="#111">nestedsvg</text></svg></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_nested = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_nested["ok"] is False
+    assert any(
+        nv["rule"] == "unsupported-svg-construct" and "nested <svg>" in nv["detail"]
+        for nv in rep_nested["new_violations"]
+    ), rep_nested["new_violations"]
+
+    # 2. Multi-value dx and dy on <text> fail closed
+    for attr_frag in ('dx="0 10"', 'dy="0 20"', 'dy="0,20"'):
+        sheet.write_text(
+            src.replace(
+                '<div class="meta">',
+                f'<svg viewBox="0 0 240 60"><text x="10" y="30" {attr_frag} font-size="12" fill="#111">multid</text></svg><div class="meta">',
+            ),
+            encoding="utf-8",
+        )
+        rep_md = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_md["ok"] is False, attr_frag
+        assert any(
+            nv["rule"] == "unsupported-svg-construct" and "multi-value SVG" in nv["detail"]
+            for nv in rep_md["new_violations"]
+        ), (attr_frag, rep_md["new_violations"])
+
+    # 3. Unsupported display values (`display: contents`, `display: none`, `display: table`) fail closed
+    for bad_disp in ("contents", "none", "table"):
+        sheet.write_text(
+            src.replace("</style>", f"  .notice {{ display: {bad_disp}; }}\n</style>"),
+            encoding="utf-8",
+        )
+        rep_disp = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_disp["ok"] is False, bad_disp
+        assert any(
+            nv["rule"] == "unsupported-css-construct" and "display" in nv["detail"]
+            for nv in rep_disp["new_violations"]
+        ), (bad_disp, rep_disp["new_violations"])
+
+    # 4. Exact rounded-rect corner cut-out: white text at (5, 10) inside bbox [0..100, 0..100]
+    #    but OUTSIDE the rx=45 corner arc sits on #ffffff -> FAILS contrast!
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 100 100"><rect x="0" y="0" width="100" height="100" rx="45" fill="#10262c"/>'
+            '<text x="5" y="10" font-size="10" fill="#ffffff">rrcorner</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_rr = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_rr["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "rrcorner" in nv["selector"] and "#ffffff on #ffffff" in nv["detail"]
+        for nv in rep_rr["new_violations"]
+    ), rep_rr["new_violations"]
+
+    # 5. Default UA font sizes of <small>, <h5>, <h6> without explicit font-size fail closed
+    for frag, sel_expected, expect_min_floor in (
+        ("<small>tiny default</small>", "small", False),           # .box 9.6pt -> 8.0pt, browser-dependent -> undeclared-font-size
+        ("<small><small>very tiny</small></small>", "small", True), # nested <small> -> 6.67pt < 8pt -> min-font-size + undeclared-font-size
+        ("<h5>tiny heading</h5>", "h5", True),                     # .box 9.6pt * 0.83 = 7.97pt < 8pt
+        ("<h6>tiny heading</h6>", "h6", True),                     # .box 9.6pt * 0.67 = 6.43pt < 8pt
+        ("<h5><span>wrapped</span></h5>", "h5", True),             # descendant span inherits UA-scaled <h5>
+    ):
+        sheet.write_text(
+            src.replace("<h3>Warna di layar</h3>", f"<h3>Warna di layar</h3>{frag}", 1),
+            encoding="utf-8",
+        )
+        rep_ua = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_ua["ok"] is False, frag
+        rules_hit = {nv["rule"] for nv in rep_ua["new_violations"] if nv["selector"] == sel_expected}
+        assert "undeclared-font-size" in rules_hit, (frag, rep_ua["new_violations"])
+        if expect_min_floor:
+            assert "min-font-size" in rules_hit, (frag, rep_ua["new_violations"])
+
+
+def test_allowlist_rereview2_svg_text_no_font_size_and_negative_rect_radii_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1a. SVG <text> with no font-size inside .meta (7.2pt = 9.6px < 8pt) inherits HTML size -> FAILS min-font-size
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<div class="meta"><svg viewBox="0 0 240 60"><text x="10" y="30" fill="#111">nosizemeta</text></svg>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_meta_svg = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_meta_svg["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "nosizemeta" in nv["selector"]
+        for nv in rep_meta_svg["new_violations"]
+    ), rep_meta_svg["new_violations"]
+
+    # 1b. SVG <text> with no font-size inside unstyled <small> inherits UA default -> FAILS closed
+    sheet.write_text(
+        src.replace(
+            "<h3>Warna di layar</h3>",
+            '<h3>Warna di layar</h3><small><svg viewBox="0 0 240 60"><text x="10" y="30" fill="#111">nosizesmall</text></svg></small>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_small_svg = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_small_svg["ok"] is False
+    assert any(
+        nv["rule"] == "undeclared-font-size" and "nosizesmall" in nv["selector"] and "<small>" in nv["detail"]
+        for nv in rep_small_svg["new_violations"]
+    ), rep_small_svg["new_violations"]
+
+    # 1c. SVG <text> with no font-size and no ancestor HTML font-size (indeterminate) -> FAILS closed
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 60"><text x="10" y="30" fill="#111">nosizebody</text></svg><div class="meta">',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_indet_svg = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_indet_svg["ok"] is False
+    assert any(
+        nv["rule"] == "undeclared-font-size" and "nosizebody" in nv["selector"] and "no resolvable" in nv["detail"]
+        for nv in rep_indet_svg["new_violations"]
+    ), rep_indet_svg["new_violations"]
+
+    # 2. Negative rx with valid ry (and negative ry with valid rx) on <rect> MUST FAIL CLOSED
+    for rect_frag in (
+        '<rect x="0" y="0" width="100" height="100" rx="-5" ry="45" fill="#10262c"/>',
+        '<rect x="0" y="0" width="100" height="100" rx="45" ry="-5" fill="#10262c"/>',
+    ):
+        sheet.write_text(
+            src.replace(
+                '<div class="meta">',
+                f'<svg viewBox="0 0 100 100">{rect_frag}<text x="5" y="10" font-size="10" fill="#ffffff">negr</text></svg><div class="meta">',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        rep_neg = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_neg["ok"] is False, rect_frag
+        assert any(
+            nv["rule"] == "unsupported-svg-construct" and "negative" in nv["detail"]
+            for nv in rep_neg["new_violations"]
+        ), (rect_frag, rep_neg["new_violations"])
+
+
+
+
+
 
 
