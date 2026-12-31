@@ -61,7 +61,13 @@ from .features import count_drops
 from .i18n import DEFAULT_LANGUAGE, next_language, normalize_language, prompt_overrides_for, t
 from .rerun_ui import WORKER_LANGUAGE_CHOICES, WorkerHudSnapshot
 from .sensor_health import SensorHealthLevel, SensorHealthMonitor
-from .specimen_identity import HierarchicalCollectionStateMachine
+from .specimen_identity import (
+    HierarchicalCollectionStateMachine,
+    SpecimenIdentity,
+    SpecimenIdentityError,
+    parse_physical_bag_id,
+    validate_exploration_action,
+)
 from .voice_guidance import VOICE_CUE_KEYS, SpokenGuidance
 from .voxel_map import is_fingertip_contact
 from .worker_hardware import (
@@ -815,6 +821,7 @@ class WorkerModeController:
         on_hardware_rezero: Optional[Callable[[], bool]] = None,
         sensor_health: Optional[SensorHealthMonitor] = None,
         hierarchy: Optional[HierarchicalCollectionStateMachine] = None,
+        exploration_action: Optional[str] = None,
     ) -> None:
         self.session = session
         self.lang = normalize_language(lang)
@@ -845,6 +852,11 @@ class WorkerModeController:
         self.on_hardware_rezero = on_hardware_rezero
         self.sensor_health = sensor_health or SensorHealthMonitor()
         self.hierarchy = hierarchy
+        self.exploration_action: Optional[str] = (
+            validate_exploration_action(exploration_action)
+            if exploration_action is not None and str(exploration_action).strip()
+            else None
+        )
         self.sensor_health_status: str = SensorHealthLevel.HEALTHY.value
         self.admin_diagnostics = bool(admin_diagnostics)
         self.replay_mode = bool(replay_mode)
@@ -895,23 +907,21 @@ class WorkerModeController:
         names = list(pinch.finger_names)
         t_len = len(pinch.timestamps_s)
         n_f = len(names)
-        # Feature parity with Challenge Mode: use calibrated forces/taxels when present
-        # (matching tare-corrected ep_wrench & calibrated metrics) while raw stays immutable on disk.
-        use_taxels = pinch.cal_taxels if len(pinch.cal_taxels) == t_len else pinch.raw_taxels
-        use_forces = pinch.cal_forces if len(pinch.cal_forces) == t_len else pinch.raw_forces
-        n_tax = max((len(fr.get(n, ())) for fr in use_taxels for n in names), default=85) or 85
+        # Keep live feature extraction aligned with raw NPZ tensors consumed by offline trainers
+        # (calibrated qc_wrench_seq is strictly for episode QC, never for mutating raw features).
+        n_tax = max((len(fr.get(n, ())) for fr in pinch.raw_taxels for n in names), default=85) or 85
         ts_arr = np.asarray(pinch.timestamps_s, dtype=np.float64)
         if t_len:
             ts_arr = ts_arr - ts_arr[0]
         tax_arr = np.zeros((t_len, n_f, n_tax, 3), dtype=np.int16)
-        for ti, row in enumerate(use_taxels):
+        for ti, row in enumerate(pinch.raw_taxels):
             for fi, name in enumerate(names):
                 pts = row.get(name, ())
                 m = min(n_tax, len(pts))
                 if m > 0:
                     tax_arr[ti, fi, :m, :] = np.asarray(pts[:m], dtype=np.int16)
         wr_arr = np.asarray(
-            [[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in use_forces],
+            [[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces],
             dtype=np.float32,
         )
         met_arr = np.asarray(
@@ -1367,6 +1377,19 @@ class WorkerModeController:
             self._event(f"pinch ignored ({key})")
             return
 
+        # When specimen hierarchy is active (always true on live worker path), NEVER fall back to
+        # auto-incrementing progress.next_specimen_id: require an explicit toko-bungkus-loaf-potong
+        # physical identity before recording.
+        active_ident: Optional[SpecimenIdentity] = None
+        if self.hierarchy is not None:
+            active_ident = self.hierarchy.active_identity()
+            if active_ident is None:
+                self.audio.play("error")
+                self._set_guidance(None)
+                self._show_feedback("warning", "batch_not_ready_no_record", t_now)
+                self._event("pinch ignored (no active physical_specimen_id selected)")
+                return
+
         accepted, reason, summary = assess_pinch_quality(pinch, self.cfg)
         prediction: Optional[Dict[str, Any]] = None
         if accepted and self.predictor is not None:
@@ -1392,33 +1415,43 @@ class WorkerModeController:
             if eff_is_replay
             else (pinch.source_provenance or SourceProvenance.ORIGINAL_PHYSICAL.value)
         )
+        eff_action = validate_exploration_action(
+            self.exploration_action
+            if self.exploration_action is not None
+            else (self.hierarchy.active_exploration_action if self.hierarchy is not None else None)
+        )
         if accepted and self.episode_sink is not None:
             task = self.session.active_task
             assert task is not None
             hier_meta: Dict[str, Any] = {}
-            if self.hierarchy is not None:
-                active_ident = self.hierarchy.active_identity()
-                if active_ident is not None:
-                    hier_meta = active_ident.to_episode_metadata(
-                        session_id=self.hierarchy.session_id,
-                        operator_id=self.session.worker_id or self.hierarchy.worker_id,
-                        glove_id=self.hierarchy.glove_id,
-                        product_identity=task.product.product_id,
-                        verified_condition=task.verified_condition.value,
-                        label_source=task.label_provenance.value,
-                        calibration_id=str(pinch.calibration_id or self.hierarchy.calibration_id),
-                        exploration_action="squeeze",
-                        split_tag=str(self.hierarchy.summary().get("split_tag") or "train"),
-                    )
+            if self.hierarchy is not None and active_ident is not None:
+                hier_meta = active_ident.to_episode_metadata(
+                    session_id=self.hierarchy.session_id,
+                    operator_id=self.session.worker_id or self.hierarchy.worker_id,
+                    glove_id=self.hierarchy.glove_id,
+                    product_identity=task.product.product_id,
+                    verified_condition=task.verified_condition.value,
+                    label_source=task.label_provenance.value,
+                    calibration_id=str(pinch.calibration_id or self.hierarchy.calibration_id),
+                    exploration_action=eff_action,
+                    split_tag=str(self.hierarchy.summary().get("split_tag") or "train"),
+                )
+            base_spec_id = (
+                active_ident.physical_specimen_id
+                if active_ident is not None
+                else progress.next_specimen_id
+            )
             meta = {
                 **task.to_dict(),
-                "specimen_id": progress.next_specimen_id,
+                "specimen_id": base_spec_id,
                 "specimen_index": progress.next_specimen_index,
                 "ground_truth_label": task.ground_truth_label,
                 "quality": summary,
                 "model_prediction_before_update": prediction,
                 "calibration_id": pinch.calibration_id,
                 "worker_id": self.session.worker_id,
+                "exploration_action": eff_action,
+                "action_type": eff_action,
                 "is_replay": eff_is_replay,
                 "source_provenance": eff_prov,
                 "original_source_provenance": eff_prov,
@@ -1456,14 +1489,16 @@ class WorkerModeController:
         except BatchNotReadyError:
             self._show_feedback("warning", "batch_not_ready_no_record", t_now)
             return
-        if self.hierarchy is not None and self.hierarchy.active_identity() is not None:
+        if self.hierarchy is not None and active_ident is not None:
             try:
                 self.hierarchy.complete_touch(
                     accepted=accepted,
                     episode_id=rec.episode_id,
                     reject_reason=reason,
                     qc_status=str(summary.get("qc_status") or ""),
-                    metadata={"specimen_id": rec.specimen_id},
+                    calibration_id=str(pinch.calibration_id or self.hierarchy.calibration_id),
+                    exploration_action=eff_action,
+                    metadata={"specimen_id": active_ident.physical_specimen_id},
                 )
             except Exception as exc:
                 self._event(f"hierarchy touch sync skipped: {exc}")
@@ -1577,11 +1612,119 @@ class WorkerModeController:
             self._event(f"rejected ({reason})")
 
     # ---- worker actions -----------------------------------------------------
+    def set_exploration_action(self, action: Optional[str]) -> Optional[str]:
+        """Select exploration action (e.g. ``P1``, ``P2``, ``P3``, ``squeeze``, ``slide``)."""
+        if action is None or not str(action).strip():
+            self.exploration_action = None
+            if self.hierarchy is not None:
+                self.hierarchy.set_exploration_action(None)
+            return None
+        canon = validate_exploration_action(action)
+        self.exploration_action = canon
+        if self.hierarchy is not None:
+            self.hierarchy.set_exploration_action(canon)
+        self._event(f"exploration action set to {canon}")
+        return canon
+
+    def select_physical_bag(
+        self,
+        physical_bag_id: str,
+        *,
+        storage_duration_hours: Optional[float] = None,
+        exploration_action: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Optional[SpecimenIdentity]:
+        """Explicitly select a physical specimen by ``toko-bungkus-loaf-potong`` bag ID."""
+        t_now = self._last_t if now is None else float(now)
+        if self.hierarchy is None:
+            return None
+        if self.phase == WorkerPhase.PINCHING:
+            self._pinch = None
+            self.phase = self._idle_phase()
+        try:
+            toko, bungkus, loaf, _potong = parse_physical_bag_id(physical_bag_id)
+        except SpecimenIdentityError as exc:
+            self.audio.play("error")
+            self._event(f"invalid physical bag ID: {exc}")
+            self._show_feedback("error", "batch_invalid_code", t_now)
+            return None
+
+        task = self.session.active_task
+        if task is None:
+            self.audio.play("error")
+            self._show_feedback("warning", "batch_not_ready_no_record", t_now)
+            return None
+
+        active_b = self.hierarchy.active_batch()
+        if (
+            active_b is None
+            or active_b.get("bakery_id") != toko
+            or active_b.get("batch_id") != task.batch_id
+        ):
+            self.hierarchy.select_batch(
+                bakery_id=toko,
+                batch_id=task.batch_id,
+                pack_id=bungkus,
+                loaf_id=loaf,
+                product_identity=task.product.product_id,
+                verified_condition=task.verified_condition.value,
+                target_pieces=task.target_specimens,
+                label_provenance=task.label_provenance.value,
+                storage_duration_hours=(
+                    float(storage_duration_hours) if storage_duration_hours is not None else 0.0
+                ),
+                start_first_piece=False,
+            )
+        ident = self.hierarchy.select_physical_bag(
+            physical_bag_id, storage_duration_hours=storage_duration_hours
+        )
+        if exploration_action is not None:
+            self.set_exploration_action(exploration_action)
+        self.audio.play("scan")
+        self._event(f"physical specimen selected: {ident.physical_specimen_id} ({ident.age_tag})")
+        return ident
+
     def handle_scan(self, code: str, now: Optional[float] = None) -> Optional[BatchSelection]:
         t_now = self._last_t if now is None else float(now)
         if self.phase == WorkerPhase.PINCHING:
             self._pinch = None  # never mix two batches inside one episode
             self.phase = self._idle_phase()
+        raw_text = str(code or "").strip()
+        # Support direct physical bag QR scans (toko-bungkus-loaf-potong or BAG=toko-bungkus-loaf-potong|...)
+        if self.hierarchy is not None and raw_text:
+            bag_candidate: Optional[str] = None
+            age_candidate: Optional[float] = None
+            action_candidate: Optional[str] = None
+            if "=" not in raw_text and raw_text.count("-") == 3:
+                try:
+                    parse_physical_bag_id(raw_text)
+                    bag_candidate = raw_text
+                except SpecimenIdentityError:
+                    bag_candidate = None
+            elif "=" in raw_text:
+                kv: Dict[str, str] = {}
+                for part in raw_text.replace(";", "|").split("|"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        kv[k.strip().lower()] = v.strip()
+                has_batch_def = any(k in kv for k in ("prod", "product", "product_id", "product_identity", "sku"))
+                bag_val = kv.get("bag") or kv.get("physical_specimen_id")
+                if bag_val and not has_batch_def:
+                    bag_candidate = bag_val
+                    if kv.get("age_h") or kv.get("storage_duration_hours"):
+                        try:
+                            age_candidate = float(kv.get("storage_duration_hours") or kv.get("age_h") or 0.0)
+                        except ValueError:
+                            age_candidate = None
+                    action_candidate = kv.get("action") or kv.get("exploration_action")
+            if bag_candidate is not None:
+                self.select_physical_bag(
+                    bag_candidate,
+                    storage_duration_hours=age_candidate,
+                    exploration_action=action_candidate,
+                    now=t_now,
+                )
+                return None
         try:
             sel = self.session.select_from_code(code, schedule=self.schedule)
         except BatchConflictError as exc:
@@ -1594,9 +1737,52 @@ class WorkerModeController:
             self._event(f"invalid batch code: {exc}")
             self._show_feedback("error", "batch_invalid_code", t_now)
             return None
-        return self._after_selection(sel, t_now)
+        # If the batch QR also carried an explicit BAG=toko-bungkus-loaf-potong, bind it after batch selection.
+        bag_in_batch_qr: Optional[str] = None
+        age_in_batch_qr: Optional[float] = None
+        action_in_batch_qr: Optional[str] = None
+        if self.hierarchy is not None and "=" in raw_text:
+            kv2: Dict[str, str] = {}
+            for part in raw_text.replace(";", "|").split("|"):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    kv2[k.strip().lower()] = v.strip()
+            bag_in_batch_qr = kv2.get("bag") or kv2.get("physical_specimen_id")
+            if kv2.get("age_h") or kv2.get("storage_duration_hours"):
+                try:
+                    age_in_batch_qr = float(kv2.get("storage_duration_hours") or kv2.get("age_h") or 0.0)
+                except ValueError:
+                    age_in_batch_qr = None
+            action_in_batch_qr = kv2.get("action") or kv2.get("exploration_action")
+        out_sel = self._after_selection(sel, t_now)
+        if bag_in_batch_qr:
+            self.select_physical_bag(
+                bag_in_batch_qr,
+                storage_duration_hours=age_in_batch_qr,
+                exploration_action=action_in_batch_qr,
+                now=t_now,
+            )
+        elif action_in_batch_qr:
+            self.set_exploration_action(action_in_batch_qr)
+        return out_sel
 
     def _after_selection(self, sel: BatchSelection, t_now: float) -> BatchSelection:
+        if self.hierarchy is not None:
+            task = sel.task
+            active_b = self.hierarchy.active_batch()
+            if active_b is None or active_b.get("batch_id") != task.batch_id:
+                try:
+                    self.hierarchy.select_batch(
+                        bakery_id=task.site_id or "toko_default",
+                        batch_id=task.batch_id,
+                        product_identity=task.product.product_id,
+                        verified_condition=task.verified_condition.value,
+                        target_pieces=task.target_specimens,
+                        label_provenance=task.label_provenance.value,
+                        start_first_piece=False,
+                    )
+                except Exception as exc:
+                    self._event(f"hierarchy batch sync skipped: {exc}")
         self.audio.play("scan")
         self._say("batch_ready")
         self._event(f"batch {sel.task.batch_id} selected (resumed={sel.resumed})")
@@ -1919,6 +2105,11 @@ class WorkerModeController:
             diag["fingers"] = list(self.fingers)
             diag.update(self.decision_policy.to_metadata())
         hier_summary = self.hierarchy.summary() if self.hierarchy is not None else {}
+        hud_next_spec = (
+            hier_summary.get("physical_specimen_id")
+            if self.hierarchy is not None
+            else prog.next_specimen_id
+        )
         return WorkerHudSnapshot(
             lang=self.lang,
             instruction_key=self.instruction_key,
@@ -1938,7 +2129,7 @@ class WorkerModeController:
             task_id=prog.task_id,
             task_done=prog.accepted,
             task_target=prog.target,
-            next_specimen_id=prog.next_specimen_id,
+            next_specimen_id=hud_next_spec,
             piece_id=hier_summary.get("physical_piece_id"),
             age_hours=hier_summary.get("age_hours") if hier_summary.get("physical_piece_id") else None,
             touch_index=hier_summary.get("next_touch_index"),
@@ -2234,6 +2425,9 @@ class WorkerDatasetSink:
             if len(pinch.cal_forces) == len(pinch.timestamps_s)
             else None
         )
+        eff_phys_spec = meta.get("physical_specimen_id") or meta.get("specimen_id")
+        eff_operator_id = meta.get("operator_id") or meta.get("worker_id", "")
+        eff_session_id = meta.get("session_id") or self.session_id
         saved = rec.save_episode(
             timestamps_s=pinch.timestamps_s,
             taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
@@ -2246,12 +2440,12 @@ class WorkerDatasetSink:
                 **policy.to_metadata(),
                 "object_label": eff_object_label,
                 "product_id": eff_product_id,
-                "sample_id": meta.get("specimen_id"),
-                "physical_specimen_id": meta.get("specimen_id"),
-                "operator_id": meta.get("worker_id", ""),
+                "sample_id": eff_phys_spec,
+                "physical_specimen_id": eff_phys_spec,
+                "operator_id": eff_operator_id,
                 "device_id": self.device_id or meta.get("worker_id", "dev_worker"),
                 "site_id": self.site_id or meta.get("site_id", ""),
-                "session_id": self.session_id,
+                "session_id": eff_session_id,
                 "calibration_version": str(meta.get("calibration_id") or "cal_v1"),
                 "model_version": self.model_version,
                 "ground_truth_source": eff_gt_source,
@@ -2687,6 +2881,8 @@ def run_worker_mode(
     *,
     lang: Optional[str] = None,
     batch_qr: Optional[str] = None,
+    physical_bag_id: Optional[str] = None,
+    exploration_action: Optional[str] = None,
     task_id: Optional[str] = None,
     task_schedule: Optional[Path] = None,
     admin_diagnostics: bool = False,
@@ -2805,6 +3001,12 @@ def run_worker_mode(
     except OSError as exc:
         print(f"[worker] Could not write session policy metadata: {exc}")
     session = BatchCollectionSession(paths.state_dir / "batch_collection", worker_id=worker_id)
+    hierarchy = HierarchicalCollectionStateMachine(
+        paths.state_dir / "specimen_hierarchy",
+        worker_id=worker_id,
+        session_id=shift_id,
+        glove_id=worker_id,
+    )
 
     # Local Tier-1 non-blocking online learning worker (strictly reconciled against active backbone).
     # Disabled cleanly when --disable-online-learning is set while keeping collection & read-only
@@ -2885,6 +3087,7 @@ def run_worker_mode(
         _handle_shift_undo(ep, sink=sink, sync_queue=sync_queue, sync=sync)
 
     def _persist_calibration(_meta: CalibrationMetadata) -> None:
+        hierarchy.calibration_id = str(_meta.calibration_id)
         supervisor.save_active_state()
 
     coords_by_name: Dict[str, np.ndarray] = {}
@@ -2914,6 +3117,8 @@ def run_worker_mode(
         admin_diagnostics=admin_diagnostics,
         pilot_collection=pilot_collection,
         model_production_certified=False,
+        hierarchy=hierarchy,
+        exploration_action=exploration_action,
     )
     controller.diagnostics.update(
         {
@@ -2934,6 +3139,12 @@ def run_worker_mode(
         controller.handle_scan(batch_qr, now=0.0)
     elif task_id:
         controller.handle_scan(str(task_id), now=0.0)
+    if physical_bag_id:
+        controller.select_physical_bag(
+            physical_bag_id,
+            exploration_action=exploration_action,
+            now=0.0,
+        )
 
     def _sync_loop() -> None:
         last = time.monotonic()

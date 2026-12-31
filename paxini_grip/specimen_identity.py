@@ -58,7 +58,8 @@ HIERARCHICAL_STATE_SCHEMA = "paxini_hierarchical_collection_state_v2"
 HIERARCHICAL_EVENT_SCHEMA = "paxini_hierarchical_collection_event_v2"
 
 VALID_SPLIT_TAGS: Tuple[str, ...] = ("train", "eval_only")
-VALID_EXPLORATION_ACTIONS: Tuple[str, ...] = ("squeeze", "pinch", "slide", "press", "tap")
+VALID_EXPLORATION_ACTIONS: Tuple[str, ...] = ("squeeze", "pinch", "slide", "press", "tap", "P1", "P2", "P3")
+_CANONICAL_EXPLORATION_ACTIONS: Dict[str, str] = {a.lower(): a for a in VALID_EXPLORATION_ACTIONS}
 
 REQUIRED_SPECIMEN_RECORDING_FIELDS: Tuple[str, ...] = (
     "bakery_id",
@@ -185,13 +186,16 @@ def validate_split_tag(raw: str) -> str:
     return tag
 
 
-def validate_exploration_action(raw: str) -> str:
-    act = str(raw or "squeeze").strip().lower()
-    if not act or act not in VALID_EXPLORATION_ACTIONS:
+def validate_exploration_action(raw: Optional[str]) -> str:
+    if raw is None or not str(raw).strip():
+        return "squeeze"
+    key = str(raw).strip().lower()
+    canon = _CANONICAL_EXPLORATION_ACTIONS.get(key)
+    if canon is None:
         raise SpecimenIdentityError(
             f"Invalid exploration_action={raw!r}; expected one of {VALID_EXPLORATION_ACTIONS}."
         )
-    return act
+    return canon
 
 
 def format_age_tag(age_hours: float) -> str:
@@ -909,6 +913,7 @@ class HierarchicalCollectionStateMachine:
         self.session_id = str(session_id or f"sess_{self.root_dir.name}")
         self.glove_id = str(glove_id or "glove_unknown")
         self.calibration_id = str(calibration_id or "cal_v1")
+        self.active_exploration_action: Optional[str] = None
         self._clock = clock or _utc_now
         self.recovered_events = 0
         self.skipped_corrupt_lines = 0
@@ -1547,6 +1552,14 @@ class HierarchicalCollectionStateMachine:
         """Cancel an active touch without advancing ``pinch_index``."""
         self._commit("touch_aborted", {"reason": str(reason or "aborted")})
 
+    def set_exploration_action(self, action: Optional[str]) -> Optional[str]:
+        """Select the active exploration action (e.g. ``P1``, ``P2``, ``P3``, ``squeeze``, ``slide``)."""
+        if action is None or not str(action).strip():
+            self.active_exploration_action = None
+            return None
+        self.active_exploration_action = validate_exploration_action(action)
+        return self.active_exploration_action
+
     def complete_touch(
         self,
         *,
@@ -1559,7 +1572,7 @@ class HierarchicalCollectionStateMachine:
         session_id: Optional[str] = None,
         glove_id: Optional[str] = None,
         calibration_id: Optional[str] = None,
-        exploration_action: str = "squeeze",
+        exploration_action: Optional[str] = None,
         split_tag: Optional[str] = None,
         metadata: Optional[Mapping[str, Any]] = None,
     ) -> HierarchicalTouchRecord:
@@ -1582,7 +1595,9 @@ class HierarchicalCollectionStateMachine:
         eff_sess = str(session_id or self.session_id or "session_default")
         eff_glove = str(glove_id or self.glove_id or "glove_unknown")
         eff_cal = str(calibration_id or self.calibration_id or "cal_v1")
-        eff_act = validate_exploration_action(exploration_action)
+        eff_act = validate_exploration_action(
+            exploration_action if exploration_action is not None else self.active_exploration_action
+        )
         eff_split = validate_split_tag(split_tag or str(self._state.get("active_split_tag") or b.get("split_tag") or "train"))
         now = self._clock()
         trec = {

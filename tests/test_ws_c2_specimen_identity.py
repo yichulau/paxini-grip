@@ -355,3 +355,248 @@ def test_recorded_fixture_regression_worker_controller_preserves_physical_specim
     assert sink.last_saved_meta["loaf_id"] == "L01"
     assert hierarchy.leakage_audit()["unique_loaf_groups"] == 1
     assert hierarchy.leakage_audit()["unique_pieces"] == 2
+
+
+def test_hierarchy_refuses_recording_without_explicit_bag_id_and_preserves_sink_ids_and_p1_p2_p3(tmp_path: Path):
+    """When hierarchy is attached:
+    1. No fallback to auto-incrementing next_specimen_id when no explicit bag ID is selected.
+    2. WorkerDatasetSink prefers meta['physical_specimen_id'] and preserves hierarchy session_id/operator_id.
+    3. Exploration actions P1 / P2 / P3 are recorded distinctly (not hardcoded to 'squeeze').
+    """
+    fingers = ("Thumb-Tip", "Index-Tip")
+    session = BatchCollectionSession(tmp_path / "batch", worker_id="op_default")
+    hierarchy = HierarchicalCollectionStateMachine(
+        tmp_path / "hierarchy",
+        worker_id="op_hier_ani",
+        session_id="sess_hier_custom_99",
+        glove_id="glove_win_02",
+        calibration_id="cal_hier_01",
+    )
+    sink = WorkerDatasetSink(
+        tmp_path / "shift",
+        device_id="dev_02",
+        session_id="sess_sink_default_should_not_overwrite",
+        run_qc=True,
+    )
+    cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05)
+    ctrl = WorkerModeController(
+        session,
+        lang="id",
+        calibration=cal,
+        quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05),
+        episode_sink=sink,
+        hierarchy=hierarchy,
+    )
+    ctrl.on_glove_connected(fingers, now=0.0)
+
+    def _pts(lsb: int, n_hot: int = 8) -> list[tuple[int, int, int]]:
+        return [(0, 0, lsb)] * n_hot + [(0, 0, 0)] * (85 - n_hot)
+
+    t = 0.02
+    for _ in range(10):
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={"Thumb-Tip": (0.0, 0.0, 0.01), "Index-Tip": (0.0, 0.0, 0.01)},
+                distributed_lsb={"Thumb-Tip": _pts(0, 0), "Index-Tip": _pts(0, 0)},
+            ),
+            now=t,
+        )
+        t += 0.02
+    ctrl.tick(t + 0.1)
+    t += 0.12
+
+    # Select batch via scan WITHOUT any physical bag ID -> hierarchy.active_identity() MUST stay None
+    ctrl.handle_scan("PROD=white_sandwich_bread|BATCH=B20261231-55|COND=verified_fresh|TARGET=20", now=t)
+    assert hierarchy.active_identity() is None
+    assert ctrl.hud_snapshot().next_specimen_id is None  # NEVER falls back to B20261231-55-S0001!
+
+    def _pinch(start_t: float, scale: float) -> float:
+        cur_t = start_t
+        prof = [x * scale for x in (0.6, 1.3, 2.0, 2.5, 2.6, 2.4, 2.2, 1.8, 1.2, 0.6)] + [0.01] * 10
+        for fz in prof:
+            lsb = int(round(11 * scale)) if fz >= 0.4 else 0
+            hot = 10 if fz >= 0.4 else 0
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=cur_t,
+                    forces_n={"Thumb-Tip": (0.05, 0.0, fz), "Index-Tip": (-0.05, 0.0, fz * 0.92)},
+                    distributed_lsb={"Thumb-Tip": _pts(lsb, hot), "Index-Tip": _pts(lsb, hot)},
+                ),
+                now=cur_t,
+            )
+            cur_t += 0.03
+        ctrl.tick(cur_t + 0.1)
+        return cur_t + 0.12
+
+    # Attempt pinch BEFORE selecting an explicit toko-bungkus-loaf-potong bag ID -> MUST NOT record!
+    t = _pinch(t, 1.0)
+    assert sink.last_saved_meta is None
+    assert session.progress().accepted == 0
+
+    # Now scan explicit bag ID toko_jkt-BKG09-L03-P02 and record distinct P1, P2, P3 exploration actions
+    ctrl.handle_scan("toko_jkt-BKG09-L03-P02", now=t)
+    assert hierarchy.active_identity().physical_specimen_id == "toko_jkt-BKG09-L03-P02"
+
+    recorded_actions: list[str] = []
+    recorded_phys_ids: list[str] = []
+    for idx, act in enumerate(("P1", "P2", "P3"), start=1):
+        ctrl.set_exploration_action(act)
+        t = _pinch(t, 1.0 + 0.12 * idx)
+        assert sink.last_saved_meta is not None
+        assert sink.last_qc_status == "GOLD"
+        recorded_actions.append(str(sink.last_saved_meta["exploration_action"]))
+        recorded_phys_ids.append(str(sink.last_saved_meta["physical_specimen_id"]))
+        # Sink MUST preserve hierarchy session_id and physical_specimen_id without overwriting!
+        assert sink.last_saved_meta["session_id"] == "sess_hier_custom_99"
+        assert sink.last_saved_meta["operator_id"] == "op_default"
+
+    assert recorded_actions == ["P1", "P2", "P3"]
+    assert recorded_phys_ids == ["toko_jkt-BKG09-L03-P02"] * 3
+    assert [tr.exploration_action for tr in hierarchy.touches()] == ["P1", "P2", "P3"]
+
+
+def test_run_worker_mode_live_path_wires_hierarchy_and_keeps_one_physical_specimen_id(
+    tmp_path: Path, monkeypatch
+):
+    """End-to-end test through the REAL `run_worker_mode` construction path proving:
+    - `HierarchicalCollectionStateMachine` is constructed and passed to `WorkerModeController`.
+    - Two accepted pinches on the same explicit `toko-bungkus-loaf-potong` bag ID keep ONE
+      `physical_specimen_id` on disk (with `pinch_index` 1 and 2) instead of auto-incrementing.
+    """
+    import json
+    import paxini_grip.rerun_ui as ui
+    import paxini_grip.tactile_mapper as tm
+    import paxini_grip.worker_hardware as wh
+    import paxini_grip.worker_mode as wm
+
+    def headless(rr, app_id, *, spawn, no_viewer):
+        rr.init(app_id, spawn=False)
+        rr.memory_recording()
+
+    zero_pts = [(0, 0, 0)] * 85
+
+    def _hot_pts(lsb: int) -> list[tuple[int, int, int]]:
+        return [(0, 0, lsb)] * 10 + [(0, 0, 0)] * 75
+
+    # Build scripted sequence of real-shaped board frames:
+    # 1. Open-hand calibration frames (~1.2s at ~30ms per step)
+    # 2. Pinch #1 (scale 1.0, ~0.55s contact + release)
+    # 3. Idle gap (feedback hold)
+    # 4. Pinch #2 (scale 1.2, distinct raw tactile SHA-256, ~0.55s contact + release)
+    scripted: list[tuple[dict[str, tuple[float, float, float]], dict[str, list[tuple[int, int, int]]]]] = []
+    for _ in range(35):
+        scripted.append(
+            ({"Thumb-Tip": (0.0, 0.0, 0.01), "Index-Tip": (0.0, 0.0, 0.01)}, {"Thumb-Tip": zero_pts, "Index-Tip": zero_pts})
+        )
+    for scale in (1.0, 1.2):
+        # Idle gap before pinch (allows feedback hold to finish)
+        for _ in range(55):
+            scripted.append(
+                ({"Thumb-Tip": (0.0, 0.0, 0.01), "Index-Tip": (0.0, 0.0, 0.01)}, {"Thumb-Tip": zero_pts, "Index-Tip": zero_pts})
+            )
+        # Contact ramp + hold + unload
+        for fz in [x * scale for x in (0.7, 1.3, 2.0, 2.5, 2.6, 2.5, 2.4, 2.2, 1.8, 1.3, 0.8, 0.5)]:
+            pts = _hot_pts(int(round(10 * scale)))
+            scripted.append(
+                ({"Thumb-Tip": (0.05, 0.0, fz), "Index-Tip": (-0.05, 0.0, fz * 0.95)}, {"Thumb-Tip": pts, "Index-Tip": pts})
+            )
+        # Clean release tail
+        for _ in range(15):
+            scripted.append(
+                ({"Thumb-Tip": (0.0, 0.0, 0.01), "Index-Tip": (0.0, 0.0, 0.01)}, {"Thumb-Tip": zero_pts, "Index-Tip": zero_pts})
+            )
+
+    class _FakeBoardWorker:
+        port = "/dev/fake_paxini_0"
+        firmware = "ADAPTER_FW02.40"
+        error = None
+
+        def __init__(self) -> None:
+            self._seq = 0
+
+        def snapshot(self):
+            idx = min(self._seq, len(scripted) - 1)
+            forces, dist = scripted[idx]
+            if self._seq < len(scripted):
+                self._seq += 1
+            return (self._seq, forces, dist)
+
+        def snapshot_faults(self):
+            return ()
+
+        def close(self) -> None:
+            pass
+
+    fake_worker = _FakeBoardWorker()
+    captured_controllers: list[wm.WorkerModeController] = []
+    orig_ctrl_init = wm.WorkerModeController.__init__
+
+    def _capture_ctrl(self, *a, **kw):
+        # Shorten calibration min_duration_s & feedback_hold_s only for fast deterministic test clock
+        orig_ctrl_init(self, *a, **kw)
+        self.calibration.min_samples = 5
+        self.calibration.min_duration_s = 0.05
+        self.cfg = WorkerQualityConfig(
+            min_pinch_s=0.25,
+            release_debounce_s=0.10,
+            feedback_hold_s=0.05,
+            guided_hold_s=0.0,
+        )
+        captured_controllers.append(self)
+
+    # Deterministic monotonic clock advancing 0.03s per loop iteration so the test finishes in <0.5s
+    clock_state = {"t": 0.0}
+
+    def _fake_monotonic() -> float:
+        clock_state["t"] += 0.03
+        return clock_state["t"]
+
+    monkeypatch.setattr(ui, "_connect_or_spawn_rerun", headless)
+    monkeypatch.setattr(tm, "detect_paxini_ports", lambda: ["/dev/fake_paxini_0"])
+    monkeypatch.setattr(
+        tm,
+        "_open_boards",
+        lambda ports, baud, cal: (
+            [fake_worker],
+            [("Thumb-Tip", "thumb_tip"), ("Index-Tip", "index_tip")],
+            {"Thumb-Tip": (fake_worker, "Thumb-Tip"), "Index-Tip": (fake_worker, "Index-Tip")},
+            {"Thumb-Tip": 85, "Index-Tip": 85},
+        ),
+    )
+    monkeypatch.setattr(wh, "list_ports", lambda: [])
+    monkeypatch.setattr(wm.WorkerModeController, "__init__", _capture_ctrl)
+    monkeypatch.setattr(wm.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(wm.time, "sleep", lambda _s: None)
+
+    bag_id = "toko_live_01-BKG05-L02-P01"
+    rc = wm.run_worker_mode(
+        worker_home=tmp_path / "live_home",
+        no_sync=True,
+        audio=False,
+        controls=False,
+        language_selector=False,
+        lang="id",
+        batch_qr="PROD=white_sandwich_bread|BATCH=B20261231-LIVE|COND=verified_fresh|TARGET=20",
+        physical_bag_id=bag_id,
+        exploration_action="P2",
+        duration=25.0,
+    )
+    assert rc == 0
+    assert captured_controllers and captured_controllers[0].hierarchy is not None
+
+    # Inspect persisted episode _meta.json files on disk under WorkerPaths.shifts_dir
+    from paxini_grip.worker_lifecycle import WorkerPaths
+
+    shifts_dir = WorkerPaths.resolve(tmp_path / "live_home").shifts_dir
+    meta_files = sorted(
+        p for p in shifts_dir.rglob("*_meta.json")
+        if p.name != "shift_meta.json"
+    )
+    assert len(meta_files) == 2, f"Expected 2 recorded pinches, got {len(meta_files)}"
+    metas = [json.loads(p.read_text(encoding="utf-8")) for p in meta_files]
+    assert [m["physical_specimen_id"] for m in metas] == [bag_id, bag_id]
+    assert [m["pinch_index"] for m in metas] == [1, 2]
+    assert [m["exploration_action"] for m in metas] == ["P2", "P2"]
+    assert all(m["pack_id"] == "BKG05" and m["loaf_id"] == "L02" for m in metas)
+    assert (WorkerPaths.resolve(tmp_path / "live_home").state_dir / "specimen_hierarchy" / "specimen_collection_events.jsonl").is_file()

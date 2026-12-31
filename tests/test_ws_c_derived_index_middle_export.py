@@ -287,3 +287,40 @@ def test_derived_export_real_hf_shift_zip_if_cached(tmp_path: Path):
         assert e["genuine_two_finger"] is False
         assert e["orientation_verified"] is False
         assert e["source_provenance"] == "derived"
+
+
+def test_derived_export_counts_duplicate_and_nondict_zip_entries_and_never_invents_specimen_id(
+    tmp_path: Path,
+):
+    src = tmp_path / "zip_nits"
+    npz_p, meta_p = _write_episode_fixture(
+        src,
+        "ep_no_spec",
+        ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+        channel_values=[2.0, 3.0, 1.0, 0.5],
+        physical_specimen_id="",
+    )
+    # Remove physical_specimen_id/sample_id/specimen_id from meta to verify exporter does NOT invent one
+    m = json.loads(meta_p.read_text(encoding="utf-8"))
+    m.pop("physical_specimen_id", None)
+    meta_p.write_text(json.dumps(m), encoding="utf-8")
+
+    zp = tmp_path / "nits.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.write(npz_p, arcname="a/episodes/ep_no_spec.npz")
+        zf.write(meta_p, arcname="a/episodes/ep_no_spec_meta.json")
+        # Exact duplicate under a second path
+        zf.write(npz_p, arcname="b/episodes/ep_no_spec_dup.npz")
+        zf.write(meta_p, arcname="b/episodes/ep_no_spec_dup_meta.json")
+        # Non-dict JSON metadata
+        zf.write(npz_p, arcname="c/episodes/ep_list.npz")
+        zf.writestr("c/episodes/ep_list_meta.json", json.dumps(["not", "a", "dict"]))
+
+    manifest = export_index_middle_pair_from_zip(zp, tmp_path / "out_nits")
+    assert manifest["exported_count"] == 1
+    assert manifest["skipped_count"] == 2
+    skip_reasons = sorted(s["skip_reason"] for s in manifest["skipped"])
+    assert skip_reasons == ["duplicate_raw_tactile_sha256", "non_dict_meta_json"]
+    # Must NEVER invent physical_specimen_id from episode_id!
+    assert manifest["exported"][0]["physical_specimen_id"] is None
+    assert manifest["exported"][0]["source_specimen_id"] is None

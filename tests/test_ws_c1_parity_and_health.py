@@ -118,12 +118,13 @@ def test_pipeline_parity_audit_covers_all_core_stages():
         assert d["worker_mode_behavior"] and d["challenge_mode_behavior"]
 
 
-def test_worker_pinch_to_episode_tensors_uses_calibrated_forces_for_challenge_parity():
-    """WorkerModeController._pinch_to_episode_tensors must feed calibrated forces/taxels
-    (matching Challenge Mode's tare-corrected wrench) while raw readings stay intact on disk.
+def test_worker_pinch_to_episode_tensors_uses_raw_forces_for_offline_trainer_parity():
+    """WorkerModeController._pinch_to_episode_tensors must feed raw_taxels/raw_forces
+    (matching the raw .npz tensors read by offline trainers), while calibrated qc_wrench_seq
+    is strictly reserved for QC.
     """
     fingers = ("Thumb-Tip", "Index-Tip")
-    raw_offset = 1.25  # Velcro-strap baseline offset removed by calibration
+    raw_offset = 1.25  # Velcro-strap baseline offset present in raw NPZ
     ts, raw_wr, cal_wr, tax = _make_synthetic_episode(
         n_frames=60, n_fingers=2, peak_fz=2.4, tail_fz=0.0, raw_offset_n=raw_offset
     )
@@ -135,15 +136,15 @@ def test_worker_pinch_to_episode_tensors_uses_calibrated_forces_for_challenge_pa
         raw_forces=[{f: tuple(raw_wr[i, fi].tolist()) for fi, f in enumerate(fingers)} for i in range(len(ts))],
         raw_taxels=[{f: tuple(tuple(int(v) for v in p) for p in tax[i, fi]) for fi, f in enumerate(fingers)} for i in range(len(ts))],
         cal_forces=[{f: tuple(cal_wr[i, fi].tolist()) for fi, f in enumerate(fingers)} for i in range(len(ts))],
-        cal_taxels=[{f: tuple(tuple(int(v) for v in p) for p in tax[i, fi]) for fi, f in enumerate(fingers)} for i in range(len(ts))],
+        cal_taxels=[{f: tuple((0, 0, 1) for _ in range(85)) for f in fingers} for _ in range(len(ts))],
         metrics=[{f: (25.0, 120.0, 0.1) for f in fingers} for _ in range(len(ts))],
     )
 
     ep = WorkerModeController._pinch_to_episode_tensors(pinch)
-    # Peak Fz must reflect calibrated ~2.4 N, NOT un-tared 3.65 N
-    assert ep.peak_fz_n == pytest.approx(2.4, abs=0.15)
-    # Raw forces on pinch remain completely untouched
-    assert max(fr["Thumb-Tip"][2] for fr in pinch.raw_forces) == pytest.approx(2.4 + raw_offset, abs=0.05)
+    # Peak Fz must reflect raw_forces (~3.65 N) matching raw NPZ offline training tensors
+    assert ep.peak_fz_n == pytest.approx(2.4 + raw_offset, abs=0.15)
+    # Active taxels must come from raw_taxels (not cal_taxels)
+    assert ep.active_taxels_peak >= 10
 
 
 def test_calibrated_qc_wrench_eliminates_raw_vs_calibrated_incomplete_release_preserving_raw_npz(tmp_path: Path):

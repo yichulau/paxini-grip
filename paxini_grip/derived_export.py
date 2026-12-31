@@ -234,11 +234,13 @@ def _derive_single_episode_arrays(
         or compute_raw_tactile_sha256(tax, wr)
     )
     derived_tactile_sha = compute_raw_tactile_sha256(out_tax, out_wr)
-    phys_spec_id = str(
+    raw_phys = (
         meta.get("physical_specimen_id")
         or meta.get("specimen_id")
         or meta.get("sample_id")
-        or ep_id
+    )
+    phys_spec_id: Optional[str] = (
+        str(raw_phys).strip() if raw_phys not in (None, "") else None
     )
     orig_prov = (
         normalize_source_provenance(meta.get("original_source_provenance"))
@@ -448,12 +450,26 @@ def export_index_middle_pair_from_zip(
                 )
                 continue
             if not isinstance(raw_meta, dict):
+                skipped.append(
+                    {
+                        "episode_id": Path(mp).stem,
+                        "source_ref": f"{zp.name}::{mp}",
+                        "skip_reason": "non_dict_meta_json",
+                    }
+                )
                 continue
 
             npz_bytes = zf.read(npzp)
             npz_sha = _sha256_bytes(npz_bytes)
             dedup_key = str(raw_meta.get("raw_tactile_sha256") or raw_meta.get("content_sha256") or npz_sha)
             if dedup_key in seen_source_shas:
+                skipped.append(
+                    {
+                        "episode_id": str(raw_meta.get("episode_id") or Path(npzp).stem),
+                        "source_ref": f"{zp.name}::{npzp}",
+                        "skip_reason": "duplicate_raw_tactile_sha256",
+                    }
+                )
                 continue
             seen_source_shas.add(dedup_key)
 

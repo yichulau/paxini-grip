@@ -1147,18 +1147,20 @@ def build_pipeline_parity_audit() -> List[ParityDivergence]:
             stage="3. Feature extraction tensor inputs (extract_episode_tensors)",
             severity="P1",
             worker_mode_behavior=(
-                "Previously WorkerModeController._pinch_to_episode_tensors() passed UN-TARED pinch.raw_forces "
-                "and pinch.raw_taxels paired with CALIBRATED pinch.metrics."
+                "WorkerModeController._pinch_to_episode_tensors() feeds raw pinch.raw_taxels and "
+                "pinch.raw_forces (matching the raw NPZ tensors consumed by offline trainers) alongside "
+                "calibrated pinch.metrics; calibrated wrench (qc_wrench_seq) is used strictly for QC."
             ),
             challenge_mode_behavior=(
-                "run_collect_bag and run_paper_bag_challenge pass tare-corrected ep_wrench and matching "
-                "ep_metrics into extract_episode_tensors()."
+                "run_collect_bag and run_paper_bag_challenge pass AutoTareTracker tare-corrected "
+                "ep_wrench with raw taxels (outside game mode) into extract_episode_tensors()."
             ),
             impact=(
-                "Live Worker Mode experimental inference and Tier-1 online adaptation saw a domain shift "
-                "(un-tared wrench mixed with tared area/kPa metrics) relative to Challenge Mode."
+                "Keeping live worker inference on raw_taxels/raw_forces prevents train/serve skew "
+                "against offline trainers reading raw NPZ files; the remaining resultant-wrench tare "
+                "difference vs Challenge Mode is tracked alongside WS-A's AutoTareTracker fix."
             ),
-            resolution_status="FIXED_IN_WS_C (_pinch_to_episode_tensors uses calibrated forces/taxels while raw stays immutable on disk)",
+            resolution_status="DOCUMENTED (live worker inference kept on raw_taxels/raw_forces for offline-trainer parity; calibrated qc_wrench_seq used for QC only)",
         ),
         ParityDivergence(
             stage="4. Episode QC input & incomplete_release guidance",
