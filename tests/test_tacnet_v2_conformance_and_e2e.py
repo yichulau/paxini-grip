@@ -1285,4 +1285,255 @@ def test_repeated_pinch_cycles_recorded_replay_with_normal_releases(
     assert len(rows) == 4
     expected_classes = [e["ground_truth_class"] for e in cycle_entries]
     assert [r["top_candidate"] for r in rows] == expected_classes
+    assert [r["decision"] for r in rows] == expected_classes
+    assert all(r["is_not_bread"] is False for r in rows)
     assert all(float(r["confidence_pct"]) >= 70.0 for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# 7. P0 Open-Set NOT_BREAD / UNCERTAIN Abstention Gate & Replay Verification
+# ---------------------------------------------------------------------------
+
+
+def test_bread_abstention_gate_envelopes_display_and_telemetry(tmp_path: Path):
+    """Verify per-class OOD + physical plausibility abstention gate (NOT_BREAD / UNCERTAIN):
+    - Hard-surface rigid press, per-class OOD, extreme hysteresis, and small-area poke -> NOT_BREAD
+      even when closed-set softmax confidence is high (e.g. 88%) and global OOD < 21.33.
+    - Stale bread inside the training envelope -> BREAD (preserving qa_status='REJECT' for stale loaf).
+    - Low-confidence / narrow-margin touch inside envelope -> UNCERTAIN.
+    - Rerun reveal markdown and JSONL telemetry surface NOT_BREAD cleanly.
+    """
+    from paxini_grip.blind_classifier import BlindPrediction
+
+    def _mk_v2_pred(
+        cls: str,
+        *,
+        conf: float = 0.85,
+        second_cls: str = "white_sandwich_bread|verified_fresh",
+        second_conf: float = 0.05,
+        ood_d: float = 5.0,
+        ood_thr: float = 21.334,
+        is_ood: bool = False,
+        comp: float = 12.0,
+        peak_fz: float = 4.0,
+        hyst: float = 35.0,
+    ) -> BlindPrediction:
+        probs = {c: 0.01 for c in DEFAULT_BAKERY_JOINT_CLASSES}
+        probs[cls] = conf
+        probs[second_cls] = second_conf
+        tot = sum(probs.values())
+        probs = {k: v / tot for k, v in probs.items()}
+        return BlindPrediction(
+            predicted_class=cls,
+            display_name=cls,
+            confidence=probs[cls],
+            probabilities=probs,
+            is_ood=is_ood,
+            ood_distance=ood_d,
+            ood_threshold=ood_thr,
+            qa_status="UNKNOWN" if is_ood else ("REJECT" if "stale" in cls else "PASS"),
+            spoken_text="test",
+            embedding=np.zeros((EMBED_DIM,), dtype=np.float32),
+            summary={
+                "compliance_mm2_per_n": comp,
+                "peak_fz_n": peak_fz,
+                "hysteresis_pct": hyst,
+                "springback_pct": 100.0 - hyst,
+            },
+            source="tacnet_v2_spatial",
+        )
+
+    # 1. Valid stale white bread inside envelope -> accepted as BREAD (qa_status remains REJECT for stale loaf)
+    stale_ok = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.88, ood_d=4.8, comp=10.5, peak_fz=4.5, hyst=38.0)
+    res_ok = challenge_runner.evaluate_bread_abstention(stale_ok, peak_area_mm2=72.0)
+    assert res_ok.verdict == "BREAD" and not res_ok.is_not_bread and not res_ok.is_uncertain and res_ok.reasons == ()
+
+    # 2. Hard-surface press (rigid compliance + excessive force) -> NOT_BREAD despite 88% conf and ood_d < 21.334
+    rigid_hard = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.88, ood_d=7.7, comp=2.92, peak_fz=12.3, hyst=19.5)
+    res_rigid = challenge_runner.evaluate_bread_abstention(rigid_hard, peak_area_mm2=60.0)
+    assert res_rigid.verdict == "NOT_BREAD" and res_rigid.is_not_bread is True
+    assert any("rigid_compliance" in r for r in res_rigid.reasons)
+    assert any("excessive_force" in r for r in res_rigid.reasons)
+
+    # 3. Per-class OOD rejection (ood_d=12.3 > class limit 8.15, even though < global 21.334) -> NOT_BREAD
+    class_ood = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.82, ood_d=12.3, comp=11.0, peak_fz=4.5, hyst=40.0)
+    res_ood = challenge_runner.evaluate_bread_abstention(class_ood, peak_area_mm2=70.0)
+    assert res_ood.verdict == "NOT_BREAD" and res_ood.is_not_bread is True
+    assert res_ood.effective_ood_threshold == pytest.approx(8.15, abs=0.05)
+    assert any("class_ood" in r for r in res_ood.reasons)
+
+    # 4. Extreme hysteresis (99.9%) -> NOT_BREAD
+    hi_hyst = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.80, ood_d=6.0, comp=15.0, peak_fz=3.0, hyst=99.9)
+    res_hyst = challenge_runner.evaluate_bread_abstention(hi_hyst, peak_area_mm2=70.0)
+    assert res_hyst.verdict == "NOT_BREAD" and any("extreme_hysteresis" in r for r in res_hyst.reasons)
+
+    # 5. Tiny contact area poke (< 20 mm²) -> NOT_BREAD
+    tiny_poke = _mk_v2_pred("white_sandwich_bread|verified_stale", conf=0.80, ood_d=5.5, comp=12.0, peak_fz=2.0, hyst=30.0)
+    res_poke = challenge_runner.evaluate_bread_abstention(tiny_poke, peak_area_mm2=10.4)
+    assert res_poke.verdict == "NOT_BREAD" and any("small_contact_area" in r for r in res_poke.reasons)
+
+    # 6. Ambiguous touch inside physical envelope -> UNCERTAIN
+    ambig = _mk_v2_pred("soft_bun|verified_fresh", conf=0.42, second_cls="soft_bun|verified_stale", second_conf=0.38, ood_d=6.0, comp=22.0, peak_fz=2.5, hyst=30.0)
+    res_unc = challenge_runner.evaluate_bread_abstention(ambig, peak_area_mm2=70.0)
+    assert res_unc.verdict == "UNCERTAIN" and res_unc.is_uncertain is True and not res_unc.is_not_bread
+
+    # 7. Rerun reveal markdown & telemetry JSONL explicitly surface NOT_BREAD
+    md = challenge_runner._format_reveal_markdown(
+        rigid_hard,
+        list(DEFAULT_BAKERY_JOINT_CLASSES),
+        {c: c for c in DEFAULT_BAKERY_JOINT_CLASSES},
+        is_blind=True,
+        is_not_bread=res_rigid.is_not_bread,
+        abstention_reasons=res_rigid.reasons,
+        effective_ood_threshold=res_rigid.effective_ood_threshold,
+        runner_up=res_rigid.runner_up,
+        gap_pp=res_rigid.gap_pp,
+        mode="eval",
+    )
+    assert "NOT_BREAD" in md and "rigid_compliance" in md and "class limit `8.15`" in md
+
+    telem = tmp_path / "not_bread_telem.jsonl"
+    row = challenge_runner._append_challenge_telemetry_jsonl(
+        telem,
+        session_s=12.3,
+        pred=rigid_hard,
+        is_uncertain=res_rigid.is_uncertain,
+        is_not_bread=res_rigid.is_not_bread,
+        abstention_reasons=res_rigid.reasons,
+        class_ood_threshold=res_rigid.effective_ood_threshold,
+        runner_up=res_rigid.runner_up,
+        gap_pp=res_rigid.gap_pp,
+        finger_names=["Index-Tip", "Middle-Tip"],
+        ep_wrench=[[(0.2, 0.1, 12.3), (0.1, 0.0, 10.9)]],
+        ep_metrics=[[(58.0, 200.0, 0.3), (64.0, 180.0, 0.2)]],
+        sensor_faults=[],
+    )
+    assert row["decision"] == "not_bread"
+    assert row["qa_status"] == "NOT_BREAD"
+    assert row["is_not_bread"] is True
+    assert row["class_ood_threshold"] == pytest.approx(8.15, abs=0.05)
+    assert len(row["abstention_reasons"]) >= 2
+
+
+def test_e2e_challenge_runner_rejects_non_bread_proxies_and_accepts_recorded_stale_and_fresh_bread(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+):
+    """End-to-end replay under --blind --frozen-eval:
+    - Real recorded fresh & stale bread fixtures (2F) -> accepted as BREAD with exact ground truth.
+    - Non-bread proxy touches (rigid object press, finger-on-finger pinch, light air pinch) ->
+      rejected as NOT_BREAD or UNCERTAIN in terminal [REVEAL], Rerun card, and telemetry JSONL.
+    """
+    assert SHIPPED_V2_PATH.exists()
+    manifest = _load_recorded_fixture_manifest()
+    finger_names = ["Index-Tip", "Middle-Tip"]
+    zero_pts = [(0, 0, 0)] * 85
+    idle_frame = ({n: (0.0, 0.0, 0.0) for n in finger_names}, {n: zero_pts for n in finger_names})
+
+    def _proxy_frames(kind: str) -> List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]]:
+        rng = np.random.default_rng({"rigid": 101, "finger": 202, "air": 303}[kind])
+        n_t = 75
+        t_norm = np.linspace(0.0, 1.0, n_t)
+        out_f = [idle_frame] * 12
+        if kind == "rigid":
+            prof = np.clip(np.sin(t_norm * np.pi) * 2.2, 0.0, 1.0)
+            peak = 11.2
+            tids = list(range(12, 24))
+            tax_amp = 95.0
+        elif kind == "finger":
+            prof = np.clip(np.sin(t_norm * np.pi) * 1.4, 0.0, 1.0)
+            peak = 4.2
+            tids = list(range(18, 32))
+            tax_amp = 45.0
+        else:  # air / strap-flex pinch
+            prof = np.sin(t_norm * np.pi) ** 0.7
+            peak = 0.95
+            tids = [10, 15, 22, 28, 35]
+            tax_amp = 8.0
+        for ti in range(n_t):
+            p = float(prof[ti])
+            f_map = {}
+            d_map = {}
+            for fn in finger_names:
+                fz = max(0.0, p * peak)
+                f_map[fn] = (float(p * rng.uniform(-0.15, 0.15)), float(p * rng.uniform(-0.15, 0.15)), fz)
+                pts = [(0, 0, 0)] * 85
+                z_v = int(round(max(0.0, p * tax_amp)))
+                for tid in tids:
+                    pts[tid] = (0, 0, z_v)
+                d_map[fn] = pts
+            out_f.append((f_map, d_map))
+        out_f.extend([idle_frame] * 28)
+        return out_f
+
+    # Build combined replay: 2 real recorded bread fixtures (fresh + stale) + 3 non-bread proxies
+    all_frames: List[Tuple[Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]] = []
+    bread_entries = [
+        next(e for e in manifest["fixtures"] if e["file"] == "croissant_fresh_4f.npz"),
+        next(e for e in manifest["fixtures"] if e["file"] == "white_bread_stale_4f.npz"),
+    ]
+    for entry in bread_entries:
+        _, ep_frames = _recorded_npz_to_replay_frames(
+            RECORDED_FIXTURE_DIR / entry["file"],
+            entry["finger_names"],
+            finger_indices=entry["top2_indices"],
+            lead_idle=12,
+            tail_idle=28,
+        )
+        # Re-key finger names onto ["Index-Tip", "Middle-Tip"] for single continuous 2F glove session
+        orig_names = [entry["finger_names"][i] for i in entry["top2_indices"]]
+        for f_map, d_map in ep_frames:
+            all_frames.append(
+                (
+                    {finger_names[0]: f_map[orig_names[0]], finger_names[1]: f_map[orig_names[1]]},
+                    {finger_names[0]: d_map[orig_names[0]], finger_names[1]: d_map[orig_names[1]]},
+                )
+            )
+    for kind in ("rigid", "finger", "air"):
+        all_frames.extend(_proxy_frames(kind))
+
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_connect_or_spawn_rerun",
+        lambda rr_mod, app_id, *, spawn, no_viewer: rr_mod.init(app_id, spawn=False),
+    )
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=all_frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([worker], specs, {n: (worker, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    monkeypatch.setattr(challenge_runner, "_TerminalKeyReader", lambda: _ScriptedKeyReader({}, worker))
+
+    telem_path = tmp_path / "abstention_e2e_telem.jsonl"
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=tmp_path / "abstention_state.npz",
+        live_dataset_dir=tmp_path / "abstention_live",
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        votes=1,
+        telemetry_log_path=telem_path,
+        frozen_eval=True,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "NOT_BREAD" in out
+
+    rows = [json.loads(line) for line in telem_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 5
+    # First 2: real recorded fresh croissant & stale white sandwich bread -> accepted accurately as BREAD
+    assert rows[0]["decision"] == "croissant|verified_fresh" and rows[0]["is_not_bread"] is False
+    assert rows[1]["decision"] == "white_sandwich_bread|verified_stale" and rows[1]["is_not_bread"] is False
+    assert rows[1]["qa_status"] == "REJECT"  # Stale loaf QA verdict, NOT abstention
+    # Last 3: rigid object, finger-on-finger, and air pinch -> ALL abstained as NOT_BREAD or UNCERTAIN
+    for idx, kind in ((2, "rigid"), (3, "finger"), (4, "air")):
+        assert rows[idx]["decision"] in ("not_bread", "uncertain"), f"Non-bread proxy {kind} leaked as {rows[idx]}"
+        assert rows[idx]["qa_status"] in ("NOT_BREAD", "UNCERTAIN")
