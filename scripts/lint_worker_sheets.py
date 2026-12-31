@@ -3957,7 +3957,16 @@ def _lint_svg_subtree(
             if _NUM_RE.match(raw_fs):
                 local_font_size = float(raw_fs)
             else:
-                parsed_len = parse_length_px(raw_fs, parent_font_size_px=inherited_font_size)
+                parent_fs_fallback = inherited_font_size
+                if parent_fs_fallback is None:
+                    anc_fb = svg_node.parent
+                    while anc_fb is not None and anc_fb.tag != "#document":
+                        st_fb = node_styles.get(id(anc_fb))
+                        if st_fb and st_fb["font_size_px"] is not None:
+                            parent_fs_fallback = float(st_fb["font_size_px"])
+                            break
+                        anc_fb = anc_fb.parent
+                parsed_len = parse_length_px(raw_fs, parent_font_size_px=parent_fs_fallback)
                 if parsed_len is not None:
                     local_font_size = parsed_len[0]
                 else:
@@ -3996,6 +4005,38 @@ def _lint_svg_subtree(
                     )
                 )
 
+        # Validate <rect> corner radii `rx` / `ry` strictly (reject unparseable or negative values)
+        rect_rx_val: Optional[float] = None
+        rect_ry_val: Optional[float] = None
+        rect_r_err = False
+        if node.tag == "rect":
+            rx_raw = node.attrs.get("rx", "").strip()
+            ry_raw = node.attrs.get("ry", "").strip()
+            if rx_raw:
+                if _NUM_RE.match(rx_raw):
+                    rect_rx_val = float(rx_raw)
+                    if rect_rx_val < 0:
+                        rect_r_err = True
+                else:
+                    rect_r_err = True
+            if ry_raw:
+                if _NUM_RE.match(ry_raw):
+                    rect_ry_val = float(ry_raw)
+                    if rect_ry_val < 0:
+                        rect_r_err = True
+                else:
+                    rect_r_err = True
+            if rect_r_err:
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="unsupported-svg-construct",
+                        selector=f"svg[{svg_index}] rect[rx/ry]",
+                        detail=f"negative or unparseable SVG rect corner radius rx={rx_raw!r} ry={ry_raw!r}",
+                        line=node.line,
+                    )
+                )
+
         if local_fill is not None:
             f_hex, f_alpha = local_fill
             eff_shape_alpha = _clamp_alpha(f_alpha * local_op * local_fill_op)
@@ -4004,42 +4045,17 @@ def _lint_svg_subtree(
                 y = _float_attr(node, "y")
                 w = _float_attr(node, "width")
                 h = _float_attr(node, "height")
-                rx_raw = node.attrs.get("rx", "").strip()
-                ry_raw = node.attrs.get("ry", "").strip()
-                r_err = False
-                rx_val: Optional[float] = None
-                ry_val: Optional[float] = None
-                if rx_raw:
-                    if _NUM_RE.match(rx_raw):
-                        rx_val = float(rx_raw)
-                    else:
-                        r_err = True
-                if ry_raw:
-                    if _NUM_RE.match(ry_raw):
-                        ry_val = float(ry_raw)
-                    else:
-                        r_err = True
-                if r_err:
-                    violations.append(
-                        Violation(
-                            file=rel_file,
-                            rule="unsupported-svg-construct",
-                            selector=f"svg[{svg_index}] rect[rx/ry]",
-                            detail=f"unparseable SVG rect corner radius rx={rx_raw!r} ry={ry_raw!r}",
-                            line=node.line,
-                        )
-                    )
-                elif w > 0 and h > 0:
-                    if rx_val is None and ry_val is None:
+                if not rect_r_err and w > 0 and h > 0:
+                    if rect_rx_val is None and rect_ry_val is None:
                         rx_eff, ry_eff = 0.0, 0.0
-                    elif rx_val is not None and ry_val is None:
-                        rx_eff = ry_eff = rx_val
-                    elif rx_val is None and ry_val is not None:
-                        rx_eff = ry_eff = ry_val
+                    elif rect_rx_val is not None and rect_ry_val is None:
+                        rx_eff = ry_eff = rect_rx_val
+                    elif rect_rx_val is None and rect_ry_val is not None:
+                        rx_eff = ry_eff = rect_ry_val
                     else:
-                        rx_eff, ry_eff = rx_val, ry_val
-                    rx_eff = min(max(0.0, rx_eff), w / 2.0)
-                    ry_eff = min(max(0.0, ry_eff), h / 2.0)
+                        rx_eff, ry_eff = rect_rx_val, rect_ry_val
+                    rx_eff = min(rx_eff, w / 2.0)
+                    ry_eff = min(ry_eff, h / 2.0)
                     backdrops.append(
                         ("affine_rounded_rect", (mat_inv, x, y, w, h, rx_eff, ry_eff), f_hex, eff_shape_alpha)
                     )
@@ -4251,22 +4267,73 @@ def _lint_svg_subtree(
                     )
 
                 scale_min = min(sx_eff, sy_eff)
-                eff_size_units = (local_font_size * scale_min * vb_scale) if local_font_size is not None else None
-                if eff_size_units is not None and eff_size_units < MIN_SVG_FONT_SIZE_UNITS - 1e-6:
-                    detail_val = (
-                        f"svg font-size: {local_font_size:g} < {MIN_SVG_FONT_SIZE_UNITS:g}"
-                        if abs(vb_scale * scale_min - 1.0) < 1e-6
-                        else f"svg font-size: {local_font_size:g} scaled to {eff_size_units:.2f} < {MIN_SVG_FONT_SIZE_UNITS:g}"
-                    )
-                    violations.append(
-                        Violation(
-                            file=rel_file,
-                            rule="min-font-size",
-                            selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
-                            detail=detail_val,
-                            line=node.line,
+                resolved_font_size = local_font_size
+                if resolved_font_size is not None:
+                    eff_size_units = resolved_font_size * scale_min * vb_scale
+                    if eff_size_units < MIN_SVG_FONT_SIZE_UNITS - 1e-6:
+                        detail_val = (
+                            f"svg font-size: {resolved_font_size:g} < {MIN_SVG_FONT_SIZE_UNITS:g}"
+                            if abs(vb_scale * scale_min - 1.0) < 1e-6
+                            else f"svg font-size: {resolved_font_size:g} scaled to {eff_size_units:.2f} < {MIN_SVG_FONT_SIZE_UNITS:g}"
                         )
-                    )
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="min-font-size",
+                                selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                detail=detail_val,
+                                line=node.line,
+                            )
+                        )
+                else:
+                    # No SVG font-size resolved: inherit cascaded HTML font-size (including unstyled
+                    # <small>/<h5>/<h6>) and enforce floor, or fail closed if indeterminate.
+                    inh_html_px: Optional[float] = None
+                    inh_ua_tag: Optional[str] = None
+                    html_scale = 1.0
+                    anc_h: Optional[DOMNode] = svg_node.parent
+                    while anc_h is not None and anc_h.tag != "#document":
+                        st_h = node_styles.get(id(anc_h))
+                        if st_h:
+                            if inh_html_px is None and st_h["font_size_px"] is not None:
+                                inh_html_px = float(st_h["font_size_px"])
+                                if st_h.get("ua_scaled_font"):
+                                    inh_ua_tag = anc_h.tag
+                            html_scale *= float(st_h["zoom"]) * float(st_h["css_scale"]) * float(st_h["transform_scale"])
+                        anc_h = anc_h.parent
+                    if inh_html_px is None:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="undeclared-font-size",
+                                selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                detail="svg text has no resolvable SVG or inherited HTML font-size",
+                                line=node.line,
+                            )
+                        )
+                    else:
+                        resolved_font_size = inh_html_px * html_scale
+                        eff_html_size = resolved_font_size * scale_min * vb_scale
+                        if inh_ua_tag is not None:
+                            violations.append(
+                                Violation(
+                                    file=rel_file,
+                                    rule="undeclared-font-size",
+                                    selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                    detail=f"svg text inherits browser default font-size from <{inh_ua_tag}> (~{eff_html_size:.2f}px)",
+                                    line=node.line,
+                                )
+                            )
+                        if eff_html_size < MIN_CSS_FONT_SIZE_PX - 1e-6:
+                            violations.append(
+                                Violation(
+                                    file=rel_file,
+                                    rule="min-font-size",
+                                    selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                                    detail=f"svg text inherited font-size {resolved_font_size:.2f}px scaled to {eff_html_size:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px",
+                                    line=node.line,
+                                )
+                            )
 
                 if svg_op_indet or local_effect_indet or (css_st and css_st["filter_indeterminate"]):
                     violations.append(
@@ -4306,7 +4373,7 @@ def _lint_svg_subtree(
                         fg_hex, fg_alpha = fg_source
 
                     tx_pos, ty_pos = cur_anchor
-                    probe_y = ty_pos - ((local_font_size or 10.0) * sy_eff) * 0.35
+                    probe_y = ty_pos - ((resolved_font_size or 10.0) * sy_eff) * 0.35
                     bg = default_svg_bg
                     covered_by_opaque_svg = False
                     backdrop_unmodelled_reason: Optional[str] = None
@@ -4393,7 +4460,7 @@ def _lint_svg_subtree(
                     else:
                         eff_fg_alpha = _clamp_alpha(fg_alpha * local_op * (local_fill_op if local_fill is not None else 1.0))
                         eff_fg = composite_over(fg_hex, eff_fg_alpha, bg)
-                        eff_size = (local_font_size or 10.0) * scale_min * vb_scale
+                        eff_size = (resolved_font_size or 10.0) * scale_min * vb_scale
                         required_ratio = 3.0 if _is_large_text(eff_size, local_font_weight) else 4.5
                         ratio = contrast_ratio(eff_fg, bg)
                         if ratio < required_ratio:

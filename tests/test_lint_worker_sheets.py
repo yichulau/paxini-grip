@@ -1528,6 +1528,81 @@ def test_allowlist_rereview_nested_svg_multivalue_dx_dy_display_rounded_rect_and
             assert "min-font-size" in rules_hit, (frag, rep_ua["new_violations"])
 
 
+def test_allowlist_rereview2_svg_text_no_font_size_and_negative_rect_radii_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1a. SVG <text> with no font-size inside .meta (7.2pt = 9.6px < 8pt) inherits HTML size -> FAILS min-font-size
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<div class="meta"><svg viewBox="0 0 240 60"><text x="10" y="30" fill="#111">nosizemeta</text></svg>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_meta_svg = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_meta_svg["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "nosizemeta" in nv["selector"]
+        for nv in rep_meta_svg["new_violations"]
+    ), rep_meta_svg["new_violations"]
+
+    # 1b. SVG <text> with no font-size inside unstyled <small> inherits UA default -> FAILS closed
+    sheet.write_text(
+        src.replace(
+            "<h3>Warna di layar</h3>",
+            '<h3>Warna di layar</h3><small><svg viewBox="0 0 240 60"><text x="10" y="30" fill="#111">nosizesmall</text></svg></small>',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_small_svg = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_small_svg["ok"] is False
+    assert any(
+        nv["rule"] == "undeclared-font-size" and "nosizesmall" in nv["selector"] and "<small>" in nv["detail"]
+        for nv in rep_small_svg["new_violations"]
+    ), rep_small_svg["new_violations"]
+
+    # 1c. SVG <text> with no font-size and no ancestor HTML font-size (indeterminate) -> FAILS closed
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 240 60"><text x="10" y="30" fill="#111">nosizebody</text></svg><div class="meta">',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_indet_svg = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_indet_svg["ok"] is False
+    assert any(
+        nv["rule"] == "undeclared-font-size" and "nosizebody" in nv["selector"] and "no resolvable" in nv["detail"]
+        for nv in rep_indet_svg["new_violations"]
+    ), rep_indet_svg["new_violations"]
+
+    # 2. Negative rx with valid ry (and negative ry with valid rx) on <rect> MUST FAIL CLOSED
+    for rect_frag in (
+        '<rect x="0" y="0" width="100" height="100" rx="-5" ry="45" fill="#10262c"/>',
+        '<rect x="0" y="0" width="100" height="100" rx="45" ry="-5" fill="#10262c"/>',
+    ):
+        sheet.write_text(
+            src.replace(
+                '<div class="meta">',
+                f'<svg viewBox="0 0 100 100">{rect_frag}<text x="5" y="10" font-size="10" fill="#ffffff">negr</text></svg><div class="meta">',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        rep_neg = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_neg["ok"] is False, rect_frag
+        assert any(
+            nv["rule"] == "unsupported-svg-construct" and "negative" in nv["detail"]
+            for nv in rep_neg["new_violations"]
+        ), (rect_frag, rep_neg["new_violations"])
+
+
+
 
 
 
