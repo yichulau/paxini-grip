@@ -67,6 +67,7 @@ from paxini_grip.worker_mode import (
     _handle_shift_undo,
 )
 from scripts.continuous_train import run_continuous_training
+from tests._training_protection_helpers import build_test_protection_kwargs
 
 FINGERS_2 = ("Ring-Tip", "Little-Tip")
 REAL_MODEL_NPZ = Path("models/paper_bag_tacnet.npz")
@@ -567,6 +568,7 @@ class TestIncrementalSyncReconciliation:
         state_dir = tmp_path / "cloud_state"
         inbox_dir = tmp_path / "cloud_inbox"
         prod_model = tmp_path / "cloud_models" / "paper_bag_tacnet.npz"
+        prot1 = build_test_protection_kwargs(tmp_path / "prot1", [shift_dir], name_prefix="pr9_r1")
         train1 = run_continuous_training(
             prod_model_path=prod_model,
             state_dir=state_dir,
@@ -584,6 +586,7 @@ class TestIncrementalSyncReconciliation:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            **prot1,
         )
         assert train1["skipped_duplicate"] is False
         assert train1["merge_summary"]["total_episodes"] == 20
@@ -606,6 +609,7 @@ class TestIncrementalSyncReconciliation:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            **prot1,
         )
         assert train1_dup["skipped_duplicate"] is True
         assert train1_dup["decision_code"] == "SKIPPED_DUPLICATE"
@@ -620,6 +624,7 @@ class TestIncrementalSyncReconciliation:
 
         # 6. Cloud training run #2 pulls BOTH versioned archives, deduplicates the 20 overlapping
         # episodes cleanly, and ingests ALL 200 unique episodes (zero dups, zero missing)!
+        prot2 = build_test_protection_kwargs(tmp_path / "prot2", [shift_dir], name_prefix="pr9_r2")
         train2 = run_continuous_training(
             prod_model_path=prod_model,
             state_dir=state_dir,
@@ -637,6 +642,7 @@ class TestIncrementalSyncReconciliation:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            **prot2,
         )
         assert train2["skipped_duplicate"] is False
         assert train2["merge_summary"]["total_episodes"] == 200
@@ -671,6 +677,7 @@ class TestIncrementalSyncReconciliation:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            **prot2,
         )
         assert train2_dup["skipped_duplicate"] is True
         assert train2_dup["decision_code"] == "SKIPPED_DUPLICATE"
@@ -1108,6 +1115,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
         state_dir = tmp_path / "cloud_state"
         inbox_dir = tmp_path / "cloud_inbox"
         prod_model = tmp_path / "cloud_models" / "paper_bag_tacnet.npz"
+        prot_c = build_test_protection_kwargs(tmp_path / "prot_corr", [shift_dir], name_prefix="pr9_corr")
         t1 = run_continuous_training(
             prod_model_path=prod_model,
             state_dir=state_dir,
@@ -1125,6 +1133,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            **prot_c,
         )
         assert t1["skipped_duplicate"] is False
         assert t1["merge_summary"]["total_episodes"] == 20
@@ -1195,6 +1204,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            **prot_c,
         )
         assert t2["skipped_duplicate"] is False
         assert t2["merge_summary"]["total_episodes"] == 20

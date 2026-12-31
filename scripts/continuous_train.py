@@ -1,6 +1,24 @@
 #!/usr/bin/env python3
 """Headless Nightly Continuous Trainer + No-Regression Gate for Factory Deployment (AWS CPU/GPU).
 
+**Mandatory Always-On Training Protection (WS-D P1-2):**
+  Because ``continuous_train.py`` pulls all worker shifts nightly, it enforces an always-on,
+  fail-closed protection policy (verified WS-B split manifest SHA-256
+  ``2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282`` +
+  ``prospective_reservation_rule.json`` + live unknown-SHA/unseen-batch/invalid-timestamp rule):
+  1. Missing, corrupt, wrong-schema, or hash-mismatched protection files abort immediately
+     before creating state directories, merging, fitting, writing checkpoints, or promoting.
+  2. Protected episodes (``untouched_final_holdout``, ``prospective_eval_jan1_3``,
+     ``independent_val``, ``embargo_buffer``, and ``quarantined_*``) are explicitly filtered
+     out BEFORE merging, feature extraction, splitting, or validation-for-model-selection,
+     and exact excluded counts are logged.
+  3. If zero allowed historical training episodes remain after filtering, execution aborts
+     immediately with a :class:`TrainingProtectionError` subclass before writing any artifact.
+  4. The surviving training, validation, and task-scoped datasets MUST pass a final mandatory
+     guard (:meth:`TrainingProtectionPolicy.assert_training_allowed`) immediately before
+     fitting; any protected episode raises unconditionally.
+  5. There is NO feature flag or environment variable to disable this protection.
+
 Runs unattended via cron on AWS (Dec 23 -> Jan 6 and beyond):
 1. Optionally pulls all new factory-worker shift `.zip` archives (and seed dataset) from
    your private Hugging Face Dataset repo (`--pull-hf`).
@@ -67,6 +85,7 @@ from paxini_grip.blind_classifier import (
     _conv1d_numpy,
     _default_display_name,
     _default_spoken_template,
+    _discover_dataset_episodes,
     _softmax,
     extract_episode_tensors,
     merge_and_export_colab_bundle,
@@ -77,7 +96,9 @@ from paxini_grip.batch_collection import (
 )
 from paxini_grip.episode_qc import (
     compute_active_contact_tactile_sha256,
+    compute_active_contact_tactile_sha256_from_npz,
     compute_raw_tactile_sha256,
+    compute_raw_tactile_sha256_from_npz,
     is_production_eligible_provenance,
 )
 from paxini_grip.hf_sync import (
@@ -92,12 +113,21 @@ from paxini_grip.hf_sync import (
     unpack_shift_archives,
 )
 from paxini_grip.model_registry import CentralModelRegistry, get_git_commit_sha
+from paxini_grip.specimen_eval import (
+    DEFAULT_P6_SPLIT_PATH,
+    DEFAULT_PROSPECTIVE_RULE_PATH,
+    EXPECTED_P6_SHA256,
+)
 from paxini_grip.task_schema import CANONICAL_TASK_NAMES
 from paxini_grip.task_training import (
     compute_task_data_gate_counts_needed,
     format_task_candidates_report_markdown,
     load_task_samples_from_dataset_dirs,
     run_task_scoped_training_suite,
+)
+from paxini_grip.training_protection import (
+    TrainingProtectionError,
+    TrainingProtectionPolicy,
 )
 from paxini_grip.validation import (
     BENCHMARK_ROLE_HISTORICAL_REFERENCE,
@@ -119,6 +149,159 @@ from scripts.eval_gen4_matrix import format_matrix_markdown, run_gen4_validation
 
 # Mask collector-timing & finger-count shortcuts for cross-worker & 2F/4F invariance
 MASKED_PHYS_INDICES = (21, 22, 23, 24)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _filter_dataset_dirs_with_protection(
+    dataset_dirs: Sequence[Path],
+    trusted_legacy_base_dirs: Sequence[Path],
+    *,
+    policy: TrainingProtectionPolicy,
+    staging_root: Path,
+) -> Tuple[List[Path], List[Path], Dict[str, Any]]:
+    """Pre-screen every discovered episode against ``policy`` before any merge/fit/write.
+
+    - Never decodes `.npz` files already identified in metadata as ``untouched_final_holdout``.
+    - Computes canonical array ``raw_tactile_sha256`` & ``active_contact_tactile_sha256`` for all
+      other `.npz` files so spoofed metadata hashes cannot bypass lockout.
+    - Explicitly filters protected episodes out, logs excluded counts by category, and aborts
+      immediately if zero allowed historical training episodes remain.
+    """
+    trusted_resolved = {Path(p).resolve() for p in trusted_legacy_base_dirs}
+    all_entries: List[Dict[str, Any]] = []
+
+    for d_idx, d in enumerate(dataset_dirs):
+        for npz_path, meta_path, meta in _discover_dataset_episodes(Path(d)):
+            rec = dict(meta)
+            meta_dec = policy.classify_record(rec)
+            if meta_dec.category != "untouched_final_holdout":
+                try:
+                    raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
+                    active_sha = compute_active_contact_tactile_sha256_from_npz(npz_path)
+                    orig_claimed = str(rec.get("raw_tactile_sha256") or "").strip().lower()
+                    if orig_claimed and orig_claimed != raw_sha and not rec.get("parent_raw_tactile_sha256"):
+                        rec["parent_raw_tactile_sha256"] = orig_claimed
+                    rec["raw_tactile_sha256"] = raw_sha
+                    if active_sha:
+                        rec["active_contact_tactile_sha256"] = active_sha
+                except Exception:
+                    pass
+            all_entries.append({
+                "dir_idx": d_idx,
+                "source_dir": Path(d),
+                "npz_path": Path(npz_path),
+                "meta_path": Path(meta_path) if meta_path is not None else None,
+                "record": rec,
+            })
+
+    allowed_entries, blocked_entries, audit = policy.evaluate_items(
+        all_entries, record_getter=lambda e: e["record"]
+    )
+    print(
+        f"[TRAINING PROTECTION] checked={audit['total_checked']} allowed={audit['allowed_count']} "
+        f"excluded={audit['excluded_count']} breakdown={audit['excluded_by_category']}"
+    )
+
+    if not allowed_entries:
+        if blocked_entries:
+            policy._raise_for_blocked(
+                blocked_entries,
+                record_getter=lambda e: e["record"],
+                context="continuous_train.pre_screen",
+                empty_after_filter=True,
+            )
+        raise TrainingProtectionError(
+            "TRAINING PROTECTION ABORT (continuous_train.pre_screen): 0 allowed historical training episodes remain."
+        )
+
+    # Final mandatory check on surviving allowed entries
+    policy.assert_training_allowed(
+        allowed_entries,
+        record_getter=lambda e: e["record"],
+        context="continuous_train.pre_screen.final_mandatory_guard",
+        require_non_empty=True,
+    )
+
+    # Group surviving entries by original directory; materialize filtered copies only when a dir had exclusions
+    allowed_by_dir: Dict[int, List[Dict[str, Any]]] = {}
+    blocked_dir_idxs = {e["dir_idx"] for e, _ in blocked_entries}
+    for e in allowed_entries:
+        allowed_by_dir.setdefault(e["dir_idx"], []).append(e)
+
+    filtered_dirs: List[Path] = []
+    filtered_trusted: List[Path] = []
+    for d_idx, orig_d in enumerate(dataset_dirs):
+        kept = allowed_by_dir.get(d_idx)
+        if not kept:
+            continue
+        is_trusted = Path(orig_d).resolve() in trusted_resolved
+        if d_idx not in blocked_dir_idxs:
+            filtered_dirs.append(Path(orig_d))
+            if is_trusted:
+                filtered_trusted.append(Path(orig_d))
+            continue
+
+        # Partially filtered dir: materialize clean directory with ONLY allowed episodes
+        out_d = staging_root / f"protected_dir_{d_idx:03d}"
+        out_d.mkdir(parents=True, exist_ok=True)
+        allowed_npz_resolved = {e["npz_path"].resolve() for e in kept}
+        man_path = Path(orig_d) / "manifest.json"
+        if man_path.exists():
+            orig_man = json.loads(man_path.read_text(encoding="utf-8"))
+        else:
+            orig_man = {"schema": "paxini_visuotactile_dataset_v1", "episodes": []}
+
+        new_eps: List[Dict[str, Any]] = []
+        for ep in orig_man.get("episodes", []):
+            if not isinstance(ep, dict):
+                continue
+            rel = str(ep.get("npz_file") or "")
+            if not rel:
+                continue
+            src_npz = (Path(orig_d) / rel).resolve()
+            if src_npz not in allowed_npz_resolved:
+                continue
+            dst_npz = out_d / rel
+            dst_npz.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_npz, dst_npz)
+            meta_rel = str(ep.get("meta_file") or "")
+            if meta_rel and (Path(orig_d) / meta_rel).exists():
+                dst_meta = out_d / meta_rel
+                dst_meta.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(Path(orig_d) / meta_rel, dst_meta)
+            else:
+                sib_meta = src_npz.with_name(f"{src_npz.stem}_meta.json")
+                if sib_meta.exists():
+                    shutil.copy2(sib_meta, dst_npz.with_name(f"{dst_npz.stem}_meta.json"))
+            new_eps.append(ep)
+
+        # Also copy any allowed loose episodes that weren't listed in manifest.json
+        copied_npz = {(out_d / str(ep.get("npz_file") or "")).name for ep in new_eps}
+        for e in kept:
+            if e["npz_path"].name in copied_npz:
+                continue
+            rel_path = e["npz_path"].relative_to(Path(orig_d))
+            dst_npz = out_d / rel_path
+            dst_npz.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(e["npz_path"], dst_npz)
+            if e["meta_path"] is not None and e["meta_path"].exists():
+                dst_meta = out_d / e["meta_path"].relative_to(Path(orig_d))
+                dst_meta.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(e["meta_path"], dst_meta)
+
+        new_man = dict(orig_man)
+        new_man["episodes"] = new_eps
+        (out_d / "manifest.json").write_text(json.dumps(new_man, indent=2, default=str), encoding="utf-8")
+        for extra_name in ("corrections.jsonl", "benchmark_split.json"):
+            src_extra = Path(orig_d) / extra_name
+            if src_extra.exists():
+                shutil.copy2(src_extra, out_d / extra_name)
+
+        filtered_dirs.append(out_d)
+        if is_trusted:
+            filtered_trusted.append(out_d)
+
+    return filtered_dirs, filtered_trusted, audit
 
 
 def _discover_dataset_dirs(root: Path) -> List[Path]:
@@ -584,6 +767,11 @@ def _load_tensors_from_bundle(
                 "device_id": str(rec.get("device_id") or ""),
                 "site_id": str(rec.get("site_id") or ""),
                 "timestamp": str(rec.get("timestamp") or ""),
+                "recorded_utc": str(rec.get("recorded_utc") or ""),
+                "recorded_at_utc": str(rec.get("recorded_at_utc") or ""),
+                "captured_at": str(rec.get("captured_at") or ""),
+                "parent_raw_tactile_sha256": str(rec.get("parent_raw_tactile_sha256") or ""),
+                "parent_episode_id": str(rec.get("parent_episode_id") or ""),
                 "tensors": ep,
             })
     if allowed_labels is None and reject_mixed_condition_labels and items:
@@ -1233,10 +1421,21 @@ def run_continuous_training(
     task_models_root: Optional[Path] = None,
     task_report_md_path: Optional[Path] = None,
     task_summary_json_path: Optional[Path] = None,
+    ws_b_split_path: Path = REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
+    prospective_rule_path: Path = REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
+    expected_ws_b_sha256: str = EXPECTED_P6_SHA256,
 ) -> Dict[str, Any]:
     """Execute one full nightly factory continuous-training & hardened No-Regression Gate cycle."""
     if benchmark_role not in VALID_BENCHMARK_ROLES:
         raise ValueError(f"Invalid benchmark_role {benchmark_role!r}; expected one of {VALID_BENCHMARK_ROLES}")
+
+    # Always-on fail-closed protection policy verification FIRST (before creating state_dir,
+    # acquiring locks, pulling/merging data, fitting, or writing any files).
+    protection_policy = TrainingProtectionPolicy.load(
+        ws_b_split_path=ws_b_split_path,
+        prospective_rule_path=prospective_rule_path,
+        expected_ws_b_sha256=expected_ws_b_sha256,
+    )
 
     env_pilot_only = os.environ.get("PAXINI_PILOT_COLLECTION_ONLY", "").strip().lower() in ("1", "true", "yes")
     env_disallow_promote = os.environ.get("PAXINI_ALLOW_AUTO_PROMOTE", "").strip().lower() in ("0", "false", "no")
@@ -1256,67 +1455,183 @@ def run_continuous_training(
         override_reason=override_reason,
     )
 
-    state_dir = Path(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
-    resolved_registry_path = (
-        Path(registry_path)
-        if registry_path is not None
-        else Path(prod_model_path).parent / "model_registry.json"
-    )
-    resolved_task_models_root = (
-        Path(task_models_root)
-        if task_models_root is not None
-        else (
-            Path(prod_model_path).parent.parent
-            if Path(prod_model_path).parent.name == "production"
-            else Path(prod_model_path).parent
+    # Pull/discover & pre-screen ALL candidate datasets BEFORE creating state_dir or writing anything
+    cfg = load_hf_repo_config(model_repo=model_repo, dataset_repo=dataset_repo)
+    if pull_hf:
+        pull_ds_repo = cfg["dataset_repo"] or DEFAULT_PUBLIC_DATASET_REPO
+        include_seed_pull = not (bool(seed_bundles) or is_public_dataset_repo(pull_ds_repo))
+        pull_info = pull_all_shifts(
+            dataset_repo=pull_ds_repo,
+            inbox_dir=inbox_dir,
+            include_seed=include_seed_pull,
+            token=pull_token,
+            role=CredentialRole.CENTRAL_TRAINING,
+            api_client=api_client,
         )
-    )
-    resolved_task_report_md = (
-        Path(task_report_md_path)
-        if task_report_md_path is not None
-        else Path(report_md_path).parent / "TASK_CANDIDATES_REPORT.md"
-    )
-    resolved_task_summary_json = (
-        Path(task_summary_json_path)
-        if task_summary_json_path is not None
-        else Path(report_md_path).parent / "task_training_summary.json"
-    )
-    lock_path = state_dir / "training.lock"
-    runs_state_path = state_dir / "training_runs_state.json"
+        print(
+            f"[HF PULL] {len(pull_info['shift_zips'])} shift zips, {len(pull_info['seed_zips'])} seed zips "
+            f"from {pull_ds_repo}"
+        )
 
-    with TrainingRunLock(lock_path):
-        cfg = load_hf_repo_config(model_repo=model_repo, dataset_repo=dataset_repo)
-        if pull_hf:
-            pull_ds_repo = cfg["dataset_repo"] or DEFAULT_PUBLIC_DATASET_REPO
-            include_seed_pull = not (bool(seed_bundles) or is_public_dataset_repo(pull_ds_repo))
-            pull_info = pull_all_shifts(
-                dataset_repo=pull_ds_repo,
-                inbox_dir=inbox_dir,
-                include_seed=include_seed_pull,
-                token=pull_token,
-                role=CredentialRole.CENTRAL_TRAINING,
-                api_client=api_client,
-            )
-            print(
-                f"[HF PULL] {len(pull_info['shift_zips'])} shift zips, {len(pull_info['seed_zips'])} seed zips "
-                f"from {pull_ds_repo}"
-            )
-
-        unpack_root = state_dir / "unpacked"
-        split_path = state_dir / "benchmark_split.json"
-        protected_bench_path = state_dir / "protected_benchmark_split.json"
-        merged_zip = state_dir / "factory_merged_latest.zip"
-
-        dataset_dirs, trusted_legacy_base_dirs = _prepare_bundle_sources(
+    with tempfile.TemporaryDirectory(prefix="paxini_protected_stage_") as protected_stage_td:
+        protected_stage_root = Path(protected_stage_td)
+        raw_dataset_dirs, raw_trusted_legacy_base_dirs = _prepare_bundle_sources(
             inbox_dir=inbox_dir,
             seed_bundles=seed_bundles,
             extra_datasets=extra_datasets,
-            unpack_root=unpack_root,
+            unpack_root=protected_stage_root / "unpacked_prescreen",
         )
-        if not dataset_dirs:
+        if not raw_dataset_dirs:
             raise RuntimeError("No factory or seed datasets found. Pass --pull-hf, --seed-bundle, or --extra-datasets.")
 
+        # Explicit pre-screen filtering + mandatory guard BEFORE creating state_dir or writing any artifacts.
+        # Aborts immediately with HoldoutLockoutViolationError / ProspectiveReservationViolationError /
+        # ProtectedBucketViolationError if 0 allowed historical training episodes remain.
+        dataset_dirs, trusted_legacy_base_dirs, protection_audit = _filter_dataset_dirs_with_protection(
+            raw_dataset_dirs,
+            raw_trusted_legacy_base_dirs,
+            policy=protection_policy,
+            staging_root=protected_stage_root / "filtered",
+        )
+
+        state_dir = Path(state_dir)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        resolved_registry_path = (
+            Path(registry_path)
+            if registry_path is not None
+            else Path(prod_model_path).parent / "model_registry.json"
+        )
+        resolved_task_models_root = (
+            Path(task_models_root)
+            if task_models_root is not None
+            else (
+                Path(prod_model_path).parent.parent
+                if Path(prod_model_path).parent.name == "production"
+                else Path(prod_model_path).parent
+            )
+        )
+        resolved_task_report_md = (
+            Path(task_report_md_path)
+            if task_report_md_path is not None
+            else Path(report_md_path).parent / "TASK_CANDIDATES_REPORT.md"
+        )
+        resolved_task_summary_json = (
+            Path(task_summary_json_path)
+            if task_summary_json_path is not None
+            else Path(report_md_path).parent / "task_training_summary.json"
+        )
+        lock_path = state_dir / "training.lock"
+        runs_state_path = state_dir / "training_runs_state.json"
+
+        with TrainingRunLock(lock_path):
+            split_path = state_dir / "benchmark_split.json"
+            protected_bench_path = state_dir / "protected_benchmark_split.json"
+            merged_zip = state_dir / "factory_merged_latest.zip"
+
+            return _run_continuous_training_locked(
+                protection_policy=protection_policy,
+                protection_audit=protection_audit,
+                dataset_dirs=dataset_dirs,
+                trusted_legacy_base_dirs=trusted_legacy_base_dirs,
+                cfg=cfg,
+                prod_model_path=prod_model_path,
+                state_dir=state_dir,
+                split_path=split_path,
+                protected_bench_path=protected_bench_path,
+                merged_zip=merged_zip,
+                runs_state_path=runs_state_path,
+                archive_dir=archive_dir,
+                evolution_log_path=evolution_log_path,
+                report_md_path=report_md_path,
+                resolved_registry_path=resolved_registry_path,
+                resolved_task_models_root=resolved_task_models_root,
+                resolved_task_report_md=resolved_task_report_md,
+                resolved_task_summary_json=resolved_task_summary_json,
+                max_drop_pp=max_drop_pp,
+                max_macro_f1_drop_pp=max_macro_f1_drop_pp,
+                min_eval_episodes=min_eval_episodes,
+                min_eval_specimens=min_eval_specimens,
+                min_per_class_recall=min_per_class_recall,
+                max_per_class_recall_drop_pp=max_per_class_recall_drop_pp,
+                allow_unchanged_only=allow_unchanged_only,
+                epochs=epochs,
+                prefer_torch=prefer_torch,
+                force_promote=force_promote,
+                production_mode=production_mode,
+                manual_override_nonprod=manual_override_nonprod,
+                override_reason=override_reason,
+                allow_non_physical_provenance=allow_non_physical_provenance,
+                prevent_duplicate_runs=prevent_duplicate_runs,
+                enforce_group_dimensions=enforce_group_dimensions,
+                allowed_labels=allowed_labels,
+                allow_vocabulary_expansion=allow_vocabulary_expansion,
+                effective_pilot_collection_only=effective_pilot_collection_only,
+                effective_allow_auto_promote=effective_allow_auto_promote,
+                effective_experimental=effective_experimental,
+                allow_auto_promote=allow_auto_promote,
+                benchmark_role=benchmark_role,
+                pretrained_training_manifest=pretrained_training_manifest,
+                push_hf=push_hf,
+                api_client=api_client,
+                publish_token=publish_token,
+                run_task_training=run_task_training,
+                tasks_only=tasks_only,
+                tasks=tasks,
+            )
+
+
+def _run_continuous_training_locked(
+    *,
+    protection_policy: TrainingProtectionPolicy,
+    protection_audit: Dict[str, Any],
+    dataset_dirs: Sequence[Path],
+    trusted_legacy_base_dirs: Sequence[Path],
+    cfg: Dict[str, Optional[str]],
+    prod_model_path: Path,
+    state_dir: Path,
+    split_path: Path,
+    protected_bench_path: Path,
+    merged_zip: Path,
+    runs_state_path: Path,
+    archive_dir: Path,
+    evolution_log_path: Path,
+    report_md_path: Path,
+    resolved_registry_path: Path,
+    resolved_task_models_root: Path,
+    resolved_task_report_md: Path,
+    resolved_task_summary_json: Path,
+    max_drop_pp: float,
+    max_macro_f1_drop_pp: float,
+    min_eval_episodes: int,
+    min_eval_specimens: int,
+    min_per_class_recall: float,
+    max_per_class_recall_drop_pp: float,
+    allow_unchanged_only: bool,
+    epochs: int,
+    prefer_torch: bool,
+    force_promote: bool,
+    production_mode: bool,
+    manual_override_nonprod: bool,
+    override_reason: str,
+    allow_non_physical_provenance: bool,
+    prevent_duplicate_runs: bool,
+    enforce_group_dimensions: Optional[Sequence[str]],
+    allowed_labels: Optional[Sequence[str]],
+    allow_vocabulary_expansion: bool,
+    effective_pilot_collection_only: bool,
+    effective_allow_auto_promote: bool,
+    effective_experimental: bool,
+    allow_auto_promote: bool,
+    benchmark_role: str,
+    pretrained_training_manifest: Optional[Path],
+    push_hf: bool,
+    api_client: Optional[Any],
+    publish_token: Optional[str],
+    run_task_training: bool,
+    tasks_only: bool,
+    tasks: Sequence[str],
+) -> Dict[str, Any]:
+    if True:
         runs_state: Dict[str, Any] = {}
         if runs_state_path.exists():
             try:
@@ -1331,6 +1646,15 @@ def run_continuous_training(
                 dataset_dirs,
                 trusted_legacy_base_dirs=trusted_legacy_base_dirs,
                 allow_non_physical_provenance=bool(allow_non_physical_provenance),
+                protection_policy=protection_policy,
+                protection_mode="filter",
+            )
+            # Final mandatory guard on task-scoped training samples before fitting/model-selection
+            protection_policy.assert_training_allowed(
+                samples,
+                record_getter=lambda s: s.record,
+                context="continuous_train.task_pre_fit",
+                require_non_empty=True,
             )
             task_fp = str(ingestion_summary.get("task_dataset_fingerprint") or "")
             task_list = tuple(str(t).strip() for t in tasks if str(t).strip()) or CANONICAL_TASK_NAMES
@@ -1547,6 +1871,13 @@ def run_continuous_training(
             allowed_labels=effective_allowed_labels,
             reject_mixed_condition_labels=True,
         )
+        if items:
+            # Final mandatory protection guard on ALL legacy merged episodes before splitting or fitting
+            protection_policy.assert_training_allowed(
+                items,
+                context="continuous_train.legacy_pre_split",
+                require_non_empty=True,
+            )
         def _fallback_to_task_training(legacy_reason: str) -> Optional[Dict[str, Any]]:
             if not run_task_training:
                 return None
@@ -1894,6 +2225,18 @@ def run_continuous_training(
             except ImportError:
                 has_torch = False
 
+        # Final mandatory protection guard right before fitting & validation-for-model-selection
+        protection_policy.assert_training_allowed(
+            train_items,
+            context="continuous_train.legacy_pre_fit.train",
+            require_non_empty=True,
+        )
+        protection_policy.assert_training_allowed(
+            val_items,
+            context="continuous_train.legacy_pre_fit.val",
+            require_non_empty=False,
+        )
+
         if has_torch:
             cand_model, backend_name, parity_diff = _train_pytorch_tacnet(
                 train_items, val_items, class_names, epochs=epochs
@@ -2142,6 +2485,7 @@ def run_continuous_training(
         return {
             **run_entry,
             "skipped_duplicate": False,
+            "protection_audit": protection_audit,
             "merge_summary": merge_summary,
             "matrix_report": matrix_report,
             "archived_path": str(archived_path) if archived_path else None,
@@ -2258,6 +2602,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--task-models-root", type=Path, default=None, help="root directory for tasks/<task>/ candidate artifacts and registries")
     p.add_argument("--task-report-md", type=Path, default=None, help="Markdown report path for task-scoped candidates")
     p.add_argument("--task-summary-json", type=Path, default=None, help="JSON summary path for task-scoped candidates")
+    p.add_argument(
+        "--ws-b-split",
+        type=Path,
+        default=REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
+        help="Path to WS-B 6-class split manifest (SHA-256 strictly verified against locked f5e872b4).",
+    )
+    p.add_argument(
+        "--prospective-rule",
+        type=Path,
+        default=REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
+        help="Path to prospective_reservation_rule.json (always enforced fail-closed).",
+    )
     return p
 
 
@@ -2359,6 +2715,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         task_models_root=args.task_models_root,
         task_report_md_path=args.task_report_md,
         task_summary_json_path=args.task_summary_json,
+        ws_b_split_path=args.ws_b_split,
+        prospective_rule_path=args.prospective_rule,
+        expected_ws_b_sha256=EXPECTED_P6_SHA256,
     )
     if res.get("skipped_duplicate"):
         print("\n=== Continuous Training Skipped (Duplicate Dataset) ===")

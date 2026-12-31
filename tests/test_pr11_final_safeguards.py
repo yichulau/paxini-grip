@@ -80,6 +80,7 @@ from scripts.continuous_train import (
     build_parser as build_ct_parser,
     run_continuous_training,
 )
+from tests._training_protection_helpers import build_test_protection_kwargs
 
 REAL_GEN3_MODEL_NPZ = Path("models/paper_bag_tacnet.npz")
 FINGERS_2 = ("Thumb-Tip", "Index-Tip")
@@ -250,6 +251,7 @@ def _write_physical_shift(
                     "operator_id": "op_a",
                     "device_id": "dev_a",
                     "site_id": "site_a",
+                    "batch_id": "B_TEST_HIST",
                 },
             )
     return root
@@ -445,6 +447,7 @@ def test_guard2_incompatible_vocab_and_condition_labels_excluded_from_product_tr
     inbox_dir = tmp_path / "inbox"
     pack_shift_archive(prod_dir, inbox_dir / "shifts" / "prod_1.zip", worker_id="w1", shift_id="prod_1")
 
+    prot_g2_1 = build_test_protection_kwargs(tmp_path / "prot_g2_1", [inbox_dir], name_prefix="g2_1")
     r1 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -453,6 +456,7 @@ def test_guard2_incompatible_vocab_and_condition_labels_excluded_from_product_tr
         evolution_log_path=tmp_path / "models" / "evo.json",
         report_md_path=tmp_path / "models" / "REPORT.md",
         prefer_torch=False,
+        **prot_g2_1,
     )
     assert r1["promoted"] is True
     assert r1["classes"] == ["fresh_soft_bun", "stale_baguette"]
@@ -470,6 +474,7 @@ def test_guard2_incompatible_vocab_and_condition_labels_excluded_from_product_tr
     pack_shift_archive(prod_dir_2, inbox_dir / "shifts" / "prod_2.zip", worker_id="w2", shift_id="prod_2")
     pack_shift_archive(cond_and_oob_dir, inbox_dir / "shifts" / "cond_oob.zip", worker_id="w3", shift_id="cond_oob")
 
+    prot_g2_2 = build_test_protection_kwargs(tmp_path / "prot_g2_2", [inbox_dir], name_prefix="g2_2")
     r2 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -478,6 +483,7 @@ def test_guard2_incompatible_vocab_and_condition_labels_excluded_from_product_tr
         evolution_log_path=tmp_path / "models" / "evo.json",
         report_md_path=tmp_path / "models" / "REPORT.md",
         prefer_torch=False,
+        **prot_g2_2,
     )
     assert r2["classes"] == ["fresh_soft_bun", "stale_baguette"]
     assert r2["merge_summary"]["skipped_incompatible_labels"] == 7
@@ -548,6 +554,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
 
     prod_model = tmp_path / "models" / "paper_bag_tacnet.npz"
     state_dir = tmp_path / "state"
+    prot_g3_1 = build_test_protection_kwargs(tmp_path / "prot_g3_1", [inbox], name_prefix="g3_1")
     r1 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -556,6 +563,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         evolution_log_path=tmp_path / "models" / "evo.json",
         report_md_path=tmp_path / "models" / "REPORT.md",
         prefer_torch=False,
+        **prot_g3_1,
     )
     assert r1["promoted"] is True
     prod_sha_before = _file_sha256(prod_model)
@@ -568,6 +576,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         seed_base=411,
     )
     pack_shift_archive(s2, inbox / "shifts" / "s2.zip", worker_id="w2", shift_id="s2")
+    prot_g3_2 = build_test_protection_kwargs(tmp_path / "prot_g3_2", [inbox], name_prefix="g3_2")
 
     # (i) pilot_collection_only=True
     r_pilot = run_continuous_training(
@@ -580,6 +589,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         prefer_torch=False,
         pilot_collection_only=True,
         prevent_duplicate_runs=False,
+        **prot_g3_2,
     )
     assert r_pilot["promoted"] is False
     assert r_pilot["decision_code"] == "HELD_COLLECTION_ONLY_MODE"
@@ -596,6 +606,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         prefer_torch=False,
         allow_auto_promote=False,
         prevent_duplicate_runs=False,
+        **prot_g3_2,
     )
     assert r_no_promo["promoted"] is False
     assert r_no_promo["decision_code"] == "HELD_COLLECTION_ONLY_MODE"
@@ -612,6 +623,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         prefer_torch=False,
         candidate_is_experimental=True,
         prevent_duplicate_runs=False,
+        **prot_g3_2,
     )
     assert r_exp["promoted"] is False
     assert r_exp["decision_code"] == "HELD_EXPERIMENTAL_CANDIDATE"
@@ -628,6 +640,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         report_md_path=tmp_path / "models" / "REPORT.md",
         prefer_torch=False,
         prevent_duplicate_runs=False,
+        **prot_g3_2,
     )
     assert r_env["promoted"] is False
     assert r_env["decision_code"] == "HELD_COLLECTION_ONLY_MODE"
@@ -943,6 +956,7 @@ def test_section2_reproduces_exact_79_of_109_contamination_and_blocks_it(tmp_pat
 
     # Fresh deployment (no protected_benchmark_split.json yet!)
     fresh_state = tmp_path / "fresh_state"
+    prot_s2a = build_test_protection_kwargs(tmp_path / "prot_s2a", [seed_zip], name_prefix="s2a")
     res = run_continuous_training(
         prod_model_path=prod_model_p,
         state_dir=fresh_state,
@@ -955,6 +969,7 @@ def test_section2_reproduces_exact_79_of_109_contamination_and_blocks_it(tmp_pat
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_s2a,
     )
     assert res["benchmark_role"] == BENCHMARK_ROLE_HISTORICAL_REFERENCE
     assert res["independent_evaluation"] is True
@@ -1006,6 +1021,7 @@ def test_section2_unknown_pretrained_membership_fails_closed_no_independent_clai
     sha_before = _file_sha256(prod_model_p)
 
     state_dir = tmp_path / "mystery_state"
+    prot_s2u = build_test_protection_kwargs(tmp_path / "prot_s2u", [shift_dir], name_prefix="s2u")
     res = run_continuous_training(
         prod_model_path=prod_model_p,
         state_dir=state_dir,
@@ -1015,6 +1031,7 @@ def test_section2_unknown_pretrained_membership_fails_closed_no_independent_clai
         evolution_log_path=tmp_path / "mystery_models" / "evo.json",
         report_md_path=tmp_path / "mystery_models" / "REPORT.md",
         prefer_torch=False,
+        **prot_s2u,
     )
     assert res["independent_evaluation"] is False
     assert res["evaluation_independence_status"] == "unverified_unknown_pretrained_training_membership"
@@ -1088,6 +1105,7 @@ def test_section2_historical_reference_vs_prospective_physical_benchmark(tmp_pat
     merge_and_export_colab_bundle([hist_raw], hist_zip, test_fraction=0.33, seed=42)
 
     # 2a. With ONLY historical specimens, prospective_physical fails closed (0 benchmark eps!)
+    prot_pe = build_test_protection_kwargs(tmp_path / "prot_pe", [hist_zip], name_prefix="pe")
     r_empty = run_continuous_training(
         prod_model_path=tmp_path / "pm" / "paper_bag_tacnet.npz",
         state_dir=tmp_path / "st_prosp_empty",
@@ -1098,6 +1116,7 @@ def test_section2_historical_reference_vs_prospective_physical_benchmark(tmp_pat
         report_md_path=tmp_path / "pm" / "REPORT.md",
         benchmark_role=BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
         prefer_torch=False,
+        **prot_pe,
     )
     assert r_empty["promoted"] is False
     assert r_empty["decision_code"] == "HELD_INSUFFICIENT_DATA"
@@ -1118,6 +1137,7 @@ def test_section2_historical_reference_vs_prospective_physical_benchmark(tmp_pat
         seed_base=800,
     )
     prosp_state = tmp_path / "st_prosp_live"
+    prot_pl = build_test_protection_kwargs(tmp_path / "prot_pl", [hist_zip, new_worker_shift], name_prefix="pl")
     r_prosp = run_continuous_training(
         prod_model_path=tmp_path / "pm2" / "paper_bag_tacnet.npz",
         state_dir=prosp_state,
@@ -1132,6 +1152,7 @@ def test_section2_historical_reference_vs_prospective_physical_benchmark(tmp_pat
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_pl,
     )
     assert r_prosp["benchmark_role"] == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
     assert r_prosp["test_episodes"] >= 4
@@ -1272,6 +1293,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
     hist_inbox = tmp_path / "hist_inbox"
 
     # Run 1 (held in collection-only mode; prod_model remains Gen-3 24-ep pretrained)
+    prot_rc1 = build_test_protection_kwargs(tmp_path / "prot_rc1", [seed_zip], name_prefix="rc1_1")
     r1 = run_continuous_training(
         prod_model_path=prod_model_p,
         state_dir=hist_state,
@@ -1284,6 +1306,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_rc1,
     )
     assert r1["independent_evaluation"] is True
     assert (hist_state / "historical_seed_benchmark_split.json").exists()
@@ -1300,6 +1323,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
     )
     pack_shift_archive(shift_new, hist_inbox / "shifts" / "new_shift.zip", worker_id="w1", shift_id="new_shift")
 
+    prot_rc2 = build_test_protection_kwargs(tmp_path / "prot_rc2", [seed_zip, hist_inbox], name_prefix="rc1_2")
     r2 = run_continuous_training(
         prod_model_path=prod_model_p,
         state_dir=hist_state,
@@ -1312,6 +1336,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_rc2,
     )
     assert r2["independent_evaluation"] is True
     assert r2["evaluation_independence_status"] == "verified_historical_reference_excluding_pretrained_train"
@@ -1333,6 +1358,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         touches_per_specimen=3,
         seed_base=1700,
     )
+    prot_rp1 = build_test_protection_kwargs(tmp_path / "prot_rp1", [seed_zip, worker_shift_1], name_prefix="rp1")
     rp1 = run_continuous_training(
         prod_model_path=tmp_path / "prosp_models" / "paper_bag_tacnet.npz",
         state_dir=prosp_state,
@@ -1347,6 +1373,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_rp1,
     )
     assert rp1["benchmark_role"] == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
     prot_p1 = json.loads((prosp_state / "protected_benchmark_split.json").read_text(encoding="utf-8"))
@@ -1364,6 +1391,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         touches_per_specimen=3,
         seed_base=2000,
     )
+    prot_rp2 = build_test_protection_kwargs(tmp_path / "prot_rp2", [seed_zip, worker_shift_1, worker_shift_2], name_prefix="rp2")
     rp2 = run_continuous_training(
         prod_model_path=tmp_path / "prosp_models" / "paper_bag_tacnet.npz",
         state_dir=prosp_state,
@@ -1378,6 +1406,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_rp2,
     )
     assert rp2["benchmark_role"] == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
     assert rp2["leakage_audit"]["pretrained_contamination_check"]["contaminated_episodes"] == 0

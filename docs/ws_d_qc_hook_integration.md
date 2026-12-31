@@ -1,0 +1,47 @@
+# WS-D Specimen Evaluation `--qc-hook` Integration Note (for QC Monitor Owner)
+
+This note documents how `scripts/qc_monitor.py` should invoke `scripts/run_specimen_eval.py` when new worker shift or negative-control data arrives, and the exact non-bread `.npz` format required to unblock **P1-3**.
+
+## 1. Exact QC Hook Command
+
+```bash
+.venv/bin/python scripts/run_specimen_eval.py \
+    --qc-hook \
+    --new-data-dir /path/to/incoming_worker_shift_or_negatives \
+    --output-dir reports/ws_d/specimen_eval
+```
+
+- `--new-data-dir` is repeatable (`--new-data-dir dir1 --new-data-dir dir2`).
+- If the historical HF snapshot is present locally (or passed via `--data-dir` / `--feature-cache`), `--qc-hook` runs the full evaluation suite, scores all models (Frozen Gen 5, B'/C'/E', and classical/hierarchical baselines) on both historical splits and discovered real non-bread recordings, and updates `specimen_eval_report.json` + `specimen_eval_report.md`.
+- If no historical raw data directory is available on the QC host, `--qc-hook` still enforces the 440-episode holdout lockout, atomically updates sticky `prospective_reservation_rule.json`, persists any discovered real non-bread `.npz` tensors into `non_bread_registry.json` + `non_bread_tensor_cache.npz`, and exits `0`.
+
+## 2. Expected Non-Bread Raw `.npz` Input Format
+
+`scripts/run_specimen_eval.py --qc-hook --new-data-dir <dir>` automatically discovers genuine raw `.npz` non-bread recordings from:
+1. **WS-C negative collection stores (PR #25)**: `negative_manifest.json` (`paxini_negative_manifest_v1`) referencing `<bucket>/<NEG-*>.npz` + `<bucket>/<NEG-*>_meta.json` (`negative_label: "negative|<surface>"`, `is_negative_control: true`, `is_bread: false`).
+2. **Standard shift manifests & zip archives**: `manifest.json` inside unpacked directories or `.zip` shift archives whose episode metadata has `negative_label: "negative|..."` or an `object_label`/`product_identity`/`ground_truth_label` matching the QC monitor negative categories (`empty_pinch`, `empty_paper_bag`, `wooden_table`, `plastic_bottle`, `metal_spoon`, `folded_towel`, `kitchen_sponge`, `tissue_paper`, `rubber_silicone`, `foam`, `table`, `laptop`, `mouse_pad`, `sponge`, `fabric`, `finger_on_finger`).
+3. **Loose / nested raw `.npz` files** paired with a sibling `<stem>_meta.json` (or `<stem>.json`).
+
+### Required `.npz` Arrays & Metadata Fields
+- **`.npz` arrays** (all finite, `T >= 4`, `n_fingers in {2, 4}`, `85` taxels, `3` axes):
+  - `timestamps_s`: `(T,)` float64
+  - `tactile_taxels`: `(T, n_fingers, 85, 3)` int16/float32
+  - `resultant_wrench`: `(T, n_fingers, 3)` float32
+  - `contact_metrics` (optional): `(T, n_fingers, 3)` float32
+- **Metadata fields**:
+  - `finger_names`: list of length `n_fingers` (e.g. `["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"]` for `4F`, or `["Index-Tip", "Middle-Tip"]` for `native_2F`). `4F`, `simulated_2F_index_middle`, and `native_2F` are kept strictly separate.
+  - `negative_label` (preferred: `"negative|<surface>"`) or non-bread `object_label`/`ground_truth_label`.
+  - `source_provenance`: `"original_physical"` (synthetic/mock/replay/augmented/derived files are automatically rejected).
+  - `batch_id` or `session_id`, `calibration_id`, and `recorded_utc` / `captured_at` (ISO-8601 UTC or Unix epoch s/ms).
+  - Optional `negative_specimen_id` / `object_instance_id` for multi-pinch grouping (otherwise repeated pinches are grouped by `(batch_or_session_id, negative_label, calibration_id)` and NEVER counted as independent specimens).
+
+### Files Automatically Rejected as Non-Evidence
+- Synthetic Gaussian-noise probes or any record with synthetic/mock/replay/derived provenance.
+- Summary-only telemetry logs (`.jsonl` or `.json` without raw 91 Hz `.npz` arrays).
+- Corrupt, truncated, NaN/Inf, wrong-shape, or unlabelled `.npz` files.
+- Protected hard-surface session files (`hard_surface`, `yc_hard`, `b82b8bfc`).
+
+## 3. Incremental Persistence Across QC Runs
+Discovered negatives and their extracted feature tensors are persisted atomically in `--output-dir`:
+- `prospective_reservation_rule.json` — sticky across reruns; never drops previously reserved episodes.
+- `non_bread_registry.json` + `non_bread_tensor_cache.npz` — retains previously discovered genuine raw `.npz` negatives across incremental uploads so a subsequent shift without negatives never silently reverts P1-3 back to `BLOCKED`.

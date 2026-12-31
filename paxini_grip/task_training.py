@@ -85,6 +85,7 @@ from .validation import (
     compute_comprehensive_metrics,
     evaluate_promotion_gate,
 )
+from .training_protection import TrainingProtectionPolicy
 from .worker_collection_schema import (
     evaluate_training_eligibility_by_task,
     upgrade_legacy_record,
@@ -672,10 +673,14 @@ def load_task_samples_from_dataset_dirs(
     trusted_legacy_base_dirs: Optional[Sequence[Union[Path, str]]] = None,
     allow_non_physical_provenance: bool = False,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    protection_policy: Optional[TrainingProtectionPolicy] = None,
+    protection_mode: str = "abort",
 ) -> Tuple[List[TaskLabeledSample], Dict[str, Any]]:
     """Load, deduplicate, reconcile corrections/undos, and upgrade all episodes into schema v2 samples.
 
-    Preserves every PR #11 / Section 4 / Section 5 invariant:
+    Preserves every PR #11 / Section 4 / Section 5 invariant AND always enforces WS-D P1-2
+    training protection (WS-B 440-episode holdout lockout, non-train WS-B bucket exclusion,
+    and prospective_reservation_rule.json fail-closed enforcement):
       - Physical-original provenance enforcement (replays, synthetic, augmented, derived blocked).
       - Canonical ``raw_tactile_sha256`` and ``active_contact_tactile_sha256`` deduplication.
       - Chronological ``corrections.jsonl`` reconciliation partitioned strictly by physical
@@ -683,7 +688,13 @@ def load_task_samples_from_dataset_dirs(
         replays can NEVER undo or alter physical recordings.
       - Schema v2 orthogonal field preservation (``freshness``, ``product_identity``,
         ``proofing_condition``, ``texture_firmness``) without ever guessing missing fields.
+      - Always-on :class:`TrainingProtectionPolicy` enforcement (``protection_mode`` is
+        ``"abort"`` or ``"filter"``; never disabled).
     """
+    if protection_mode not in ("abort", "filter"):
+        raise ValueError(f"Invalid protection_mode={protection_mode!r}; expected 'abort' or 'filter'")
+    policy = protection_policy if protection_policy is not None else TrainingProtectionPolicy.load()
+
     dirs = [Path(d) for d in dataset_dirs if Path(d).exists()]
     trusted_resolved: Optional[Set[Path]] = (
         {Path(p).resolve() for p in trusted_legacy_base_dirs}
@@ -698,7 +709,8 @@ def load_task_samples_from_dataset_dirs(
             return False
         return _read_dir_manifest_schema(d) in _LEGACY_V1_ARCHIVE_SCHEMAS
 
-    # Pass 1: discover all occurrences and group by canonical raw/active tactile SHA-256
+    # Pass 1: discover all occurrences, enforce metadata-level holdout lockout BEFORE decoding .npz,
+    # and group by canonical raw/active tactile SHA-256
     by_digest: Dict[str, List[Dict[str, Any]]] = {}
     active_to_primary: Dict[str, str] = {}
     digest_order: List[str] = []
@@ -706,6 +718,7 @@ def load_task_samples_from_dataset_dirs(
     dir_trust_legacy_map: Dict[str, bool] = {}
     order_idx = 0
     raw_discovered = 0
+    pre_decode_blocked: List[Tuple[Dict[str, Any], Any]] = []
 
     for d in dirs:
         man_ts, pack_ts = _read_dir_timestamps(d)
@@ -713,8 +726,39 @@ def load_task_samples_from_dataset_dirs(
         dir_trust_legacy_map[str(d)] = trust_legacy
         for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
             raw_discovered += 1
+            meta_copy = dict(meta)
+            # Never decode an .npz already identified in metadata as untouched_final_holdout
+            meta_dec = policy.classify_record(meta_copy)
+            if meta_dec.category == "untouched_final_holdout":
+                if protection_mode == "abort":
+                    policy.assert_training_allowed(
+                        [meta_copy],
+                        context=f"load_task_samples_from_dataset_dirs.metadata:{npz_path.name}",
+                    )
+                pre_decode_blocked.append((meta_copy, meta_dec))
+                continue
+
             raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
             active_sha = compute_active_contact_tactile_sha256_from_npz(npz_path)
+            # Also check computed array hashes BEFORE any feature extraction
+            hash_probe = dict(meta_copy)
+            hash_probe["raw_tactile_sha256"] = raw_sha
+            if active_sha:
+                hash_probe["active_contact_tactile_sha256"] = active_sha
+            # Preserve any metadata-claimed raw_tactile_sha256 as parent_sha if it differed
+            orig_meta_sha = str(meta_copy.get("raw_tactile_sha256") or "").strip().lower()
+            if orig_meta_sha and orig_meta_sha != raw_sha and not hash_probe.get("parent_raw_tactile_sha256"):
+                hash_probe["parent_raw_tactile_sha256"] = orig_meta_sha
+            arr_dec = policy.classify_record(hash_probe)
+            if arr_dec.category == "untouched_final_holdout":
+                if protection_mode == "abort":
+                    policy.assert_training_allowed(
+                        [hash_probe],
+                        context=f"load_task_samples_from_dataset_dirs.array_hash:{npz_path.name}",
+                    )
+                pre_decode_blocked.append((hash_probe, arr_dec))
+                continue
+
             if raw_sha in by_digest:
                 group_key = raw_sha
             elif active_sha and active_sha in active_to_primary:
@@ -729,7 +773,7 @@ def load_task_samples_from_dataset_dirs(
             occ_obj = {
                 "npz_path": npz_path,
                 "source_dir": d,
-                "meta": dict(meta),
+                "meta": meta_copy,
                 "digest": raw_sha,
                 "active_contact_sha": active_sha,
                 "trust_legacy_missing": trust_legacy,
@@ -738,7 +782,7 @@ def load_task_samples_from_dataset_dirs(
                 "order_idx": order_idx,
             }
             by_digest[group_key].append(occ_obj)
-            ep_key_id = str(meta.get("episode_id") or npz_path.stem).strip()
+            ep_key_id = str(meta_copy.get("episode_id") or npz_path.stem).strip()
             if ep_key_id:
                 occ_by_dir_ep[(str(d), ep_key_id)] = occ_obj
             order_idx += 1
@@ -857,6 +901,9 @@ def load_task_samples_from_dataset_dirs(
                 meta = _apply_authoritative_correction(meta, auth_corr)
 
         # Ensure canonical hashes computed from the actual .npz are always stamped onto meta
+        orig_claimed_sha = str(meta.get("raw_tactile_sha256") or "").strip().lower()
+        if orig_claimed_sha and orig_claimed_sha != digest and not meta.get("parent_raw_tactile_sha256"):
+            meta["parent_raw_tactile_sha256"] = orig_claimed_sha
         meta["raw_tactile_sha256"] = digest
         meta["content_sha256"] = digest
         if active_sha:
@@ -880,6 +927,29 @@ def load_task_samples_from_dataset_dirs(
                 trust_legacy_provenance=bool(winner["trust_legacy_missing"]),
                 registry=registry,
             )
+            # Preserve protection-relevant fields verbatim onto canonical record
+            for pkey in (
+                "recorded_utc",
+                "recorded_at_utc",
+                "captured_at",
+                "captured_at_utc",
+                "timestamp_utc",
+                "timestamp",
+                "utc",
+                "batch_id",
+                "parent_raw_tactile_sha256",
+                "source_raw_tactile_sha256",
+                "original_raw_tactile_sha256",
+                "parent_sha256",
+                "derived_from_sha256",
+                "parent_episode_id",
+                "source_episode_id",
+                "negative_label",
+                "is_negative_control",
+                "is_bread",
+            ):
+                if pkey in meta and meta[pkey] is not None and not canonical.get(pkey):
+                    canonical[pkey] = meta[pkey]
             canonical["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
                 canonical,
                 registry=registry,
@@ -888,6 +958,17 @@ def load_task_samples_from_dataset_dirs(
             )
         except Exception:
             skipped_invalid_record += 1
+            continue
+
+        # Enforce protection BEFORE extracting tensors if abort mode (prevents feature fitting on protected data)
+        pre_dec = policy.classify_record(canonical)
+        if not pre_dec.allowed:
+            if protection_mode == "abort":
+                policy.assert_training_allowed(
+                    [canonical],
+                    context=f"load_task_samples_from_dataset_dirs:{npz_path.name}",
+                )
+            pre_decode_blocked.append((canonical, pre_dec))
             continue
 
         try:
@@ -928,6 +1009,46 @@ def load_task_samples_from_dataset_dirs(
             )
         )
 
+    # Batch-level protection check (catches cross-record derivative chains & abort-on-empty)
+    if protection_mode == "abort":
+        protection_audit = policy.assert_training_allowed(
+            samples,
+            record_getter=lambda s: s.record,
+            context="load_task_samples_from_dataset_dirs.final",
+            require_non_empty=bool(raw_discovered > 0),
+        )
+    else:
+        if not samples and pre_decode_blocked:
+            policy._raise_for_blocked(
+                pre_decode_blocked,
+                record_getter=lambda r: r,
+                context="load_task_samples_from_dataset_dirs.filter",
+                empty_after_filter=True,
+            )
+        samples, protection_audit = policy.filter_for_training(
+            samples,
+            record_getter=lambda s: s.record,
+            context="load_task_samples_from_dataset_dirs.filter",
+            require_non_empty=bool(raw_discovered > 0),
+        )
+        # Merge pre-decode blocked counts into protection_audit
+        if pre_decode_blocked:
+            cat_c = Counter(protection_audit.get("excluded_by_category") or {})
+            rsn_c = Counter(protection_audit.get("excluded_by_reason") or {})
+            for _rec, dec in pre_decode_blocked:
+                cat_c[dec.category] += 1
+                for rsn in dec.reasons:
+                    rsn_c[rsn] += 1
+            protection_audit["excluded_count"] = int(protection_audit.get("excluded_count", 0)) + len(pre_decode_blocked)
+            protection_audit["total_checked"] = int(protection_audit.get("total_checked", 0)) + len(pre_decode_blocked)
+            protection_audit["excluded_by_category"] = dict(sorted(cat_c.items()))
+            protection_audit["excluded_by_reason"] = dict(sorted(rsn_c.items()))
+        # Rebuild fp_rows strictly from surviving allowed samples
+        allowed_digests = {
+            str(s.record.get("raw_tactile_sha256") or "").strip().lower() for s in samples
+        }
+        fp_rows = [row for row in fp_rows if str(row[0]).strip().lower() in allowed_digests]
+
     fp_rows.sort()
     task_fp = hashlib.sha256(json.dumps(fp_rows, default=str).encode("utf-8")).hexdigest()
 
@@ -952,6 +1073,7 @@ def load_task_samples_from_dataset_dirs(
         "correction_audit_count": len(all_corrections),
         "task_dataset_fingerprint": task_fp,
         "task_data_gates": per_task_gates,
+        "protection_audit": protection_audit,
     }
     return samples, summary
 

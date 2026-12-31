@@ -62,6 +62,7 @@ from scripts.continuous_train import (
     build_parser as build_ct_parser,
     run_continuous_training,
 )
+from tests._training_protection_helpers import build_test_protection_kwargs
 
 FINGERS_2 = ("Ring-Tip", "Little-Tip")
 
@@ -716,6 +717,7 @@ def test_worker_mode_replay_stamps_recorded_replay_and_blocks_specimen_inflation
     assert pack_meta["source_provenance_counts"].get("recorded_replay", 0) == 4
 
     # 3. Run continuous training with seed_zip + replay shift zip in inbox!
+    prot = build_test_protection_kwargs(tmp_path / "prot", [seed_zip, inbox], name_prefix="prov")
     res = run_continuous_training(
         prod_model_path=tmp_path / "models" / "paper_bag_tacnet.npz",
         state_dir=tmp_path / "factory_state",
@@ -727,6 +729,7 @@ def test_worker_mode_replay_stamps_recorded_replay_and_blocks_specimen_inflation
         min_eval_episodes=2,
         min_eval_specimens=2,
         prefer_torch=False,
+        **prot,
     )
     # 0 episode inflation (still 8, NOT 12), 0 unique specimen inflation (still 8, NOT 12)!
     ms = res["merge_summary"]

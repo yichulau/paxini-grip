@@ -84,6 +84,10 @@ from .blind_classifier import (
     PHYS_FEATURE_NAMES,
     extract_episode_tensors,
 )
+from .episode_qc import (
+    compute_active_contact_tactile_sha256,
+    compute_raw_tactile_sha256,
+)
 from .tacnet_v2 import (
     DEFAULT_BAKERY_JOINT_CLASSES,
     EXTRA_PHYS_DIM,
@@ -144,6 +148,10 @@ assert tuple(PHYS_FEATURE_NAMES[i] for i in MASKED_PHYS_INDICES) == MASKED_PHYS_
 DEFAULT_PROSPECTIVE_CUTOFF_UTC = "2027-01-01T00:00:00Z"
 PROSPECTIVE_SPLIT_NAME = "prospective_eval_jan1_3"
 PROSPECTIVE_RULE_SCHEMA = "paxini_prospective_reservation_rule_v1"
+NON_BREAD_REGISTRY_SCHEMA = "paxini_non_bread_registry_v1"
+DEFAULT_PROSPECTIVE_RULE_PATH = Path(
+    "reports/ws_d/specimen_eval/prospective_reservation_rule.json"
+)
 
 CONFIDENCE_THRESHOLDS: Tuple[float, ...] = (0.50, 0.60, 0.70, 0.80, 0.90)
 DEFAULT_BOOTSTRAP_RESAMPLES = 1000
@@ -184,14 +192,78 @@ def normalize_sha(sha: Any) -> str:
     return str(sha or "").strip().lower()
 
 
+_NUMERIC_EPOCH_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_PARENT_SHA_KEYS: Tuple[str, ...] = (
+    "parent_raw_tactile_sha256",
+    "source_raw_tactile_sha256",
+    "original_raw_tactile_sha256",
+    "parent_sha256",
+    "derived_from_sha256",
+    "source_episode_sha256",
+)
+_PARENT_EPISODE_ID_KEYS: Tuple[str, ...] = (
+    "parent_episode_id",
+    "source_episode_id",
+    "derived_from_episode_id",
+)
+_ACTIVE_CONTACT_SHA_KEYS: Tuple[str, ...] = (
+    "active_contact_tactile_sha256",
+    "active_contact_sha256",
+)
+_TIMESTAMP_KEYS: Tuple[str, ...] = (
+    "recorded_utc",
+    "recorded_at_utc",
+    "captured_at",
+    "captured_at_utc",
+    "timestamp_utc",
+    "timestamp",
+    "utc",
+)
+
+
 def parse_utc_timestamp(value: Any) -> Optional[datetime]:
-    """Parse an ISO-8601 UTC timestamp string into a timezone-aware UTC datetime."""
-    if value is None:
+    """Parse ISO-8601 strings or Unix epoch seconds/milliseconds into a UTC datetime.
+
+    Fails closed (returns ``None``) on ``None``, booleans, empty strings, ``NaN``/``Inf``,
+    non-positive or out-of-range epochs, or unparseable strings.
+    """
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, datetime):
+        dt = value
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def _epoch_to_utc(num: float) -> Optional[datetime]:
+        if not math.isfinite(num) or num <= 0.0:
+            return None
+        # Accept Unix epoch seconds [1e8, 1e11) (~1973..5138) or milliseconds [1e11, 1e14).
+        if 1e8 <= num < 1e11:
+            sec = num
+        elif 1e11 <= num < 1e14:
+            sec = num / 1000.0
+        else:
+            return None
+        try:
+            return datetime.fromtimestamp(sec, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return _epoch_to_utc(float(value))
+
     s = str(value).strip()
     if not s:
         return None
-    if s.endswith("Z"):
+    if s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "null", "none"):
+        return None
+    if _NUMERIC_EPOCH_RE.match(s):
+        try:
+            return _epoch_to_utc(float(s))
+        except ValueError:
+            return None
+    if s.endswith("Z") or s.endswith("z"):
         s = s[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(s)
@@ -202,12 +274,82 @@ def parse_utc_timestamp(value: Any) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
+def extract_episode_utc_raw(record: Mapping[str, Any]) -> Any:
+    """Return the first present raw timestamp value from an episode record (preserving ints/floats/NaN)."""
+    prov = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else None
+    for container in (record, prov):
+        if container is None:
+            continue
+        for key in _TIMESTAMP_KEYS:
+            if key not in container:
+                continue
+            val = container.get(key)
+            if val is None:
+                continue
+            if isinstance(val, str) and not val.strip():
+                continue
+            return val
+    return None
+
+
 def extract_episode_utc_str(record: Mapping[str, Any]) -> str:
-    """Return the canonical UTC timestamp string from an episode record."""
-    for key in ("recorded_utc", "recorded_at_utc", "timestamp", "utc"):
-        val = record.get(key)
-        if val is not None and str(val).strip():
-            return str(val).strip()
+    """Return the canonical UTC timestamp string (or raw stringified token if unparseable)."""
+    raw = extract_episode_utc_raw(record)
+    if raw is None:
+        return ""
+    dt = parse_utc_timestamp(raw)
+    if dt is not None:
+        return dt.isoformat().replace("+00:00", "Z")
+    return str(raw).strip()
+
+
+def extract_active_contact_sha(record: Mapping[str, Any]) -> str:
+    """Return normalized ``active_contact_tactile_sha256`` from top-level or ``provenance``."""
+    prov = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else None
+    for container in (record, prov):
+        if container is None:
+            continue
+        for key in _ACTIVE_CONTACT_SHA_KEYS:
+            val = normalize_sha(container.get(key))
+            if val:
+                return val
+    return ""
+
+
+def extract_parent_shas(record: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Return all normalized parent/source SHA-256 hashes declared for a derivative record."""
+    prov = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else None
+    out: List[str] = []
+    seen: Set[str] = set()
+    for container in (record, prov):
+        if container is None:
+            continue
+        for key in _PARENT_SHA_KEYS:
+            val = container.get(key)
+            if isinstance(val, (list, tuple, set)):
+                for item in val:
+                    s = normalize_sha(item)
+                    if s and s not in seen:
+                        seen.add(s)
+                        out.append(s)
+            else:
+                s = normalize_sha(val)
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+    return tuple(out)
+
+
+def extract_parent_episode_id(record: Mapping[str, Any]) -> str:
+    """Return parent/source episode ID if this record is a derivative view."""
+    prov = record.get("provenance") if isinstance(record.get("provenance"), Mapping) else None
+    for container in (record, prov):
+        if container is None:
+            continue
+        for key in _PARENT_EPISODE_ID_KEYS:
+            val = str(container.get(key) or "").strip()
+            if val:
+                return val
     return ""
 
 
@@ -598,6 +740,145 @@ def assign_cluster_keys(
     }
 
 
+def _short_batch_label(batch_id: str) -> str:
+    """Extract a readable short suffix (e.g. ``SOFT-FRESH-R2``) from a canonical batch ID."""
+    parts = [p for p in str(batch_id or "").strip().split("-") if p]
+    if len(parts) >= 3:
+        return "-".join(parts[-3:])
+    return str(batch_id or "UNKNOWN_BATCH")
+
+
+def analyze_cluster_structure(
+    records: Sequence[Mapping[str, Any]],
+    cluster_info: Mapping[str, Any],
+    *,
+    class_names: Sequence[str] = CLASSES_6,
+) -> Dict[str, Any]:
+    """Dynamically compute cluster concentration and single-cluster CI degeneracy caveats (P1-4).
+
+    Computes exact cluster counts per ``batch_id`` and per ``joint_class``, identifies the
+    dominant recalibration batch (e.g. 14/23 clusters inside ``SOFT-FRESH-R2``) and classes
+    with only 1 cluster (e.g. 3/6 classes whose per-class recall CIs collapse to a point),
+    and generates required statistical validity caveats for both JSON and Markdown reports.
+    """
+    c_keys = list(cluster_info.get("cluster_keys") or [])
+    n_eps = len(records)
+    n_clusters = len(set(c_keys))
+
+    batch_clusters: Dict[str, Set[str]] = defaultdict(set)
+    batch_eps: Counter[str] = Counter()
+    class_clusters: Dict[str, Set[str]] = defaultdict(set)
+    class_batches: Dict[str, Set[str]] = defaultdict(set)
+    class_eps: Counter[str] = Counter()
+
+    for rec, ck in zip(records, c_keys):
+        bid = str(rec.get("batch_id") or "UNKNOWN_BATCH").strip()
+        cls = str(rec.get("joint_class") or "").strip()
+        batch_clusters[bid].add(ck)
+        batch_eps[bid] += 1
+        if cls:
+            class_clusters[cls].add(ck)
+            class_batches[cls].add(bid)
+            class_eps[cls] += 1
+
+    ordered_batches = sorted(
+        batch_clusters.keys(),
+        key=lambda b: (-len(batch_clusters[b]), -batch_eps[b], b),
+    )
+    clusters_per_batch: Dict[str, Dict[str, Any]] = {}
+    for bid in ordered_batches:
+        nc = len(batch_clusters[bid])
+        clusters_per_batch[bid] = {
+            "short_label": _short_batch_label(bid),
+            "n_clusters": int(nc),
+            "n_episodes": int(batch_eps[bid]),
+            "share_of_clusters": round(nc / max(n_clusters, 1), 4),
+        }
+
+    dominant_batch: Optional[Dict[str, Any]] = None
+    if ordered_batches:
+        top_bid = ordered_batches[0]
+        top_nc = len(batch_clusters[top_bid])
+        dominant_batch = {
+            "batch_id": top_bid,
+            "short_label": _short_batch_label(top_bid),
+            "n_clusters": int(top_nc),
+            "total_clusters": int(n_clusters),
+            "fraction_str": f"{top_nc}/{n_clusters}",
+            "n_episodes": int(batch_eps[top_bid]),
+        }
+
+    ordered_classes = [c for c in class_names if c in class_eps] + sorted(
+        c for c in class_eps if c not in class_names
+    )
+    clusters_per_class: Dict[str, Dict[str, Any]] = {}
+    single_cluster_classes: List[str] = []
+    for cls in ordered_classes:
+        nc = len(class_clusters[cls])
+        nb = len(class_batches[cls])
+        is_single = nc == 1
+        if is_single:
+            single_cluster_classes.append(cls)
+        clusters_per_class[cls] = {
+            "n_clusters": int(nc),
+            "n_batches": int(nb),
+            "n_episodes": int(class_eps[cls]),
+            "single_cluster_ci_degenerate": bool(is_single),
+        }
+
+    total_classes = len(ordered_classes)
+    n_single_classes = len(single_cluster_classes)
+    n_batches = len(batch_clusters)
+    grouping_basis = dict(cluster_info.get("grouping_basis_counts") or {})
+    hist_non_ind = bool(cluster_info.get("historical_non_independent_specimen_ids_flagged", False))
+
+    caveat_statements: List[str] = [
+        (
+            f"{n_eps} validation episodes form {n_clusters} (batch_id, calibration_id) clusters "
+            f"across {n_batches} unique batches."
+        ),
+    ]
+    if dominant_batch is not None:
+        caveat_statements.append(
+            f"{dominant_batch['n_clusters']} of the {n_clusters} clusters "
+            f"({dominant_batch['fraction_str']}) are recalibrations inside "
+            f"{dominant_batch['short_label']} ({dominant_batch['batch_id']}, "
+            f"{dominant_batch['n_episodes']} episodes)."
+        )
+    caveat_statements.append(
+        f"{n_single_classes} of the {total_classes} classes "
+        f"({n_single_classes}/{total_classes}: {', '.join(single_cluster_classes) if single_cluster_classes else 'none'}) "
+        f"have only one cluster, so their per-class recall CIs collapse to a point."
+    )
+    caveat_statements.append(
+        "The 95% cluster bootstrap CIs reflect variation within sessions (across calibration "
+        "resets), NOT across independent batches."
+    )
+    caveat_statements.append(
+        "Historical clusters are (batch_id, calibration_id) groups, NOT verified physical specimens."
+    )
+
+    return {
+        "n_episodes": int(n_eps),
+        "n_clusters": int(n_clusters),
+        "n_batches": int(n_batches),
+        "grouping_basis_counts": grouping_basis,
+        "historical_clusters_are_batch_calibration_groups_not_verified_specimens": bool(
+            hist_non_ind or grouping_basis.get("batch_calibration", 0) > 0
+        ),
+        "cis_reflect_within_session_not_cross_batch_variation": True,
+        "dominant_batch": dominant_batch,
+        "clusters_per_batch": clusters_per_batch,
+        "clusters_per_class": clusters_per_class,
+        "single_cluster_classes": single_cluster_classes,
+        "single_cluster_class_count": int(n_single_classes),
+        "total_classes": int(total_classes),
+        "single_cluster_class_fraction_str": f"{n_single_classes}/{total_classes}",
+        "caveat_statements": caveat_statements,
+        "summary": " ".join(caveat_statements),
+    }
+
+
 # ---------------------------------------------------------------------------
 # 3. Automatic Prospective Evaluation Group Reservation (Jan 1-3, 2027)
 # ---------------------------------------------------------------------------
@@ -668,117 +949,154 @@ def _load_default_historical_batch_ids() -> frozenset[str]:
         return frozenset()
 
 
-def reserve_prospective_batches(
-    episodes: Sequence[Mapping[str, Any]],
-    historical_manifest_shas: AbstractSet[str],
-    cutoff_utc: str = DEFAULT_PROSPECTIVE_CUTOFF_UTC,
-    *,
-    historical_batch_ids: Optional[AbstractSet[str]] = None,
-    forbidden_holdout_shas: Optional[AbstractSet[str]] = None,
-) -> Dict[str, Any]:
-    """Automatically reserve Jan 1-3, 2027 and unseen-batch episodes as untouched prospective eval.
-
-    Rule:
-      Any episode whose ``recorded_utc >= cutoff_utc`` (default ``2027-01-01T00:00:00Z``)
-      OR whose ``batch_id`` is absent from the locked historical ``f5e872b4`` split manifest
-      is AUTOMATICALLY assigned to ``prospective_eval_jan1_3`` (NEVER to ``train``),
-      grouped by ``(batch_id, bakery, operator, device_mode[4F|native_2F])``.
-    """
-    cutoff_dt = parse_utc_timestamp(cutoff_utc)
-    if cutoff_dt is None:
-        raise ValueError(f"Invalid cutoff_utc ISO-8601 timestamp: {cutoff_utc!r}")
-
-    hist_shas = frozenset(normalize_sha(s) for s in historical_manifest_shas if normalize_sha(s))
-
-    if forbidden_holdout_shas:
-        assert_no_holdout_leakage(
-            (ep.get("raw_tactile_sha256") for ep in episodes),
-            forbidden_holdout_shas,
-            context="reserve_prospective_batches",
+def _extract_sticky_reserved_from_rule(
+    existing_rule: Optional[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Set[str], Set[str], Set[str]]:
+    """Validate and extract previously reserved prospective records from an existing rule JSON."""
+    if existing_rule is None:
+        return [], set(), set(), set()
+    if not isinstance(existing_rule, Mapping):
+        raise ValueError("Existing prospective_reservation_rule must be a JSON object.")
+    schema = existing_rule.get("schema")
+    if schema != PROSPECTIVE_RULE_SCHEMA:
+        raise ValueError(
+            f"Corrupt or wrong-schema prospective_reservation_rule: got schema={schema!r}, "
+            f"expected {PROSPECTIVE_RULE_SCHEMA!r}"
         )
+    prev_assignments = existing_rule.get("assignments")
+    if prev_assignments is not None and not isinstance(prev_assignments, list):
+        raise ValueError("Corrupt prospective_reservation_rule: 'assignments' must be a list.")
 
-    if historical_batch_ids is not None:
-        known_hist_batches = frozenset(str(b).strip() for b in historical_batch_ids if str(b).strip())
-    else:
-        inferred_from_eps = {
-            str(ep.get("batch_id") or "").strip()
-            for ep in episodes
-            if normalize_sha(ep.get("raw_tactile_sha256")) in hist_shas
-            and str(ep.get("batch_id") or "").strip()
-        }
-        known_hist_batches = frozenset(inferred_from_eps | set(_load_default_historical_batch_ids()))
+    sticky_records: List[Dict[str, Any]] = []
+    sticky_raw_shas: Set[str] = set()
+    sticky_active_shas: Set[str] = set()
+    sticky_ep_ids: Set[str] = set()
 
-    assignments: List[Dict[str, Any]] = []
+    for sha in existing_rule.get("reserved_raw_tactile_shas") or ():
+        s = normalize_sha(sha)
+        if s:
+            sticky_raw_shas.add(s)
+    for sha in existing_rule.get("reserved_active_contact_shas") or ():
+        s = normalize_sha(sha)
+        if s:
+            sticky_active_shas.add(s)
+    for eid in existing_rule.get("reserved_episode_ids") or ():
+        e = str(eid or "").strip()
+        if e:
+            sticky_ep_ids.add(e)
+
+    seen_keys: Set[Tuple[str, str]] = set()
+    for rec in prev_assignments or ():
+        if not isinstance(rec, Mapping):
+            continue
+        if rec.get("assigned_split") != PROSPECTIVE_SPLIT_NAME:
+            continue
+        r_copy = dict(rec)
+        r_sha = normalize_sha(r_copy.get("raw_tactile_sha256"))
+        a_sha = extract_active_contact_sha(r_copy)
+        ep_id = str(r_copy.get("episode_id") or "").strip()
+        if r_sha:
+            sticky_raw_shas.add(r_sha)
+        if a_sha:
+            sticky_active_shas.add(a_sha)
+        if ep_id:
+            bid_s = str(r_copy.get("batch_id") or "").strip()
+            if bid_s:
+                sticky_ep_ids.add(f"{bid_s}::{ep_id}")
+        key = (r_sha, ep_id)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            sticky_records.append(r_copy)
+
+    # Also recover any SHAs listed only inside prospective_groups
+    groups = existing_rule.get("prospective_groups")
+    if isinstance(groups, Mapping):
+        for gkey, grp in groups.items():
+            if not isinstance(grp, Mapping):
+                continue
+            for sha in grp.get("episode_shas") or ():
+                s = normalize_sha(sha)
+                if not s:
+                    continue
+                sticky_raw_shas.add(s)
+                if not any(normalize_sha(r.get("raw_tactile_sha256")) == s for r in sticky_records):
+                    bid = str(grp.get("batch_id") or "UNKNOWN_BATCH").strip()
+                    bak = str(grp.get("bakery") or "UNKNOWN_BAKERY").strip()
+                    op = str(grp.get("operator") or "UNKNOWN_OPERATOR").strip()
+                    dm = str(grp.get("device_mode") or "UNKNOWN_MODE").strip()
+                    sticky_records.append({
+                        "episode_id": f"sticky_{s[:12]}",
+                        "raw_tactile_sha256": s,
+                        "active_contact_tactile_sha256": "",
+                        "parent_raw_tactile_sha256": "",
+                        "batch_id": bid,
+                        "bakery": bak,
+                        "operator": op,
+                        "device_mode": dm,
+                        "physical_specimen_id": "",
+                        "recorded_utc": "",
+                        "assigned_split": PROSPECTIVE_SPLIT_NAME,
+                        "reasons": sorted(set(grp.get("reasons") or ()) | {"sticky_previously_reserved"}),
+                        "group_key": str(grp.get("group_key") or gkey),
+                        "group_tuple": [bid, bak, op, dm],
+                    })
+
+    return sticky_records, sticky_raw_shas, sticky_active_shas, sticky_ep_ids
+
+
+def _build_prospective_groups_and_indices(
+    assignments: Sequence[Mapping[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[str], List[str], List[str]]:
     prospective_groups: Dict[str, Dict[str, Any]] = {}
-    prospective_shas: List[str] = []
-    historical_shas: List[str] = []
+    reserved_raw_shas: Set[str] = set()
+    reserved_active_shas: Set[str] = set()
+    reserved_batch_ids: Set[str] = set()
+    reserved_ep_ids: Set[str] = set()
 
-    for idx, ep in enumerate(episodes):
-        sha = normalize_sha(ep.get("raw_tactile_sha256"))
-        ep_id = str(ep.get("episode_id") or f"ep_{idx:04d}")
-        batch_id = str(ep.get("batch_id") or "UNKNOWN_BATCH").strip()
-        bakery = _extract_bakery(ep)
-        operator = _extract_operator(ep)
-        device_mode = infer_device_mode(ep)
-        utc_str = extract_episode_utc_str(ep)
-        ep_dt = parse_utc_timestamp(utc_str)
+    for rec in assignments:
+        if rec.get("assigned_split") != PROSPECTIVE_SPLIT_NAME:
+            continue
+        batch_id = str(rec.get("batch_id") or "UNKNOWN_BATCH").strip()
+        bakery = str(rec.get("bakery") or "UNKNOWN_BAKERY").strip()
+        operator = str(rec.get("operator") or "UNKNOWN_OPERATOR").strip()
+        device_mode = str(rec.get("device_mode") or "UNKNOWN_MODE").strip()
+        group_key = str(rec.get("group_key") or f"{batch_id}|{bakery}|{operator}|{device_mode}")
+        sha = normalize_sha(rec.get("raw_tactile_sha256"))
+        active_sha = extract_active_contact_sha(rec)
+        ep_id = str(rec.get("episode_id") or "").strip()
 
-        reasons: List[str] = []
-        if ep_dt is not None and ep_dt >= cutoff_dt:
-            reasons.append("recorded_utc_gte_cutoff")
-        if not batch_id or batch_id == "UNKNOWN_BATCH" or batch_id not in known_hist_batches:
-            reasons.append("batch_id_absent_from_historical_manifest")
+        if sha:
+            reserved_raw_shas.add(sha)
+        if active_sha:
+            reserved_active_shas.add(active_sha)
+        if batch_id and batch_id != "UNKNOWN_BATCH":
+            reserved_batch_ids.add(batch_id)
+        if ep_id and batch_id:
+            reserved_ep_ids.add(f"{batch_id}::{ep_id}")
 
-        if reasons:
-            assigned_split = PROSPECTIVE_SPLIT_NAME
-            prospective_shas.append(sha)
-        else:
-            assigned_split = "historical_locked"
-            historical_shas.append(sha)
-
-        group_tuple = (batch_id, bakery, operator, device_mode)
-        group_key = f"{batch_id}|{bakery}|{operator}|{device_mode}"
-
-        rec_out = {
-            "episode_id": ep_id,
-            "raw_tactile_sha256": sha,
-            "batch_id": batch_id,
-            "bakery": bakery,
-            "operator": operator,
-            "device_mode": device_mode,
-            "physical_specimen_id": str(ep.get("physical_specimen_id") or ""),
-            "recorded_utc": utc_str,
-            "assigned_split": assigned_split,
-            "reasons": reasons,
-            "group_key": group_key,
-            "group_tuple": list(group_tuple),
-        }
-        assignments.append(rec_out)
-
-        if assigned_split == PROSPECTIVE_SPLIT_NAME:
-            grp = prospective_groups.get(group_key)
-            if grp is None:
-                grp = {
-                    "group_key": group_key,
-                    "batch_id": batch_id,
-                    "bakery": bakery,
-                    "operator": operator,
-                    "device_mode": device_mode,
-                    "assigned_split": PROSPECTIVE_SPLIT_NAME,
-                    "train_eligible": False,
-                    "n_episodes": 0,
-                    "episode_shas": [],
-                    "specimen_ids": [],
-                    "reasons": set(),
-                }
-                prospective_groups[group_key] = grp
-            grp["n_episodes"] += 1
-            if sha:
-                grp["episode_shas"].append(sha)
-            sid = str(ep.get("physical_specimen_id") or "").strip()
-            if sid:
-                grp["specimen_ids"].append(sid)
-            grp["reasons"].update(reasons)
+        grp = prospective_groups.get(group_key)
+        if grp is None:
+            grp = {
+                "group_key": group_key,
+                "batch_id": batch_id,
+                "bakery": bakery,
+                "operator": operator,
+                "device_mode": device_mode,
+                "assigned_split": PROSPECTIVE_SPLIT_NAME,
+                "train_eligible": False,
+                "n_episodes": 0,
+                "episode_shas": [],
+                "specimen_ids": [],
+                "reasons": set(),
+            }
+            prospective_groups[group_key] = grp
+        grp["n_episodes"] += 1
+        if sha and sha not in grp["episode_shas"]:
+            grp["episode_shas"].append(sha)
+        sid = str(rec.get("physical_specimen_id") or "").strip()
+        if sid:
+            grp["specimen_ids"].append(sid)
+        grp["reasons"].update(str(r) for r in (rec.get("reasons") or ()))
 
     serialized_groups: Dict[str, Dict[str, Any]] = {}
     for gk in sorted(prospective_groups):
@@ -797,25 +1115,280 @@ def reserve_prospective_batches(
             "episode_shas": g["episode_shas"],
         }
 
+    return (
+        serialized_groups,
+        sorted(reserved_raw_shas),
+        sorted(reserved_active_shas),
+        sorted(reserved_batch_ids),
+        sorted(reserved_ep_ids),
+    )
+
+
+def reserve_prospective_batches(
+    episodes: Sequence[Mapping[str, Any]],
+    historical_manifest_shas: AbstractSet[str],
+    cutoff_utc: str = DEFAULT_PROSPECTIVE_CUTOFF_UTC,
+    *,
+    historical_batch_ids: Optional[AbstractSet[str]] = None,
+    forbidden_holdout_shas: Optional[AbstractSet[str]] = None,
+    existing_rule: Optional[Mapping[str, Any]] = None,
+    existing_rule_path: Optional[Path | str] = None,
+    historical_manifest_p6_sha256: str = EXPECTED_P6_SHA256,
+) -> Dict[str, Any]:
+    """Fail-closed reservation of Jan 1-3, 2027, unknown-SHA, invalid-timestamp, and derivative episodes.
+
+    Fail-closed rule:
+      An episode may be ``historical_locked`` ONLY IF:
+        1. Its ``raw_tactile_sha256`` (or its parent SHA for a derivative view) is present
+           in ``historical_manifest_shas`` (the locked ``f5e872b4`` WS-B manifest), AND
+        2. Its timestamp is present, valid, parseable (ISO-8601 or Unix epoch s/ms),
+           and strictly ``< cutoff_utc`` (default ``2027-01-01T00:00:00Z``), AND
+        3. Its ``batch_id`` is present in ``historical_batch_ids``, AND
+        4. Neither it nor any parent/ancestor was previously reserved (sticky) or reserved
+           in the current run.
+
+      Every other episode (missing/unknown SHA, missing/empty/unparseable/NaN/invalid
+      timestamp, timestamp >= cutoff, unseen batch_id, derivative of a reserved parent,
+      or previously reserved episode) is AUTOMATICALLY assigned to
+      ``prospective_eval_jan1_3`` (NEVER to ``train``), grouped by
+      ``(batch_id, bakery, operator, device_mode[4F|native_2F])``.
+
+      Reservations are sticky across reruns: passing ``existing_rule`` or
+      ``existing_rule_path`` retains all previously reserved episodes so a later run into
+      the same output directory never drops prior reservations.
+    """
+    cutoff_dt = parse_utc_timestamp(cutoff_utc)
+    if cutoff_dt is None:
+        raise ValueError(f"Invalid cutoff_utc ISO-8601 timestamp: {cutoff_utc!r}")
+
+    loaded_existing: Optional[Mapping[str, Any]] = existing_rule
+    if loaded_existing is None and existing_rule_path is not None:
+        erp = Path(existing_rule_path)
+        if erp.exists():
+            try:
+                loaded_existing = json.loads(erp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(f"Corrupt existing prospective_reservation_rule at {erp}: {exc}") from exc
+
+    (
+        sticky_records,
+        sticky_raw_shas,
+        sticky_active_shas,
+        sticky_ep_ids,
+    ) = _extract_sticky_reserved_from_rule(loaded_existing)
+    sticky_all_shas = sticky_raw_shas | sticky_active_shas
+
+    hist_shas = frozenset(normalize_sha(s) for s in historical_manifest_shas if normalize_sha(s))
+
+    if forbidden_holdout_shas:
+        all_check_shas: List[str] = []
+        for ep in episodes:
+            r_sha = normalize_sha(ep.get("raw_tactile_sha256"))
+            a_sha = extract_active_contact_sha(ep)
+            if r_sha:
+                all_check_shas.append(r_sha)
+            if a_sha:
+                all_check_shas.append(a_sha)
+            all_check_shas.extend(extract_parent_shas(ep))
+        assert_no_holdout_leakage(
+            all_check_shas,
+            forbidden_holdout_shas,
+            context="reserve_prospective_batches",
+        )
+
+    if historical_batch_ids is not None:
+        known_hist_batches = frozenset(str(b).strip() for b in historical_batch_ids if str(b).strip())
+    else:
+        inferred_from_eps = {
+            str(ep.get("batch_id") or "").strip()
+            for ep in episodes
+            if normalize_sha(ep.get("raw_tactile_sha256")) in hist_shas
+            and str(ep.get("batch_id") or "").strip()
+        }
+        known_hist_batches = frozenset(inferred_from_eps | set(_load_default_historical_batch_ids()))
+
+    assignments: List[Dict[str, Any]] = []
+    ep_parent_shas_list: List[Tuple[str, ...]] = []
+    ep_parent_id_list: List[str] = []
+
+    # Pass 1: evaluate every episode fail-closed
+    for idx, ep in enumerate(episodes):
+        sha = normalize_sha(ep.get("raw_tactile_sha256"))
+        active_sha = extract_active_contact_sha(ep)
+        parent_shas = extract_parent_shas(ep)
+        parent_ep_id = extract_parent_episode_id(ep)
+        ep_id = str(ep.get("episode_id") or f"ep_{idx:04d}").strip()
+        batch_id = str(ep.get("batch_id") or "UNKNOWN_BATCH").strip()
+        bakery = _extract_bakery(ep)
+        operator = _extract_operator(ep)
+        device_mode = infer_device_mode(ep)
+        utc_raw = extract_episode_utc_raw(ep)
+        ep_dt = parse_utc_timestamp(utc_raw)
+        utc_str = (
+            ep_dt.isoformat().replace("+00:00", "Z")
+            if ep_dt is not None
+            else ("" if utc_raw is None else str(utc_raw).strip())
+        )
+
+        reasons: List[str] = []
+
+        # 1. Historical manifest SHA check (self SHA or parent SHA for derivative)
+        self_in_hist = bool(sha) and (sha in hist_shas)
+        parent_in_hist = bool(parent_shas) and any(p in hist_shas for p in parent_shas)
+        if not sha and not parent_shas:
+            reasons.append("missing_raw_tactile_sha256")
+        elif not self_in_hist and not parent_in_hist:
+            reasons.append("sha_absent_from_historical_manifest")
+
+        # 2. Timestamp check (fail closed on missing, empty, unparseable, NaN/invalid, or >= cutoff)
+        if utc_raw is None or (isinstance(utc_raw, str) and not utc_raw.strip()):
+            reasons.append("missing_or_empty_recorded_utc")
+        elif ep_dt is None:
+            reasons.append("unparseable_or_invalid_recorded_utc")
+        elif ep_dt >= cutoff_dt:
+            reasons.append("recorded_utc_gte_cutoff")
+
+        # 3. Historical batch_id check
+        if not batch_id or batch_id == "UNKNOWN_BATCH" or batch_id not in known_hist_batches:
+            reasons.append("batch_id_absent_from_historical_manifest")
+
+        # 4. Sticky previous reservation & reserved-parent check (keyed by SHA, or (batch_id, ep_id) if SHA missing)
+        scoped_ep_key = f"{batch_id}::{ep_id}" if (batch_id and ep_id) else ""
+        scoped_parent_key = f"{batch_id}::{parent_ep_id}" if (batch_id and parent_ep_id) else ""
+        if (
+            (sha and sha in sticky_all_shas)
+            or (active_sha and active_sha in sticky_all_shas)
+            or (not sha and scoped_ep_key and scoped_ep_key in sticky_ep_ids)
+        ):
+            reasons.append("sticky_previously_reserved")
+        if (
+            (parent_shas and any(p in sticky_all_shas for p in parent_shas))
+            or (scoped_parent_key and scoped_parent_key in sticky_ep_ids)
+        ):
+            reasons.append("derivative_of_reserved_parent")
+
+        assigned_split = PROSPECTIVE_SPLIT_NAME if reasons else "historical_locked"
+        group_tuple = (batch_id, bakery, operator, device_mode)
+        group_key = f"{batch_id}|{bakery}|{operator}|{device_mode}"
+
+        rec_out: Dict[str, Any] = {
+            "episode_id": ep_id,
+            "raw_tactile_sha256": sha,
+            "active_contact_tactile_sha256": active_sha,
+            "parent_raw_tactile_sha256": parent_shas[0] if parent_shas else "",
+            "batch_id": batch_id,
+            "bakery": bakery,
+            "operator": operator,
+            "device_mode": device_mode,
+            "physical_specimen_id": str(ep.get("physical_specimen_id") or ""),
+            "recorded_utc": utc_str,
+            "assigned_split": assigned_split,
+            "reasons": list(dict.fromkeys(reasons)),
+            "group_key": group_key,
+            "group_tuple": list(group_tuple),
+        }
+        if ep.get("is_negative_control") or ep.get("is_bread") is False or ep.get("negative_label"):
+            rec_out["is_non_bread"] = True
+            if ep.get("negative_label"):
+                rec_out["negative_label"] = str(ep.get("negative_label"))
+        assignments.append(rec_out)
+        ep_parent_shas_list.append(parent_shas)
+        ep_parent_id_list.append(parent_ep_id)
+
+    # Pass 2: fixed-point propagation — any derivative of a reserved parent is reserved too
+    reserved_shas_live: Set[str] = set(sticky_all_shas)
+    reserved_ids_live: Set[str] = set(sticky_ep_ids)
+    for rec in assignments:
+        if rec["assigned_split"] == PROSPECTIVE_SPLIT_NAME:
+            if rec["raw_tactile_sha256"]:
+                reserved_shas_live.add(rec["raw_tactile_sha256"])
+            if rec["active_contact_tactile_sha256"]:
+                reserved_shas_live.add(rec["active_contact_tactile_sha256"])
+            if rec["batch_id"] and rec["episode_id"]:
+                reserved_ids_live.add(f"{rec['batch_id']}::{rec['episode_id']}")
+
+    changed = True
+    while changed:
+        changed = False
+        for rec, p_shas, p_eid in zip(assignments, ep_parent_shas_list, ep_parent_id_list):
+            scoped_p_eid = f"{rec['batch_id']}::{p_eid}" if (rec["batch_id"] and p_eid) else ""
+            parent_reserved = (
+                any(p in reserved_shas_live for p in p_shas)
+                or (bool(scoped_p_eid) and scoped_p_eid in reserved_ids_live)
+            )
+            if parent_reserved:
+                if "derivative_of_reserved_parent" not in rec["reasons"]:
+                    rec["reasons"].append("derivative_of_reserved_parent")
+                if rec["assigned_split"] != PROSPECTIVE_SPLIT_NAME:
+                    rec["assigned_split"] = PROSPECTIVE_SPLIT_NAME
+                    changed = True
+                if rec["raw_tactile_sha256"] and rec["raw_tactile_sha256"] not in reserved_shas_live:
+                    reserved_shas_live.add(rec["raw_tactile_sha256"])
+                    changed = True
+                if (
+                    rec["active_contact_tactile_sha256"]
+                    and rec["active_contact_tactile_sha256"] not in reserved_shas_live
+                ):
+                    reserved_shas_live.add(rec["active_contact_tactile_sha256"])
+                    changed = True
+                scoped_self = f"{rec['batch_id']}::{rec['episode_id']}" if (rec["batch_id"] and rec["episode_id"]) else ""
+                if scoped_self and scoped_self not in reserved_ids_live:
+                    reserved_ids_live.add(scoped_self)
+                    changed = True
+
+    # Pass 3: sticky retention — preserve previously reserved episodes absent from this rerun
+    current_raw_shas = {r["raw_tactile_sha256"] for r in assignments if r["raw_tactile_sha256"]}
+    current_ep_ids = {r["episode_id"] for r in assignments if r["episode_id"]}
+    sticky_retained_count = 0
+    for srec in sticky_records:
+        s_sha = normalize_sha(srec.get("raw_tactile_sha256"))
+        s_eid = str(srec.get("episode_id") or "").strip()
+        if (s_sha and s_sha in current_raw_shas) or (not s_sha and s_eid and s_eid in current_ep_ids):
+            continue
+        merged = dict(srec)
+        merged["assigned_split"] = PROSPECTIVE_SPLIT_NAME
+        rs = list(dict.fromkeys([str(x) for x in (merged.get("reasons") or ())] + ["sticky_previously_reserved"]))
+        merged["reasons"] = rs
+        assignments.append(merged)
+        sticky_retained_count += 1
+
+    (
+        serialized_groups,
+        reserved_raw_shas,
+        reserved_active_shas,
+        reserved_batch_ids,
+        reserved_ep_ids,
+    ) = _build_prospective_groups_and_indices(assignments)
+
+    prospective_count = sum(1 for a in assignments if a["assigned_split"] == PROSPECTIVE_SPLIT_NAME)
+    historical_count = sum(1 for a in assignments if a["assigned_split"] == "historical_locked")
+
     return {
         "schema": PROSPECTIVE_RULE_SCHEMA,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "cutoff_utc": cutoff_utc,
         "prospective_split_name": PROSPECTIVE_SPLIT_NAME,
         "historical_manifest_revision": HF_REVISION,
+        "historical_manifest_p6_sha256": str(historical_manifest_p6_sha256 or ""),
         "historical_manifest_sha_count": len(hist_shas),
         "historical_known_batch_count": len(known_hist_batches),
         "rule_policy": (
-            f"Any episode with recorded_utc >= {cutoff_utc} OR whose batch_id is absent from "
-            f"the locked historical f5e872b4 split manifest is AUTOMATICALLY assigned to "
-            f"{PROSPECTIVE_SPLIT_NAME} (never to train), grouped by "
-            f"(batch_id, bakery, operator, device_mode[4F|native_2F])."
+            f"Fail-closed: an episode is historical_locked ONLY IF its raw_tactile_sha256 "
+            f"(or parent SHA for a derivative) is in the locked f5e872b4 manifest, its timestamp "
+            f"is valid/parseable and < {cutoff_utc}, its batch_id is in the locked manifest, and "
+            f"neither it nor its parent was reserved. All other episodes are AUTOMATICALLY "
+            f"assigned to {PROSPECTIVE_SPLIT_NAME} (never to train), sticky across reruns."
         ),
         "train_eligible_prospective_count": 0,
-        "total_episodes_checked": len(episodes),
-        "prospective_eval_jan1_3_count": len(prospective_shas),
-        "historical_locked_count": len(historical_shas),
+        "total_episodes_checked": len(assignments),
+        "prospective_eval_jan1_3_count": int(prospective_count),
+        "historical_locked_count": int(historical_count),
+        "sticky_retained_count": int(sticky_retained_count),
         "prospective_group_count": len(serialized_groups),
+        "reserved_raw_tactile_shas": reserved_raw_shas,
+        "reserved_active_contact_shas": reserved_active_shas,
+        "reserved_batch_ids": reserved_batch_ids,
+        "reserved_episode_ids": reserved_ep_ids,
         "prospective_groups": serialized_groups,
         "assignments": assignments,
     }
@@ -825,11 +1398,87 @@ def write_prospective_reservation_rule(
     rule: Mapping[str, Any],
     out_path: Path | str,
 ) -> Path:
-    """Atomically write ``prospective_reservation_rule.json``."""
+    """Atomically write ``prospective_reservation_rule.json``, preserving prior sticky reservations."""
     target = Path(out_path)
+    merged_rule: Dict[str, Any] = dict(rule)
+
+    if target.exists():
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(
+                f"Existing prospective_reservation_rule at {target} is corrupt; refusing to overwrite: {exc}"
+            ) from exc
+        sticky_records, _, _, _ = _extract_sticky_reserved_from_rule(existing)
+        if sticky_records:
+            cur_assignments = [dict(a) for a in (merged_rule.get("assignments") or ())]
+            cur_by_sha = {
+                normalize_sha(a.get("raw_tactile_sha256")): a
+                for a in cur_assignments
+                if normalize_sha(a.get("raw_tactile_sha256"))
+            }
+            cur_by_eid = {
+                str(a.get("episode_id") or "").strip(): a
+                for a in cur_assignments
+                if str(a.get("episode_id") or "").strip()
+            }
+            added = 0
+            for srec in sticky_records:
+                s_sha = normalize_sha(srec.get("raw_tactile_sha256"))
+                s_eid = str(srec.get("episode_id") or "").strip()
+                existing_cur = cur_by_sha.get(s_sha) if s_sha else cur_by_eid.get(s_eid)
+                if existing_cur is not None:
+                    if existing_cur.get("assigned_split") != PROSPECTIVE_SPLIT_NAME:
+                        existing_cur["assigned_split"] = PROSPECTIVE_SPLIT_NAME
+                    rs = list(
+                        dict.fromkeys(
+                            [str(x) for x in (existing_cur.get("reasons") or ())]
+                            + ["sticky_previously_reserved"]
+                        )
+                    )
+                    existing_cur["reasons"] = rs
+                else:
+                    m = dict(srec)
+                    m["assigned_split"] = PROSPECTIVE_SPLIT_NAME
+                    m["reasons"] = list(
+                        dict.fromkeys(
+                            [str(x) for x in (m.get("reasons") or ())]
+                            + ["sticky_previously_reserved"]
+                        )
+                    )
+                    cur_assignments.append(m)
+                    added += 1
+
+            (
+                serialized_groups,
+                reserved_raw_shas,
+                reserved_active_shas,
+                reserved_batch_ids,
+                reserved_ep_ids,
+            ) = _build_prospective_groups_and_indices(cur_assignments)
+            prospective_count = sum(
+                1 for a in cur_assignments if a.get("assigned_split") == PROSPECTIVE_SPLIT_NAME
+            )
+            historical_count = sum(
+                1 for a in cur_assignments if a.get("assigned_split") == "historical_locked"
+            )
+            merged_rule["assignments"] = cur_assignments
+            merged_rule["prospective_groups"] = serialized_groups
+            merged_rule["prospective_group_count"] = len(serialized_groups)
+            merged_rule["prospective_eval_jan1_3_count"] = int(prospective_count)
+            merged_rule["historical_locked_count"] = int(historical_count)
+            merged_rule["total_episodes_checked"] = len(cur_assignments)
+            merged_rule["sticky_retained_count"] = int(
+                merged_rule.get("sticky_retained_count", 0)
+            ) + int(added)
+            merged_rule["reserved_raw_tactile_shas"] = reserved_raw_shas
+            merged_rule["reserved_active_contact_shas"] = reserved_active_shas
+            merged_rule["reserved_batch_ids"] = reserved_batch_ids
+            merged_rule["reserved_episode_ids"] = reserved_ep_ids
+
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(rule, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(merged_rule, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     os.replace(tmp, target)
     return target
 
@@ -2027,10 +2676,19 @@ def summarize_synthetic_non_bread_probes(
     is_ood: np.ndarray,
     ood_threshold: float,
 ) -> Dict[str, Any]:
-    """Summarize non-bread rejection and false-acceptance rates on synthetic empty pinches."""
+    """Summarize non-bread rejection and false-acceptance rates on synthetic Gaussian-noise probes.
+
+    Explicitly marked synthetic and NON-QUALIFYING: must NEVER count toward the YC Section 11
+    ``>=90%`` non-bread rejection target or unlock a demo recommendation.
+    """
     n = len(probs)
     if n == 0:
-        return {"n_probes": 0}
+        return {
+            "evidence_kind": "synthetic_gaussian_noise_probe_non_qualifying",
+            "is_synthetic": True,
+            "counts_toward_section11_target": False,
+            "n_probes": 0,
+        }
     sorted_p = np.sort(probs, axis=1)
     cmax = sorted_p[:, -1]
     margin = sorted_p[:, -1] - sorted_p[:, -2] if probs.shape[1] >= 2 else cmax
@@ -2043,11 +2701,20 @@ def summarize_synthetic_non_bread_probes(
     for tau in CONFIDENCE_THRESHOLDS:
         r = float(np.mean(ood_b | (cmax < tau)))
         per_threshold[f"{tau:.2f}"] = {
+            "synthetic_non_bread_rejection_rate": round(r, 4),
+            "synthetic_non_bread_false_acceptance_rate": round(1.0 - r, 4),
             "non_bread_rejection_rate": round(r, 4),
             "non_bread_false_acceptance_rate": round(1.0 - r, 4),
         }
 
     return {
+        "evidence_kind": "synthetic_gaussian_noise_probe_non_qualifying",
+        "is_synthetic": True,
+        "counts_toward_section11_target": False,
+        "note": (
+            "SYNTHETIC Gaussian-noise empty-pinch probes ONLY. Does NOT count toward YC "
+            "Section 11 >=90% non-bread rejection target and NEVER unlocks a demo recommendation."
+        ),
         "n_probes": int(n),
         "ood_threshold": round(float(ood_threshold), 4),
         "ood_only_rejection_rate": round(rej_ood, 4),
@@ -2060,6 +2727,878 @@ def summarize_synthetic_non_bread_probes(
         "max_conf": round(float(np.max(cmax)), 4),
         "mean_ood_distance": round(float(np.mean(dists)), 4),
         "per_threshold": per_threshold,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7b. Real Raw .npz Non-Bread Discovery, Persistence & Cluster-CI Evaluation (P1-3)
+# ---------------------------------------------------------------------------
+
+NEGATIVE_LABEL_PREFIX = "negative|"
+NEGATIVE_RECORDING_PREFIX = "NEG-"
+
+# Aligned with origin/ws-c/parity-health-incomplete-release (negative_collection.py)
+# and origin/qc/data-quality-monitor (scripts/qc_monitor.py)
+NEGATIVE_CATEGORY_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("empty_paper_bag", ("empty_paper_bag", "paper_bag_empty", "empty_bag", "paper_bag")),
+    ("empty_pinch", ("empty_pinch", "air_pinch", "no_object", "blank_pinch", "empty_hand")),
+    ("finger_on_finger", ("finger_on_finger", "skin_pinch", "self_pinch")),
+    ("wooden_table", ("wooden_table", "wood_table", "wood_block", "table_top", "table", "wood")),
+    ("laptop", ("laptop", "macbook", "keyboard", "desk")),
+    ("mouse_pad", ("mouse_pad", "mousepad")),
+    ("plastic_bottle", ("plastic_bottle", "water_bottle", "pet_bottle", "bottle")),
+    ("metal_spoon", ("metal_spoon", "steel_spoon", "spoon", "metal")),
+    ("folded_towel", ("folded_towel", "towel", "cloth", "rag", "fabric")),
+    ("kitchen_sponge", ("kitchen_sponge", "sponge", "dish_sponge")),
+    ("tissue_paper", ("tissue_paper", "tissue", "napkin", "paper_towel")),
+    ("rubber_silicone", ("rubber_silicone", "silicone", "rubber", "eraser")),
+    ("foam", ("fake_foam", "foam", "packaging_foam", "eva_foam", "styrofoam")),
+)
+
+_NON_BREAD_FORBIDDEN_BREAD_TOKENS: frozenset[str] = frozenset({
+    "bread",
+    "baguette",
+    "banh_mi",
+    "brioche",
+    "croissant",
+    "sourdough",
+    "ciabatta",
+    "bun",
+    "soft_bun",
+    "white_sandwich_bread",
+    "loaf",
+    "roti",
+    "verified_fresh",
+    "verified_stale",
+    "verified_underproofed",
+    "verified_overproofed",
+})
+
+_NON_PHYSICAL_PROVENANCE_VALUES: frozenset[str] = frozenset({
+    "synthetic",
+    "synthetic_fixture",
+    "synthetic_gaussian",
+    "mock",
+    "simulated",
+    "recorded_replay",
+    "replay",
+    "augmented",
+    "derived",
+    "demo",
+})
+
+_PROTECTED_HARD_SURFACE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"hard[_\-\s]?surface", re.IGNORECASE),
+    re.compile(r"yc[_\-\s]?hard", re.IGNORECASE),
+    re.compile(r"b82b8bfc", re.IGNORECASE),
+)
+
+_NON_BREAD_TENSOR_VIEWS: Tuple[str, ...] = ("4F", "simulated_2F_index_middle", "native_2F")
+
+
+def _slugify_label(raw: Any) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
+    return s
+
+
+def _is_protected_hard_surface_path(path_str: str) -> bool:
+    return any(p.search(path_str) for p in _PROTECTED_HARD_SURFACE_PATTERNS)
+
+
+def _is_synthetic_or_non_physical_record(meta: Mapping[str, Any]) -> Optional[str]:
+    """Return a rejection reason if metadata indicates synthetic/non-physical provenance, else None."""
+    if bool(meta.get("is_synthetic")) or bool(meta.get("synthetic")):
+        return "synthetic_flag_true"
+    prov_block = meta.get("provenance") if isinstance(meta.get("provenance"), Mapping) else {}
+    for key in ("source_provenance", "original_source_provenance", "provenance_type", "evidence_kind"):
+        for container in (meta, prov_block):
+            val = container.get(key)
+            if val is None:
+                continue
+            s = str(val).strip().lower()
+            if not s:
+                continue
+            if s in _NON_PHYSICAL_PROVENANCE_VALUES or any(
+                tok in s for tok in ("synthetic", "mock", "replay", "simulated", "augmented", "derived", "gaussian")
+            ):
+                return f"non_physical_provenance:{s}"
+    return None
+
+
+def classify_real_non_bread_label(meta: Mapping[str, Any]) -> Optional[str]:
+    """Classify a metadata record as a canonical ``negative|<category>`` label, or ``None`` if not non-bread.
+
+    Matches both WS-C (PR #25 ``negative|<surface>``, ``is_negative_control=True``, ``is_bread=False``,
+    ``NEG-*`` IDs) and QC monitor (``scripts/qc_monitor.py`` ``NEGATIVE_CATEGORY_PATTERNS``).
+    Never classifies bread labels as non-bread.
+    """
+    neg_lbl = str(meta.get("negative_label") or "").strip().lower()
+    if neg_lbl.startswith(NEGATIVE_LABEL_PREFIX):
+        surf = _slugify_label(neg_lbl[len(NEGATIVE_LABEL_PREFIX):])
+        tokens = set(surf.split("_")) | {surf}
+        if surf and not (tokens & _NON_BREAD_FORBIDDEN_BREAD_TOKENS):
+            return f"{NEGATIVE_LABEL_PREFIX}{surf}"
+
+    explicit_neg_flag = (
+        bool(meta.get("is_negative_control"))
+        or (meta.get("is_bread") is False)
+        or str(meta.get("episode_id") or "").strip().startswith(NEGATIVE_RECORDING_PREFIX)
+        or str(meta.get("negative_recording_id") or "").strip().startswith(NEGATIVE_RECORDING_PREFIX)
+    )
+
+    label_candidates = [
+        str(meta.get("negative_label") or ""),
+        str(meta.get("object_label") or ""),
+        str(meta.get("ground_truth_label") or ""),
+        str(meta.get("product_identity") or ""),
+        str(meta.get("product_id") or ""),
+        str(meta.get("surface_label") or ""),
+        str(meta.get("label") or ""),
+    ]
+    # First check explicit negative| prefix on any label field
+    for raw in label_candidates:
+        s = raw.strip().lower()
+        if s.startswith(NEGATIVE_LABEL_PREFIX):
+            surf = _slugify_label(s[len(NEGATIVE_LABEL_PREFIX):])
+            tokens = set(surf.split("_")) | {surf}
+            if surf and not (tokens & _NON_BREAD_FORBIDDEN_BREAD_TOKENS):
+                return f"{NEGATIVE_LABEL_PREFIX}{surf}"
+
+    # Reject if any primary label field explicitly names a bread SKU/condition
+    primary_slugs = [_slugify_label(x) for x in label_candidates if x and x.strip()]
+    for slug in primary_slugs:
+        toks = set(slug.split("_")) | {slug}
+        if toks & _NON_BREAD_FORBIDDEN_BREAD_TOKENS:
+            return None
+
+    # Match QC monitor negative category patterns on label fields (and batch/notes when explicit)
+    search_pool = list(primary_slugs)
+    if explicit_neg_flag:
+        for extra_k in ("batch_id", "notes"):
+            val = _slugify_label(meta.get(extra_k) or "")
+            if val:
+                search_pool.append(val)
+    joined = " ".join(search_pool)
+    if joined:
+        for cat, pats in NEGATIVE_CATEGORY_PATTERNS:
+            for pat in pats:
+                if pat in joined:
+                    return f"{NEGATIVE_LABEL_PREFIX}{cat}"
+
+    if explicit_neg_flag and primary_slugs:
+        surf = primary_slugs[0]
+        if surf and surf not in ("unknown", "none", "null", "unlabelled"):
+            return f"{NEGATIVE_LABEL_PREFIX}{surf}"
+    return None
+
+
+def assign_non_bread_cluster_key(record: Mapping[str, Any]) -> str:
+    """Assign a specimen/batch cluster key for a real non-bread recording.
+
+    NEVER counts repeated pinches as independent specimens:
+      - If an explicit multi-pinch object/specimen group ID is present
+        (``negative_specimen_id``, ``object_instance_id``, ``specimen_group_id``, or a
+        non-auto-incrementing ``physical_specimen_id``), groups by ``(batch_or_session, spec_id)``.
+      - Otherwise (e.g. WS-C ``NegativeCollectionSession`` where ``physical_specimen_id=None``),
+        groups repeated pinches by ``(batch_or_session, negative_label, calibration_id)``.
+    """
+    batch_or_sess = str(
+        record.get("batch_id")
+        or record.get("session_id")
+        or "UNKNOWN_NB_BATCH"
+    ).strip()
+    neg_lbl = str(record.get("negative_label") or "negative|unknown").strip().lower()
+    cal_id = str(
+        record.get("calibration_id")
+        or record.get("calibration_version")
+        or "UNKNOWN_CAL"
+    ).strip()
+
+    for spec_key in ("negative_specimen_id", "object_instance_id", "specimen_group_id"):
+        sv = str(record.get(spec_key) or "").strip()
+        if sv:
+            return f"nb_spec::{batch_or_sess}::{sv}"
+
+    phys_sid = str(record.get("physical_specimen_id") or "").strip()
+    if phys_sid and not _HISTORICAL_PER_PINCH_SPEC_RE.search(phys_sid):
+        return f"nb_spec::{batch_or_sess}::{phys_sid}"
+
+    return f"nb_grp::{batch_or_sess}::{neg_lbl}::{cal_id}"
+
+
+def _extract_non_bread_npz_views(
+    npz_obj: Any,
+    meta: Mapping[str, Any],
+    *,
+    source_desc: str,
+    forbidden_holdout_shas: AbstractSet[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate a raw non-bread `.npz` and extract defended/raw tensors separated by device mode."""
+    required_keys = ("timestamps_s", "tactile_taxels", "resultant_wrench")
+    for rk in required_keys:
+        if rk not in npz_obj.files:
+            return None, f"corrupt_or_invalid_npz:missing_key:{rk}"
+    try:
+        ts = np.asarray(npz_obj["timestamps_s"], dtype=np.float64)
+        tax = np.asarray(npz_obj["tactile_taxels"])
+        wr = np.asarray(npz_obj["resultant_wrench"], dtype=np.float32)
+        met = (
+            np.asarray(npz_obj["contact_metrics"], dtype=np.float32)
+            if "contact_metrics" in npz_obj.files
+            else None
+        )
+    except Exception as exc:
+        return None, f"corrupt_or_invalid_npz:read_error:{exc}"
+
+    if ts.ndim != 1 or tax.ndim != 4 or wr.ndim != 3:
+        return None, f"corrupt_or_invalid_npz:bad_ndim:ts={ts.ndim},tax={tax.ndim},wr={wr.ndim}"
+    t_len, n_f, n_tax, n_ch = tax.shape
+    if t_len < 4 or ts.shape[0] != t_len or wr.shape[0] != t_len or wr.shape[1] != n_f or wr.shape[2] != 3:
+        return None, f"corrupt_or_invalid_npz:shape_mismatch:tax={tax.shape},wr={wr.shape},ts={ts.shape}"
+    if n_f not in (2, 4) or n_tax != 85 or n_ch != 3:
+        return None, f"corrupt_or_invalid_npz:unsupported_geometry:n_f={n_f},n_tax={n_tax},n_ch={n_ch}"
+    if not (np.all(np.isfinite(ts)) and np.all(np.isfinite(tax)) and np.all(np.isfinite(wr))):
+        return None, "corrupt_or_invalid_npz:non_finite_values"
+
+    # Compute canonical tactile hashes directly from raw arrays and enforce holdout lockout
+    raw_sha = compute_raw_tactile_sha256(tax, wr)
+    active_sha = compute_active_contact_tactile_sha256(tax, wr)
+    check_shas = [raw_sha]
+    if active_sha:
+        check_shas.append(active_sha)
+    meta_sha = normalize_sha(meta.get("raw_tactile_sha256"))
+    if meta_sha:
+        check_shas.append(meta_sha)
+    check_shas.extend(extract_parent_shas(meta))
+    assert_no_holdout_leakage(check_shas, forbidden_holdout_shas, context=f"non_bread:{source_desc}")
+
+    fnames = [str(x).strip() for x in (meta.get("finger_names") or []) if str(x).strip()]
+    if len(fnames) != n_f:
+        return None, f"corrupt_or_invalid_npz:finger_names_mismatch:{len(fnames)}_vs_{n_f}"
+
+    device_mode = "native_2F" if n_f == 2 else "4F"
+    views_tensors: Dict[str, Dict[str, np.ndarray]] = {}
+
+    if device_mode == "4F":
+        xp4, xs4, xsp4 = extract_v2_feature_tuple(ts, tax, wr, finger_names=fnames, defended=True)
+        xp4r, xs4r, xsp4r = extract_v2_feature_tuple(
+            ts, tax, wr, finger_names=fnames, defended=False,
+            met=met if met is not None and met.ndim == 3 else None,
+        )
+        views_tensors["4F"] = {
+            "Xp_def": xp4, "Xs_def": xs4, "Xsp_def": xsp4,
+            "Xp_raw": xp4r, "Xs_raw": xs4r, "Xsp_raw": xsp4r,
+        }
+        try:
+            im_idx = resolve_index_middle_strict(fnames, n_f, ctx=f"non_bread:{raw_sha[:12]}")
+            im_names = [fnames[i] for i in im_idx]
+            xpi, xsi, xspi = extract_v2_feature_tuple(
+                ts, tax[:, im_idx], wr[:, im_idx], finger_names=im_names, defended=True
+            )
+            xpir, xsir, xspir = extract_v2_feature_tuple(
+                ts, tax[:, im_idx], wr[:, im_idx], finger_names=im_names, defended=False,
+                met=met[:, im_idx] if met is not None and met.ndim == 3 else None,
+            )
+            views_tensors["simulated_2F_index_middle"] = {
+                "Xp_def": xpi, "Xs_def": xsi, "Xsp_def": xspi,
+                "Xp_raw": xpir, "Xs_raw": xsir, "Xsp_raw": xspir,
+            }
+        except ValueError:
+            pass
+    else:
+        xp2, xs2, xsp2 = extract_v2_feature_tuple(ts, tax, wr, finger_names=fnames, defended=True)
+        xp2r, xs2r, xsp2r = extract_v2_feature_tuple(
+            ts, tax, wr, finger_names=fnames, defended=False,
+            met=met if met is not None and met.ndim == 3 else None,
+        )
+        views_tensors["native_2F"] = {
+            "Xp_def": xp2, "Xs_def": xs2, "Xsp_def": xsp2,
+            "Xp_raw": xp2r, "Xs_raw": xs2r, "Xsp_raw": xsp2r,
+        }
+
+    return {
+        "raw_tactile_sha256": raw_sha,
+        "active_contact_tactile_sha256": active_sha,
+        "n_frames": int(t_len),
+        "n_fingers": int(n_f),
+        "finger_names": fnames,
+        "device_mode": device_mode,
+        "views_tensors": views_tensors,
+    }, None
+
+
+def load_persisted_non_bread_registry(
+    registry_path: Path | str,
+    tensor_cache_path: Optional[Path | str] = None,
+    *,
+    forbidden_holdout_shas: AbstractSet[str] = frozenset(),
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Dict[str, np.ndarray]]]]:
+    """Load persisted real non-bread records + cached tensors across incremental QC runs."""
+    rp = Path(registry_path)
+    if not rp.exists():
+        return [], {}
+    raw = json.loads(rp.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping) or raw.get("schema") != NON_BREAD_REGISTRY_SCHEMA:
+        raise ValueError(f"Invalid non_bread_registry schema at {rp}: {raw.get('schema') if isinstance(raw, Mapping) else type(raw)}")
+
+    records = [dict(r) for r in (raw.get("recordings") or ()) if isinstance(r, Mapping)]
+    assert_no_holdout_leakage(
+        (r.get("raw_tactile_sha256") for r in records),
+        forbidden_holdout_shas,
+        context=f"persisted_non_bread_registry:{rp}",
+    )
+
+    cached_by_sha: Dict[str, Dict[str, Dict[str, np.ndarray]]] = defaultdict(dict)
+    cp = Path(tensor_cache_path) if tensor_cache_path is not None else rp.with_name("non_bread_tensor_cache.npz")
+    if cp.exists():
+        with np.load(cp, allow_pickle=True) as cd:
+            for vname in _NON_BREAD_TENSOR_VIEWS:
+                sha_k = f"{vname}__shas"
+                if sha_k not in cd.files:
+                    continue
+                shas = [normalize_sha(s) for s in cd[sha_k].tolist()]
+                assert_no_holdout_leakage(shas, forbidden_holdout_shas, context=f"non_bread_cache:{vname}")
+                for i, sha in enumerate(shas):
+                    cached_by_sha[sha][vname] = {
+                        tk: np.array(cd[f"{vname}__{tk}"][i], dtype=np.float32)
+                        for tk in ("Xp_def", "Xs_def", "Xsp_def", "Xp_raw", "Xs_raw", "Xsp_raw")
+                    }
+
+    # Re-hydrate any record missing from tensor cache if its source .npz still exists on disk
+    hydrated_records: List[Dict[str, Any]] = []
+    for rec in records:
+        sha = normalize_sha(rec.get("raw_tactile_sha256"))
+        if not sha:
+            continue
+        if sha not in cached_by_sha:
+            src_p = rec.get("source_npz_path")
+            if src_p and Path(src_p).exists():
+                try:
+                    with np.load(src_p) as npz_d:
+                        parsed, err = _extract_non_bread_npz_views(
+                            npz_d, rec, source_desc=str(src_p), forbidden_holdout_shas=forbidden_holdout_shas
+                        )
+                    if parsed is not None and err is None:
+                        cached_by_sha[sha] = parsed["views_tensors"]
+                except HoldoutLeakageError:
+                    raise
+                except Exception:
+                    continue
+        if sha in cached_by_sha:
+            hydrated_records.append(rec)
+
+    return hydrated_records, dict(cached_by_sha)
+
+
+def save_persisted_non_bread_registry(
+    bundle: Mapping[str, Any],
+    registry_path: Path | str,
+    tensor_cache_path: Optional[Path | str] = None,
+) -> Tuple[Path, Path]:
+    """Atomically persist discovered real non-bread recordings & extracted tensors."""
+    rp = Path(registry_path)
+    cp = Path(tensor_cache_path) if tensor_cache_path is not None else rp.with_name("non_bread_tensor_cache.npz")
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    cp.parent.mkdir(parents=True, exist_ok=True)
+
+    recordings = list(bundle.get("recordings") or ())
+    tensors_by_sha: Mapping[str, Mapping[str, Mapping[str, np.ndarray]]] = bundle.get("tensors_by_sha") or {}
+
+    reg_payload = {
+        "schema": NON_BREAD_REGISTRY_SCHEMA,
+        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "n_valid_episodes": len(recordings),
+        "n_clusters": len({r.get("cluster_key") for r in recordings if r.get("cluster_key")}),
+        "recordings": recordings,
+    }
+    tmp_r = rp.with_name(f".{rp.name}.tmp.{os.getpid()}")
+    tmp_r.write_text(json.dumps(reg_payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_r, rp)
+
+    arrays_to_save: Dict[str, Any] = {}
+    for vname in _NON_BREAD_TENSOR_VIEWS:
+        v_shas: List[str] = []
+        v_buckets: Dict[str, List[np.ndarray]] = {
+            tk: [] for tk in ("Xp_def", "Xs_def", "Xsp_def", "Xp_raw", "Xs_raw", "Xsp_raw")
+        }
+        for rec in recordings:
+            sha = normalize_sha(rec.get("raw_tactile_sha256"))
+            vt = tensors_by_sha.get(sha, {}).get(vname)
+            if vt is None:
+                continue
+            v_shas.append(sha)
+            for tk in v_buckets:
+                v_buckets[tk].append(np.asarray(vt[tk], dtype=np.float32))
+        if v_shas:
+            arrays_to_save[f"{vname}__shas"] = np.array(v_shas, dtype=object)
+            for tk, lst in v_buckets.items():
+                arrays_to_save[f"{vname}__{tk}"] = np.stack(lst, axis=0).astype(np.float32)
+
+    tmp_c = cp.with_name(f".{cp.name}.tmp.{os.getpid()}.npz")
+    np.savez_compressed(tmp_c, **arrays_to_save)
+    os.replace(tmp_c, cp)
+    return rp, cp
+
+
+def discover_real_non_bread_recordings(
+    search_dirs: Sequence[Path | str],
+    *,
+    forbidden_holdout_shas: AbstractSet[str],
+    existing_registry_path: Optional[Path | str] = None,
+    existing_tensor_cache_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Discover and validate genuine raw `.npz` non-bread recordings (loose files, nested dirs, shift zips).
+
+    Matches WS-C (`negative_manifest.json`, `<NEG-*>.npz` + `<NEG-*>_meta.json`, `negative|<surface>`)
+    and QC monitor (`manifest.json`, `NEGATIVE_CATEGORY_PATTERNS`).
+    Strictly rejects synthetic/non-physical provenance, summary-only telemetry, corrupt `.npz`,
+    unlabelled files, and protected hard-surface sessions. Persists/merges with any existing
+    `non_bread_registry.json` so incremental QC runs never silently drop prior negatives.
+    """
+    persisted_recs: List[Dict[str, Any]] = []
+    tensors_by_sha: Dict[str, Dict[str, Dict[str, np.ndarray]]] = {}
+    if existing_registry_path is not None and Path(existing_registry_path).exists():
+        persisted_recs, tensors_by_sha = load_persisted_non_bread_registry(
+            existing_registry_path,
+            existing_tensor_cache_path,
+            forbidden_holdout_shas=forbidden_holdout_shas,
+        )
+
+    by_sha: Dict[str, Dict[str, Any]] = {}
+    for rec in persisted_recs:
+        sha = normalize_sha(rec.get("raw_tactile_sha256"))
+        if sha:
+            by_sha[sha] = dict(rec)
+
+    rejected_files: List[Dict[str, str]] = []
+    newly_discovered = 0
+
+    def _process_candidate(
+        *,
+        source_desc: str,
+        meta: Optional[Mapping[str, Any]],
+        open_npz: Callable[[], Any],
+        source_npz_path: Optional[str] = None,
+    ) -> None:
+        nonlocal newly_discovered
+        if _is_protected_hard_surface_path(source_desc):
+            rejected_files.append({"path": source_desc, "reason": "protected_hard_surface_session_excluded"})
+            return
+        if meta is None or not isinstance(meta, Mapping):
+            rejected_files.append({"path": source_desc, "reason": "unlabelled_file"})
+            return
+        synth_reason = _is_synthetic_or_non_physical_record(meta)
+        neg_lbl = classify_real_non_bread_label(meta)
+        if neg_lbl is None:
+            # Check if file had NO label at all vs is a bread episode
+            has_any_label = any(
+                str(meta.get(k) or "").strip()
+                for k in (
+                    "object_label", "ground_truth_label", "product_identity",
+                    "product_id", "joint_class", "negative_label", "label",
+                )
+            )
+            if not has_any_label:
+                rejected_files.append({"path": source_desc, "reason": "unlabelled_file"})
+            return
+        if synth_reason is not None:
+            rejected_files.append({"path": source_desc, "reason": f"synthetic_or_non_physical:{synth_reason}"})
+            return
+
+        # Reject summary-only or missing raw arrays
+        try:
+            with open_npz() as npz_d:
+                parsed, err = _extract_non_bread_npz_views(
+                    npz_d,
+                    meta,
+                    source_desc=source_desc,
+                    forbidden_holdout_shas=forbidden_holdout_shas,
+                )
+        except HoldoutLeakageError:
+            raise
+        except Exception as exc:
+            rejected_files.append({"path": source_desc, "reason": f"corrupt_or_invalid_npz:{exc}"})
+            return
+
+        if err is not None or parsed is None:
+            rejected_files.append({"path": source_desc, "reason": err or "corrupt_or_invalid_npz"})
+            return
+
+        sha = parsed["raw_tactile_sha256"]
+        if sha in by_sha and sha in tensors_by_sha:
+            return  # Deduplicated across reruns / archives
+
+        rec_out: Dict[str, Any] = {
+            "episode_id": str(
+                meta.get("episode_id")
+                or meta.get("negative_recording_id")
+                or Path(source_desc).stem
+            ).strip(),
+            "raw_tactile_sha256": sha,
+            "active_contact_tactile_sha256": parsed["active_contact_tactile_sha256"],
+            "negative_label": neg_lbl,
+            "is_bread": False,
+            "is_negative_control": True,
+            "source_provenance": str(meta.get("source_provenance") or "original_physical"),
+            "batch_id": str(meta.get("batch_id") or meta.get("session_id") or "UNKNOWN_NB_BATCH").strip(),
+            "session_id": str(meta.get("session_id") or "").strip(),
+            "calibration_id": str(meta.get("calibration_id") or meta.get("calibration_version") or "UNKNOWN_CAL").strip(),
+            "bakery": _extract_bakery(meta),
+            "operator": _extract_operator(meta),
+            "physical_specimen_id": str(meta.get("physical_specimen_id") or "").strip(),
+            "negative_specimen_id": str(
+                meta.get("negative_specimen_id")
+                or meta.get("object_instance_id")
+                or meta.get("specimen_group_id")
+                or ""
+            ).strip(),
+            "recorded_utc": extract_episode_utc_str(meta),
+            "n_fingers": parsed["n_fingers"],
+            "finger_names": parsed["finger_names"],
+            "device_mode": parsed["device_mode"],
+            "n_frames": parsed["n_frames"],
+            "source_desc": source_desc,
+            "source_npz_path": source_npz_path or "",
+        }
+        rec_out["cluster_key"] = assign_non_bread_cluster_key(rec_out)
+        by_sha[sha] = rec_out
+        tensors_by_sha[sha] = parsed["views_tensors"]
+        newly_discovered += 1
+
+    for raw_dir in search_dirs:
+        root = Path(raw_dir)
+        if not root.exists():
+            continue
+        if _is_protected_hard_surface_path(str(root)):
+            rejected_files.append({"path": str(root), "reason": "protected_hard_surface_session_excluded"})
+            continue
+
+        covered_npz_paths: Set[Path] = set()
+
+        # 1. Manifest files (negative_manifest.json and manifest.json)
+        for man_name in ("negative_manifest.json", "manifest.json"):
+            for mp in sorted(root.rglob(man_name)):
+                if _is_protected_hard_surface_path(str(mp)):
+                    rejected_files.append({"path": str(mp), "reason": "protected_hard_surface_session_excluded"})
+                    continue
+                try:
+                    man = json.loads(mp.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    rejected_files.append({"path": str(mp), "reason": f"corrupt_manifest:{exc}"})
+                    continue
+                if not isinstance(man, Mapping):
+                    continue
+                top_fn = list(man.get("finger_names") or [])
+                entries = list(man.get("episodes") or []) + list(man.get("recordings") or [])
+                for ep in entries:
+                    if not isinstance(ep, Mapping):
+                        continue
+                    rel_npz = str(ep.get("npz_file") or "").strip()
+                    rel_meta = str(ep.get("meta_file") or "").strip()
+                    merged_meta = dict(ep)
+                    if rel_meta and (mp.parent / rel_meta).exists():
+                        try:
+                            side_m = json.loads((mp.parent / rel_meta).read_text(encoding="utf-8"))
+                            if isinstance(side_m, Mapping):
+                                merged_meta = {**side_m, **merged_meta}
+                        except Exception:
+                            pass
+                    if not merged_meta.get("finger_names") and top_fn:
+                        merged_meta["finger_names"] = list(top_fn)
+                    if not rel_npz:
+                        # Manifest entry without an .npz file (summary-only)
+                        if classify_real_non_bread_label(merged_meta) is not None:
+                            rejected_files.append({
+                                "path": f"{mp}::{merged_meta.get('episode_id', 'unknown')}",
+                                "reason": "summary_only_telemetry_no_raw_npz",
+                            })
+                        continue
+                    npz_p = (mp.parent / rel_npz).resolve()
+                    covered_npz_paths.add(npz_p)
+                    if not npz_p.exists():
+                        if classify_real_non_bread_label(merged_meta) is not None:
+                            rejected_files.append({"path": str(npz_p), "reason": "corrupt_or_invalid_npz:missing_file"})
+                        continue
+                    # Also check sibling <stem>_meta.json if not already merged
+                    sib_meta = npz_p.with_name(f"{npz_p.stem}_meta.json")
+                    if sib_meta.exists() and not rel_meta:
+                        try:
+                            sm = json.loads(sib_meta.read_text(encoding="utf-8"))
+                            if isinstance(sm, Mapping):
+                                merged_meta = {**sm, **merged_meta}
+                        except Exception:
+                            pass
+                    _process_candidate(
+                        source_desc=str(npz_p),
+                        meta=merged_meta,
+                        open_npz=lambda p=npz_p: np.load(p),
+                        source_npz_path=str(npz_p),
+                    )
+
+        # 2. Loose / nested .npz files not already covered by a manifest
+        for npz_p in sorted(root.rglob("*.npz")):
+            rp = npz_p.resolve()
+            if rp in covered_npz_paths:
+                continue
+            if _is_protected_hard_surface_path(str(npz_p)):
+                rejected_files.append({"path": str(npz_p), "reason": "protected_hard_surface_session_excluded"})
+                continue
+            meta_obj: Optional[Dict[str, Any]] = None
+            for cand_m in (
+                npz_p.with_name(f"{npz_p.stem}_meta.json"),
+                npz_p.with_suffix(".json"),
+            ):
+                if cand_m.exists():
+                    try:
+                        loaded = json.loads(cand_m.read_text(encoding="utf-8"))
+                        if isinstance(loaded, Mapping):
+                            meta_obj = dict(loaded)
+                            break
+                    except Exception:
+                        meta_obj = None
+            _process_candidate(
+                source_desc=str(npz_p),
+                meta=meta_obj,
+                open_npz=lambda p=npz_p: np.load(p),
+                source_npz_path=str(npz_p),
+            )
+
+        # 3. Summary-only telemetry files (.jsonl) — explicitly rejected as non-bread evidence
+        for jl in sorted(root.rglob("*.jsonl")):
+            if _is_protected_hard_surface_path(str(jl)):
+                rejected_files.append({"path": str(jl), "reason": "protected_hard_surface_session_excluded"})
+            elif jl.name not in ("corrections.jsonl", "negative_collection_events.jsonl"):
+                rejected_files.append({"path": str(jl), "reason": "summary_only_telemetry_no_raw_npz"})
+
+        # 4. Shift .zip archives (manifests + loose .npz inside zips)
+        for zp in sorted(root.rglob("*.zip")):
+            if _is_protected_hard_surface_path(str(zp)):
+                rejected_files.append({"path": str(zp), "reason": "protected_hard_surface_session_excluded"})
+                continue
+            try:
+                with zipfile.ZipFile(zp, "r") as zf:
+                    names = zf.namelist()
+                    name_set = set(names)
+                    covered_members: Set[str] = set()
+
+                    for man_base in ("negative_manifest.json", "manifest.json"):
+                        man_members = [n for n in names if n.endswith(man_base)]
+                        for mn in man_members:
+                            prefix = mn[: -len(man_base)]
+                            try:
+                                man = json.loads(zf.read(mn).decode("utf-8"))
+                            except Exception:
+                                continue
+                            if not isinstance(man, Mapping):
+                                continue
+                            top_fn = list(man.get("finger_names") or [])
+                            entries = list(man.get("episodes") or []) + list(man.get("recordings") or [])
+                            for ep in entries:
+                                if not isinstance(ep, Mapping):
+                                    continue
+                                merged_meta = dict(ep)
+                                rel_meta = str(ep.get("meta_file") or "").lstrip("./")
+                                meta_member = f"{prefix}{rel_meta}" if (prefix and rel_meta) else rel_meta
+                                if meta_member and meta_member in name_set:
+                                    try:
+                                        sm = json.loads(zf.read(meta_member).decode("utf-8"))
+                                        if isinstance(sm, Mapping):
+                                            merged_meta = {**sm, **merged_meta}
+                                    except Exception:
+                                        pass
+                                if not merged_meta.get("finger_names") and top_fn:
+                                    merged_meta["finger_names"] = list(top_fn)
+                                rel_npz = str(ep.get("npz_file") or "").lstrip("./")
+                                if not rel_npz:
+                                    continue
+                                npz_member = f"{prefix}{rel_npz}" if prefix else rel_npz
+                                covered_members.add(npz_member)
+                                if npz_member not in name_set:
+                                    if classify_real_non_bread_label(merged_meta) is not None:
+                                        rejected_files.append({
+                                            "path": f"{zp}::{npz_member}",
+                                            "reason": "corrupt_or_invalid_npz:missing_zip_member",
+                                        })
+                                    continue
+                                raw_bytes = zf.read(npz_member)
+                                _process_candidate(
+                                    source_desc=f"{zp}::{npz_member}",
+                                    meta=merged_meta,
+                                    open_npz=lambda b=raw_bytes: np.load(io.BytesIO(b)),
+                                )
+
+                    for mem in sorted(n for n in names if n.endswith(".npz")):
+                        if mem in covered_members:
+                            continue
+                        stem_no_ext = mem[:-4]
+                        meta_obj = None
+                        for m_cand in (f"{stem_no_ext}_meta.json", f"{stem_no_ext}.json"):
+                            if m_cand in name_set:
+                                try:
+                                    loaded = json.loads(zf.read(m_cand).decode("utf-8"))
+                                    if isinstance(loaded, Mapping):
+                                        meta_obj = dict(loaded)
+                                        break
+                                except Exception:
+                                    pass
+                        raw_bytes = zf.read(mem)
+                        _process_candidate(
+                            source_desc=f"{zp}::{mem}",
+                            meta=meta_obj,
+                            open_npz=lambda b=raw_bytes: np.load(io.BytesIO(b)),
+                        )
+            except HoldoutLeakageError:
+                raise
+            except Exception as exc:
+                rejected_files.append({"path": str(zp), "reason": f"corrupt_zip:{exc}"})
+
+    ordered_recs = sorted(
+        by_sha.values(),
+        key=lambda r: (str(r.get("device_mode")), str(r.get("negative_label")), str(r.get("raw_tactile_sha256"))),
+    )
+    by_mode_counts: Dict[str, Dict[str, Any]] = {}
+    for vname in _NON_BREAD_TENSOR_VIEWS:
+        v_recs = [r for r in ordered_recs if vname in tensors_by_sha.get(r["raw_tactile_sha256"], {})]
+        cids = [r["cluster_key"] for r in v_recs]
+        by_mode_counts[vname] = {
+            "status": "MEASURED" if v_recs else "BLOCKED",
+            "n_episodes": len(v_recs),
+            "n_clusters": len(set(cids)),
+            "n_batches": len({r.get("batch_id") for r in v_recs}),
+            "label_counts": dict(sorted(Counter(r.get("negative_label") for r in v_recs).items())),
+        }
+
+    return {
+        "status": "MEASURED" if ordered_recs else "BLOCKED",
+        "reason": (
+            f"Discovered {len(ordered_recs)} genuine raw .npz non-bread episodes across "
+            f"{len({r['cluster_key'] for r in ordered_recs})} independent specimen/batch clusters."
+            if ordered_recs
+            else (
+                "P1-3 BLOCKED: No genuine raw .npz non-bread recordings discovered yet. "
+                "Synthetic Gaussian-noise probes are non-qualifying and do NOT count toward "
+                "YC Section 11 >=90% non-bread rejection or unlock a demo recommendation."
+            )
+        ),
+        "n_valid_episodes": len(ordered_recs),
+        "n_clusters": len({r["cluster_key"] for r in ordered_recs}),
+        "n_batches": len({r.get("batch_id") for r in ordered_recs}),
+        "newly_discovered_count": int(newly_discovered),
+        "persisted_prior_count": int(len(persisted_recs)),
+        "by_device_mode": by_mode_counts,
+        "rejected_file_count": len(rejected_files),
+        "rejected_files": rejected_files,
+        "recordings": ordered_recs,
+        "tensors_by_sha": tensors_by_sha,
+    }
+
+
+def evaluate_real_non_bread_for_model(
+    predict_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, np.ndarray, float]],
+    *,
+    preprocessing: str,
+    non_bread_bundle: Optional[Mapping[str, Any]],
+    n_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
+    seed: int = DEFAULT_BOOTSTRAP_SEED,
+) -> Dict[str, Any]:
+    """Evaluate real raw `.npz` non-bread false acceptance & rejection with 95% cluster bootstrap CIs.
+
+    Strictly separates ``4F``, ``simulated_2F_index_middle``, and ``native_2F``, uses the model's
+    matching preprocessing (``defended`` vs ``raw``), and clusters by original specimen/batch.
+    """
+    if not non_bread_bundle or not non_bread_bundle.get("recordings"):
+        return {
+            "status": "BLOCKED",
+            "reason": "No genuine raw .npz non-bread recordings available.",
+            "by_device_mode": {
+                vname: {"status": "BLOCKED", "n_episodes": 0, "n_clusters": 0}
+                for vname in _NON_BREAD_TENSOR_VIEWS
+            },
+        }
+
+    recordings = list(non_bread_bundle["recordings"])
+    tensors_by_sha = non_bread_bundle.get("tensors_by_sha") or {}
+    suf = "def" if preprocessing == "defended" else "raw"
+
+    by_mode: Dict[str, Any] = {}
+    any_measured = False
+
+    for vname in _NON_BREAD_TENSOR_VIEWS:
+        v_recs = [
+            r for r in recordings
+            if vname in tensors_by_sha.get(r["raw_tactile_sha256"], {})
+        ]
+        if not v_recs:
+            by_mode[vname] = {"status": "BLOCKED", "n_episodes": 0, "n_clusters": 0}
+            continue
+        any_measured = True
+        Xp = np.stack([tensors_by_sha[r["raw_tactile_sha256"]][vname][f"Xp_{suf}"] for r in v_recs], axis=0)
+        Xs = np.stack([tensors_by_sha[r["raw_tactile_sha256"]][vname][f"Xs_{suf}"] for r in v_recs], axis=0)
+        Xsp = np.stack([tensors_by_sha[r["raw_tactile_sha256"]][vname][f"Xsp_{suf}"] for r in v_recs], axis=0)
+
+        probs, dists, is_ood, thr = predict_fn(Xp, Xs, Xsp)
+        sorted_p = np.sort(probs, axis=1)
+        cmax = sorted_p[:, -1]
+        margin = sorted_p[:, -1] - sorted_p[:, -2] if probs.shape[1] >= 2 else cmax
+        ood_b = np.asarray(is_ood, dtype=bool)
+        cids = [str(r["cluster_key"]) for r in v_recs]
+        ones = np.ones((len(v_recs),), dtype=np.float64)
+        ca, W = _build_cluster_bootstrap_weights(cids, n_resamples=n_resamples, seed=seed)
+
+        def _rate_ci(flags: np.ndarray) -> Dict[str, Any]:
+            return _cluster_bootstrap_ratio_fast(
+                flags.astype(np.float64), ones, ca, W, n_resamples=n_resamples, seed=seed
+            )
+
+        chal_rej = ood_b | (cmax < 0.50) | (margin < 0.10)
+        per_threshold: Dict[str, Dict[str, Any]] = {}
+        for tau in CONFIDENCE_THRESHOLDS:
+            rej_t = ood_b | (cmax < tau)
+            per_threshold[f"{tau:.2f}"] = {
+                "non_bread_rejection_rate": _rate_ci(rej_t),
+                "non_bread_false_acceptance_rate": _rate_ci(~rej_t),
+            }
+
+        by_label: Dict[str, Any] = {}
+        for lbl in sorted({str(r["negative_label"]) for r in v_recs}):
+            l_idx = [i for i, r in enumerate(v_recs) if str(r["negative_label"]) == lbl]
+            l_cids = [cids[i] for i in l_idx]
+            l_ca, l_W = _build_cluster_bootstrap_weights(l_cids, n_resamples=n_resamples, seed=seed)
+            l_ones = np.ones((len(l_idx),), dtype=np.float64)
+            l_ood = ood_b[l_idx]
+            by_label[lbl] = {
+                "n_episodes": len(l_idx),
+                "n_clusters": len(set(l_cids)),
+                "ood_only_rejection_rate": _cluster_bootstrap_ratio_fast(
+                    l_ood.astype(np.float64), l_ones, l_ca, l_W, n_resamples=n_resamples, seed=seed
+                ),
+                "ood_only_false_acceptance_rate": _cluster_bootstrap_ratio_fast(
+                    (~l_ood).astype(np.float64), l_ones, l_ca, l_W, n_resamples=n_resamples, seed=seed
+                ),
+            }
+
+        by_mode[vname] = {
+            "status": "MEASURED",
+            "preprocessing": preprocessing,
+            "n_episodes": len(v_recs),
+            "n_clusters": len(set(cids)),
+            "n_batches": len({r.get("batch_id") for r in v_recs}),
+            "ood_threshold": round(float(thr), 4),
+            "ood_only_rejection_rate": _rate_ci(ood_b),
+            "ood_only_false_acceptance_rate": _rate_ci(~ood_b),
+            "challenge_gate_rejection_rate": _rate_ci(chal_rej),
+            "challenge_gate_false_acceptance_rate": _rate_ci(~chal_rej),
+            "per_threshold": per_threshold,
+            "mean_conf": round(float(np.mean(cmax)), 4),
+            "max_conf": round(float(np.max(cmax)), 4),
+            "mean_ood_distance": round(float(np.mean(dists)), 4),
+            "by_label": by_label,
+        }
+
+    return {
+        "status": "MEASURED" if any_measured else "BLOCKED",
+        "preprocessing": preprocessing,
+        "by_device_mode": by_mode,
     }
 
 
@@ -2174,22 +3713,27 @@ def evaluate_section11_scorecard(
             continue
         ep = view_block["episode_level"]
         curve = view_block.get("coverage_vs_accuracy_curve", [])
-        nb = mres.get("non_bread_synthetic", {})
+        nb_real_mode = (
+            mres.get("non_bread_real", {})
+            .get("by_device_mode", {})
+            .get(primary_view, {})
+        )
+        nb_real_measured = nb_real_mode.get("status") == "MEASURED"
         overlap_flagged = bool(mres.get("gen5_overlap_flagged", False))
 
-        # Unconditional comparison (uses OOD-only gate for retention & non-bread rejection)
+        # Unconditional comparison: real raw .npz non-bread ONLY (synthetic probes NEVER qualify!)
         u_prod = _pt(ep.get("product_acc"))
         u_fresh = _pt(ep.get("blind_freshness_acc"))
         u_fresh_known = _pt(ep.get("known_sku_freshness_acc"))
         u_six = _pt(ep.get("six_class_acc"))
         u_bret = _pt(ep.get("ood_only_bread_retention"))
-        u_nbrej = nb.get("ood_only_rejection_rate")
+        u_nbrej = _pt(nb_real_mode.get("ood_only_rejection_rate")) if nb_real_measured else None
 
         u_checks = {
             "product_acc": bool(u_prod is not None and u_prod >= t_prod),
             "freshness_acc": bool(u_fresh is not None and u_fresh >= t_fresh),
             "six_class_acc": bool(u_six is not None and u_six >= t_six),
-            "non_bread_rejection": bool(u_nbrej is not None and u_nbrej >= t_nbrej),
+            "non_bread_rejection": bool(nb_real_measured and u_nbrej is not None and u_nbrej >= t_nbrej),
             "bread_retention": bool(u_bret is not None and u_bret >= t_bret),
         }
         u_all_pass = all(u_checks.values())
@@ -2197,17 +3741,23 @@ def evaluate_section11_scorecard(
         # Accepted-only comparison across all confidence thresholds [0.50..0.90] + OOD gate
         accepted_by_threshold: List[Dict[str, Any]] = []
         best_accepted: Optional[Dict[str, Any]] = None
+        real_per_thr = nb_real_mode.get("per_threshold", {}) if nb_real_measured else {}
         for row in curve:
             a_prod = _pt(row.get("accepted_product_acc"))
             a_fresh = _pt(row.get("accepted_blind_freshness_acc"))
             a_six = _pt(row.get("accepted_six_class_acc"))
             a_cov = _pt(row.get("coverage"))
-            a_nbrej = row.get("synthetic_non_bread_rejection_rate")
+            tau_key = f"{float(row['confidence_threshold']):.2f}"
+            a_nbrej = (
+                _pt(real_per_thr.get(tau_key, {}).get("non_bread_rejection_rate"))
+                if nb_real_measured
+                else None
+            )
             checks = {
                 "product_acc": bool(a_prod is not None and a_prod >= t_prod),
                 "freshness_acc": bool(a_fresh is not None and a_fresh >= t_fresh),
                 "six_class_acc": bool(a_six is not None and a_six >= t_six),
-                "non_bread_rejection": bool(a_nbrej is not None and a_nbrej >= t_nbrej),
+                "non_bread_rejection": bool(nb_real_measured and a_nbrej is not None and a_nbrej >= t_nbrej),
                 "bread_retention": bool(a_cov is not None and a_cov >= t_bret),
             }
             entry = {
@@ -2217,6 +3767,7 @@ def evaluate_section11_scorecard(
                 "freshness_acc": a_fresh,
                 "six_class_acc": a_six,
                 "non_bread_rejection": a_nbrej,
+                "non_bread_evidence_status": "MEASURED_REAL_NPZ" if nb_real_measured else "BLOCKED_NO_REAL_NON_BREAD_NPZ",
                 "bread_retention": a_cov,
                 "checks": checks,
                 "n_targets_passed": sum(checks.values()),
@@ -2241,11 +3792,16 @@ def evaluate_section11_scorecard(
             else None
         )
 
-        # Certification eligibility requires zero overlap contamination AND native_2F > 0
+        # Certification eligibility requires zero overlap contamination, real non-bread, AND native_2F > 0
         cert_blockers: List[str] = []
         if overlap_flagged:
             cert_blockers.append(
                 "Gen 5 pre-cutoff overlap on 358/475 independent_val episodes (not overlap-clean)"
+            )
+        if not nb_real_measured:
+            cert_blockers.append(
+                "P1-3 BLOCKED: real raw .npz non-bread recordings unavailable "
+                "(synthetic Gaussian-noise probes do not count toward >=90% target)"
             )
         if native_2f_n == 0:
             cert_blockers.append("Native 2F performance UNMEASURED (n=0)")
@@ -2258,6 +3814,7 @@ def evaluate_section11_scorecard(
             "view": primary_view,
             "gen5_overlap_flagged": overlap_flagged,
             "preprocessing": mres.get("preprocessing", "defended"),
+            "non_bread_evidence_status": "MEASURED_REAL_NPZ" if nb_real_measured else "BLOCKED_NO_REAL_NON_BREAD_NPZ",
             "unconditional": {
                 "metrics": {
                     "product_acc": u_prod,
@@ -2536,33 +4093,138 @@ def load_episodes_from_new_data_dir(
     *,
     forbidden_holdout_shas: AbstractSet[str],
 ) -> List[Dict[str, Any]]:
-    """Scan a worker ``--new-data-dir`` for newly landed episodes (enforcing holdout lockout)."""
+    """Scan a worker ``--new-data-dir`` for newly landed episodes (loose files, nested dirs, zips).
+
+    Discovers standard ``manifest.json``, WS-C ``negative_manifest.json``, loose ``.npz`` +
+    ``_meta.json`` files, and shift ``.zip`` archives while enforcing holdout lockout and
+    excluding protected hard-surface sessions.
+    """
     root = Path(new_data_dir)
     if not root.exists():
         raise FileNotFoundError(f"New data directory not found: {root}")
     episodes: List[Dict[str, Any]] = []
     seen_shas: Set[str] = set()
-    for mp in sorted(root.rglob("manifest.json")):
-        man = json.loads(mp.read_text(encoding="utf-8"))
-        top_fn = list(man.get("finger_names") or [])
-        for ep in man.get("episodes", []):
-            if not isinstance(ep, dict):
+    covered_npz: Set[Path] = set()
+
+    def _register_ep(rec_in: Mapping[str, Any], *, ctx: str, npz_path: Optional[Path] = None) -> None:
+        rec = dict(rec_in)
+        if "n_fingers" not in rec and rec.get("finger_names"):
+            rec["n_fingers"] = len(rec["finger_names"])
+        check_shas: List[str] = []
+        sha = normalize_sha(rec.get("raw_tactile_sha256"))
+        if sha:
+            check_shas.append(sha)
+        act_sha = extract_active_contact_sha(rec)
+        if act_sha:
+            check_shas.append(act_sha)
+        check_shas.extend(extract_parent_shas(rec))
+        if check_shas:
+            assert_no_holdout_leakage(check_shas, forbidden_holdout_shas, context=ctx)
+        if sha:
+            if sha in seen_shas:
+                return
+            seen_shas.add(sha)
+        if npz_path is not None and npz_path.exists():
+            rec["_npz_path"] = str(npz_path)
+            covered_npz.add(npz_path.resolve())
+        episodes.append(rec)
+
+    # 1. Manifest files (manifest.json & negative_manifest.json)
+    for man_name in ("manifest.json", "negative_manifest.json"):
+        for mp in sorted(root.rglob(man_name)):
+            if _is_protected_hard_surface_path(str(mp)):
                 continue
-            rec = dict(ep)
-            if not rec.get("finger_names") and top_fn:
-                rec["finger_names"] = list(top_fn)
-            if "n_fingers" not in rec and rec.get("finger_names"):
-                rec["n_fingers"] = len(rec["finger_names"])
-            sha = normalize_sha(rec.get("raw_tactile_sha256"))
-            if sha:
-                assert_no_holdout_leakage([sha], forbidden_holdout_shas, context=f"new_data_dir:{mp}")
-                if sha in seen_shas:
+            man = json.loads(mp.read_text(encoding="utf-8"))
+            if not isinstance(man, Mapping):
+                continue
+            top_fn = list(man.get("finger_names") or [])
+            for ep in list(man.get("episodes") or []) + list(man.get("recordings") or []):
+                if not isinstance(ep, Mapping):
                     continue
-                seen_shas.add(sha)
-            rel = str(rec.get("npz_file") or "")
-            if rel and (mp.parent / rel).exists():
-                rec["_npz_path"] = str(mp.parent / rel)
-            episodes.append(rec)
+                rec = dict(ep)
+                rel_meta = str(rec.get("meta_file") or "")
+                if rel_meta and (mp.parent / rel_meta).exists():
+                    try:
+                        sm = json.loads((mp.parent / rel_meta).read_text(encoding="utf-8"))
+                        if isinstance(sm, Mapping):
+                            rec = {**sm, **rec}
+                    except Exception:
+                        pass
+                if not rec.get("finger_names") and top_fn:
+                    rec["finger_names"] = list(top_fn)
+                rel = str(rec.get("npz_file") or "")
+                npz_p = (mp.parent / rel) if rel else None
+                _register_ep(rec, ctx=f"new_data_dir:{mp}", npz_path=npz_p)
+
+    # 2. Loose .npz + sibling _meta.json / .json not already indexed
+    for npz_p in sorted(root.rglob("*.npz")):
+        if npz_p.resolve() in covered_npz or _is_protected_hard_surface_path(str(npz_p)):
+            continue
+        meta_obj: Optional[Dict[str, Any]] = None
+        for cand_m in (npz_p.with_name(f"{npz_p.stem}_meta.json"), npz_p.with_suffix(".json")):
+            if cand_m.exists():
+                try:
+                    loaded = json.loads(cand_m.read_text(encoding="utf-8"))
+                    if isinstance(loaded, Mapping):
+                        meta_obj = dict(loaded)
+                        break
+                except Exception:
+                    pass
+        if meta_obj is None:
+            continue
+        if not normalize_sha(meta_obj.get("raw_tactile_sha256")):
+            try:
+                with np.load(npz_p) as d:
+                    if "tactile_taxels" in d.files and "resultant_wrench" in d.files:
+                        meta_obj["raw_tactile_sha256"] = compute_raw_tactile_sha256(
+                            d["tactile_taxels"], d["resultant_wrench"]
+                        )
+                        meta_obj["active_contact_tactile_sha256"] = compute_active_contact_tactile_sha256(
+                            d["tactile_taxels"], d["resultant_wrench"]
+                        )
+            except Exception:
+                pass
+        _register_ep(meta_obj, ctx=f"new_data_dir:{npz_p}", npz_path=npz_p)
+
+    # 3. Shift .zip archives
+    for zp in sorted(root.rglob("*.zip")):
+        if _is_protected_hard_surface_path(str(zp)):
+            continue
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                names = zf.namelist()
+                name_set = set(names)
+                for man_base in ("manifest.json", "negative_manifest.json"):
+                    for mn in [n for n in names if n.endswith(man_base)]:
+                        prefix = mn[: -len(man_base)]
+                        try:
+                            man = json.loads(zf.read(mn).decode("utf-8"))
+                        except Exception:
+                            continue
+                        if not isinstance(man, Mapping):
+                            continue
+                        top_fn = list(man.get("finger_names") or [])
+                        for ep in list(man.get("episodes") or []) + list(man.get("recordings") or []):
+                            if not isinstance(ep, Mapping):
+                                continue
+                            rec = dict(ep)
+                            rel_meta = str(rec.get("meta_file") or "").lstrip("./")
+                            mm = f"{prefix}{rel_meta}" if (prefix and rel_meta) else rel_meta
+                            if mm and mm in name_set:
+                                try:
+                                    sm = json.loads(zf.read(mm).decode("utf-8"))
+                                    if isinstance(sm, Mapping):
+                                        rec = {**sm, **rec}
+                                except Exception:
+                                    pass
+                            if not rec.get("finger_names") and top_fn:
+                                rec["finger_names"] = list(top_fn)
+                            _register_ep(rec, ctx=f"new_data_dir:{zp}::{mn}")
+        except HoldoutLeakageError:
+            raise
+        except Exception:
+            continue
+
     return episodes
 
 
@@ -2723,6 +4385,8 @@ def run_evaluation_suite(
     historical_batch_ids: AbstractSet[str],
     tacnet_models: Optional[Mapping[str, TacNetV2]] = None,
     prospective_episodes: Optional[Sequence[Mapping[str, Any]]] = None,
+    existing_rule_path: Optional[Path | str] = None,
+    non_bread_bundle: Optional[Mapping[str, Any]] = None,
     hard_surface_jsonl: Optional[Path | str] = None,
     n_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
     seed: int = DEFAULT_BOOTSTRAP_SEED,
@@ -2745,10 +4409,25 @@ def run_evaluation_suite(
     y_tr = np.array([CLASSES_6.index(str(r["joint_class"])) for r in train_rows], dtype=np.int64)
     y_va = np.array([CLASSES_6.index(str(r["joint_class"])) for r in val_rows], dtype=np.int64)
 
-    # Cluster grouping audit for train & val
+    # Cluster grouping audit & P1-4 dynamic cluster structure analysis for train & val
     tr_cluster_info = assign_cluster_keys(train_rows)
     va_cluster_info = assign_cluster_keys(val_rows)
     va_cids = va_cluster_info["cluster_keys"]
+    va_batch_ids = [str(r.get("batch_id") or "UNKNOWN_BATCH").strip() for r in val_rows]
+    tr_cluster_structure = analyze_cluster_structure(train_rows, tr_cluster_info)
+    va_cluster_structure = analyze_cluster_structure(val_rows, va_cluster_info)
+
+    # Precompute batch-level bootstrap weights (optional cross-batch resampling diagnostic)
+    batch_c_arrays, batch_W = _build_cluster_bootstrap_weights(
+        va_batch_ids, n_resamples=n_resamples, seed=seed
+    )
+    ones_va = np.ones((len(y_va),), dtype=np.float64)
+    y_va_sku = np.array(
+        [SKU_NAMES.index(CLASSES_6[int(c)].split("|", 1)[0]) for c in y_va], dtype=np.int64
+    )
+    y_va_fresh = np.array(
+        [1 if CLASSES_6[int(c)].endswith("|verified_fresh") else 0 for c in y_va], dtype=np.int64
+    )
 
     # Post-cutoff (strictly unseen by Gen 5) mask on val
     val_post_mask = np.array([bool(r.get("is_post_gen5_cutoff", False)) for r in val_rows], dtype=bool)
@@ -2764,16 +4443,30 @@ def run_evaluation_suite(
     )
     cids_p4_va = [va_cids[i] for i in p4_val_rel_idx]
 
-    # Prospective reservation rule (checks all known val + any newly landed prospective episodes)
+    # Prospective reservation rule (checks all historical + newly landed + real non-bread episodes, sticky across reruns)
     reservation_inputs: List[Mapping[str, Any]] = list(train_rows) + list(val_rows)
     if prospective_episodes:
         reservation_inputs.extend(prospective_episodes)
+    if non_bread_bundle and non_bread_bundle.get("recordings"):
+        existing_in_shas = {
+            normalize_sha(r.get("raw_tactile_sha256"))
+            for r in reservation_inputs
+            if normalize_sha(r.get("raw_tactile_sha256"))
+        }
+        for nb_rec in non_bread_bundle["recordings"]:
+            nb_sha = normalize_sha(nb_rec.get("raw_tactile_sha256"))
+            if nb_sha and nb_sha not in existing_in_shas:
+                reservation_inputs.append(nb_rec)
+                existing_in_shas.add(nb_sha)
+
     prospective_rule = reserve_prospective_batches(
         reservation_inputs,
         historical_manifest_shas=historical_manifest_shas,
         cutoff_utc=DEFAULT_PROSPECTIVE_CUTOFF_UTC,
         historical_batch_ids=historical_batch_ids,
         forbidden_holdout_shas=forbidden_holdout_shas,
+        existing_rule_path=existing_rule_path,
+        historical_manifest_p6_sha256=p6_sha256,
     )
 
     # Count native 2F episodes strictly separately from Simulated 2F
@@ -2784,7 +4477,7 @@ def run_evaluation_suite(
         if a["assigned_split"] == PROSPECTIVE_SPLIT_NAME and a["device_mode"] == "native_2F"
     )
 
-    # Synthetic empty-pinch probes (defended & raw)
+    # Synthetic empty-pinch probes (defended & raw — explicitly non-qualifying!)
     emp_def_xp, emp_def_xs, emp_def_xsp = build_synthetic_empty_pinch_probes(defended=True)
     emp_raw_xp, emp_raw_xs, emp_raw_xsp = build_synthetic_empty_pinch_probes(defended=False)
 
@@ -2807,6 +4500,36 @@ def run_evaluation_suite(
 
     model_results: Dict[str, Any] = {}
 
+    def _batch_bootstrap_4f(p_4f: np.ndarray) -> Dict[str, Any]:
+        preds = np.argmax(p_4f, axis=1).astype(np.int64)
+        p_sku, p_fb, p_fk = _probs_to_sku_and_fresh(p_4f, CLASSES_6, SKU_NAMES)
+        pred_sku = np.argmax(p_sku, axis=1).astype(np.int64)
+        pred_fb = (p_fb >= 0.5).astype(np.int64)
+        pred_fk = np.array(
+            [1 if p_fk[SKU_NAMES[int(y_va_sku[i])]][i] >= 0.5 else 0 for i in range(len(y_va))],
+            dtype=np.int64,
+        )
+        return {
+            "bootstrap_unit": "batch_id",
+            "n_batches": len(batch_c_arrays),
+            "six_class_acc": _cluster_bootstrap_ratio_fast(
+                (y_va == preds).astype(np.float64), ones_va, batch_c_arrays, batch_W,
+                n_resamples=n_resamples, seed=seed,
+            ),
+            "product_acc": _cluster_bootstrap_ratio_fast(
+                (y_va_sku == pred_sku).astype(np.float64), ones_va, batch_c_arrays, batch_W,
+                n_resamples=n_resamples, seed=seed,
+            ),
+            "blind_freshness_acc": _cluster_bootstrap_ratio_fast(
+                (y_va_fresh == pred_fb).astype(np.float64), ones_va, batch_c_arrays, batch_W,
+                n_resamples=n_resamples, seed=seed,
+            ),
+            "known_sku_freshness_acc": _cluster_bootstrap_ratio_fast(
+                (y_va_fresh == pred_fk).astype(np.float64), ones_va, batch_c_arrays, batch_W,
+                n_resamples=n_resamples, seed=seed,
+            ),
+        }
+
     def _assemble_model_entry(
         *,
         name: str,
@@ -2821,6 +4544,7 @@ def run_evaluation_suite(
         d_emp: np.ndarray,
         ood_emp: np.ndarray,
         ood_thr: float,
+        non_bread_real_eval: Dict[str, Any],
         extra_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         views_out: Dict[str, Any] = {}
@@ -2836,6 +4560,8 @@ def run_evaluation_suite(
                 empty_probs=p_emp,
                 empty_is_ood=ood_emp,
             )
+            if vname == "4F":
+                rep["batch_level_bootstrap"] = _batch_bootstrap_4f(vp)
             # Pre-cutoff overlap (358) vs strictly unseen post-cutoff (117) breakdown
             pre_block: Optional[Dict[str, Any]] = None
             post_block: Optional[Dict[str, Any]] = None
@@ -2920,6 +4646,7 @@ def run_evaluation_suite(
             ),
             "views": views_out,
             "unseen_group_slices": unseen_slices_out,
+            "non_bread_real": non_bread_real_eval,
             "non_bread_synthetic": summarize_synthetic_non_bread_probes(
                 p_emp, d_emp, ood_emp, ood_thr
             ),
@@ -2964,6 +4691,13 @@ def run_evaluation_suite(
                     pemp, demp, oodemp, _ = predict_tacnet_v2_batch(
                         model, emp_raw_xp, emp_raw_xs, emp_raw_xsp
                     )
+                nb_real_eval = evaluate_real_non_bread_for_model(
+                    lambda xp, xs, xsp, m=model: predict_tacnet_v2_batch(m, xp, xs, xsp),
+                    preprocessing=prep,
+                    non_bread_bundle=non_bread_bundle,
+                    n_resamples=n_resamples,
+                    seed=seed,
+                )
                 model_results[entry_name] = _assemble_model_entry(
                     name=entry_name,
                     family="tacnet_v2",
@@ -2977,6 +4711,7 @@ def run_evaluation_suite(
                     d_emp=demp,
                     ood_emp=oodemp,
                     ood_thr=thr,
+                    non_bread_real_eval=nb_real_eval,
                     extra_meta={
                         "model_banner": model.model_banner,
                         "model_sha256": model.model_sha256 or model.canonical_model_sha256(),
@@ -2992,6 +4727,13 @@ def run_evaluation_suite(
         p4f, _, ood4f, thr = clf.predict_proba_and_ood(va_xp_4f)
         pim, _, oodim, _ = clf.predict_proba_and_ood(va_xp_im)
         pemp, demp, oodemp, _ = clf.predict_proba_and_ood(emp_xp)
+        nb_real_eval = evaluate_real_non_bread_for_model(
+            lambda xp, _xs, _xsp, c=clf: c.predict_proba_and_ood(xp),
+            preprocessing=prep,
+            non_bread_bundle=non_bread_bundle,
+            n_resamples=n_resamples,
+            seed=seed,
+        )
         fam = "hierarchical_two_stage" if cname.startswith("Hierarchical_") else "classical_flat6"
         model_results[cname] = _assemble_model_entry(
             name=cname,
@@ -3006,6 +4748,7 @@ def run_evaluation_suite(
             d_emp=demp,
             ood_emp=oodemp,
             ood_thr=thr,
+            non_bread_real_eval=nb_real_eval,
             extra_meta={
                 "masked_phys_indices": list(MASKED_PHYS_INDICES),
                 "masked_phys_feature_names": list(MASKED_PHYS_FEATURE_NAMES),
@@ -3019,6 +4762,43 @@ def run_evaluation_suite(
         if hard_surface_jsonl is not None
         else {"status": "NOT_PROVIDED", "tuning_policy": "READ_ONLY_NEVER_TUNED"}
     )
+
+    # P1-3 real non-bread summary (strictly BLOCKED until genuine raw .npz recordings exist)
+    if non_bread_bundle is not None:
+        p1_3_summary = {
+            "status": str(non_bread_bundle.get("status") or "BLOCKED"),
+            "reason": str(non_bread_bundle.get("reason") or ""),
+            "n_valid_episodes": int(non_bread_bundle.get("n_valid_episodes", 0)),
+            "n_clusters": int(non_bread_bundle.get("n_clusters", 0)),
+            "n_batches": int(non_bread_bundle.get("n_batches", 0)),
+            "newly_discovered_count": int(non_bread_bundle.get("newly_discovered_count", 0)),
+            "persisted_prior_count": int(non_bread_bundle.get("persisted_prior_count", 0)),
+            "by_device_mode": dict(non_bread_bundle.get("by_device_mode") or {}),
+            "rejected_file_count": int(non_bread_bundle.get("rejected_file_count", 0)),
+            "rejected_files": list(non_bread_bundle.get("rejected_files") or []),
+            "synthetic_probes_qualify": False,
+        }
+    else:
+        p1_3_summary = {
+            "status": "BLOCKED",
+            "reason": (
+                "P1-3 BLOCKED: No genuine raw .npz non-bread recordings discovered yet. "
+                "Synthetic Gaussian-noise probes are labelled synthetic and do NOT count "
+                "toward the >=90% non-bread rejection target or unlock a demo recommendation."
+            ),
+            "n_valid_episodes": 0,
+            "n_clusters": 0,
+            "n_batches": 0,
+            "newly_discovered_count": 0,
+            "persisted_prior_count": 0,
+            "by_device_mode": {
+                vname: {"status": "BLOCKED", "n_episodes": 0, "n_clusters": 0, "n_batches": 0, "label_counts": {}}
+                for vname in _NON_BREAD_TENSOR_VIEWS
+            },
+            "rejected_file_count": 0,
+            "rejected_files": [],
+            "synthetic_probes_qualify": False,
+        }
 
     # Identify which SKUs have BOTH fresh and stale batch-disjoint between train and val
     tr_cls_batches: Dict[str, Set[str]] = defaultdict(set)
@@ -3054,6 +4834,11 @@ def run_evaluation_suite(
         batch_disjoint_skus=batch_disjoint_skus,
     )
 
+    tr_audit_out = {k: v for k, v in tr_cluster_info.items() if k not in ("cluster_keys", "cluster_tuples")}
+    tr_audit_out["cluster_structure"] = tr_cluster_structure
+    va_audit_out = {k: v for k, v in va_cluster_info.items() if k not in ("cluster_keys", "cluster_tuples")}
+    va_audit_out["cluster_structure"] = va_cluster_structure
+
     return {
         "schema": "paxini_ws_d_specimen_eval_v1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -3071,17 +4856,21 @@ def run_evaluation_suite(
             "native_2f_status": (
                 "UNMEASURED (n=0)" if native_2f_val_count == 0 else f"MEASURED (n={native_2f_val_count})"
             ),
+            "p1_3_non_bread_status": p1_3_summary["status"],
             "promote_candidate": False,
         },
         "cluster_grouping_audit": {
-            "train": {k: v for k, v in tr_cluster_info.items() if k not in ("cluster_keys", "cluster_tuples")},
-            "independent_val": {k: v for k, v in va_cluster_info.items() if k not in ("cluster_keys", "cluster_tuples")},
+            "train": tr_audit_out,
+            "independent_val": va_audit_out,
         },
+        "cluster_structure_audit": va_cluster_structure,
+        "p1_3_non_bread_real": p1_3_summary,
         "prospective_reservation_summary": {
             "cutoff_utc": prospective_rule["cutoff_utc"],
             "prospective_split_name": prospective_rule["prospective_split_name"],
             "train_eligible_prospective_count": 0,
             "prospective_eval_jan1_3_count": prospective_rule["prospective_eval_jan1_3_count"],
+            "sticky_retained_count": int(prospective_rule.get("sticky_retained_count", 0)),
             "prospective_group_count": prospective_rule["prospective_group_count"],
             "prospective_groups": prospective_rule["prospective_groups"],
         },
@@ -3103,6 +4892,8 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     """Render a clean, human-readable Markdown summary of the evaluation report."""
     proto = report["protocol"]
     c_val = report["cluster_grouping_audit"]["independent_val"]
+    c_struct = report.get("cluster_structure_audit") or c_val.get("cluster_structure") or {}
+    p13 = report.get("p1_3_non_bread_real") or {"status": "BLOCKED", "n_valid_episodes": 0, "n_clusters": 0}
     sc4 = report["section_11_scorecard_4f"]
     rec = sc4["recommendation"]
 
@@ -3115,6 +4906,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Bootstrap Unit:** `{proto['bootstrap_unit']}` (`n_resamples={proto['bootstrap_resamples']}`, `seed={proto['bootstrap_seed']}`)",
         f"- **Eval Cluster Grouping:** `{c_val['n_episodes']}` episodes -> `{c_val['n_clusters']}` clusters (`{c_val['grouping_basis_counts']}`)",
         f"- **Native 2F Status:** `{proto['native_2f_status']}` (strictly separate from Simulated 2F `Index-Tip + Middle-Tip` by name)",
+        f"- **P1-3 Real Non-Bread Status:** `{p13['status']}` (`n_valid_episodes={p13.get('n_valid_episodes', 0)}`, `n_clusters={p13.get('n_clusters', 0)}`; synthetic probes non-qualifying)",
         f"- **Promote Candidate:** `{proto['promote_candidate']}`",
         "",
     ]
@@ -3122,17 +4914,49 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         lines.append(f"> **Grouping Audit Warning:** {c_val['warning']}")
         lines.append("")
 
+    # Cluster Structure & CI Validity Caveats (P1-4)
+    if c_struct:
+        lines.extend([
+            "## Cluster Structure & CI Validity Caveats (P1-4)",
+            "",
+        ])
+        for stmt in c_struct.get("caveat_statements", []):
+            lines.append(f"- {stmt}")
+        lines.extend([
+            "",
+            "| Validation Batch | Short Label | Clusters (`batch_id, calibration_id`) | Share of Clusters | Episodes |",
+            "|---|---|---:|---:|---:|",
+        ])
+        for bid, binfo in (c_struct.get("clusters_per_batch") or {}).items():
+            lines.append(
+                f"| `{bid}` | `{binfo['short_label']}` | {binfo['n_clusters']} | "
+                f"{binfo['n_clusters']}/{c_struct['n_clusters']} ({binfo['share_of_clusters']*100:.1f}%) | "
+                f"{binfo['n_episodes']} |"
+            )
+        lines.extend([
+            "",
+            "| Class | Clusters | Batches | Episodes | Per-Class Recall CI Status |",
+            "|---|---:|---:|---:|---|",
+        ])
+        for cls_name, cinfo in (c_struct.get("clusters_per_class") or {}).items():
+            ci_st = "COLLAPSES TO POINT (1 cluster)" if cinfo["single_cluster_ci_degenerate"] else f"Within-session ({cinfo['n_clusters']} clusters, {cinfo['n_batches']} batch)"
+            lines.append(
+                f"| `{cls_name}` | {cinfo['n_clusters']} | {cinfo['n_batches']} | {cinfo['n_episodes']} | {ci_st} |"
+            )
+        lines.append("")
+
     # Table 1: 4F & Sim-2F Episode-Level & Cluster-Level Summary
     lines.extend([
         "## 1. Model Comparison (4F & Simulated-2F Index+Middle, 95% Cluster Bootstrap CIs)",
         "",
-        "| Model | Prep | Gen5 Overlap | 4F Ep 6-Cls Acc (95% CI) | 4F Cluster Mean-Prob Acc (95% CI) | 4F 3-SKU Acc | 4F Blind / Known-SKU Fresh | Sim-2F (I+M) 6-Cls Acc | Strict 4-Cls (4F) | Unseen Post-117 (4F) |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Model | Prep | Gen5 Overlap | 4F Ep 6-Cls Acc (95% CI) | 4F Batch-Boot 6-Cls (95% CI) | 4F Cluster Mean-Prob Acc (95% CI) | 4F 3-SKU Acc | 4F Blind / Known-SKU Fresh | Sim-2F (I+M) 6-Cls Acc | Strict 4-Cls (4F) | Unseen Post-117 (4F) |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for mname, mres in report["models"].items():
         v4 = mres["views"]["4F"]
         v2 = mres["views"]["simulated_2F_index_middle"]
         ep4 = v4["episode_level"]
+        bb4 = v4.get("batch_level_bootstrap", {}).get("six_class_acc")
         cl4 = v4["cluster_level"]["mean_probability"]
         ep2 = v2["episode_level"]
         s4 = v4["strict_4class_batch_disjoint"]
@@ -3144,7 +4968,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         ov = f"YES ({pre_n}/{tot_n})" if mres["gen5_overlap_flagged"] else "NO (clean)"
         lines.append(
             f"| `{mname}` | {mres['preprocessing']} | {ov} | {_fmt_ci(ep4['six_class_acc'])} | "
-            f"{_fmt_ci(cl4['six_class_acc'])} | {_fmt_ci(ep4['product_acc'])} | "
+            f"{_fmt_ci(bb4)} | {_fmt_ci(cl4['six_class_acc'])} | {_fmt_ci(ep4['product_acc'])} | "
             f"{_pt(ep4['blind_freshness_acc'])} / {_pt(ep4['known_sku_freshness_acc'])} | "
             f"{_fmt_ci(ep2['six_class_acc'])} | {s4_str} | {post_str} |"
         )
@@ -3184,16 +5008,17 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     lines.extend([
         "## 4. YC Section 11 Target Scorecard (4F Primary)",
         "",
-        "Targets: Product >= 90%, Freshness >= 80%, Six-Class >= 80%, Non-Bread Rejection >= 90%, Bread Retention >= 85%.",
+        "Targets: Product >= 90%, Freshness >= 80%, Six-Class >= 80%, Non-Bread Rejection >= 90% (real raw `.npz` ONLY; synthetic probes excluded), Bread Retention >= 85%.",
         "",
-        "| Model | Overlap | Uncond Verdict | Uncond Pass (x/5) | Best Accepted Gate (tau) | Accepted Cov | Accepted 6-Cls | Accepted Pass (x/5) | Cert Eligible |",
-        "|---|---|---|---:|---|---:|---:|---:|---|",
+        "| Model | Overlap | Real Non-Bread | Uncond Verdict | Uncond Pass (x/5) | Best Accepted Gate (tau) | Accepted Cov | Accepted 6-Cls | Accepted Pass (x/5) | Cert Eligible |",
+        "|---|---|---|---|---:|---|---:|---:|---:|---|",
     ])
     for mname, entry in sc4["per_model"].items():
         u = entry["unconditional"]
         ab = entry.get("accepted_only_best") or {}
+        nb_st = "MEASURED" if entry.get("non_bread_evidence_status") == "MEASURED_REAL_NPZ" else "BLOCKED"
         lines.append(
-            f"| `{mname}` | {'YES' if entry['gen5_overlap_flagged'] else 'NO'} | "
+            f"| `{mname}` | {'YES' if entry['gen5_overlap_flagged'] else 'NO'} | {nb_st} | "
             f"**{u['verdict']}** | {u['n_targets_passed']}/5 | "
             f"tau={ab.get('confidence_threshold', 'N/A')} | {ab.get('coverage', 'N/A')} | "
             f"{ab.get('six_class_acc', 'N/A')} | {ab.get('n_targets_passed', 0)}/5 | "
@@ -3201,9 +5026,37 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         )
     lines.append("")
 
-    # Section 5: Honest Demo-Scope Recommendation
+    # Section 5: Non-Bread Open-Set Evaluation (P1-3)
     lines.extend([
-        "## 5. Honest Demo-Scope Recommendation",
+        "## 5. Non-Bread Open-Set Evaluation (P1-3)",
+        "",
+        f"- **P1-3 Status:** `{p13['status']}` — {p13.get('reason', '')}",
+        f"- **Valid Real Raw `.npz` Negatives:** `{p13.get('n_valid_episodes', 0)}` episodes across `{p13.get('n_clusters', 0)}` specimen/batch clusters (rejected non-evidence files: `{p13.get('rejected_file_count', 0)}`)",
+        "- **Synthetic Gaussian-Noise Probes:** Labelled `synthetic_gaussian_noise_probe_non_qualifying`; NEVER counted toward `>=90%` non-bread target or demo recommendation.",
+        "",
+    ])
+    if p13.get("status") == "MEASURED":
+        lines.extend([
+            "| Model | Prep | 4F Real Rej / FA (95% CI) | Sim-2F Real Rej / FA (95% CI) | Native-2F Real Rej / FA (95% CI) |",
+            "|---|---|---:|---:|---:|",
+        ])
+        for mname, mres in report["models"].items():
+            nbm = (mres.get("non_bread_real") or {}).get("by_device_mode") or {}
+            cols = []
+            for vn in ("4F", "simulated_2F_index_middle", "native_2F"):
+                vb = nbm.get(vn) or {}
+                if vb.get("status") == "MEASURED":
+                    cols.append(
+                        f"{_fmt_ci(vb.get('ood_only_rejection_rate'))} / {_fmt_ci(vb.get('ood_only_false_acceptance_rate'))}"
+                    )
+                else:
+                    cols.append("BLOCKED (n=0)")
+            lines.append(f"| `{mname}` | {mres['preprocessing']} | {cols[0]} | {cols[1]} | {cols[2]} |")
+        lines.append("")
+
+    # Section 6: Honest Demo-Scope Recommendation
+    lines.extend([
+        "## 6. Honest Demo-Scope Recommendation",
         "",
         f"- **Recommended Scope:** `{rec['recommended_demo_scope']}`",
         f"- **Promote Any Candidate?** `NO`",
@@ -3211,13 +5064,13 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         "",
     ])
 
-    # Section 6: Prospective Jan 1-3 Reservation Rule Summary
+    # Section 7: Prospective Jan 1-3 Reservation Rule Summary
     pr = report["prospective_reservation_summary"]
     lines.extend([
-        "## 6. Prospective Jan 1-3, 2027 Reservation Rule",
+        "## 7. Prospective Jan 1-3, 2027 Reservation Rule",
         "",
         f"- **Cutoff UTC:** `{pr['cutoff_utc']}`",
-        f"- **Reserved Split:** `{pr['prospective_split_name']}` (`train_eligible_prospective_count={pr['train_eligible_prospective_count']}`)",
+        f"- **Reserved Split:** `{pr['prospective_split_name']}` (`train_eligible_prospective_count={pr['train_eligible_prospective_count']}`, `sticky_retained_count={pr.get('sticky_retained_count', 0)}`)",
         f"- **Reserved Episodes / Groups:** `{pr['prospective_eval_jan1_3_count']}` episodes across `{pr['prospective_group_count']}` `(batch_id, bakery, operator, device_mode)` groups.",
         "",
     ])

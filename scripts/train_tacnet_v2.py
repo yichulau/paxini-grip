@@ -19,14 +19,28 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import sys
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import zipfile
 
 import numpy as np
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from paxini_grip.blind_classifier import extract_episode_tensors
+from paxini_grip.episode_qc import (
+    compute_active_contact_tactile_sha256,
+    compute_raw_tactile_sha256,
+)
+from paxini_grip.specimen_eval import (
+    DEFAULT_P6_SPLIT_PATH,
+    DEFAULT_PROSPECTIVE_RULE_PATH,
+    EXPECTED_P6_SHA256,
+)
 from paxini_grip.tacnet_v2 import (
     DEFAULT_BAKERY_DISPLAY_NAMES,
     DEFAULT_BAKERY_JOINT_CLASSES,
@@ -40,6 +54,7 @@ from paxini_grip.tacnet_v2 import (
     extract_spatial_from_taxels,
 )
 from paxini_grip.task_training import load_task_samples_from_dataset_dirs
+from paxini_grip.training_protection import TrainingProtectionError, TrainingProtectionPolicy
 
 
 def _fit_temperature(logits: np.ndarray, y: np.ndarray) -> float:
@@ -243,140 +258,249 @@ def _eval_arrays(model, stats, Xp_v: np.ndarray, Xs_v: np.ndarray, Xsp_v: np.nda
     return lg.cpu().numpy(), z.cpu().numpy()
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Train & export Gen 5 Multi-View SWA TacNetV2 to pure-NumPy .npz")
-    parser.add_argument("--hf-dataset", default="YiChuLau/paxini-paper-bag-tactile-91hz")
-    parser.add_argument("--out", type=Path, default=Path("models/bakery_tacnet_v2.npz"))
-    parser.add_argument("--epochs", type=int, default=140)
-    parser.add_argument("--swa-start", type=int, default=110)
-    parser.add_argument("--generation", type=int, default=5)
-    parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+def load_protected_tacnet_v2_dataset(
+    ds_dirs: Sequence[Path],
+    *,
+    policy: TrainingProtectionPolicy,
+    classes: Sequence[str] = DEFAULT_BAKERY_JOINT_CLASSES,
+) -> Dict[str, Any]:
+    """Load, strictly guard, and extract multi-view TacNetV2 arrays (fail-closed on any violation).
+
+    Enforces ``policy`` BOTH inside the shared ``load_task_samples_from_dataset_dirs`` loader
+    AND via an entry-point mandatory guard before any feature/CV/model fitting.
+    """
+    samples, load_summary = load_task_samples_from_dataset_dirs(
+        ds_dirs,
+        allow_non_physical_provenance=False,
+        protection_policy=policy,
+        protection_mode="abort",
+    )
+    # Entry-point guard on all loaded samples
+    policy.assert_training_allowed(
+        samples,
+        record_getter=lambda s: s.record,
+        context="train_tacnet_v2.loaded_samples",
+        require_non_empty=True,
+    )
+
+    ds_dirs_sorted = sorted(
+        [Path(d) for d in ds_dirs],
+        key=lambda d: (d / "manifest.json").stat().st_size if (d / "manifest.json").exists() else 0,
+        reverse=True,
+    )
+    needed = set()
+    for s in samples:
+        r = s.record
+        em = r.get("training_eligibility_by_task") or {}
+        if em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible"):
+            key = f"{r.get('product_identity')}|{r.get('freshness')}"
+            if key in classes:
+                sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
+                if sha:
+                    needed.add(sha)
+
+    sha_to_npz: Dict[str, Path] = {}
+    for d in ds_dirs_sorted:
+        if len(sha_to_npz) >= len(needed):
+            break
+        try:
+            man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for ep in man.get("episodes", []):
+            if not isinstance(ep, dict):
+                continue
+            sha = str(ep.get("raw_tactile_sha256") or "").strip().lower()
+            if sha in needed and sha not in sha_to_npz:
+                rel = str(ep.get("npz_file") or "")
+                if rel and (d / rel).exists():
+                    sha_to_npz[sha] = d / rel
+
+    Xp_4f, Xs_4f, Xsp_4f = [], [], []
+    Xp_2f, Xs_2f, Xsp_2f = [], [], []
+    Xp_2fb, Xs_2fb, Xsp_2fb = [], [], []
+    y_list, g_list = [], []
+    selected_records: List[Dict[str, Any]] = []
+    for s in samples:
+        r = s.record
+        em = r.get("training_eligibility_by_task") or {}
+        if not (em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible")):
+            continue
+        key = f"{r.get('product_identity')}|{r.get('freshness')}"
+        sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
+        npz_p = sha_to_npz.get(sha)
+        if key not in classes or npz_p is None:
+            continue
+        with np.load(npz_p) as d:
+            ts = np.array(d["timestamps_s"])
+            tax = np.array(d["tactile_taxels"])
+            wr = np.array(d["resultant_wrench"])
+            met = np.array(d["contact_metrics"]) if "contact_metrics" in d.files else None
+        if tax.ndim != 4 or tax.shape[1] < 2:
+            continue
+
+        # Re-verify true array hashes directly against policy before extracting derivative views
+        rec_verify = dict(r)
+        rec_verify["raw_tactile_sha256"] = compute_raw_tactile_sha256(tax, wr)
+        act_sha = compute_active_contact_tactile_sha256(tax, wr)
+        if act_sha:
+            rec_verify["active_contact_tactile_sha256"] = act_sha
+        policy.assert_training_allowed([rec_verify], context=f"train_tacnet_v2.npz:{npz_p.name}")
+
+        sp4, ex4 = extract_spatial_from_taxels(tax, wr)
+        Xp_4f.append(np.concatenate([np.asarray(s.tensors.x_phys, dtype=np.float32), ex4], axis=0))
+        Xs_4f.append(np.asarray(s.tensors.x_seq, dtype=np.float32))
+        Xsp_4f.append(sp4)
+
+        f_peaks = np.maximum(tax[:, :, :, 2], 0.0).sum(axis=2).max(axis=0)
+        top2 = sorted(np.argsort(f_peaks)[-2:].tolist())
+        ep2 = extract_episode_tensors(
+            ts, tax[:, top2], wr[:, top2], met[:, top2] if met is not None and met.ndim == 3 else None
+        )
+        Xp_2f.append(np.concatenate([ep2.x_phys, ep2.x_extra_phys], axis=0))
+        Xs_2f.append(ep2.x_seq)
+        Xsp_2f.append(ep2.x_spatial)
+
+        if tax.shape[1] >= 3:
+            order = np.argsort(f_peaks)
+            alt2 = (
+                sorted([int(order[-1]), int(order[-3])])
+                if f_peaks[order[-3]] > 0.1 * f_peaks[order[-1]]
+                else [0, 1]
+            )
+        else:
+            alt2 = [0, 1]
+        ep2b = extract_episode_tensors(
+            ts, tax[:, alt2], wr[:, alt2], met[:, alt2] if met is not None and met.ndim == 3 else None
+        )
+        Xp_2fb.append(np.concatenate([ep2b.x_phys, ep2b.x_extra_phys], axis=0))
+        Xs_2fb.append(ep2b.x_seq)
+        Xsp_2fb.append(ep2b.x_spatial)
+
+        y_list.append(list(classes).index(key))
+        g_list.append(str(r.get("physical_specimen_id") or sha))
+        selected_records.append(rec_verify)
+
+    if not selected_records:
+        raise TrainingProtectionError(
+            "train_tacnet_v2 ABORT: 0 eligible allowed historical training episodes remain."
+        )
+
+    # Final mandatory pre-fit guard right before returning tensors for CV / fitting
+    pre_fit_audit = policy.assert_training_allowed(
+        selected_records,
+        context="train_tacnet_v2.pre_fit",
+        require_non_empty=True,
+    )
+
+    return {
+        "Xp_4f": np.nan_to_num(np.stack(Xp_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "Xs_4f": np.nan_to_num(np.stack(Xs_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "Xsp_4f": np.nan_to_num(np.stack(Xsp_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "Xp_2f": np.nan_to_num(np.stack(Xp_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "Xs_2f": np.nan_to_num(np.stack(Xs_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "Xsp_2f": np.nan_to_num(np.stack(Xsp_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "Xp_2fb": np.nan_to_num(np.stack(Xp_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "Xs_2fb": np.nan_to_num(np.stack(Xs_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "Xsp_2fb": np.nan_to_num(np.stack(Xsp_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32),
+        "y": np.asarray(y_list, dtype=np.int64),
+        "groups": np.asarray(g_list),
+        "selected_records": selected_records,
+        "load_summary": load_summary,
+        "protection_audit": pre_fit_audit,
+    }
+
+
+def run_train_tacnet_v2(
+    *,
+    dataset_dirs: Sequence[Path | str] = (),
+    hf_dataset: str = "YiChuLau/paxini-paper-bag-tactile-91hz",
+    out: Path | str = Path("models/bakery_tacnet_v2.npz"),
+    epochs: int = 140,
+    swa_start: int = 110,
+    generation: int = 5,
+    seed: int = 42,
+    ws_b_split_path: Path | str = REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
+    prospective_rule_path: Path | str = REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
+    expected_ws_b_sha256: str = EXPECTED_P6_SHA256,
+    n_cv_splits: int = 5,
+) -> Dict[str, Any]:
+    """Always-guarded TacNetV2 training entry point (fails closed before fitting or writing)."""
+    # 1. Always-on fail-closed protection policy verification FIRST (before any download/load/write)
+    policy = TrainingProtectionPolicy.load(
+        ws_b_split_path=ws_b_split_path,
+        prospective_rule_path=prospective_rule_path,
+        expected_ws_b_sha256=expected_ws_b_sha256,
+    )
+
+    classes = list(DEFAULT_BAKERY_JOINT_CLASSES)
+
+    with tempfile.TemporaryDirectory(prefix="paxini_tacnet_v2_") as td:
+        unpacked = Path(td)
+        ds_dirs: List[Path] = []
+        if dataset_dirs:
+            for item in dataset_dirs:
+                p = Path(item)
+                if p.is_file() and p.suffix.lower() == ".zip":
+                    out_d = unpacked / p.stem
+                    out_d.mkdir(parents=True, exist_ok=True)
+                    with zipfile.ZipFile(p, "r") as zf:
+                        zf.extractall(out_d)
+                    for mp in sorted(out_d.rglob("manifest.json")):
+                        ds_dirs.append(mp.parent)
+                elif p.exists():
+                    if (p / "manifest.json").exists():
+                        ds_dirs.append(p)
+                    else:
+                        for mp in sorted(p.rglob("manifest.json")):
+                            ds_dirs.append(mp.parent)
+        else:
+            from huggingface_hub import snapshot_download
+
+            t0 = time.time()
+            snap = Path(
+                snapshot_download(
+                    repo_id=hf_dataset,
+                    repo_type="dataset",
+                    allow_patterns=["shifts/*.zip", "shifts/*/*.zip"],
+                )
+            )
+            shift_zips = sorted(snap.glob("shifts/**/*.zip"))
+            print(f"Downloaded {len(shift_zips)} shift zips in {time.time() - t0:.1f}s")
+            for zp in shift_zips:
+                out_d = unpacked / zp.stem
+                out_d.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(zp, "r") as zf:
+                    zf.extractall(out_d)
+                for mp in sorted(out_d.rglob("manifest.json")):
+                    ds_dirs.append(mp.parent)
+
+        if not ds_dirs:
+            raise TrainingProtectionError("train_tacnet_v2 ABORT: no dataset directories discovered.")
+
+        ds = load_protected_tacnet_v2_dataset(ds_dirs, policy=policy, classes=classes)
+
+    Xp_4f_a, Xs_4f_a, Xsp_4f_a = ds["Xp_4f"], ds["Xs_4f"], ds["Xsp_4f"]
+    Xp_2f_a, Xs_2f_a, Xsp_2f_a = ds["Xp_2f"], ds["Xs_2f"], ds["Xsp_2f"]
+    Xp_2fb_a, Xs_2fb_a, Xsp_2fb_a = ds["Xp_2fb"], ds["Xs_2fb"], ds["Xsp_2fb"]
+    y = ds["y"]
+    groups = ds["groups"]
+    print(f"Dataset ready: {len(y)} eps ({len(set(groups.tolist()))} unique specimens) | counts={dict(Counter(y.tolist()))}")
+
+    # Mandatory pre-CV / pre-fit guard (runs BEFORE importing torch or fitting anything)
+    policy.assert_training_allowed(
+        ds["selected_records"],
+        context="train_tacnet_v2.pre_cv_and_fit",
+        require_non_empty=True,
+    )
 
     import torch
-    from huggingface_hub import snapshot_download
     from sklearn.metrics import accuracy_score, f1_score
     from sklearn.model_selection import StratifiedGroupKFold
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    t0 = time.time()
-    snap = Path(
-        snapshot_download(
-            repo_id=args.hf_dataset,
-            repo_type="dataset",
-            allow_patterns=["shifts/*.zip", "shifts/*/*.zip"],
-        )
-    )
-    shift_zips = sorted(snap.glob("shifts/**/*.zip"))
-    print(f"Downloaded {len(shift_zips)} shift zips in {time.time() - t0:.1f}s")
 
-    classes = list(DEFAULT_BAKERY_JOINT_CLASSES)
-    with tempfile.TemporaryDirectory(prefix="paxini_tacnet_v2_") as td:
-        unpacked = Path(td)
-        ds_dirs: List[Path] = []
-        for zp in shift_zips:
-            out_d = unpacked / zp.stem
-            out_d.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(zp, "r") as zf:
-                zf.extractall(out_d)
-            for mp in sorted(out_d.rglob("manifest.json")):
-                ds_dirs.append(mp.parent)
-
-        samples, _ = load_task_samples_from_dataset_dirs(ds_dirs, allow_non_physical_provenance=False)
-        ds_dirs_sorted = sorted(
-            ds_dirs,
-            key=lambda d: (d / "manifest.json").stat().st_size if (d / "manifest.json").exists() else 0,
-            reverse=True,
-        )
-        needed = set()
-        for s in samples:
-            r = s.record
-            em = r.get("training_eligibility_by_task") or {}
-            if em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible"):
-                key = f"{r.get('product_identity')}|{r.get('freshness')}"
-                if key in classes:
-                    sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
-                    if sha:
-                        needed.add(sha)
-
-        sha_to_npz: Dict[str, Path] = {}
-        for d in ds_dirs_sorted:
-            if len(sha_to_npz) >= len(needed):
-                break
-            try:
-                man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            for ep in man.get("episodes", []):
-                if not isinstance(ep, dict):
-                    continue
-                sha = str(ep.get("raw_tactile_sha256") or "").strip().lower()
-                if sha in needed and sha not in sha_to_npz:
-                    rel = str(ep.get("npz_file") or "")
-                    if rel and (d / rel).exists():
-                        sha_to_npz[sha] = d / rel
-
-        Xp_4f, Xs_4f, Xsp_4f = [], [], []
-        Xp_2f, Xs_2f, Xsp_2f = [], [], []
-        Xp_2fb, Xs_2fb, Xsp_2fb = [], [], []
-        y_list, g_list = [], []
-        for s in samples:
-            r = s.record
-            em = r.get("training_eligibility_by_task") or {}
-            if not (em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible")):
-                continue
-            key = f"{r.get('product_identity')}|{r.get('freshness')}"
-            sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
-            npz_p = sha_to_npz.get(sha)
-            if key not in classes or npz_p is None:
-                continue
-            with np.load(npz_p) as d:
-                ts = np.array(d["timestamps_s"])
-                tax = np.array(d["tactile_taxels"])
-                wr = np.array(d["resultant_wrench"])
-                met = np.array(d["contact_metrics"]) if "contact_metrics" in d.files else None
-            if tax.ndim != 4 or tax.shape[1] < 2:
-                continue
-
-            sp4, ex4 = extract_spatial_from_taxels(tax, wr)
-            Xp_4f.append(np.concatenate([np.asarray(s.tensors.x_phys, dtype=np.float32), ex4], axis=0))
-            Xs_4f.append(np.asarray(s.tensors.x_seq, dtype=np.float32))
-            Xsp_4f.append(sp4)
-
-            f_peaks = np.maximum(tax[:, :, :, 2], 0.0).sum(axis=2).max(axis=0)
-            top2 = sorted(np.argsort(f_peaks)[-2:].tolist())
-            ep2 = extract_episode_tensors(ts, tax[:, top2], wr[:, top2], met[:, top2] if met is not None and met.ndim == 3 else None)
-            Xp_2f.append(np.concatenate([ep2.x_phys, ep2.x_extra_phys], axis=0))
-            Xs_2f.append(ep2.x_seq)
-            Xsp_2f.append(ep2.x_spatial)
-
-            if tax.shape[1] >= 3:
-                order = np.argsort(f_peaks)
-                alt2 = sorted([int(order[-1]), int(order[-3])]) if f_peaks[order[-3]] > 0.1 * f_peaks[order[-1]] else [0, 1]
-            else:
-                alt2 = [0, 1]
-            ep2b = extract_episode_tensors(ts, tax[:, alt2], wr[:, alt2], met[:, alt2] if met is not None and met.ndim == 3 else None)
-            Xp_2fb.append(np.concatenate([ep2b.x_phys, ep2b.x_extra_phys], axis=0))
-            Xs_2fb.append(ep2b.x_seq)
-            Xsp_2fb.append(ep2b.x_spatial)
-
-            y_list.append(classes.index(key))
-            g_list.append(str(r.get("physical_specimen_id") or sha))
-
-    Xp_4f_a = np.nan_to_num(np.stack(Xp_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xs_4f_a = np.nan_to_num(np.stack(Xs_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xsp_4f_a = np.nan_to_num(np.stack(Xsp_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xp_2f_a = np.nan_to_num(np.stack(Xp_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xs_2f_a = np.nan_to_num(np.stack(Xs_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xsp_2f_a = np.nan_to_num(np.stack(Xsp_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xp_2fb_a = np.nan_to_num(np.stack(Xp_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xs_2fb_a = np.nan_to_num(np.stack(Xs_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xsp_2fb_a = np.nan_to_num(np.stack(Xsp_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    y = np.asarray(y_list, dtype=np.int64)
-    groups = np.asarray(g_list)
-    print(f"Dataset ready: {len(y)} eps ({len(set(g_list))} unique specimens) | counts={dict(Counter(y_list))}")
-
-    cv = StratifiedGroupKFold(n_splits=5)
+    cv = StratifiedGroupKFold(n_splits=int(n_cv_splits))
     oof_lg_4f = np.zeros((len(y), len(classes)), dtype=np.float32)
     oof_lg_2f = np.zeros((len(y), len(classes)), dtype=np.float32)
     ood_ratios: List[float] = []
@@ -385,7 +509,7 @@ def main() -> int:
             Xp_4f_a[tr], Xs_4f_a[tr], Xsp_4f_a[tr],
             Xp_2f_a[tr], Xs_2f_a[tr], Xsp_2f_a[tr],
             Xp_2fb_a[tr], Xs_2fb_a[tr], Xsp_2fb_a[tr],
-            y[tr], n_classes=len(classes), epochs=args.epochs, swa_start=args.swa_start, seed=args.seed + fold,
+            y[tr], n_classes=len(classes), epochs=epochs, swa_start=swa_start, seed=seed + fold,
         )
         lg4, z4 = _eval_arrays(mf, st, Xp_4f_a[va], Xs_4f_a[va], Xsp_4f_a[va], device)
         lg2, z2 = _eval_arrays(mf, st, Xp_2f_a[va], Xs_2f_a[va], Xsp_2f_a[va], device)
@@ -414,6 +538,8 @@ def main() -> int:
         known_fr = np.array([0 if probs[i, 2 * (y[i] // 2)] >= probs[i, 2 * (y[i] // 2) + 1] else 1 for i in range(len(y))])
         per_sku = {
             sn: round(float(accuracy_score((y % 2)[(y // 2) == si], known_fr[(y // 2) == si])), 4)
+            if np.any((y // 2) == si)
+            else None
             for si, sn in enumerate(("croissant", "soft_bun", "white_sandwich_bread"))
         }
         return {
@@ -434,7 +560,7 @@ def main() -> int:
         Xp_4f_a, Xs_4f_a, Xsp_4f_a,
         Xp_2f_a, Xs_2f_a, Xsp_2f_a,
         Xp_2fb_a, Xs_2fb_a, Xsp_2fb_a,
-        y, n_classes=len(classes), epochs=args.epochs, swa_start=args.swa_start, seed=args.seed,
+        y, n_classes=len(classes), epochs=epochs, swa_start=swa_start, seed=seed,
     )
     lg_a4, z_a4 = _eval_arrays(final_m, final_st, Xp_4f_a, Xs_4f_a, Xsp_4f_a, device)
     lg_a2, z_a2 = _eval_arrays(final_m, final_st, Xp_2f_a, Xs_2f_a, Xsp_2f_a, device)
@@ -456,15 +582,16 @@ def main() -> int:
     meta = {
         "schema": TACNET_V2_SCHEMA,
         "architecture": TACNET_V2_ARCH,
-        "model_generation": int(args.generation),
+        "model_generation": int(generation),
         "class_names": classes,
         "display_names": dict(DEFAULT_BAKERY_DISPLAY_NAMES),
         "qa_status_map": dict(DEFAULT_BAKERY_QA_STATUS),
         "spoken_templates": dict(DEFAULT_BAKERY_SPOKEN_TEMPLATES),
         "total_episodes": int(len(y)),
-        "unique_specimens": int(len(set(g_list))),
+        "unique_specimens": int(len(set(groups.tolist()))),
         "holdout_accuracy": m4["joint_6class_acc"],
         "training_recipe": "multiview_4f_2f_mixup_swa_unseen_ood_cal",
+        "protection_audit": ds["protection_audit"],
         "metrics": {
             **m4,
             "unseen_2f_metrics": m2,
@@ -479,8 +606,62 @@ def main() -> int:
     print(f"PyTorch vs Pure-NumPy max diff: 4F={diff4:.2e} | 2F={diff2:.2e}")
     assert max(diff4, diff2) < 1e-3
 
-    w_path, m_path = np_model.save(args.out)
+    w_path, m_path = np_model.save(Path(out))
     print(f"Saved {w_path} ({w_path.stat().st_size / 1024:.1f} KB) + {m_path}")
+    return {
+        "weights_path": str(w_path),
+        "meta_path": str(m_path),
+        "total_episodes": int(len(y)),
+        "metrics_4f": m4,
+        "metrics_2f": m2,
+        "protection_audit": ds["protection_audit"],
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train & export Gen 5 Multi-View SWA TacNetV2 to pure-NumPy .npz")
+    parser.add_argument("--hf-dataset", default="YiChuLau/paxini-paper-bag-tactile-91hz")
+    parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional local unpacked shift dir or .zip archive (repeatable; bypasses HF download).",
+    )
+    parser.add_argument("--out", type=Path, default=Path("models/bakery_tacnet_v2.npz"))
+    parser.add_argument("--epochs", type=int, default=140)
+    parser.add_argument("--swa-start", type=int, default=110)
+    parser.add_argument("--generation", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--ws-b-split",
+        type=Path,
+        default=REPO_ROOT / DEFAULT_P6_SPLIT_PATH,
+        help="Path to WS-B 6-class split manifest (SHA-256 strictly verified against locked f5e872b4).",
+    )
+    parser.add_argument(
+        "--prospective-rule",
+        type=Path,
+        default=REPO_ROOT / DEFAULT_PROSPECTIVE_RULE_PATH,
+        help="Path to prospective_reservation_rule.json (always enforced fail-closed).",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    run_train_tacnet_v2(
+        dataset_dirs=args.dataset_dir,
+        hf_dataset=args.hf_dataset,
+        out=args.out,
+        epochs=args.epochs,
+        swa_start=args.swa_start,
+        generation=args.generation,
+        seed=args.seed,
+        ws_b_split_path=args.ws_b_split,
+        prospective_rule_path=args.prospective_rule,
+        expected_ws_b_sha256=EXPECTED_P6_SHA256,
+    )
     return 0
 
 

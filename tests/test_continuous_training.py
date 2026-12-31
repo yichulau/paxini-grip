@@ -12,6 +12,7 @@ from paxini_grip.cli import build_parser
 from paxini_grip.dataset_recorder import VisuoTactileDatasetRecorder
 from paxini_grip.hf_sync import load_hf_repo_config, pack_shift_archive, unpack_shift_archives
 from scripts.continuous_train import run_continuous_training
+from tests._training_protection_helpers import build_test_protection_kwargs
 
 
 def _synth_episode(n_fingers: int, stiff: bool, seed: int):
@@ -63,6 +64,7 @@ def _write_shift_dataset(root: Path, specimens: list[tuple[str, str, bool]], *, 
                     "region": "surface_slide" if step == 3 else f"zone_{step}",
                     "action_type": "slide" if step == 3 else "squeeze",
                     "operator_id": "worker_01",
+                    "batch_id": "B_TEST_HIST",
                 },
             )
     return root
@@ -131,6 +133,8 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
     report_md = tmp_path / "models" / "FACTORY_REPORT.md"
     state_dir = tmp_path / "factory_state"
 
+    prot1 = build_test_protection_kwargs(tmp_path / "prot1", [inbox], name_prefix="ct_r1")
+
     # Run 1: Initial training (no prod model yet) -> promotes Gen 1 cleanly
     r1 = run_continuous_training(
         prod_model_path=prod_model,
@@ -140,6 +144,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         evolution_log_path=evo_log,
         report_md_path=report_md,
         prefer_torch=False,
+        **prot1,
     )
     assert r1["promoted"] is True
     assert r1["candidate_generation"] == 1
@@ -157,6 +162,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         evolution_log_path=evo_log,
         report_md_path=report_md,
         prefer_torch=False,
+        **prot1,
     )
     assert r_dup["skipped_duplicate"] is True
     assert r_dup["promoted"] is False
@@ -172,6 +178,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         seed_base=500,
     )
     pack_shift_archive(s2b, inbox / "shifts" / "shift_2b.zip", worker_id="w2", shift_id="shift_2b")
+    prot2 = build_test_protection_kwargs(tmp_path / "prot2", [inbox], name_prefix="ct_r2")
     r2 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -180,6 +187,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         evolution_log_path=evo_log,
         report_md_path=report_md,
         prefer_torch=False,
+        **prot2,
     )
     assert r2["promoted"] is True
     assert r2["candidate_generation"] == 2
@@ -203,6 +211,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         seed_base=700,
     )
     pack_shift_archive(s_bad, inbox / "shifts" / "shift_3_poison.zip", worker_id="w_bad", shift_id="shift_3_poison")
+    prot3 = build_test_protection_kwargs(tmp_path / "prot3", [inbox], name_prefix="ct_r3")
     r3 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -212,6 +221,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         report_md_path=report_md,
         max_drop_pp=0.0,
         prefer_torch=False,
+        **prot3,
     )
     # Prod Gen 2 stays untouched when candidate degrades on locked test specimens
     assert r3["promoted"] is False

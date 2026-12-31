@@ -95,6 +95,7 @@ from paxini_grip.validation import (
     evaluate_promotion_gate,
 )
 from scripts.continuous_train import TrainingRunLock, run_continuous_training
+from tests._training_protection_helpers import build_test_protection_kwargs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FINGERS_4 = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip")
@@ -1015,6 +1016,7 @@ class TestAcceptanceE_FailureRecovery:
             touches_per_specimen=2,
             seed_base=88,
         )
+        prot_tiny = build_test_protection_kwargs(tmp_path / "prot_tiny", [tiny_shift], name_prefix="tiny")
         res = run_continuous_training(
             prod_model_path=tmp_path / "models" / "paper_bag_tacnet.npz",
             state_dir=tmp_path / "state",
@@ -1026,6 +1028,7 @@ class TestAcceptanceE_FailureRecovery:
             min_eval_episodes=10,
             min_eval_specimens=4,
             prefer_torch=False,
+            **prot_tiny,
         )
         assert res["promoted"] is False
         assert res["decision_code"] == "HELD_INSUFFICIENT_DATA"
@@ -1082,6 +1085,7 @@ class TestAcceptanceE_FailureRecovery:
         assert len(fl["synced"]) == 2 and fl["pending_count"] == 0
 
         # Central continuous trainer pulls from private dataset repo, trains, validates, registers 13 fields & publishes
+        prot_e2e = build_test_protection_kwargs(tmp_path / "prot_e2e", [s1, s2], name_prefix="wdef_e2e")
         central_model = tmp_path / "central" / "paper_bag_tacnet.npz"
         train_res = run_continuous_training(
             prod_model_path=central_model,
@@ -1096,6 +1100,7 @@ class TestAcceptanceE_FailureRecovery:
             model_repo=model_repo,
             dataset_repo=ds_repo,
             api_client=staging,
+            **prot_e2e,
         )
         assert train_res["promoted"] is True
         assert train_res["publish_info"]["published"] is True
@@ -1331,6 +1336,7 @@ class TestReviewFindingsRegressions:
             ],
             seed_base=50,
         )
+        prot_ss = build_test_protection_kwargs(tmp_path / "prot_ss", [single_site_ds], name_prefix="ss")
         res_empty_bench = run_continuous_training(
             prod_model_path=tmp_path / "m_empty" / "paper_bag_tacnet.npz",
             state_dir=tmp_path / "st_empty",
@@ -1341,6 +1347,7 @@ class TestReviewFindingsRegressions:
             report_md_path=tmp_path / "m_empty" / "REPORT.md",
             enforce_group_dimensions=("physical_specimen_id", "site_id"),
             prefer_torch=False,
+            **prot_ss,
         )
         assert res_empty_bench["promoted"] is False
         assert res_empty_bench["decision_code"] == "HELD_INSUFFICIENT_DATA"
@@ -1361,6 +1368,7 @@ class TestReviewFindingsRegressions:
             seed_base=10,
         )
         state_d = tmp_path / "st_aligned"
+        prot_al1 = build_test_protection_kwargs(tmp_path / "prot_al1", [ds1], name_prefix="al1")
         r1 = run_continuous_training(
             prod_model_path=tmp_path / "m_al" / "paper_bag_tacnet.npz",
             state_dir=state_d,
@@ -1370,6 +1378,7 @@ class TestReviewFindingsRegressions:
             evolution_log_path=tmp_path / "m_al" / "evo.json",
             report_md_path=tmp_path / "m_al" / "REPORT.md",
             prefer_torch=False,
+            **prot_al1,
         )
         assert r1["promoted"] is True
         assert r1["matrix_report"]["audit"]["specimen_leakage_count"] == 0
@@ -1393,6 +1402,7 @@ class TestReviewFindingsRegressions:
             ],
             seed_base=400,
         )
+        prot_al2 = build_test_protection_kwargs(tmp_path / "prot_al2", [ds1, ds2], name_prefix="al2")
         r2 = run_continuous_training(
             prod_model_path=tmp_path / "m_al" / "paper_bag_tacnet.npz",
             state_dir=state_d,
@@ -1402,6 +1412,7 @@ class TestReviewFindingsRegressions:
             evolution_log_path=tmp_path / "m_al" / "evo.json",
             report_md_path=tmp_path / "m_al" / "REPORT.md",
             prefer_torch=False,
+            **prot_al2,
         )
         assert r2["promoted"] is True
         pb_after = json.loads((state_d / "protected_benchmark_split.json").read_text(encoding="utf-8"))
@@ -1461,8 +1472,9 @@ class TestReviewFindingsRegressions:
         assert summary["skipped_unverified"] == 1
 
     def test_rereview_cli_empty_benchmark_main_and_null_base_classes_hardening(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
     ):
+        import scripts.continuous_train as ct_mod
         from scripts.continuous_train import main as ct_main
 
         # 1. CLI main() handles empty-benchmark HELD_INSUFFICIENT_DATA cleanly without KeyError
@@ -1476,6 +1488,8 @@ class TestReviewFindingsRegressions:
             ],
             seed_base=77,
         )
+        prot_cli = build_test_protection_kwargs(tmp_path / "prot_cli", [single_site_ds], name_prefix="cli")
+        monkeypatch.setattr(ct_mod, "EXPECTED_P6_SHA256", prot_cli["expected_ws_b_sha256"])
         rc = ct_main([
             "--prod-model", str(tmp_path / "m_cli" / "paper_bag_tacnet.npz"),
             "--state-dir", str(tmp_path / "st_cli"),
@@ -1485,6 +1499,8 @@ class TestReviewFindingsRegressions:
             "--evolution-log", str(tmp_path / "m_cli" / "evo.json"),
             "--report-md", str(tmp_path / "m_cli" / "REPORT.md"),
             "--enforce-group-dimensions", "physical_specimen_id,site_id",
+            "--ws-b-split", str(prot_cli["ws_b_split_path"]),
+            "--prospective-rule", str(prot_cli["prospective_rule_path"]),
         ])
         assert rc == 0
         out = capsys.readouterr().out

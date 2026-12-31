@@ -53,6 +53,7 @@ from paxini_grip.worker_mode import (
     sync_worker_pending_shifts,
 )
 from scripts.continuous_train import run_continuous_training
+from tests._training_protection_helpers import build_test_protection_kwargs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_GEN3_MODEL = REPO_ROOT / "models" / "paper_bag_tacnet.npz"
@@ -487,7 +488,40 @@ def test_e2e_worker_sink_public_dataset_lightsail_sync_and_scheduled_task_traini
     assert sync_state["task_data_gates"]["proofing_condition"]["passed"] is False
 
     # 6. Run scheduled trainer (deploy/paxini_trainer.py) -> trains freshness candidate in collection-only mode!
+    import subprocess as _sp
     import sys
+    from scripts.continuous_train import build_parser as _ct_build_parser
+
+    prot_e2e = build_test_protection_kwargs(tmp_path / "prot_e2e", [var_dir / "data" / "inbox"], name_prefix="e2e")
+    _orig_sp_run = trainer_mod.subprocess.run
+
+    def _inproc_protected_ct_run(cmd, *a, **kw):
+        if len(cmd) >= 2 and str(cmd[1]).endswith("continuous_train.py"):
+            c_args = _ct_build_parser().parse_args(list(cmd[2:]))
+            run_continuous_training(
+                prod_model_path=c_args.prod_model,
+                state_dir=c_args.state_dir,
+                inbox_dir=c_args.inbox_dir,
+                seed_bundles=c_args.seed_bundle,
+                extra_datasets=c_args.extra_datasets,
+                archive_dir=c_args.archive_dir,
+                evolution_log_path=c_args.evolution_log,
+                report_md_path=c_args.report_md,
+                max_drop_pp=c_args.max_drop_pp,
+                epochs=c_args.epochs,
+                pilot_collection_only=bool(c_args.pilot_collection_only),
+                run_task_training=(not bool(c_args.skip_task_training)),
+                tasks_only=bool(c_args.tasks_only),
+                task_models_root=c_args.task_models_root,
+                task_report_md_path=c_args.task_report_md,
+                task_summary_json_path=c_args.task_summary_json,
+                prefer_torch=False,
+                **prot_e2e,
+            )
+            return _sp.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return _orig_sp_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(trainer_mod.subprocess, "run", _inproc_protected_ct_run)
 
     rc = trainer_mod.run_scheduled_trainer(
         repo_dir=REPO_ROOT,
@@ -616,6 +650,7 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
 
     # Case A: Worker-only dataset against Gen-3 product model -> legacy has 0 eligible episodes,
     # MUST NOT crash; trains BOTH freshness and product_identity candidates in collection-only mode!
+    prot_a = build_test_protection_kwargs(tmp_path / "prot_a", [inbox_dir], name_prefix="e2e_a")
     res = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -625,6 +660,7 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
         report_md_path=reports_dir / "FACTORY_REPORT.md",
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_a,
     )
     assert res["promoted"] is False
     assert res["legacy_skipped_no_eligible"] is True
@@ -667,6 +703,7 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
     )
 
     # First run computes & records both legacy + task fingerprints
+    prot_b = build_test_protection_kwargs(tmp_path / "prot_b", [inbox_dir], name_prefix="e2e_b")
     r_full = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -676,6 +713,7 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
         report_md_path=reports_dir / "FACTORY_REPORT.md",
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_b,
     )
     assert r_full["promoted"] is False
     assert _sha256(prod_model) == EXPECTED_GEN3_SHA256
@@ -695,6 +733,7 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
         report_md_path=reports_dir / "FACTORY_REPORT.md",
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_b,
     )
     assert r_first_deploy["skipped_duplicate"] is False
     assert r_first_deploy["legacy_skipped_duplicate"] is True
@@ -1053,6 +1092,7 @@ def test_continuous_train_falls_back_to_task_training_when_legacy_has_single_cla
     shutil.copy2(REAL_GEN3_META, prod_model.with_name("paper_bag_tacnet_meta.json"))
     reports_dir = tmp_path / "reports"
 
+    prot_fb = build_test_protection_kwargs(tmp_path / "prot_fb", [inbox_dir], name_prefix="e2e_fb")
     res = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=tmp_path / "state",
@@ -1062,6 +1102,7 @@ def test_continuous_train_falls_back_to_task_training_when_legacy_has_single_cla
         report_md_path=reports_dir / "FACTORY_REPORT.md",
         prefer_torch=False,
         pilot_collection_only=True,
+        **prot_fb,
     )
     assert res["promoted"] is False
     assert res["legacy_skipped_no_eligible"] is True
