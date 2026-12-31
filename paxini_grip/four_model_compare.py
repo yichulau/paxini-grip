@@ -116,14 +116,14 @@ CAVEAT_BANNER_MARKDOWN = (
     "training data** (simulated 2F views only). Sidecar `holdout_accuracy` values are `independent_val` "
     "Sim-2F (NOT locked `untouched_final_holdout`) and are **never** shown as Locked Holdout Accuracy. "
     "**DO NOT PROMOTE** any candidate from this view alone.\n\n"
-    "> **PARITY & GATE TRANSPARENCY (2 — Per-Model Tare, Windowing & Gates):** Live capture records an "
-    "unclipped pre-contact resting ring buffer (~0.31 s) + full loading/hold/release + post-release tail "
-    "(~0.15 s) storing **RAW untared taxels & RAW untared wrench + tared metrics** (preventing both "
-    "wrench-only `AutoTareTracker` distortion and `0.35 N / 4 LSB` loading-ramp `hysteresis_pct` clipping). "
-    "`Gen5_Prod` runs `gen5_raw` (worker-style raw + tared metrics + Gen 5 per-class bread envelopes); "
-    "`B'`, `C'`, `E'` run `ws_d_shortcut_defended` (Round 2 per-episode median resting tare on BOTH taxels & "
-    "wrench + 8% peak trim + recomputed metrics + global Mahalanobis OOD + confidence/margin gates). "
-    "All 4 models are strictly frozen (zero online adaptation)."
+    "> **PARITY & GATE TRANSPARENCY (2 — Per-Model Tare, Windowing & Gates):** Live capture records the "
+    "exact worker-style training window (**contact + 0.15 s release tail**) storing **RAW untared taxels "
+    "(int16) & RAW untared wrench + tared metrics** (preventing wrench-only `AutoTareTracker` distortion; "
+    "a pre-contact resting ring is retained strictly for QC baseline diagnostics and is NOT prepended into "
+    "evaluated arrays). `Gen5_Prod` runs `gen5_raw` (worker-style raw + tared metrics + Gen 5 per-class "
+    "bread envelopes); `B'`, `C'`, `E'` run `ws_d_shortcut_defended` (Round 2 per-episode median resting "
+    "tare from the release tail on BOTH taxels & wrench + 8% peak trim + recomputed metrics + global "
+    "Mahalanobis OOD + confidence/margin gates). All 4 models are strictly frozen (zero online adaptation)."
 )
 
 BREAD_CLASS_SHORT_LABELS: Dict[str, str] = {
@@ -2664,7 +2664,7 @@ def process_live_pinch_blind_then_reveal(
 
 
 # ---------------------------------------------------------------------------
-# Unclipped Live Hardware Pinch Capture Buffer (Eliminates Tare & Clip Hazards)
+# Worker-Parity Live Hardware Pinch Capture Buffer (Contact + 0.15 s Tail)
 # ---------------------------------------------------------------------------
 
 
@@ -2677,19 +2677,21 @@ class _BufferedLiveFrame:
 
 
 class LivePinchCaptureBuffer:
-    """Unclipped single-capture buffer preserving pre-contact resting frames, full loading ramp,
-    active contact, and post-release tail with RAW untared taxels & RAW untared wrench + tared metrics.
+    """Single-capture live buffer matching the worker-mode training window (contact + 0.15 s release tail).
 
-    Eliminates both root-cause audit parity hazards (`62af605`):
-      1. **Tare parity**: Never overwrites `resultant_wrench` with wrench-only `AutoTareTracker`
-         values. Stores RAW untared taxels + RAW untared wrench + tared `contact_metrics`
-         (exact worker-mode recording contract for `Gen5_Prod`), while providing real resting
-         frames so `apply_shortcut_defences` computes the exact Round 2 median resting tare
-         on BOTH taxels and wrench for `B'`, `C'`, `E'`.
-      2. **Windowing / hysteresis parity**: Prepends a rolling pre-contact ring buffer
-         (`pre_contact_frames=28` ~0.31 s at 91 Hz) and retains the release-debounce tail
-         (`release_debounce_s=0.15` ~14 frames), preventing `0.35 N / 4 LSB` loading-ramp
-         clipping that otherwise inflates `hysteresis_pct` toward 100%.
+    * **Evaluated episode arrays**: Starts on the first in-contact frame and continues through the
+      ``release_debounce_s=0.15`` (~14-frame) post-release tail, storing **RAW untared**
+      ``tactile_taxels`` (``int16``), **RAW untared** ``resultant_wrench`` (``float32``), and
+      tared ``contact_metrics`` (``float32``).
+      - Matches ``Gen5_Prod``'s exact worker-mode training window (no pre-contact lead-in shift on
+        ``gen5_raw``; no wrench-only ``AutoTareTracker`` overwrite on ``resultant_wrench``).
+      - Matches Round 2 ``B'``/``C'``/``E'`` training (``apply_shortcut_defences`` extracts median
+        resting baseline from the 0.15 s release tail and trims strictly to active contact).
+    * **Pre-contact resting ring**: Maintained strictly for resting-baseline QC metadata
+      (``pre_contact_qc``) and NEVER prepended into the evaluated episode arrays.
+    * **Max-duration & mid-pinch safety**: Resets ``post_release_frames`` if contact briefly drops
+      and resumes mid-pinch; if ``max_contact_s`` (4.5 s) truncation is reached, does not append a
+      disjoint release tail after a timestamp gap.
     """
 
     def __init__(
@@ -2708,9 +2710,10 @@ class LivePinchCaptureBuffer:
         self.hold_abort_s = float(hold_abort_s)
 
         self._pre_ring: Deque[_BufferedLiveFrame] = deque(maxlen=self.pre_contact_frames)
+        self._pre_qc_snapshot: Dict[str, Any] = {"frames_observed": 0, "resting_fz_median_n": []}
         self._frames: List[_BufferedLiveFrame] = []
-        self._pre_count: int = 0
         self._post_count: int = 0
+        self._truncated_at_max_duration: bool = False
         self.in_contact: bool = False
         self.hold_aborted: bool = False
         self._contact_start_t: float = 0.0
@@ -2719,11 +2722,22 @@ class LivePinchCaptureBuffer:
     def reset_for_next_pinch(self) -> None:
         self._frames = []
         self._pre_ring.clear()
-        self._pre_count = 0
+        self._pre_qc_snapshot = {"frames_observed": 0, "resting_fz_median_n": []}
         self._post_count = 0
+        self._truncated_at_max_duration = False
         self.in_contact = False
         self.hold_aborted = False
         self._release_start_t = None
+
+    def _snapshot_pre_contact_qc(self) -> Dict[str, Any]:
+        if not self._pre_ring:
+            return {"frames_observed": 0, "resting_fz_median_n": []}
+        wr_pre = np.asarray([f.raw_wrench for f in self._pre_ring], dtype=np.float64)
+        med_fz = [round(float(v), 4) for v in np.median(wr_pre[:, :, 2], axis=0).tolist()]
+        return {
+            "frames_observed": len(self._pre_ring),
+            "resting_fz_median_n": med_fz,
+        }
 
     def push_frame(
         self,
@@ -2750,29 +2764,36 @@ class LivePinchCaptureBuffer:
             if not self.hold_aborted:
                 self.hold_aborted = True
                 self._frames = []
-                self._pre_count = 0
                 self._post_count = 0
+                self._truncated_at_max_duration = False
                 return "aborted_hold", None
             return "recording", None
 
         if any_contact:
             self._release_start_t = None
             if not self.in_contact:
-                # Prepend full pre-contact resting ring buffer (preserves sub-0.35N loading ramp + resting baseline!)
-                self._frames = list(self._pre_ring)
-                self._pre_count = len(self._frames)
+                # Snapshot pre-contact ring strictly for QC diagnostics (NEVER prepend into evaluated arrays!)
+                self._pre_qc_snapshot = self._snapshot_pre_contact_qc()
+                self._frames = []
                 self._post_count = 0
+                self._truncated_at_max_duration = False
                 self.in_contact = True
                 self.hold_aborted = False
                 self._contact_start_t = float(t_now)
-            if (not self.hold_aborted) and (t_now - self._contact_start_t) <= self.max_contact_s:
-                self._frames.append(frame)
+            else:
+                # Brief mid-pinch contact drop resumed -> reset post-release counter
+                self._post_count = 0
+            if not self.hold_aborted:
+                if (t_now - self._contact_start_t) <= self.max_contact_s:
+                    self._frames.append(frame)
+                else:
+                    self._truncated_at_max_duration = True
             return "recording", None
 
         # No fingertip currently above contact threshold
         if self.in_contact:
-            if not self.hold_aborted:
-                # Retain post-release ramp + resting tail frames during debounce!
+            if (not self.hold_aborted) and (not self._truncated_at_max_duration):
+                # Retain contiguous post-release tail frames during 0.15 s debounce
                 self._frames.append(frame)
                 self._post_count += 1
             if self._release_start_t is None:
@@ -2783,21 +2804,22 @@ class LivePinchCaptureBuffer:
 
             # Debounce elapsed -> finalize episode
             was_aborted = self.hold_aborted
+            was_truncated = self._truncated_at_max_duration
             frames_out = list(self._frames)
-            pre_n = self._pre_count
             post_n = self._post_count
+            pre_qc = dict(self._pre_qc_snapshot)
             self.in_contact = False
             self.hold_aborted = False
+            self._truncated_at_max_duration = False
             self._release_start_t = None
             self._frames = []
-            self._pre_count = 0
             self._post_count = 0
             self._pre_ring.clear()
             self._pre_ring.append(frame)
 
             if was_aborted:
                 return "released_after_abort", None
-            if len(frames_out) < max(5, pre_n + 5):
+            if len(frames_out) < 5:
                 return "too_short", None
 
             ts_arr = np.asarray([f.t_s for f in frames_out], dtype=np.float64)
@@ -2809,11 +2831,12 @@ class LivePinchCaptureBuffer:
                 "tactile_taxels": tax_arr,
                 "resultant_wrench": wr_arr,
                 "contact_metrics": met_arr,
-                "pre_contact_frames": pre_n,
                 "post_release_frames": post_n,
+                "truncated_at_max_duration": was_truncated,
+                "pre_contact_qc": pre_qc,
             }
 
-        # Idle frame: keep rolling pre-contact resting buffer fresh
+        # Idle frame: keep rolling pre-contact QC buffer fresh
         self._pre_ring.append(frame)
         return "idle", None
 
@@ -2861,7 +2884,7 @@ def run_four_model_compare(
     print("PAXINI GRIP — 4-MODEL FROZEN SIDE-BY-SIDE COMPARISON (EVALUATION ONLY — NOT PROMOTED)")
     print("CAVEAT: Finetuned candidates (B', C', E') include 358/475 Gen 5 pre-cutoff overlap & n=0 real 2F training data.")
     print("LABEL : Sidecar holdout_accuracy is independent_val Sim-2F (NOT locked untouched_final_holdout).")
-    print("TARE  : Unclipped pre-contact + post-release raw taxels/wrench + tared metrics (no 0.35N clip; no wrench-only tare).")
+    print("TARE  : Worker-parity window (contact + 0.15s tail) with RAW untared taxels/wrench + tared metrics (pre-contact ring = QC only).")
     print("GATES : Gen5_Prod uses per-class bread envelopes; B'/C'/E' use global OOD + confidence/margin.")
     print("ONLINE ADAPTATION: DISABLED (all weights read-only; zero mutations to models/state/calibration)")
     print("=" * 124)
@@ -3115,17 +3138,18 @@ def run_four_model_compare(
                         pinch_mode=_infer_pinch_mode(all_names, None, override=pinch_mode),
                         tare_metadata={
                             "status": (
-                                "raw_arrays_untared_plus_tared_metrics_unclipped_window"
+                                "worker_parity_contact_plus_release_tail_raw_arrays_plus_tared_metrics"
                                 if auto_tare
-                                else "raw_arrays_untared_no_auto_tare_unclipped_window"
+                                else "worker_parity_contact_plus_release_tail_raw_arrays_no_auto_tare"
                             ),
                             "auto_tare_enabled": bool(auto_tare),
                             "calibrated_at_start": bool(calibrate),
                             "raw_arrays_untared": True,
                             "contact_metrics_tared": bool(auto_tare),
-                            "pre_contact_frames": int(completed["pre_contact_frames"]),
+                            "window_contract": "contact_plus_0.15s_release_tail",
                             "post_release_frames": int(completed["post_release_frames"]),
-                            "no_loading_ramp_clipping": True,
+                            "truncated_at_max_duration": bool(completed["truncated_at_max_duration"]),
+                            "pre_contact_qc": dict(completed["pre_contact_qc"]),
                         },
                         sensor_health=sh,
                         source_metadata={"live_ports": list(resolved_ports), "baud": int(baud)},

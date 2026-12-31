@@ -141,7 +141,8 @@ def test_verified_four_model_manifest_loads_all_four_and_freezes_weights():
     assert "NOT locked" in CAVEAT_BANNER_MARKDOWN
     assert "per-class bread envelopes" in CAVEAT_BANNER_MARKDOWN
     assert "global Mahalanobis OOD" in CAVEAT_BANNER_MARKDOWN
-    assert "RAW untared taxels & RAW untared wrench" in CAVEAT_BANNER_MARKDOWN
+    assert "RAW untared taxels (int16) & RAW untared wrench" in CAVEAT_BANNER_MARKDOWN
+    assert "~0.31 s" not in CAVEAT_BANNER_MARKDOWN
     manifest_md = format_manifest_table_markdown(loaded)
     assert "358/475" in manifest_md
     assert "NOT locked" in manifest_md
@@ -697,14 +698,13 @@ def test_p0_real_independent_val_parity_against_original_hf_4f_zips(tmp_path: Pa
 
 
 def test_live_pinch_buffer_eliminates_tare_mismatch_and_loading_ramp_clipping():
-    """Audit 62af605 regression: unclipped pre-contact + post-release raw taxels/wrench + tared metrics."""
+    """Worker-parity window (contact + 0.15 s tail): exact <=1e-5 parity for Gen5_Prod AND B'/C'/E'."""
     fnames = ("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
     n_f = 4
     n_frames = 140
     ts = np.linspace(0.0, (n_frames - 1) / 91.0, n_frames, dtype=np.float64)
 
-    # Gradual asymmetric loading ramp (0.0 -> 3.8 N over 45 frames) + faster unload (25 frames)
-    # with realistic non-zero resting baseline offset on BOTH taxels & wrench!
+    # Asymmetric loading/unloading pinch with realistic resting baseline offset on BOTH taxels & wrench
     load_ramp = np.linspace(0.0, 1.0, 45) ** 1.6
     unload_ramp = np.linspace(1.0, 0.0, 25) ** 1.2
     prof = np.zeros(n_frames, dtype=np.float64)
@@ -731,45 +731,52 @@ def test_live_pinch_buffer_eliminates_tare_mismatch_and_loading_ramp_clipping():
         tared_met[:, fi, 1] = (prof * 42.0).astype(np.float32)
         tared_met[:, fi, 2] = (prof * 0.42).astype(np.float32)
 
-    # Stream frames into LivePinchCaptureBuffer using realistic 0.35 N contact trigger on tared Fz
+    # Compute independent worker-mode reference slice: first contact frame (>=0.35 N) through 0.15 s release tail
+    tared_fz_arr = raw_wr[:, 0, 2] - wr_baseline[2]
+    in_contact_flags = tared_fz_arr >= 0.35
+    contact_indices = np.flatnonzero(in_contact_flags)
+    first_c = int(contact_indices[0])
+    last_c = int(contact_indices[-1])
+    rel_start_t = float(ts[last_c + 1])
+    end_idx = last_c + 1
+    while end_idx < n_frames - 1 and (float(ts[end_idx]) - rel_start_t) < 0.15:
+        end_idx += 1
+
+    # Stream frames into LivePinchCaptureBuffer
     buf = LivePinchCaptureBuffer(fnames, pre_contact_frames=16, release_debounce_s=0.15)
     completed = None
     for i in range(n_frames):
-        tared_fz = float(raw_wr[i, 0, 2] - wr_baseline[2])
-        any_contact = tared_fz >= 0.35
         status, payload = buf.push_frame(
             t_now=float(ts[i]),
             raw_taxels=[[(int(p[0]), int(p[1]), int(p[2])) for p in raw_tax[i, fi]] for fi in range(n_f)],
             raw_wrench=[(float(raw_wr[i, fi, 0]), float(raw_wr[i, fi, 1]), float(raw_wr[i, fi, 2])) for fi in range(n_f)],
             tared_metrics=[(float(tared_met[i, fi, 0]), float(tared_met[i, fi, 1]), float(tared_met[i, fi, 2])) for fi in range(n_f)],
-            any_contact=any_contact,
+            any_contact=bool(in_contact_flags[i]),
         )
         if status == "completed":
             completed = payload
             break
 
     assert completed is not None
-    assert completed["pre_contact_frames"] == 16  # unclipped pre-contact resting buffer + sub-0.35N loading ramp!
-    assert completed["post_release_frames"] >= 10  # post-release tail preserved!
+    # Pre-contact ring is retained ONLY in QC diagnostics, NOT prepended into evaluated arrays!
+    assert completed["pre_contact_qc"]["frames_observed"] == 16
+    assert completed["post_release_frames"] >= 10
+    assert completed["truncated_at_max_duration"] is False
+    assert completed["tactile_taxels"].dtype == np.int16
+    assert int(completed["timestamps_s"].shape[0]) == (end_idx - first_c + 1)
 
-    # Verify stored wrench is RAW untared (retains wr_baseline[2] == 0.18 in resting frames!)
-    assert float(np.median(completed["resultant_wrench"][:8, 0, 2])) == pytest.approx(float(wr_baseline[2]), abs=1e-4)
+    # Stored release-tail wrench is RAW untared (retains wr_baseline[2] == 0.18!)
+    assert float(np.median(completed["resultant_wrench"][-6:, 0, 2])) == pytest.approx(float(wr_baseline[2]), abs=1e-4)
 
-    # Verify hysteresis_pct is NOT clipped to 100% and matches the full unclipped episode!
-    ep_buf = extract_episode_tensors(
-        completed["timestamps_s"],
-        completed["tactile_taxels"],
-        completed["resultant_wrench"],
-        completed["contact_metrics"],
+    # Independently constructed worker-style reference pinch (contact + 0.15 s tail, NOT circular!)
+    pinch_worker_ref = RawCapturedPinch(
+        timestamps_s=ts[first_c : end_idx + 1],
+        tactile_taxels=raw_tax[first_c : end_idx + 1],
+        resultant_wrench=raw_wr[first_c : end_idx + 1],
+        contact_metrics=tared_met[first_c : end_idx + 1],
         finger_names=fnames,
+        pinch_mode="4F",
     )
-    ep_full = extract_episode_tensors(ts, raw_tax, raw_wr, tared_met, finger_names=fnames)
-    assert ep_buf.summary["hysteresis_pct"] < 90.0
-    assert abs(ep_buf.summary["hysteresis_pct"] - ep_full.summary["hysteresis_pct"]) <= 1e-3
-
-    # Verify Round 2 shortcut-defended models (B', C', E') match direct full-stream evaluation within <= 1e-5
-    # (invariant to extra idle pre/post frames!), and Gen5_Prod matches its exact captured raw+tared-metrics window!
-    loaded = verify_and_load_model_manifest(load_manifest_specs())
     pinch_buf = RawCapturedPinch(
         timestamps_s=completed["timestamps_s"],
         tactile_taxels=completed["tactile_taxels"],
@@ -786,16 +793,67 @@ def test_live_pinch_buffer_eliminates_tare_mismatch_and_loading_ramp_clipping():
         finger_names=fnames,
         pinch_mode="4F",
     )
+
+    loaded = verify_and_load_model_manifest(load_manifest_specs())
     ev_buf = evaluate_pinch_across_models(pinch_buf, loaded)
+    ev_worker_ref = evaluate_pinch_across_models(pinch_worker_ref, loaded)
     ev_full = evaluate_pinch_across_models(pinch_full, loaded)
+
+    # ALL 4 models match the independent worker-style reference window within <= 1e-5!
+    for lm in loaded:
+        mid = lm.record.model_id
+        assert float(np.max(np.abs(np.array(ev_buf[mid].raw_logits) - np.array(ev_worker_ref[mid].raw_logits)))) <= 1e-5
+        assert abs(ev_buf[mid].ood_distance - ev_worker_ref[mid].ood_distance) <= 1e-5
+
+    # Round 2 shortcut-defended models (B', C', E') also match the full-stream episode within <= 1e-5
     for mid in ("B_prime_finetune", "C_prime_finetune", "E_prime_finetune"):
         assert float(np.max(np.abs(np.array(ev_buf[mid].raw_logits) - np.array(ev_full[mid].raw_logits)))) <= 1e-5
         assert abs(ev_buf[mid].ood_distance - ev_full[mid].ood_distance) <= 1e-5
-    # Gen5_Prod on the captured buffer matches direct raw+tared-metrics evaluation on that exact window bit-for-bit
-    g5 = next(lm for lm in loaded if lm.record.model_id == "Gen5_Prod")
-    g5_ref_logits, _, _, g5_ref_ood, _ = g5.model.forward_episode(ep_buf)
-    assert float(np.max(np.abs(np.array(ev_buf["Gen5_Prod"].raw_logits) - g5_ref_logits))) <= 1e-5
-    assert abs(ev_buf["Gen5_Prod"].ood_distance - float(g5_ref_ood)) <= 1e-5
+
+    # Nit #2: mid-pinch brief contact drop & resume resets post_release_frames
+    dummy_tax = [[(0, 0, 5)] * 85 for _ in range(n_f)]
+    dummy_wr = [(0.0, 0.0, 1.0)] * n_f
+    dummy_met = [(50.0, 10.0, 0.1)] * n_f
+    buf2 = LivePinchCaptureBuffer(fnames, pre_contact_frames=8, release_debounce_s=0.15)
+    t = 0.0
+    for _ in range(5):
+        buf2.push_frame(t_now=t, raw_taxels=dummy_tax, raw_wrench=dummy_wr, tared_metrics=dummy_met, any_contact=True)
+        t += 0.02
+    # Brief 2-frame drop (< 0.15 s) followed by contact resume
+    for _ in range(2):
+        buf2.push_frame(t_now=t, raw_taxels=dummy_tax, raw_wrench=dummy_wr, tared_metrics=dummy_met, any_contact=False)
+        t += 0.02
+    for _ in range(4):
+        buf2.push_frame(t_now=t, raw_taxels=dummy_tax, raw_wrench=dummy_wr, tared_metrics=dummy_met, any_contact=True)
+        t += 0.02
+    # Final release over 0.16 s (9 frames at 0.02 s)
+    res2 = None
+    for _ in range(12):
+        st, pl = buf2.push_frame(t_now=t, raw_taxels=dummy_tax, raw_wrench=dummy_wr, tared_metrics=dummy_met, any_contact=False)
+        t += 0.02
+        if st == "completed":
+            res2 = pl
+            break
+    assert res2 is not None
+    assert res2["post_release_frames"] == 9  # ONLY final release tail, NOT 9 + 2!
+
+    # Nit #3: max-duration truncation (4.5 s) does NOT append a disjoint release tail after a timestamp gap
+    buf3 = LivePinchCaptureBuffer(fnames, pre_contact_frames=8, release_debounce_s=0.15, max_contact_s=0.5, hold_abort_s=2.0)
+    t = 0.0
+    for _ in range(20):  # 0.0 .. 0.95 s (exceeds max_contact_s=0.5 s!)
+        buf3.push_frame(t_now=t, raw_taxels=dummy_tax, raw_wrench=dummy_wr, tared_metrics=dummy_met, any_contact=True)
+        t += 0.05
+    res3 = None
+    for _ in range(10):
+        st, pl = buf3.push_frame(t_now=t, raw_taxels=dummy_tax, raw_wrench=dummy_wr, tared_metrics=dummy_met, any_contact=False)
+        t += 0.05
+        if st == "completed":
+            res3 = pl
+            break
+    assert res3 is not None
+    assert res3["truncated_at_max_duration"] is True
+    assert res3["post_release_frames"] == 0
+    assert float(np.max(np.diff(res3["timestamps_s"]))) <= 0.051  # No timestamp gap!
 
 
 def test_pid_confirmed_dead_never_calls_os_kill_on_windows(monkeypatch):
