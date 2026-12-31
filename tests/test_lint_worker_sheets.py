@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = REPO_ROOT / "design-contract.json"
 BASELINE_PATH = REPO_ROOT / ".aevo" / "worker-sheets-lint-baseline.json"
 ID_SHEET_REL = "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html"
+EN_SHEET_REL = "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html"
 
 
 def _stage_repo_fixture(tmp_path: Path) -> Path:
@@ -65,6 +66,7 @@ def test_committed_baseline_passes_and_records_legacy_low_contrast_and_inline_st
     assert report["ok"] is True, report
     assert report["errors"] == []
     assert report["new_violations"] == []
+    assert report["stale_baseline_entries"] == []
     assert report["files_scanned"] == [
         "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
         "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
@@ -82,7 +84,6 @@ def test_committed_baseline_passes_and_records_legacy_low_contrast_and_inline_st
     assert "negative-margin" in rules_seen
     assert "forbidden-overflow-hidden" in rules_seen
 
-    # Verify known low-contrast legacy colours are recorded, not hidden
     low_contrast_details = [
         v["detail"] for v in baseline["violations"] if v["rule"] == "low-contrast-text"
     ]
@@ -113,6 +114,251 @@ def test_new_undeclared_color_in_css_or_svg_fails(tmp_path):
         nv["rule"] == "undeclared-color" and "#0c2238" in nv["detail"]
         for nv in report_svg["new_violations"]
     ), report_svg["new_violations"]
+
+
+def test_finding1_full_named_colors_oklch_gradients_shadows_and_svg_stop_flood_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1a. Extended CSS named colours (lightyellow, whitesmoke)
+    sheet.write_text(src.replace(".meta {", ".meta { background: lightyellow; border-color: whitesmoke; "), encoding="utf-8")
+    rep_named = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_named["ok"] is False
+    details = [nv["detail"] for nv in rep_named["new_violations"] if nv["rule"] == "undeclared-color"]
+    assert any("#ffffe0" in d for d in details), details
+    assert any("#f5f5f5" in d for d in details), details
+
+    # 1b. Modern/unparseable colour function (oklch()) -> fails closed as unparseable-color
+    sheet.write_text(src.replace(".meta {", ".meta { background-color: oklch(0.7 0.2 120); "), encoding="utf-8")
+    rep_oklch = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_oklch["ok"] is False
+    assert any(
+        nv["rule"] == "unparseable-color" and "oklch(" in nv["detail"]
+        for nv in rep_oklch["new_violations"]
+    ), rep_oklch["new_violations"]
+
+    # 1c. Undeclared / unparseable colours inside linear-gradient(...)
+    sheet.write_text(
+        src.replace(".meta {", ".meta { background: linear-gradient(to right, #111, #123456, oklch(0.8 0.1 90)); "),
+        encoding="utf-8",
+    )
+    rep_grad = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_grad["ok"] is False
+    assert any(nv["rule"] == "undeclared-color" and "#123456" in nv["detail"] for nv in rep_grad["new_violations"])
+    assert any(nv["rule"] == "unparseable-color" and "oklch(" in nv["detail"] for nv in rep_grad["new_violations"])
+
+    # 1d. box-shadow and text-shadow colours
+    sheet.write_text(
+        src.replace(".meta {", ".meta { box-shadow: 0 2px 4px lightcoral; text-shadow: 1px 1px #abcdef; "),
+        encoding="utf-8",
+    )
+    rep_shadow = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_shadow["ok"] is False
+    shadow_details = [nv["detail"] for nv in rep_shadow["new_violations"] if nv["rule"] == "undeclared-color"]
+    assert any("box-shadow: #f08080" == d for d in shadow_details), shadow_details
+    assert any("text-shadow: #abcdef" == d for d in shadow_details), shadow_details
+
+    # 1e. SVG stop-color and flood-color (undeclared & unparseable)
+    svg_inj = (
+        '<defs><linearGradient id="g1"><stop offset="0%" stop-color="#123456"/>'
+        '<stop offset="100%" stop-color="oklch(0.6 0.1 40)"/></linearGradient>'
+        '<filter id="f1"><feFlood flood-color="tomato"/></filter></defs>'
+    )
+    sheet.write_text(src.replace('<rect x="4" y="4"', svg_inj + '<rect x="4" y="4"', 1), encoding="utf-8")
+    rep_svg = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_svg["ok"] is False
+    assert any(nv["rule"] == "undeclared-color" and "stop-color: #123456" == nv["detail"] for nv in rep_svg["new_violations"])
+    assert any(nv["rule"] == "unparseable-color" and "stop-color: oklch(" in nv["detail"] for nv in rep_svg["new_violations"])
+    assert any(nv["rule"] == "undeclared-color" and "flood-color: #ff6347" == nv["detail"] for nv in rep_svg["new_violations"])
+
+
+def test_finding2_stale_or_inflated_baseline_entries_fail_until_shrunk(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+
+    # 2a. Hand-inflating a baseline count must fail as stale
+    bpath = repo / ".aevo" / "worker-sheets-lint-baseline.json"
+    bdata = json.loads(bpath.read_text(encoding="utf-8"))
+    bdata["violations"][0]["count"] += 1
+    bpath.write_text(json.dumps(bdata, indent=2) + "\n", encoding="utf-8")
+    rep_inflated = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_inflated["ok"] is False
+    assert len(rep_inflated["stale_baseline_entries"]) == 1
+    assert rep_inflated["stale_baseline_entries"][0]["stale_count"] == 1
+
+    # Restore baseline, then fix legacy contrast violations -> MUST FAIL as stale until baseline shrinks
+    shutil.copy2(BASELINE_PATH, bpath)
+    sheet = repo / ID_SHEET_REL
+    sheet.write_text(
+        sheet.read_text(encoding="utf-8").replace("#1d9e55", "#17864a").replace("#e65100", "#c84500"),
+        encoding="utf-8",
+    )
+    en_sheet = repo / EN_SHEET_REL
+    en_sheet.write_text(
+        en_sheet.read_text(encoding="utf-8").replace("#1d9e55", "#17864a").replace("#e65100", "#c84500").replace("#888", "#666"),
+        encoding="utf-8",
+    )
+    rep_stale = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_stale["ok"] is False
+    assert rep_stale["new_violations"] == []
+    stale_rules = {(sv["selector"], sv["rule"]) for sv in rep_stale["stale_baseline_entries"]}
+    assert (".lang", "low-contrast-text") in stale_rules
+    assert ("header .sub .sep", "low-contrast-text") in stale_rules
+    assert ("header .sub .sep", "undeclared-color") in stale_rules
+
+    # Shrinking the baseline to match current remaining debt passes with 0 new and 0 stale
+    rep_shrunk = lint_worker_sheets.run_lint(repo_root=repo, write_baseline=True)
+    assert rep_shrunk["ok"] is True, rep_shrunk
+    assert rep_shrunk["new_violations"] == []
+    assert rep_shrunk["stale_baseline_entries"] == []
+    assert rep_shrunk["total_violations"] < 44
+
+
+def test_finding3_font_shorthand_checked_against_font_size_and_floor(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    sheet.write_text(src.replace(".meta {", ".meta { font: bold 6px/1.2 sans-serif; "), encoding="utf-8")
+    rep = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep["ok"] is False
+    new_rules = {nv["rule"] for nv in rep["new_violations"]}
+    assert "min-font-size" in new_rules, rep["new_violations"]
+    assert "undeclared-font-size" in new_rules, rep["new_violations"]
+
+
+def test_finding4_css_fill_and_dom_inherited_or_indeterminate_contrast_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 4a. Unmatched `.x text { fill: #ffecb3 }` and `.y text { stroke: #ffecb3 }` fail contrast check
+    sheet.write_text(
+        src.replace("</style>", "  .x text { fill: #ffecb3; }\n  .y text { stroke: #ffecb3; }\n</style>"),
+        encoding="utf-8",
+    )
+    rep_unmatched = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_unmatched["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and nv["selector"] == ".x text"
+        for nv in rep_unmatched["new_violations"]
+    ), rep_unmatched["new_violations"]
+    assert any(
+        nv["rule"] == "low-contrast-text" and nv["selector"] == ".y text"
+        for nv in rep_unmatched["new_violations"]
+    ), rep_unmatched["new_violations"]
+
+    # 4b. Matched CSS rule applying low-contrast fill to an SVG <text> element fails closed
+    matched_src = src.replace("</style>", "  .art text { fill: #ffecb3; }\n</style>")
+    sheet.write_text(matched_src, encoding="utf-8")
+    rep_matched = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_matched["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#ffecb3" in nv["detail"]
+        for nv in rep_matched["new_violations"]
+    ), rep_matched["new_violations"]
+
+    # 4c. Unmatched selector with dark text (cannot verify parent background) -> indeterminate-contrast
+    sheet.write_text(src.replace("</style>", "  .unknown-dark-card span { color: #111111; }\n</style>"), encoding="utf-8")
+    rep_indet = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_indet["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and nv["selector"] == ".unknown-dark-card span"
+        for nv in rep_indet["new_violations"]
+    ), rep_indet["new_violations"]
+
+    # 4d. DOM-inherited background check: yellow text inside .notice (background #ffd400) -> 1.0:1 -> fails!
+    sheet.write_text(src.replace(".notice p {", ".notice p { color: #ffd400; "), encoding="utf-8")
+    rep_inh = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_inh["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#ffd400 on #ffd400" in nv["detail"]
+        for nv in rep_inh["new_violations"]
+    ), rep_inh["new_violations"]
+
+
+def test_finding5_external_stylesheet_link_and_import_rejected(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 5a. <link rel="stylesheet" href="extra.css">
+    sheet.write_text(src.replace("<style>", '<link rel="stylesheet" href="extra.css">\n<style>'), encoding="utf-8")
+    rep_link = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_link["ok"] is False
+    assert any(
+        nv["rule"] == "external-stylesheet" and "extra.css" in nv["detail"]
+        for nv in rep_link["new_violations"]
+    ), rep_link["new_violations"]
+
+    # 5b. @import url("extra.css");
+    sheet.write_text(src.replace("<style>", '<style>\n  @import url("extra.css");'), encoding="utf-8")
+    rep_imp = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_imp["ok"] is False
+    assert any(
+        nv["rule"] == "external-stylesheet" and "@import" in nv["selector"]
+        for nv in rep_imp["new_violations"]
+    ), rep_imp["new_violations"]
+
+
+def test_finding6_narrowing_contract_patterns_or_baseline_files_scanned_fails(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+
+    # 6a. Narrowing frontend_path_patterns to drop packaging/macos/quick_start/*.html fails
+    cpath = repo / "design-contract.json"
+    cdata = json.loads(cpath.read_text(encoding="utf-8"))
+    cdata["frontend_path_patterns"] = ["docs/quick_start/*.html", "*.html"]
+    cpath.write_text(json.dumps(cdata, indent=2) + "\n", encoding="utf-8")
+    rep_narrow = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_narrow["ok"] is False
+    assert any("excludes pinned worker sheet" in e for e in rep_narrow["errors"]), rep_narrow["errors"]
+
+    # 6b. Removing a pinned sheet from baseline files_scanned fails
+    shutil.copy2(CONTRACT_PATH, cpath)
+    bpath = repo / ".aevo" / "worker-sheets-lint-baseline.json"
+    bdata = json.loads(bpath.read_text(encoding="utf-8"))
+    bdata["files_scanned"] = [ID_SHEET_REL]
+    bpath.write_text(json.dumps(bdata, indent=2) + "\n", encoding="utf-8")
+    rep_bf = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_bf["ok"] is False
+    assert any("files_scanned excludes required worker sheet" in e for e in rep_bf["errors"]), rep_bf["errors"]
+
+
+def test_finding7_g4_config_requires_exact_lint_command_no_wrapper_or_extra_args(tmp_path):
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / ".github" / "workflows" / "aevo-verification.yml", wf_dir / "aevo-verification.yml")
+
+    for bad_cmd in (
+        "echo python scripts/lint_worker_sheets.py",
+        "python scripts/lint_worker_sheets.py --files docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+        "python scripts/lint_worker_sheets.py --write-baseline",
+        "python scripts/lint_worker_sheets.py --json",
+    ):
+        manifest = json.loads((REPO_ROOT / ".aevo-verify.json").read_text(encoding="utf-8"))
+        manifest["mandatory_invariants"][1]["command"] = bad_cmd
+        (tmp_path / ".aevo-verify.json").write_text(json.dumps(manifest), encoding="utf-8")
+        errs = verify_paxini_gates.check_verification_config_invariant(tmp_path)
+        assert any("exact G4 command" in e or "--write-baseline" in e for e in errs), (bad_cmd, errs)
+
+
+def test_finding8_css_violation_reports_exact_declaration_line_not_style_tag(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    lines = sheet.read_text(encoding="utf-8").splitlines()
+    style_line = next(i for i, ln in enumerate(lines, start=1) if "<style>" in ln)
+    meta_line = next(i for i, ln in enumerate(lines, start=1) if ".meta {" in ln)
+    assert meta_line > style_line + 10
+
+    mutated = "\n".join(
+        ln.replace(".meta {", ".meta { background: #123456; ") if ".meta {" in ln else ln
+        for ln in lines
+    ) + "\n"
+    sheet.write_text(mutated, encoding="utf-8")
+    rep = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep["ok"] is False
+    hit = next(nv for nv in rep["new_violations"] if nv["rule"] == "undeclared-color" and "#123456" in nv["detail"])
+    assert hit["line"] == meta_line, f"Expected exact CSS line {meta_line}, got {hit['line']} (style tag was {style_line})"
 
 
 def test_new_inline_style_low_contrast_spacing_and_negative_margin_fail(tmp_path):
@@ -153,7 +399,6 @@ def test_duplicate_increase_of_baselined_violation_fails(tmp_path):
     repo = _stage_repo_fixture(tmp_path)
     sheet = repo / ID_SHEET_REL
     src = sheet.read_text(encoding="utf-8")
-    # Duplicate an existing baselined inline-style dot -> count goes from 1 to 2 -> must fail
     needle = '<span class="dot" style="background:#28c840"></span>'
     assert needle in src
     sheet.write_text(src.replace(needle, needle + needle, 1), encoding="utf-8")
@@ -171,10 +416,10 @@ def test_parser_ignores_html_and_css_comments_without_false_positives(tmp_path):
     src = sheet.read_text(encoding="utf-8")
     commented = src.replace(
         "/* Exactly one A4 page.",
-        "/* Fake comment color: #ff00ff; overflow: hidden; margin-top: -9mm; font-size: 3pt; */\n  /* Exactly one A4 page.",
+        "/* Fake comment color: #ff00ff; background: oklch(0.7 0.2 120); overflow: hidden; margin-top: -9mm; font: 3pt sans-serif; */\n  /* Exactly one A4 page.",
     ).replace(
         "<!-- 1 · Hubungkan sarung tangan -->",
-        '<!-- <div style="color:#abcdef;margin:-5mm">commented out</div> -->\n    <!-- 1 · Hubungkan sarung tangan -->',
+        '<!-- <link rel="stylesheet" href="x.css"><div style="color:#abcdef;margin:-5mm">commented out</div> -->\n    <!-- 1 · Hubungkan sarung tangan -->',
     )
     sheet.write_text(commented, encoding="utf-8")
     report = lint_worker_sheets.run_lint(repo_root=repo)
@@ -182,44 +427,9 @@ def test_parser_ignores_html_and_css_comments_without_false_positives(tmp_path):
     assert report["new_violations"] == []
 
 
-def test_fixing_legacy_violation_passes_and_reports_baseline_burndown(tmp_path):
-    repo = _stage_repo_fixture(tmp_path)
-    sheet = repo / ID_SHEET_REL
-    src = sheet.read_text(encoding="utf-8")
-    # Fix `.lang` contrast from #1d9e55 (3.46:1) to declared AA token #17864a (4.62:1)
-    # and retry button fill from #e65100 (3.79:1) to declared AA token #c84500 (4.88:1)
-    fixed = src.replace("#1d9e55", "#17864a").replace("#e65100", "#c84500")
-    sheet.write_text(fixed, encoding="utf-8")
-
-    en_sheet = repo / "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html"
-    en_src = en_sheet.read_text(encoding="utf-8")
-    en_sheet.write_text(
-        en_src.replace("#1d9e55", "#17864a").replace("#e65100", "#c84500").replace("#888", "#666"),
-        encoding="utf-8",
-    )
-
-    report = lint_worker_sheets.run_lint(repo_root=repo)
-    assert report["ok"] is True, report
-    assert report["new_violations"] == []
-    resolved_rules = {(rv["selector"], rv["rule"]) for rv in report["resolved_violations"]}
-    assert (".lang", "low-contrast-text") in resolved_rules
-    assert ("header .sub .sep", "low-contrast-text") in resolved_rules
-    assert ("header .sub .sep", "undeclared-color") in resolved_rules
-
-
-def test_missing_baseline_and_write_baseline_bypass_are_rejected(tmp_path):
+def test_missing_baseline_fails_closed(tmp_path):
     repo = _stage_repo_fixture(tmp_path)
     (repo / ".aevo" / "worker-sheets-lint-baseline.json").unlink()
     report = lint_worker_sheets.run_lint(repo_root=repo)
     assert report["ok"] is False
     assert any("Missing lint baseline file" in e for e in report["errors"])
-
-    # Anti-bypass: verify_paxini_gates rejects --write-baseline in .aevo-verify.json
-    manifest = json.loads((REPO_ROOT / ".aevo-verify.json").read_text(encoding="utf-8"))
-    manifest["mandatory_invariants"][1]["command"] = "python scripts/lint_worker_sheets.py --write-baseline"
-    (tmp_path / ".aevo-verify.json").write_text(json.dumps(manifest), encoding="utf-8")
-    wf_dir = tmp_path / ".github" / "workflows"
-    wf_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO_ROOT / ".github" / "workflows" / "aevo-verification.yml", wf_dir / "aevo-verification.yml")
-    errs = verify_paxini_gates.check_verification_config_invariant(tmp_path)
-    assert any("--write-baseline" in e for e in errs), errs

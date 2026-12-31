@@ -37,6 +37,7 @@ from scripts import validate_artifacts, verify_repo  # noqa: E402
 #   - scripts/validate_artifacts.py: verbatim upstream copy
 PINNED_AEVO_VERIFY_SHA256 = "3cf0a8ddea9d3acb578cf5ab75dd17a094132f78c7c466afb473ddde91f3c758"
 PINNED_VALIDATE_ARTIFACTS_SHA256 = "65681892faa84c5820888210af66ef4cbe4872f9313f86906ff2320d3cb107b4"
+EXPECTED_SHEET_LINT_COMMAND = "python scripts/lint_worker_sheets.py"
 
 FORBIDDEN_COMMAND_PATTERNS: Sequence[tuple[str, re.Pattern[str]]] = (
     ("--skip-pytest", re.compile(r"--skip-pytest\b", re.IGNORECASE)),
@@ -269,12 +270,26 @@ def check_verification_config_invariant(root: Path = REPO_ROOT) -> List[str]:
     if not any("scripts/verify_repo.py" in c for c in g2_cmds):
         errors.append(".aevo-verify.json gates.G2 must execute scripts/verify_repo.py (full suite)")
 
-    # Require parser-based worker-sheet design-contract lint in both mandatory_invariants and invariants
+    # Require exact parser-based worker-sheet design-contract lint command in both
+    # mandatory_invariants and invariants (no wrapper, no echo, no extra args)
     for section in ("mandatory_invariants", "invariants"):
-        sec_cmds = [cmd for loc, cmd in all_cmds if loc.startswith(f"{section}[")]
-        if not any("scripts/lint_worker_sheets.py" in c for c in sec_cmds):
+        entries = manifest.get(section)
+        has_exact = False
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, str) and entry.strip() == EXPECTED_SHEET_LINT_COMMAND:
+                    has_exact = True
+                elif (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("command"), str)
+                    and entry["command"].strip() == EXPECTED_SHEET_LINT_COMMAND
+                    and entry.get("gate", "G4") == "G4"
+                ):
+                    has_exact = True
+        if not has_exact:
             errors.append(
-                f".aevo-verify.json '{section}' must execute scripts/lint_worker_sheets.py (G4 design-contract lint)"
+                f".aevo-verify.json '{section}' must declare exact G4 command "
+                f"{EXPECTED_SHEET_LINT_COMMAND!r} (no extra args or wrapper)"
             )
 
     wf_path = root / ".github" / "workflows" / "aevo-verification.yml"
