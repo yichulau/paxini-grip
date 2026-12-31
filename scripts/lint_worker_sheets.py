@@ -324,6 +324,13 @@ CONTRAST_AFFECTING_PROPERTIES = frozenset(
         "backdrop-filter",
         "mix-blend-mode",
         "background-blend-mode",
+        "mask",
+        "mask-image",
+        "-webkit-mask",
+        "-webkit-mask-image",
+        "box-shadow",
+        "-webkit-box-shadow",
+        "-moz-box-shadow",
     }
 )
 
@@ -2022,6 +2029,8 @@ def _compute_node_styles(
             "filter_opacity": 1.0,
             "filter_indeterminate": False,
             "blend_indeterminate": False,
+            "mask_indeterminate": False,
+            "inset_shadow_indeterminate": False,
             "font_size_px": None,
             "font_weight": None,
             "zoom": 1.0,
@@ -2118,6 +2127,21 @@ def _compute_node_styles(
                     st["blend_indeterminate"] = False
                 else:
                     st["blend_indeterminate"] = True
+            elif decl.prop in ("mask", "mask-image", "-webkit-mask", "-webkit-mask-image"):
+                if low_val in ("none", "initial", "unset", "inherit", "revert", "revert-layer"):
+                    st["mask_indeterminate"] = False
+                else:
+                    st["mask_indeterminate"] = True
+            elif decl.prop in ("box-shadow", "-webkit-box-shadow", "-moz-box-shadow"):
+                if low_val in ("none", "initial", "unset", "inherit", "revert", "revert-layer"):
+                    st["inset_shadow_indeterminate"] = False
+                else:
+                    has_inset = any(
+                        "inset" in [t.lower() for t in _tokenize_css_value(layer)]
+                        for layer in _split_top_level(decl.value, ",")
+                    )
+                    if has_inset:
+                        st["inset_shadow_indeterminate"] = True
             elif decl.prop == "font-size" and decl.tokens:
                 parsed = parse_length_px(decl.tokens[0], parent_font_size_px=parent_fs)
                 if parsed is not None:
@@ -2144,7 +2168,7 @@ def _compute_node_styles(
                 st["css_scale"] = sc_p
                 if indet_p:
                     st["transform_indeterminate"] = True
-            elif decl.prop == "transform":
+            elif decl.prop in ("transform", "-webkit-transform", "-moz-transform"):
                 sc, indet = _parse_css_scale_factor(decl.value)
                 st["transform_scale"] = sc
                 st["transform_indeterminate"] = indet
@@ -2162,7 +2186,9 @@ def _compute_node_styles(
                     st["height_px"] = p_h[0]
 
         st["background_indeterminate"] = (
-            st["background_color_indeterminate"] or st["background_image_indeterminate"]
+            st["background_color_indeterminate"]
+            or st["background_image_indeterminate"]
+            or st["inset_shadow_indeterminate"]
         )
         styles[id(node)] = st
     return styles
@@ -2178,7 +2204,12 @@ def _resolve_inherited_background(
     while cur is not None and cur.tag != "#document":
         st = node_styles.get(id(cur))
         if st:
-            if st["background_indeterminate"] or st["filter_indeterminate"] or st["blend_indeterminate"]:
+            if (
+                st["background_indeterminate"]
+                or st["filter_indeterminate"]
+                or st["blend_indeterminate"]
+                or st["mask_indeterminate"]
+            ):
                 return (None, True)
             if st["background"] is not None:
                 bg_hex, bg_alpha = st["background"]
@@ -2218,7 +2249,7 @@ def _resolve_effective_opacity(
     while cur is not None and cur.tag != "#document":
         st = node_styles.get(id(cur))
         if st:
-            if st["filter_indeterminate"] or st["blend_indeterminate"]:
+            if st["filter_indeterminate"] or st["blend_indeterminate"] or st["mask_indeterminate"]:
                 indet = True
             op *= float(st["opacity"]) * float(st["filter_opacity"])
         if "opacity" in cur.attrs:
@@ -2483,6 +2514,41 @@ def _lint_declarations(
                             line=mnode.line if mnode is not None else dline,
                         )
                     )
+        elif decl.prop in ("mask", "mask-image", "-webkit-mask", "-webkit-mask-image"):
+            low_mk = decl.value.strip().lower()
+            if low_mk not in ("none", "initial", "unset", "inherit", "revert", "revert-layer"):
+                local_filter_indet = True
+                count_nodes = matched_nodes if matched_nodes else [None]
+                for mnode in count_nodes:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="indeterminate-contrast",
+                            selector=selector,
+                            detail=f"{decl.prop}: {decl.value} alters visibility/contrast indeterminately",
+                            line=mnode.line if mnode is not None else dline,
+                        )
+                    )
+        elif decl.prop in ("box-shadow", "-webkit-box-shadow", "-moz-box-shadow"):
+            low_bs = decl.value.strip().lower()
+            if low_bs not in ("none", "initial", "unset", "inherit", "revert", "revert-layer"):
+                has_inset = any(
+                    "inset" in [t.lower() for t in _tokenize_css_value(layer)]
+                    for layer in _split_top_level(decl.value, ",")
+                )
+                if has_inset:
+                    bg_indeterminate = True
+                    count_nodes = matched_nodes if matched_nodes else [None]
+                    for mnode in count_nodes:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="indeterminate-contrast",
+                                selector=selector,
+                                detail=f"{decl.prop}: inset shadow alters background contrast indeterminately",
+                                line=mnode.line if mnode is not None else dline,
+                            )
+                        )
         elif decl.prop in ("filter", "-webkit-filter", "backdrop-filter"):
             _, _, f_op, f_alt = _inspect_filter_declaration(decl)
             local_opacity = _clamp_alpha(local_opacity * f_op)
@@ -2717,7 +2783,7 @@ def _lint_declarations(
                                 line=mnode.line if mnode is not None else dline,
                             )
                         )
-        elif decl.prop == "transform":
+        elif decl.prop in ("transform", "-webkit-transform", "-moz-transform"):
             sc, sc_indet = _parse_css_scale_factor(decl.value)
             count_nodes = matched_nodes if matched_nodes else [None]
             if sc_indet:
@@ -2727,7 +2793,7 @@ def _lint_declarations(
                             file=rel_file,
                             rule="min-font-size",
                             selector=selector,
-                            detail=f"transform: {decl.value} (indeterminate text scaling)",
+                            detail=f"{decl.prop}: {decl.value} (indeterminate text scaling)",
                             line=mnode.line if mnode is not None else dline,
                         )
                     )
@@ -2740,7 +2806,7 @@ def _lint_declarations(
                                 file=rel_file,
                                 rule="min-font-size",
                                 selector=selector,
-                                detail=f"transform: {decl.value} scales text to {eff_base * sc:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px",
+                                detail=f"{decl.prop}: {decl.value} scales text to {eff_base * sc:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px",
                                 line=mnode.line if mnode is not None else dline,
                             )
                         )
@@ -3117,6 +3183,17 @@ def _lint_svg_subtree(
             sx = sx * lsx
             sy = sy * lsy
 
+        if node.tag in ("use", "symbol"):
+            violations.append(
+                Violation(
+                    file=rel_file,
+                    rule="indeterminate-contrast",
+                    selector=f"svg[{svg_index}] {node.tag}",
+                    detail=f"unmodelled SVG <{node.tag}> reference/scaling",
+                    line=node.line,
+                )
+            )
+
         local_effect_indet = inherited_effect_indet
         for eff_attr in ("filter", "mask"):
             if eff_attr in node.attrs:
@@ -3256,14 +3333,14 @@ def _lint_svg_subtree(
                 cy = oy + _float_attr(node, "cy") * sy
                 r = _float_attr(node, "r") * min(sx, sy)
                 if r > 0:
-                    backdrops.append(("box", (cx - r, cy - r, cx + r, cy + r), f_hex, eff_shape_alpha))
+                    backdrops.append(("ellipse", (cx, cy, r, r), f_hex, eff_shape_alpha))
             elif node.tag == "ellipse":
                 cx = ox + _float_attr(node, "cx") * sx
                 cy = oy + _float_attr(node, "cy") * sy
                 rx = _float_attr(node, "rx") * sx
                 ry = _float_attr(node, "ry") * sy
                 if rx > 0 and ry > 0:
-                    backdrops.append(("box", (cx - rx, cy - ry, cx + rx, cy + ry), f_hex, eff_shape_alpha))
+                    backdrops.append(("ellipse", (cx, cy, rx, ry), f_hex, eff_shape_alpha))
             elif node.tag == "polygon" and "points" in node.attrs:
                 raw_pts = _parse_svg_points(node.attrs["points"])
                 if len(raw_pts) >= 3:
@@ -3275,12 +3352,12 @@ def _lint_svg_subtree(
                     tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
                     backdrops.append(("unmodelled_poly", tpts, f_hex, eff_shape_alpha))
             elif node.tag == "path" and "d" in node.attrs:
-                raw_pts, is_closed = _parse_svg_path_vertices(node.attrs["d"])
-                if is_closed and len(raw_pts) >= 3:
+                raw_pts, _ = _parse_svg_path_vertices(node.attrs["d"])
+                if len(raw_pts) >= 3:
                     tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
                     backdrops.append(("poly", tpts, f_hex, eff_shape_alpha))
 
-        # Unmodelled SVG backdrops: <image>, stroked <line>, and stroke-only/stroked <path>
+        # Unmodelled SVG backdrops: <image>, stroked <line>, and stroke-only shapes (<path>, <rect>, <circle>, <ellipse>, <polygon>, <polyline>)
         if node.tag == "image":
             has_w = "width" in node.attrs and _float_attr(node, "width") > 0
             has_h = "height" in node.attrs and _float_attr(node, "height") > 0
@@ -3301,18 +3378,67 @@ def _lint_svg_subtree(
                 x2 = ox + _float_attr(node, "x2") * sx
                 y2 = oy + _float_attr(node, "y2") * sy
                 backdrops.append(("unmodelled_stroke", ([(x1, y1), (x2, y2)], radius), s_hex, 1.0))
-            elif node.tag == "path" and "d" in node.attrs and local_fill is None:
-                raw_pts, _ = _parse_svg_path_vertices(node.attrs["d"])
-                if len(raw_pts) >= 2:
-                    tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
-                    backdrops.append(("unmodelled_stroke", (tpts, radius), s_hex, 1.0))
+            elif local_fill is None:
+                if node.tag == "path" and "d" in node.attrs:
+                    raw_pts, _ = _parse_svg_path_vertices(node.attrs["d"])
+                    if len(raw_pts) >= 2:
+                        tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
+                        backdrops.append(("unmodelled_stroke", (tpts, radius), s_hex, 1.0))
+                elif node.tag == "rect":
+                    rx0 = ox + _float_attr(node, "x") * sx
+                    ry0 = oy + _float_attr(node, "y") * sy
+                    rw = _float_attr(node, "width") * sx
+                    rh = _float_attr(node, "height") * sy
+                    if rw > 0 and rh > 0:
+                        edges = [(rx0, ry0), (rx0 + rw, ry0), (rx0 + rw, ry0 + rh), (rx0, ry0 + rh), (rx0, ry0)]
+                        backdrops.append(("unmodelled_stroke", (edges, radius), s_hex, 1.0))
+                elif node.tag in ("polygon", "polyline") and "points" in node.attrs:
+                    raw_pts = _parse_svg_points(node.attrs["points"])
+                    if len(raw_pts) >= 2:
+                        tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
+                        if node.tag == "polygon" and len(tpts) >= 3:
+                            tpts = tpts + [tpts[0]]
+                        backdrops.append(("unmodelled_stroke", (tpts, radius), s_hex, 1.0))
+                elif node.tag == "circle":
+                    cx = ox + _float_attr(node, "cx") * sx
+                    cy = oy + _float_attr(node, "cy") * sy
+                    r = _float_attr(node, "r") * min(sx, sy)
+                    if r > 0:
+                        backdrops.append(("unmodelled_ellipse_stroke", (cx, cy, r, r, radius), s_hex, 1.0))
+                elif node.tag == "ellipse":
+                    cx = ox + _float_attr(node, "cx") * sx
+                    cy = oy + _float_attr(node, "cy") * sy
+                    rx = _float_attr(node, "rx") * sx
+                    ry = _float_attr(node, "ry") * sy
+                    if rx > 0 and ry > 0:
+                        backdrops.append(("unmodelled_ellipse_stroke", (cx, cy, rx, ry, radius), s_hex, 1.0))
 
         cur_anchor = text_anchor_pos
         if node.tag in ("text", "tspan"):
+            dx_dy_indet = False
             if "x" in node.attrs or "y" in node.attrs or cur_anchor is None:
                 base_x = ox + _float_attr(node, "x", (cur_anchor[0] - ox) / sx if cur_anchor else 0.0) * sx
                 base_y = oy + _float_attr(node, "y", (cur_anchor[1] - oy) / sy if cur_anchor else 0.0) * sy
                 cur_anchor = (base_x, base_y)
+            for off_attr, axis in (("dx", 0), ("dy", 1)):
+                if off_attr in node.attrs and node.attrs[off_attr].strip():
+                    raw_off = node.attrs[off_attr].strip().split()[0]
+                    if _NUM_RE.match(raw_off):
+                        delta = float(raw_off) * (sx if axis == 0 else sy)
+                        cur_anchor = (
+                            cur_anchor[0] + (delta if axis == 0 else 0.0),
+                            cur_anchor[1] + (delta if axis == 1 else 0.0),
+                        )
+                    else:
+                        p_off = parse_length_px(raw_off, parent_font_size_px=local_font_size)
+                        if p_off is not None:
+                            delta = p_off[0] * (sx if axis == 0 else sy)
+                            cur_anchor = (
+                                cur_anchor[0] + (delta if axis == 0 else 0.0),
+                                cur_anchor[1] + (delta if axis == 1 else 0.0),
+                            )
+                        else:
+                            dx_dy_indet = True
 
             direct_label = " ".join(node.text.split())
             if direct_label:
@@ -3343,6 +3469,16 @@ def _lint_svg_subtree(
                             line=node.line,
                         )
                     )
+                elif dx_dy_indet:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="indeterminate-contrast",
+                            selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                            detail="svg text has unparseable dx/dy offset",
+                            line=node.line,
+                        )
+                    )
                 elif fill_is_current_color and local_fill is None:
                     violations.append(
                         Violation(
@@ -3363,16 +3499,28 @@ def _lint_svg_subtree(
                     tx_pos, ty_pos = cur_anchor
                     probe_y = ty_pos - (local_font_size or 10.0) * 0.35
                     bg = default_svg_bg
+                    covered_by_opaque_svg = False
                     backdrop_unmodelled_reason: Optional[str] = None
                     for kind, geom, fill_hex, b_alpha in backdrops:
                         if kind == "box":
                             bx0, by0, bx1, by1 = geom
                             if bx0 <= tx_pos <= bx1 and by0 <= probe_y <= by1:
                                 bg = composite_over(fill_hex, b_alpha, bg)
+                                if b_alpha >= 1.0 - 1e-6:
+                                    covered_by_opaque_svg = True
+                                backdrop_unmodelled_reason = None
+                        elif kind == "ellipse":
+                            ecx, ecy, erx, ery = geom
+                            if ((tx_pos - ecx) / erx) ** 2 + ((probe_y - ecy) / ery) ** 2 <= 1.0:
+                                bg = composite_over(fill_hex, b_alpha, bg)
+                                if b_alpha >= 1.0 - 1e-6:
+                                    covered_by_opaque_svg = True
                                 backdrop_unmodelled_reason = None
                         elif kind == "poly":
                             if _point_in_polygon(tx_pos, probe_y, geom):
                                 bg = composite_over(fill_hex, b_alpha, bg)
+                                if b_alpha >= 1.0 - 1e-6:
+                                    covered_by_opaque_svg = True
                                 backdrop_unmodelled_reason = None
                         elif kind == "unmodelled_poly":
                             xs = [p[0] for p in geom]
@@ -3387,7 +3535,20 @@ def _lint_svg_subtree(
                         elif kind == "unmodelled_stroke":
                             pts, rad = geom
                             if _point_near_polyline(tx_pos, probe_y, pts, rad):
-                                backdrop_unmodelled_reason = "svg text over unmodelled stroked line/path backdrop"
+                                backdrop_unmodelled_reason = "svg text over unmodelled stroked shape backdrop"
+                        elif kind == "unmodelled_ellipse_stroke":
+                            ecx, ecy, erx, ery, rad = geom
+                            outer_rx, outer_ry = erx + rad, ery + rad
+                            inner_rx, inner_ry = max(1e-6, erx - rad), max(1e-6, ery - rad)
+                            in_outer = ((tx_pos - ecx) / outer_rx) ** 2 + ((probe_y - ecy) / outer_ry) ** 2 <= 1.0
+                            in_inner = (erx > rad and ery > rad) and (
+                                ((tx_pos - ecx) / inner_rx) ** 2 + ((probe_y - ecy) / inner_ry) ** 2 < 1.0
+                            )
+                            if in_outer and not in_inner:
+                                backdrop_unmodelled_reason = "svg text over unmodelled stroked circle/ellipse backdrop"
+
+                    if svg_bg_indet and not covered_by_opaque_svg and backdrop_unmodelled_reason is None:
+                        backdrop_unmodelled_reason = "svg text over indeterminate container background"
 
                     if backdrop_unmodelled_reason is not None:
                         violations.append(

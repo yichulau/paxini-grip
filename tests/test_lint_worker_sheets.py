@@ -1051,13 +1051,13 @@ def test_re_review2_6_unmodelled_svg_backdrops_polyline_line_stroke_path_image_f
             '<svg viewBox="0 0 100 40"><line x1="0" y1="22" x2="100" y2="22" stroke="#10262c" stroke-width="20"/>'
             '<text x="20" y="25" font-size="10" fill="#111111">online</text></svg>',
             "online",
-            "stroked line/path",
+            "stroked shape",
         ),
         (
             '<svg viewBox="0 0 100 40"><path d="M0 22 L100 22" fill="none" stroke="#10262c" stroke-width="20"/>'
             '<text x="20" y="25" font-size="10" fill="#111111">onstrokepath</text></svg>',
             "onstrokepath",
-            "stroked line/path",
+            "stroked shape",
         ),
         (
             '<svg viewBox="0 0 100 40"><image href="photo.png" x="0" y="0" width="100" height="40"/>'
@@ -1076,6 +1076,146 @@ def test_re_review2_6_unmodelled_svg_backdrops_polyline_line_stroke_path_image_f
             and detail_sub in nv["detail"]
             for nv in rep["new_violations"]
         ), (label, rep["new_violations"])
+
+
+def test_re_review3_four_reproduced_probes_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1. `.art { background-image: linear-gradient(#111,#111) }` fails closed on SVG text over container
+    sheet.write_text(
+        src.replace("</style>", "  .art { background-image: linear-gradient(#111, #111); }\n</style>"),
+        encoding="utf-8",
+    )
+    rep1 = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep1["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and "indeterminate container background" in nv["detail"]
+        for nv in rep1["new_violations"]
+    ), rep1["new_violations"]
+
+    # 2. `.art { mask: url(#m) }`, `mask-image`, and `-webkit-mask` fail closed
+    for prop in ("mask: url(#m);", "mask-image: linear-gradient(#111, #fff);", "-webkit-mask: url(#m);"):
+        sheet.write_text(src.replace("</style>", f"  .art {{ {prop} }}\n</style>"), encoding="utf-8")
+        rep2 = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep2["ok"] is False, prop
+        assert any(nv["rule"] == "indeterminate-contrast" for nv in rep2["new_violations"]), (prop, rep2["new_violations"])
+
+    # 3. `.notice { -webkit-transform: scale(0.3) }` fails closed
+    sheet.write_text(
+        src.replace("</style>", "  .notice { -webkit-transform: scale(0.3); }\n</style>"),
+        encoding="utf-8",
+    )
+    rep3 = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep3["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "-webkit-transform" in nv["detail"]
+        for nv in rep3["new_violations"]
+    ), rep3["new_violations"]
+
+    # 4. `.notice p { box-shadow: inset 0 0 0 50mm #111 }` fails closed
+    sheet.write_text(
+        src.replace("</style>", "  .notice p { box-shadow: inset 0 0 0 50mm #111; }\n</style>"),
+        encoding="utf-8",
+    )
+    rep4 = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep4["ok"] is False
+    assert any(
+        nv["rule"] == "indeterminate-contrast" and "inset shadow" in nv["detail"]
+        for nv in rep4["new_violations"]
+    ), rep4["new_violations"]
+
+
+def test_re_review3_svg_open_path_stroked_shapes_dx_dy_use_symbol_and_exact_circle(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1. Filled <path> without Z still treated as filled backdrop
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 100 40"><path d="M0 0 L100 0 L100 40 L0 40" fill="#10262c"/>'
+            '<text x="20" y="25" font-size="10" fill="#111111">openpath</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_op = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_op["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "openpath" in nv["selector"] and "#111111 on #10262c" in nv["detail"]
+        for nv in rep_op["new_violations"]
+    ), rep_op["new_violations"]
+
+    # 2. Thick stroke on stroke-only rect / circle / polygon fails closed
+    for svg_frag, label in (
+        (
+            '<svg viewBox="0 0 100 40"><rect x="10" y="10" width="80" height="20" fill="none" stroke="#10262c" stroke-width="16"/>'
+            '<text x="20" y="14" font-size="10" fill="#111111">strokerect</text></svg>',
+            "strokerect",
+        ),
+        (
+            '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="30" fill="none" stroke="#10262c" stroke-width="16"/>'
+            '<text x="50" y="24" font-size="10" fill="#111111">strokecirc</text></svg>',
+            "strokecirc",
+        ),
+        (
+            '<svg viewBox="0 0 100 40"><polygon points="10,10 90,10 90,30 10,30" fill="none" stroke="#10262c" stroke-width="16"/>'
+            '<text x="20" y="14" font-size="10" fill="#111111">strokepoly</text></svg>',
+            "strokepoly",
+        ),
+    ):
+        sheet.write_text(src.replace('<div class="meta">', svg_frag + '<div class="meta">'), encoding="utf-8")
+        rep_st = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_st["ok"] is False, label
+        assert any(
+            nv["rule"] == "indeterminate-contrast" and label in nv["selector"]
+            for nv in rep_st["new_violations"]
+        ), (label, rep_st["new_violations"])
+
+    # 3. <text> dy offset moves text onto dark rect (x=20, y=5, dy=20 -> y=25 inside dark rect y=15..40)
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 100 40"><rect x="0" y="15" width="100" height="25" fill="#10262c"/>'
+            '<text x="20" y="5" dy="20" font-size="10" fill="#111111">shifted</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_dy = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_dy["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "shifted" in nv["selector"] and "#111111 on #10262c" in nv["detail"]
+        for nv in rep_dy["new_violations"]
+    ), rep_dy["new_violations"]
+
+    # 4. <use> and <symbol> fail closed
+    sheet.write_text(
+        src.replace('<div class="meta">', '<svg viewBox="0 0 40 40"><symbol id="s"></symbol><use href="#s"/></svg><div class="meta">'),
+        encoding="utf-8",
+    )
+    rep_use = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_use["ok"] is False
+    assert any(nv["rule"] == "indeterminate-contrast" and "use" in nv["selector"] for nv in rep_use["new_violations"])
+    assert any(nv["rule"] == "indeterminate-contrast" and "symbol" in nv["selector"] for nv in rep_use["new_violations"])
+
+    # 5. Exact circle geometry: white text at bounding-box corner (outside circle radius!) sits on #ffffff -> FAILS!
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="#10262c"/>'
+            '<text x="12" y="18" font-size="10" fill="#ffffff">corner</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_c = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_c["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "corner" in nv["selector"] and "#ffffff on #ffffff" in nv["detail"]
+        for nv in rep_c["new_violations"]
+    ), rep_c["new_violations"]
+
 
 
 
