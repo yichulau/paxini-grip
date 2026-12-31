@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import verify_repo  # noqa: E402
+from scripts import validate_artifacts, verify_repo  # noqa: E402
 
 # Pinned SHA-256 checksums for vendored Aevo verification tools (see docs/aevo-verify-vendor.md).
 # Upstream: ribbon-finance/aevo-engineering@32dd2a4c18fc3c5c7ef99d227f64456e263754f9
@@ -47,6 +47,7 @@ FORBIDDEN_COMMAND_PATTERNS: Sequence[tuple[str, re.Pattern[str]]] = (
     ("|| exit 0", re.compile(r"\|\|\s*exit\s+0\b", re.IGNORECASE)),
     ("; true", re.compile(r";\s*true\b", re.IGNORECASE)),
     ("--no-verify", re.compile(r"--no-verify\b", re.IGNORECASE)),
+    ("--write-baseline", re.compile(r"--write-baseline\b", re.IGNORECASE)),
 )
 
 
@@ -116,6 +117,33 @@ def check_g0(root: Path = REPO_ROOT) -> List[str]:
         errors.append(
             f"docs/aevo-verify-vendor.md must record pinned runner SHA-256 {PINNED_AEVO_VERIFY_SHA256}"
         )
+
+    contract_path = root / "design-contract.json"
+    if not contract_path.is_file():
+        errors.append("Missing frontend design contract: design-contract.json")
+    else:
+        try:
+            contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid design-contract.json: {exc}")
+        else:
+            if schemas_dir.is_dir() and (schemas_dir / "frontend-design-contract.schema.json").is_file():
+                dc_errs = validate_artifacts.validate_frontend_design_contract(contract, schemas_dir=schemas_dir)
+                errors.extend(f"design-contract.json: {e}" for e in dc_errs)
+            baseline_rel = (
+                contract.get("lint_policy", {}).get("baseline_file")
+                if isinstance(contract, dict) and isinstance(contract.get("lint_policy"), dict)
+                else None
+            )
+            if isinstance(baseline_rel, str) and baseline_rel.strip():
+                baseline_path = root / baseline_rel
+                if not baseline_path.is_file():
+                    errors.append(f"Missing committed lint baseline file: {baseline_rel}")
+                else:
+                    try:
+                        json.loads(baseline_path.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError as exc:
+                        errors.append(f"Invalid lint baseline JSON {baseline_rel}: {exc}")
 
     return errors
 
@@ -240,6 +268,14 @@ def check_verification_config_invariant(root: Path = REPO_ROOT) -> List[str]:
     g2_cmds = [cmd for loc, cmd in all_cmds if loc.startswith("gates.G2[")]
     if not any("scripts/verify_repo.py" in c for c in g2_cmds):
         errors.append(".aevo-verify.json gates.G2 must execute scripts/verify_repo.py (full suite)")
+
+    # Require parser-based worker-sheet design-contract lint in both mandatory_invariants and invariants
+    for section in ("mandatory_invariants", "invariants"):
+        sec_cmds = [cmd for loc, cmd in all_cmds if loc.startswith(f"{section}[")]
+        if not any("scripts/lint_worker_sheets.py" in c for c in sec_cmds):
+            errors.append(
+                f".aevo-verify.json '{section}' must execute scripts/lint_worker_sheets.py (G4 design-contract lint)"
+            )
 
     wf_path = root / ".github" / "workflows" / "aevo-verification.yml"
     if not wf_path.is_file():

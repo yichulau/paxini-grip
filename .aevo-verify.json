@@ -54,6 +54,12 @@
       "command": "python scripts/verify_paxini_gates.py --mode g4",
       "gate": "G4",
       "timeout_seconds": 120
+    },
+    {
+      "name": "paxini-frontend-design-contract-and-sheet-lint",
+      "command": "python scripts/lint_worker_sheets.py",
+      "gate": "G4",
+      "timeout_seconds": 60
     }
   ],
   "invariants": [
@@ -62,6 +68,12 @@
       "command": "python scripts/verify_paxini_gates.py --mode g4",
       "gate": "G4",
       "timeout_seconds": 120
+    },
+    {
+      "name": "paxini-frontend-design-contract-and-sheet-lint",
+      "command": "python scripts/lint_worker_sheets.py",
+      "gate": "G4",
+      "timeout_seconds": 60
     }
   ],
   "cleanup": []

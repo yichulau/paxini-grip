@@ -1,0 +1,321 @@
+{
+  "schema_version": "1.0.0",
+  "contract": "design-contract.json",
+  "contract_version": "1.0.0",
+  "enforcement_strategy": "ast_or_semantic",
+  "files_scanned": [
+    "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+    "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+    "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html"
+  ],
+  "violations": [
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "div[style]",
+      "detail": "margin-top: 1.2mm",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "h3[style]",
+      "detail": "margin-top: 1.6mm",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #1c6096",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #28c840",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #e53935",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #ffb300",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "low-contrast-text",
+      "selector": ".lang",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[3] text('✓ KABEL DATA USB-C')",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[4] text('Bahasa Indonesia ✓')",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[8] text('Coba lagi')",
+      "detail": "#ffffff on #e65100 (3.79:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "min-font-size",
+      "selector": ".meta",
+      "detail": "font-size: 7.2pt (9.60px < 10.67px / 8pt)",
+      "count": 1
+    },
+    {
+      "file": "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "undeclared-color",
+      "selector": ".say",
+      "detail": "border-top: #bbbbbb",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "div[style]",
+      "detail": "margin-top: 1.2mm",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "h3[style]",
+      "detail": "margin-top: 1.6mm",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #1c6096",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #28c840",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #e53935",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #ffb300",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "low-contrast-text",
+      "selector": ".lang",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[3] text('✓ KABEL DATA USB-C')",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[4] text('Bahasa Indonesia ✓')",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[8] text('Coba lagi')",
+      "detail": "#ffffff on #e65100 (3.79:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "min-font-size",
+      "selector": ".meta",
+      "detail": "font-size: 7.2pt (9.60px < 10.67px / 8pt)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
+      "rule": "undeclared-color",
+      "selector": ".say",
+      "detail": "border-top: #bbbbbb",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "forbidden-overflow-hidden",
+      "selector": ".page",
+      "detail": "overflow: hidden",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #28c840",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #e53935",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "inline-style",
+      "selector": "span.dot[style]",
+      "detail": "background: #ffb300",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "header .sub .sep",
+      "detail": "#888888 on #ffffff (3.54:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[3] text('✓ USB-C DATA')",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[3] text('数据线 · kabel data')",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[4] text('OPEN HAND ~1 s')",
+      "detail": "#1d9e55 on #ffffff (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[4] text('green + chime = ready')",
+      "detail": "#1d9e55 on #ffffff (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[5] text('dull buzz')",
+      "detail": "#ffffff on #e65100 (3.79:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[5] text('happy chime')",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[5] text('↻ RETRY')",
+      "detail": "#ffffff on #e65100 (3.79:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "low-contrast-text",
+      "selector": "svg[5] text('✓ SAVED')",
+      "detail": "#ffffff on #1d9e55 (3.46:1 < 4.5:1)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "min-font-size",
+      "selector": ".meta",
+      "detail": "font-size: 7.1pt (9.47px < 10.67px / 8pt)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "min-font-size",
+      "selector": ".tri i",
+      "detail": "font-size: 7.6pt (10.13px < 10.67px / 8pt)",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "min-font-size",
+      "selector": "svg[3] text('charge-only')",
+      "detail": "svg font-size: 7 < 8",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "min-font-size",
+      "selector": "svg[3] text('数据线 · kabel data')",
+      "detail": "svg font-size: 7.6 < 8",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "negative-margin",
+      "selector": ".meta",
+      "detail": "margin-top: -1mm",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "undeclared-color",
+      "selector": ".tri",
+      "detail": "border-top: #bbbbbb",
+      "count": 1
+    },
+    {
+      "file": "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html",
+      "rule": "undeclared-color",
+      "selector": "header .sub .sep",
+      "detail": "color: #888888",
+      "count": 1
+    }
+  ]
+}
