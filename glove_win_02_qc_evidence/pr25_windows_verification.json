@@ -1,0 +1,259 @@
+{
+  "github_ci_evidence": {
+    "gh_cli_installed": false,
+    "platform": "darwin",
+    "windows_exe_executed_locally": false,
+    "artifact_download_status": {
+      "paxini-grip-windows-x64-installer": "HTTP Error 401: Unauthorized",
+      "paxini-grip-windows-x64-stage": "HTTP Error 401: Unauthorized",
+      "job_163972831973_logs": "HTTP Error 403: Forbidden"
+    },
+    "pr_25": {
+      "number": 25,
+      "state": "open",
+      "title": "[WS-C] Calibration parity, specimen identity, pre-shift sensor gate, negatives, and interleaved collection prompts",
+      "head_ref": "ws-c/parity-health-incomplete-release",
+      "head_sha": "ed69418d409a6d4ecdf474a090a7ed37d058863b",
+      "base_ref": "master",
+      "mergeable_state": "clean"
+    },
+    "workflow_run": {
+      "id": 52960746968,
+      "name": "Build & Verify Windows x64 Standalone Installer",
+      "status": "completed",
+      "conclusion": "success",
+      "head_branch": "ws-c/parity-health-incomplete-release",
+      "head_sha": "ed69418d409a6d4ecdf474a090a7ed37d058863b",
+      "created_at": "2026-12-31T12:00:35Z",
+      "updated_at": "2026-12-31T12:11:51Z",
+      "html_url": "https://github.com/yichulau/paxini-grip/actions/runs/52960746968"
+    },
+    "artifacts": [
+      {
+        "id": 18328691333,
+        "name": "paxini-grip-windows-x64-installer",
+        "size_in_bytes": 197267911,
+        "expired": false,
+        "created_at": "2026-12-31T12:11:13Z",
+        "expires_at": "2027-01-30T12:11:06Z",
+        "archive_download_url": "https://api.github.com/repos/yichulau/paxini-grip/actions/artifacts/18328691333/zip"
+      },
+      {
+        "id": 18327974984,
+        "name": "paxini-grip-windows-x64-stage",
+        "size_in_bytes": 303219729,
+        "expired": false,
+        "created_at": "2026-12-31T12:11:47Z",
+        "expires_at": "2027-01-07T12:11:15Z",
+        "archive_download_url": "https://api.github.com/repos/yichulau/paxini-grip/actions/artifacts/18327974984/zip"
+      }
+    ],
+    "jobs": [
+      {
+        "id": 163972831973,
+        "name": "Windows x64 Standalone .exe Build & Clean-Env Verification",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-31T12:00:50Z",
+        "completed_at": "2026-12-31T12:11:51Z",
+        "steps": [
+          {
+            "number": 1,
+            "name": "Set up job",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:00:51Z",
+            "completed_at": "2026-12-31T12:00:52Z"
+          },
+          {
+            "number": 2,
+            "name": "Checkout repository (full history for git archive + build number)",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:00:52Z",
+            "completed_at": "2026-12-31T12:00:59Z"
+          },
+          {
+            "number": 3,
+            "name": "Set up Python 3.12 (for test suite & build orchestration)",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:00:59Z",
+            "completed_at": "2026-12-31T12:01:07Z"
+          },
+          {
+            "number": 4,
+            "name": "Install project + test dependencies",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:01:07Z",
+            "completed_at": "2026-12-31T12:02:05Z"
+          },
+          {
+            "number": 5,
+            "name": "Ensure Inno Setup 6 (ISCC.exe) is installed",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:02:05Z",
+            "completed_at": "2026-12-31T12:02:08Z"
+          },
+          {
+            "number": 6,
+            "name": "Run full Windows verification gate (policy lint + syntax + CLI + pytest)",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:02:08Z",
+            "completed_at": "2026-12-31T12:05:58Z"
+          },
+          {
+            "number": 7,
+            "name": "Build standalone Windows x64 installer (.exe)",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:05:58Z",
+            "completed_at": "2026-12-31T12:09:26Z"
+          },
+          {
+            "number": 8,
+            "name": "Clean-environment silent install, verification & silent uninstall",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:09:26Z",
+            "completed_at": "2026-12-31T12:11:06Z"
+          },
+          {
+            "number": 9,
+            "name": "Publish build metadata & checksums to job log and step summary",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:11:06Z",
+            "completed_at": "2026-12-31T12:11:06Z"
+          },
+          {
+            "number": 10,
+            "name": "Upload installer, SHA256SUMS.txt & BUILD_INFO.json",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:11:06Z",
+            "completed_at": "2026-12-31T12:11:13Z"
+          },
+          {
+            "number": 11,
+            "name": "Upload secret-free staged runtime directory (for local/private Inno Setup repacks)",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:11:13Z",
+            "completed_at": "2026-12-31T12:11:47Z"
+          },
+          {
+            "number": 21,
+            "name": "Post Set up Python 3.12 (for test suite & build orchestration)",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:11:47Z",
+            "completed_at": "2026-12-31T12:11:47Z"
+          },
+          {
+            "number": 22,
+            "name": "Post Checkout repository (full history for git archive + build number)",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:11:47Z",
+            "completed_at": "2026-12-31T12:11:49Z"
+          },
+          {
+            "number": 23,
+            "name": "Complete job",
+            "conclusion": "success",
+            "started_at": "2026-12-31T12:11:49Z",
+            "completed_at": "2026-12-31T12:11:49Z"
+          }
+        ]
+      }
+    ]
+  },
+  "packaged_wheel_verification": {
+    "git_archive_sha": "ed69418d409a6d4ecdf474a090a7ed37d058863b",
+    "wheel_filename": "paxini_grip-0.1.0-py3-none-any.whl",
+    "wheel_sha256": "03b135ebf66169e3890422884a2dae938944923e7ea542b848b4fd4d46ec916c",
+    "py_files_verified_zero_diffs": 58,
+    "code_presence_checks": {
+      "fix1_persistent_specimen_limit": {
+        "hierarchy_piece_touch_limit_in_worker_mode": true,
+        "persistent_journal_load": true
+      },
+      "fix2_per_specimen_touch_counter": {
+        "hud_touch_index_and_target_in_worker_mode": true
+      },
+      "fix3_negative_qc_and_separate_sync": {
+        "evaluate_episode_qc_in_negative_collection": true,
+        "pack_negative_archive_in_hf_sync": true,
+        "push_negative_dataset_in_hf_sync": true,
+        "validate_negative_remote_path": true,
+        "exclude_quarantined_negatives": true
+      },
+      "fix4_no_stale_age_inheritance": {
+        "missing_specimen_age_error": true,
+        "no_inherit_on_aged_or_stale": true
+      },
+      "fix5_missing_age_refusal_durable_and_deactivates": {
+        "pending_age_required_bag_id_field": true,
+        "unresolved_age_required_bags_field": true,
+        "piece_selection_blocked_event": true,
+        "worker_mode_checks_pending_age_bag": true
+      }
+    },
+    "scripted_worker_session": {
+      "imported_from": "/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/pr25_git_archive_stage/unpacked_wheel/paxini_grip/__init__.py",
+      "fixes": {
+        "fix1_persistent_specimen_touch_limit": {
+          "passed": true,
+          "touches_after_4th_pinch_post_restart": 3,
+          "instruction_key_on_4th_touch": "piece_touch_limit_reached"
+        },
+        "fix2_per_specimen_touch_counter": {
+          "passed": true,
+          "counters_0_to_3": [
+            [
+              0,
+              3
+            ],
+            [
+              1,
+              3
+            ],
+            [
+              2,
+              3
+            ],
+            [
+              3,
+              3
+            ]
+          ],
+          "counter_after_restart": [
+            3,
+            3
+          ],
+          "counter_after_refused_4th": [
+            3,
+            3
+          ]
+        },
+        "fix3_negative_qc_and_separate_sync": {
+          "passed": true,
+          "packed_clean_negatives": 1,
+          "excluded_quarantine_count": 1,
+          "quarantined_excluded_from_zip": true,
+          "validated_remote_path": "negatives/2026-12-31/20261231_neg_test.zip",
+          "bread_touches_untouched": true,
+          "zip_files": [
+            "episodes/NEG-table-sess_2-0001.npz",
+            "episodes/NEG-table-sess_2-0001_meta.json",
+            "negative_manifest.json",
+            "negative_shift_meta.json"
+          ]
+        },
+        "fix4_no_stale_age_inheritance": {
+          "passed": true,
+          "refused_bag_after_24h_piece": "toko_jkt-BKG01-L01-P03",
+          "instruction_key": "specimen_age_required"
+        },
+        "fix5_missing_age_refusal_durable_across_rescan_and_restart": {
+          "passed": true,
+          "blocked_recording_on_previous_piece": true,
+          "survived_batch_switch_and_restart": true,
+          "resolved_only_on_explicit_age_h": true,
+          "final_accepted_touches": 5
+        }
+      }
+    }
+  }
+}

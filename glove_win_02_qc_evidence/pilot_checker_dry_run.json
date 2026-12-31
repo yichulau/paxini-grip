@@ -1,0 +1,637 @@
+{
+  "glove_win_01_latest_shift_all": {
+    "inputs": [
+      "shifts/2026-12-28/20261228_glove_win_01_4689a30bad09.zip"
+    ],
+    "layout_filter": null,
+    "min_episodes": 5,
+    "verdict": "FAIL",
+    "failed_gates": [
+      "1_named_4_sensor_layout",
+      "2_all_4_sensors_responsive",
+      "3_open_hand_baseline_and_drift",
+      "4_existing_qc_zero_failures",
+      "5_complete_release"
+    ],
+    "n_unique_episodes": 139,
+    "gates_summary": {
+      "1_named_4_sensor_layout": {
+        "passed": false,
+        "layouts_seen": {
+          "Thumb-Tip|Middle-Tip|Ring-Tip|Little-Tip": 6,
+          "Thumb-Tip|Index-Tip|Middle-Tip|Ring-Tip": 130,
+          "Index-Tip|Middle-Tip|Ring-Tip|Little-Tip": 3
+        }
+      },
+      "2_all_4_sensors_responsive": {
+        "passed": false,
+        "unresponsive_fingers": [],
+        "per_finger_peak_fz_n": {
+          "Thumb-Tip": 5.0,
+          "Middle-Tip": 6.4,
+          "Ring-Tip": 7.8,
+          "Little-Tip": 3.6,
+          "Index-Tip": 3.5
+        },
+        "per_finger_peak_hot_taxels": {
+          "Thumb-Tip": 27,
+          "Middle-Tip": 37,
+          "Ring-Tip": 29,
+          "Little-Tip": 20,
+          "Index-Tip": 30
+        },
+        "per_finger_zero_stuck_episodes": {
+          "Ring-Tip": 1,
+          "Index-Tip": 10,
+          "Thumb-Tip": 3
+        }
+      },
+      "3_open_hand_baseline_and_drift": {
+        "passed": false,
+        "unloaded_start_elevated_episodes": 100,
+        "elevated_flat_finger_episodes": {
+          "Little-Tip": 2,
+          "Ring-Tip": 5,
+          "Thumb-Tip": 3,
+          "Index-Tip": 2
+        },
+        "tail3_cal_first_half_median_n": 1.1,
+        "tail3_cal_second_half_median_n": 0.617,
+        "threshold_n": 0.35
+      },
+      "4_existing_qc_zero_failures": {
+        "passed": false,
+        "raw_qc_failure_count": 59,
+        "cal_qc_failure_count": 59,
+        "raw_qc_reason_counts": {
+          "incomplete_release": 54,
+          "unusable_contact_duration": 1,
+          "abnormal_sampling_gaps": 11
+        },
+        "cal_qc_reason_counts": {
+          "incomplete_release": 54,
+          "unusable_contact_duration": 1,
+          "abnormal_sampling_gaps": 11
+        }
+      },
+      "5_complete_release": {
+        "passed": false,
+        "raw_incomplete_release_count": 54,
+        "cal_incomplete_release_count": 54,
+        "tail3_cal_median_n": 0.7,
+        "tail3_raw_median_n": 0.7,
+        "broad_2lsb_tail_finger_episodes": {
+          "Ring-Tip": 78,
+          "Little-Tip": 5,
+          "Thumb-Tip": 50,
+          "Index-Tip": 39,
+          "Middle-Tip": 68
+        }
+      },
+      "6_repeated_collection_count": {
+        "passed": true,
+        "n_unique_episodes": 139,
+        "min_required": 5,
+        "duplicate_inputs_skipped": 0
+      },
+      "7_remote_ingestion_arrival": {
+        "checked": true,
+        "mode": "remote_snapshot_dir",
+        "passed": true,
+        "expected_unique_hashes": 139,
+        "found_unique_hashes": 139,
+        "missing_hashes": [],
+        "matching_remote_archives": [
+          "shifts/2026-12-28/20261228_glove_win_01.zip",
+          "shifts/2026-12-28/20261228_glove_win_01_08543006a537.zip",
+          "shifts/2026-12-28/20261228_glove_win_01_45aaa95ccc12.zip",
+          "shifts/2026-12-28/20261228_glove_win_01_4689a30bad09.zip",
+          "shifts/2026-12-28/20261228_glove_win_01_572623f87fc8.zip",
+          "shifts/2026-12-28/20261228_glove_win_01_7239981d8e6b.zip",
+          "shifts/2026-12-28/20261228_glove_win_01_b00e51deec22.zip",
+          "shifts/2026-12-28/20261228_glove_win_01_e53899c1a99b.zip"
+        ],
+        "detail": "Found 139/139 pilot episode hashes across 8 ingested remote shift zip(s)."
+      }
+    }
+  },
+  "glove_win_01_index_middle_ring_little_slice": {
+    "inputs": [
+      "shifts/2026-12-28/20261228_glove_win_01_4689a30bad09.zip"
+    ],
+    "layout_filter": "Index-Tip|Middle-Tip|Ring-Tip|Little-Tip",
+    "min_episodes": 3,
+    "verdict": "FAIL",
+    "failed_gates": [
+      "2_all_4_sensors_responsive",
+      "5_complete_release"
+    ],
+    "n_unique_episodes": 3,
+    "gates_summary": {
+      "1_named_4_sensor_layout": {
+        "passed": true,
+        "layouts_seen": {
+          "Index-Tip|Middle-Tip|Ring-Tip|Little-Tip": 3
+        }
+      },
+      "2_all_4_sensors_responsive": {
+        "passed": false,
+        "unresponsive_fingers": [
+          "Index-Tip"
+        ],
+        "per_finger_peak_fz_n": {
+          "Index-Tip": 0.7,
+          "Middle-Tip": 6.4,
+          "Ring-Tip": 6.3,
+          "Little-Tip": 3.6
+        },
+        "per_finger_peak_hot_taxels": {
+          "Index-Tip": 0,
+          "Middle-Tip": 21,
+          "Ring-Tip": 20,
+          "Little-Tip": 17
+        },
+        "per_finger_zero_stuck_episodes": {}
+      },
+      "3_open_hand_baseline_and_drift": {
+        "passed": true,
+        "unloaded_start_elevated_episodes": 0,
+        "elevated_flat_finger_episodes": {},
+        "tail3_cal_first_half_median_n": 0.4,
+        "tail3_cal_second_half_median_n": 0.333,
+        "threshold_n": 0.35
+      },
+      "4_existing_qc_zero_failures": {
+        "passed": true,
+        "raw_qc_failure_count": 0,
+        "cal_qc_failure_count": 0,
+        "raw_qc_reason_counts": {},
+        "cal_qc_reason_counts": {}
+      },
+      "5_complete_release": {
+        "passed": false,
+        "raw_incomplete_release_count": 0,
+        "cal_incomplete_release_count": 0,
+        "tail3_cal_median_n": 0.333,
+        "tail3_raw_median_n": 0.333,
+        "broad_2lsb_tail_finger_episodes": {
+          "Ring-Tip": 1
+        }
+      },
+      "6_repeated_collection_count": {
+        "passed": true,
+        "n_unique_episodes": 3,
+        "min_required": 3,
+        "duplicate_inputs_skipped": 0
+      },
+      "7_remote_ingestion_arrival": {
+        "checked": true,
+        "mode": "remote_snapshot_dir",
+        "passed": true,
+        "expected_unique_hashes": 3,
+        "found_unique_hashes": 3,
+        "missing_hashes": [],
+        "matching_remote_archives": [
+          "shifts/2026-12-28/20261228_glove_win_01_4689a30bad09.zip"
+        ],
+        "detail": "Found 3/3 pilot episode hashes across 1 ingested remote shift zip(s)."
+      }
+    }
+  },
+  "glove_win_02_20261229_broken_3sensor_missing_ring": {
+    "inputs": [
+      "shifts/2026-12-29/20261229_glove_win_02_f76e6f337064.zip"
+    ],
+    "layout_filter": "Index-Tip|Middle-Tip|Little-Tip",
+    "min_episodes": 5,
+    "verdict": "FAIL",
+    "failed_gates": [
+      "1_named_4_sensor_layout",
+      "2_all_4_sensors_responsive",
+      "3_open_hand_baseline_and_drift",
+      "4_existing_qc_zero_failures",
+      "5_complete_release"
+    ],
+    "n_unique_episodes": 181,
+    "gates_summary": {
+      "1_named_4_sensor_layout": {
+        "passed": false,
+        "layouts_seen": {
+          "Index-Tip|Middle-Tip|Little-Tip": 181
+        }
+      },
+      "2_all_4_sensors_responsive": {
+        "passed": false,
+        "unresponsive_fingers": [],
+        "per_finger_peak_fz_n": {
+          "Index-Tip": 2.0,
+          "Middle-Tip": 16.8,
+          "Little-Tip": 10.9
+        },
+        "per_finger_peak_hot_taxels": {
+          "Index-Tip": 19,
+          "Middle-Tip": 43,
+          "Little-Tip": 29
+        },
+        "per_finger_zero_stuck_episodes": {
+          "Index-Tip": 41
+        }
+      },
+      "3_open_hand_baseline_and_drift": {
+        "passed": false,
+        "unloaded_start_elevated_episodes": 27,
+        "elevated_flat_finger_episodes": {},
+        "tail3_cal_first_half_median_n": 0.1,
+        "tail3_cal_second_half_median_n": 0.1,
+        "threshold_n": 0.35
+      },
+      "4_existing_qc_zero_failures": {
+        "passed": false,
+        "raw_qc_failure_count": 47,
+        "cal_qc_failure_count": 47,
+        "raw_qc_reason_counts": {
+          "excessive_movement_artefacts": 39,
+          "abnormal_sampling_gaps": 3,
+          "missing_sensor_frames": 1,
+          "incomplete_release": 5
+        },
+        "cal_qc_reason_counts": {
+          "excessive_movement_artefacts": 39,
+          "abnormal_sampling_gaps": 3,
+          "missing_sensor_frames": 1,
+          "incomplete_release": 5
+        }
+      },
+      "5_complete_release": {
+        "passed": false,
+        "raw_incomplete_release_count": 5,
+        "cal_incomplete_release_count": 5,
+        "tail3_cal_median_n": 0.1,
+        "tail3_raw_median_n": 0.1,
+        "broad_2lsb_tail_finger_episodes": {
+          "Middle-Tip": 41,
+          "Little-Tip": 4,
+          "Index-Tip": 4
+        }
+      },
+      "6_repeated_collection_count": {
+        "passed": true,
+        "n_unique_episodes": 181,
+        "min_required": 5,
+        "duplicate_inputs_skipped": 0
+      },
+      "7_remote_ingestion_arrival": {
+        "checked": true,
+        "mode": "remote_snapshot_dir",
+        "passed": true,
+        "expected_unique_hashes": 181,
+        "found_unique_hashes": 181,
+        "missing_hashes": [],
+        "matching_remote_archives": [
+          "shifts/2026-12-29/20261229_glove_win_02_01b621ef2b57.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_026fdef05a4e.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_0471e8e0fe26.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_054ad783b924.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_1ebe711fcb24.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_3d29e1ec38db.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_4073adbcc977.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_55d458c6eb01.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_5f4c21b3a52e.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_5fce4b939f68.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_613028839e80.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_79fcba93e099.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_896ee641523b.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_91d86d5f5a71.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_921981e5888c.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_92fe5fe39c74.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_93052a271092.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_9b383ecaa200.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_9d34886d2afa.zip",
+          "shifts/2026-12-29/20261229_glove_win_02_a8f7c55655f4.zip"
+        ],
+        "detail": "Found 181/181 pilot episode hashes across 28 ingested remote shift zip(s)."
+      }
+    }
+  },
+  "glove_win_02_20261231_latest_shift": {
+    "inputs": [
+      "shifts/2026-12-31/20261231_glove_win_02_1dcf5d42a6c2.zip"
+    ],
+    "layout_filter": null,
+    "min_episodes": 5,
+    "verdict": "FAIL",
+    "failed_gates": [
+      "3_open_hand_baseline_and_drift",
+      "4_existing_qc_zero_failures",
+      "5_complete_release"
+    ],
+    "n_unique_episodes": 167,
+    "gates_summary": {
+      "1_named_4_sensor_layout": {
+        "passed": true,
+        "layouts_seen": {
+          "Index-Tip|Middle-Tip|Ring-Tip|Little-Tip": 167
+        }
+      },
+      "2_all_4_sensors_responsive": {
+        "passed": true,
+        "unresponsive_fingers": [],
+        "per_finger_peak_fz_n": {
+          "Index-Tip": 4.3,
+          "Middle-Tip": 6.4,
+          "Ring-Tip": 4.7,
+          "Little-Tip": 3.0
+        },
+        "per_finger_peak_hot_taxels": {
+          "Index-Tip": 30,
+          "Middle-Tip": 36,
+          "Ring-Tip": 30,
+          "Little-Tip": 25
+        },
+        "per_finger_zero_stuck_episodes": {
+          "Index-Tip": 9,
+          "Little-Tip": 2
+        }
+      },
+      "3_open_hand_baseline_and_drift": {
+        "passed": false,
+        "unloaded_start_elevated_episodes": 114,
+        "elevated_flat_finger_episodes": {
+          "Little-Tip": 6,
+          "Index-Tip": 3
+        },
+        "tail3_cal_first_half_median_n": 0.567,
+        "tail3_cal_second_half_median_n": 0.85,
+        "threshold_n": 0.35
+      },
+      "4_existing_qc_zero_failures": {
+        "passed": false,
+        "raw_qc_failure_count": 84,
+        "cal_qc_failure_count": 84,
+        "raw_qc_reason_counts": {
+          "incomplete_release": 82,
+          "unusable_contact_duration": 3,
+          "abnormal_sampling_gaps": 2
+        },
+        "cal_qc_reason_counts": {
+          "incomplete_release": 82,
+          "unusable_contact_duration": 3,
+          "abnormal_sampling_gaps": 2
+        }
+      },
+      "5_complete_release": {
+        "passed": false,
+        "raw_incomplete_release_count": 82,
+        "cal_incomplete_release_count": 82,
+        "tail3_cal_median_n": 0.6,
+        "tail3_raw_median_n": 0.6,
+        "broad_2lsb_tail_finger_episodes": {
+          "Index-Tip": 70,
+          "Middle-Tip": 70,
+          "Ring-Tip": 72,
+          "Little-Tip": 62
+        }
+      },
+      "6_repeated_collection_count": {
+        "passed": true,
+        "n_unique_episodes": 167,
+        "min_required": 5,
+        "duplicate_inputs_skipped": 0
+      },
+      "7_remote_ingestion_arrival": {
+        "checked": true,
+        "mode": "remote_snapshot_dir",
+        "passed": true,
+        "expected_unique_hashes": 167,
+        "found_unique_hashes": 167,
+        "missing_hashes": [],
+        "matching_remote_archives": [
+          "shifts/2026-12-31/20261231_glove_win_02.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_041754154bd2.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_106fc5afd744.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_1dcf5d42a6c2.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_2b5a4953838b.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_2f1cef2c71c7.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_31c18e70a236.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_38506b5396ee.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_5669bd34a706.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_57dc2f565bdf.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_6aa7abe8fbf9.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_71405913bed4.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_80e6da79add5.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_85f5a30548a8.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_9c38b009125a.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_c203192196ad.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_c23eb4685a30.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_d39eb90ed19f.zip",
+          "shifts/2026-12-31/20261231_glove_win_02_e45291f78c6d.zip"
+        ],
+        "detail": "Found 167/167 pilot episode hashes across 19 ingested remote shift zip(s)."
+      }
+    }
+  },
+  "glove_win_03_20261228_latest_shift": {
+    "inputs": [
+      "shifts/2026-12-28/20261228_glove_win_03_28753bc4565f.zip"
+    ],
+    "layout_filter": null,
+    "min_episodes": 5,
+    "verdict": "FAIL",
+    "failed_gates": [
+      "3_open_hand_baseline_and_drift",
+      "4_existing_qc_zero_failures",
+      "5_complete_release"
+    ],
+    "n_unique_episodes": 122,
+    "gates_summary": {
+      "1_named_4_sensor_layout": {
+        "passed": true,
+        "layouts_seen": {
+          "Thumb-Tip|Index-Tip|Middle-Tip|Ring-Tip": 122
+        }
+      },
+      "2_all_4_sensors_responsive": {
+        "passed": true,
+        "unresponsive_fingers": [],
+        "per_finger_peak_fz_n": {
+          "Thumb-Tip": 9.4,
+          "Index-Tip": 6.3,
+          "Middle-Tip": 8.7,
+          "Ring-Tip": 8.9
+        },
+        "per_finger_peak_hot_taxels": {
+          "Thumb-Tip": 28,
+          "Index-Tip": 32,
+          "Middle-Tip": 33,
+          "Ring-Tip": 28
+        },
+        "per_finger_zero_stuck_episodes": {
+          "Ring-Tip": 2,
+          "Middle-Tip": 2,
+          "Index-Tip": 5
+        }
+      },
+      "3_open_hand_baseline_and_drift": {
+        "passed": false,
+        "unloaded_start_elevated_episodes": 70,
+        "elevated_flat_finger_episodes": {
+          "Ring-Tip": 3,
+          "Thumb-Tip": 1
+        },
+        "tail3_cal_first_half_median_n": 1.0,
+        "tail3_cal_second_half_median_n": 0.5,
+        "threshold_n": 0.35
+      },
+      "4_existing_qc_zero_failures": {
+        "passed": false,
+        "raw_qc_failure_count": 56,
+        "cal_qc_failure_count": 56,
+        "raw_qc_reason_counts": {
+          "abnormal_sampling_gaps": 11,
+          "incomplete_release": 37,
+          "excessive_movement_artefacts": 12,
+          "unusable_contact_duration": 2
+        },
+        "cal_qc_reason_counts": {
+          "abnormal_sampling_gaps": 11,
+          "incomplete_release": 37,
+          "excessive_movement_artefacts": 12,
+          "unusable_contact_duration": 2
+        }
+      },
+      "5_complete_release": {
+        "passed": false,
+        "raw_incomplete_release_count": 37,
+        "cal_incomplete_release_count": 37,
+        "tail3_cal_median_n": 0.7,
+        "tail3_raw_median_n": 0.7,
+        "broad_2lsb_tail_finger_episodes": {
+          "Ring-Tip": 46,
+          "Thumb-Tip": 47,
+          "Middle-Tip": 28,
+          "Index-Tip": 24
+        }
+      },
+      "6_repeated_collection_count": {
+        "passed": true,
+        "n_unique_episodes": 122,
+        "min_required": 5,
+        "duplicate_inputs_skipped": 0
+      },
+      "7_remote_ingestion_arrival": {
+        "checked": true,
+        "mode": "remote_snapshot_dir",
+        "passed": true,
+        "expected_unique_hashes": 122,
+        "found_unique_hashes": 122,
+        "missing_hashes": [],
+        "matching_remote_archives": [
+          "shifts/2026-12-28/20261228_glove_win_03.zip",
+          "shifts/2026-12-28/20261228_glove_win_03_15a0d853a5f4.zip",
+          "shifts/2026-12-28/20261228_glove_win_03_28753bc4565f.zip",
+          "shifts/2026-12-28/20261228_glove_win_03_553dfc8f1fa8.zip",
+          "shifts/2026-12-28/20261228_glove_win_03_7d95ab43ee6e.zip",
+          "shifts/2026-12-28/20261228_glove_win_03_9fef2f879492.zip",
+          "shifts/2026-12-28/20261228_glove_win_03_ad4329217a69.zip",
+          "shifts/2026-12-28/20261228_glove_win_03_b0653d21c291.zip"
+        ],
+        "detail": "Found 122/122 pilot episode hashes across 8 ingested remote shift zip(s)."
+      }
+    }
+  },
+  "glove_win_02_20261230_clean_gold_6ep_subset": {
+    "inputs": [
+      "shifts/2026-12-30/20261230_glove_win_02_fec309e1dbe9.zip (6 GOLD low-tail episodes)"
+    ],
+    "layout_filter": null,
+    "min_episodes": 5,
+    "verdict": "PASS",
+    "failed_gates": [],
+    "n_unique_episodes": 6,
+    "gates_summary": {
+      "1_named_4_sensor_layout": {
+        "passed": true,
+        "layouts_seen": {
+          "Index-Tip|Middle-Tip|Ring-Tip|Little-Tip": 6
+        }
+      },
+      "2_all_4_sensors_responsive": {
+        "passed": true,
+        "unresponsive_fingers": [],
+        "per_finger_peak_fz_n": {
+          "Index-Tip": 2.2,
+          "Middle-Tip": 3.6,
+          "Ring-Tip": 2.3,
+          "Little-Tip": 4.0
+        },
+        "per_finger_peak_hot_taxels": {
+          "Index-Tip": 16,
+          "Middle-Tip": 24,
+          "Ring-Tip": 19,
+          "Little-Tip": 22
+        },
+        "per_finger_zero_stuck_episodes": {}
+      },
+      "3_open_hand_baseline_and_drift": {
+        "passed": true,
+        "unloaded_start_elevated_episodes": 0,
+        "elevated_flat_finger_episodes": {},
+        "tail3_cal_first_half_median_n": 0.1,
+        "tail3_cal_second_half_median_n": 0.1,
+        "threshold_n": 0.35
+      },
+      "4_existing_qc_zero_failures": {
+        "passed": true,
+        "raw_qc_failure_count": 0,
+        "cal_qc_failure_count": 0,
+        "raw_qc_reason_counts": {},
+        "cal_qc_reason_counts": {}
+      },
+      "5_complete_release": {
+        "passed": true,
+        "raw_incomplete_release_count": 0,
+        "cal_incomplete_release_count": 0,
+        "tail3_cal_median_n": 0.1,
+        "tail3_raw_median_n": 0.1,
+        "broad_2lsb_tail_finger_episodes": {}
+      },
+      "6_repeated_collection_count": {
+        "passed": true,
+        "n_unique_episodes": 6,
+        "min_required": 5,
+        "duplicate_inputs_skipped": 0
+      },
+      "7_remote_ingestion_arrival": {
+        "checked": true,
+        "mode": "remote_snapshot_dir",
+        "passed": true,
+        "expected_unique_hashes": 6,
+        "found_unique_hashes": 6,
+        "missing_hashes": [],
+        "matching_remote_archives": [
+          "shifts/2026-12-30/20261230_glove_win_02_01c38b0b335a.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_01ef6cfd3b2b.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_024fd52ae97e.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_031fb302c24f.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_06a3c8563d8e.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_0d21f6c252dc.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_1c8c97d0bd3f.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_1cc3f046d253.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_2626a7bd7e6a.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_42078a3325fe.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_5f695686072a.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_63d0e3019032.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_66b1f19a7b34.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_6716d58171de.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_76caaf1ca992.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_8f0fec0f20de.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_9fdd7c56c69d.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_a779a760f730.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_aaa2485cf938.zip",
+          "shifts/2026-12-30/20261230_glove_win_02_b4663b53cc73.zip"
+        ],
+        "detail": "Found 6/6 pilot episode hashes across 27 ingested remote shift zip(s)."
+      }
+    }
+  }
+}

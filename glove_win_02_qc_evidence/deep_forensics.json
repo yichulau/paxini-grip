@@ -1,0 +1,526 @@
+{
+  "refined_causes": {
+    "glove_win_01": {
+      "2_non_contact_or_flat_stuck_baseline": 3,
+      "3a_drifted_unloaded_baseline_present_before_pinch": 17,
+      "3b_post_pinch_broad_2lsb_residual_no_local_contact": 23,
+      "4_unloading_cutoff_at_0.15s_debounce": 8,
+      "5_physical_incomplete_release_or_recontact": 2,
+      "6_timeout_or_truncated_near_peak": 1
+    },
+    "glove_win_02": {
+      "1_raw_vs_cal_tare_mismatch": 17,
+      "2_non_contact_or_flat_stuck_baseline": 42,
+      "3a_drifted_unloaded_baseline_present_before_pinch": 293,
+      "3b_post_pinch_broad_2lsb_residual_no_local_contact": 440,
+      "4_unloading_cutoff_at_0.15s_debounce": 182,
+      "5_physical_incomplete_release_or_recontact": 113,
+      "6_timeout_or_truncated_near_peak": 17
+    },
+    "glove_win_03": {
+      "2_non_contact_or_flat_stuck_baseline": 3,
+      "3a_drifted_unloaded_baseline_present_before_pinch": 13,
+      "3b_post_pinch_broad_2lsb_residual_no_local_contact": 12,
+      "4_unloading_cutoff_at_0.15s_debounce": 5,
+      "5_physical_incomplete_release_or_recontact": 1,
+      "6_timeout_or_truncated_near_peak": 3
+    }
+  },
+  "preexisting_unloaded_at_start_in_ir": {
+    "glove_win_01": 24,
+    "glove_win_02": 423,
+    "glove_win_03": 18
+  },
+  "preexisting_loaded_at_start_in_ir": {
+    "glove_win_01": 29,
+    "glove_win_02": 673,
+    "glove_win_03": 17
+  },
+  "qc_rule_stats": {
+    "glove_win_01": {
+      "cal_tail3_0_5_to_1_0N": 6,
+      "cal_tail3_ge_1_0N": 48,
+      "only_non_contact_finger_above_thresh": 1,
+      "still_unloading_fast_when_015s_ended": 8,
+      "tail3_lt2_hot_taxels_all_fingers": 51,
+      "tail3_pure_2lsb_broad_offset": 42,
+      "tail3_zero_hot_taxels_all_fingers": 43,
+      "thresh_was_30pct_peak": 54,
+      "total_ir": 54
+    },
+    "glove_win_02": {
+      "cal_tail3_0_5_to_1_0N": 152,
+      "cal_tail3_ge_1_0N": 945,
+      "cal_tail3_lt_0_5N": 7,
+      "only_non_contact_finger_above_thresh": 19,
+      "raw_only_cal_passes": 17,
+      "still_unloading_fast_when_015s_ended": 184,
+      "tail3_above_but_last1_below_cal": 8,
+      "tail3_above_but_last1_below_raw": 8,
+      "tail3_lt2_hot_taxels_all_fingers": 966,
+      "tail3_pure_2lsb_broad_offset": 821,
+      "tail3_zero_hot_taxels_all_fingers": 823,
+      "thresh_was_035N_floor": 9,
+      "thresh_was_30pct_peak": 1078,
+      "total_ir": 1104
+    },
+    "glove_win_03": {
+      "cal_tail3_0_5_to_1_0N": 4,
+      "cal_tail3_ge_1_0N": 33,
+      "only_non_contact_finger_above_thresh": 1,
+      "still_unloading_fast_when_015s_ended": 6,
+      "tail3_lt2_hot_taxels_all_fingers": 36,
+      "tail3_pure_2lsb_broad_offset": 18,
+      "tail3_zero_hot_taxels_all_fingers": 30,
+      "thresh_was_30pct_peak": 37,
+      "total_ir": 37
+    }
+  },
+  "taxel_z_hist_ir_unloaded_top10": [
+    [
+      2,
+      125697
+    ],
+    [
+      0,
+      111181
+    ],
+    [
+      3,
+      17
+    ]
+  ],
+  "taxel_z_hist_ok_unloaded_top10": [
+    [
+      0,
+      2162431
+    ],
+    [
+      2,
+      352950
+    ],
+    [
+      3,
+      434
+    ],
+    [
+      4,
+      15
+    ]
+  ],
+  "unloaded_tail_ge1_taxels_median": {
+    "glove_win_01": 54.3,
+    "glove_win_02": 46.3,
+    "glove_win_03": 36.7
+  },
+  "drift_by_ep_index_since_cal": {
+    "glove_win_01": {
+      "01_ep1": {
+        "n": 7,
+        "ir": 1,
+        "ir_pct": 14.3,
+        "cal_tail3_med": 0.4,
+        "cal_start_med": 1.0
+      },
+      "02_ep2_3": {
+        "n": 13,
+        "ir": 2,
+        "ir_pct": 15.4,
+        "cal_tail3_med": 0.333,
+        "cal_start_med": 1.133
+      },
+      "03_ep4_10": {
+        "n": 25,
+        "ir": 17,
+        "ir_pct": 68.0,
+        "cal_tail3_med": 1.4,
+        "cal_start_med": 1.4
+      },
+      "04_ep11_30": {
+        "n": 21,
+        "ir": 18,
+        "ir_pct": 85.7,
+        "cal_tail3_med": 1.6,
+        "cal_start_med": 1.633
+      },
+      "05_ep31_100": {
+        "n": 70,
+        "ir": 16,
+        "ir_pct": 22.9,
+        "cal_tail3_med": 0.6,
+        "cal_start_med": 1.1
+      },
+      "06_ep101+": {
+        "n": 3,
+        "ir": 0,
+        "ir_pct": 0.0,
+        "cal_tail3_med": 1.0,
+        "cal_start_med": 1.2
+      }
+    },
+    "glove_win_02": {
+      "01_ep1": {
+        "n": 131,
+        "ir": 26,
+        "ir_pct": 19.8,
+        "cal_tail3_med": 0.2,
+        "cal_start_med": 1.2
+      },
+      "02_ep2_3": {
+        "n": 210,
+        "ir": 52,
+        "ir_pct": 24.8,
+        "cal_tail3_med": 0.4,
+        "cal_start_med": 1.2
+      },
+      "03_ep4_10": {
+        "n": 475,
+        "ir": 238,
+        "ir_pct": 50.1,
+        "cal_tail3_med": 1.1,
+        "cal_start_med": 1.467
+      },
+      "04_ep11_30": {
+        "n": 621,
+        "ir": 296,
+        "ir_pct": 47.7,
+        "cal_tail3_med": 1.1,
+        "cal_start_med": 1.467
+      },
+      "05_ep31_100": {
+        "n": 1055,
+        "ir": 313,
+        "ir_pct": 29.7,
+        "cal_tail3_med": 0.7,
+        "cal_start_med": 1.3
+      },
+      "06_ep101+": {
+        "n": 954,
+        "ir": 179,
+        "ir_pct": 18.8,
+        "cal_tail3_med": 0.333,
+        "cal_start_med": 1.067
+      }
+    },
+    "glove_win_03": {
+      "01_ep1": {
+        "n": 6,
+        "ir": 1,
+        "ir_pct": 16.7,
+        "cal_tail3_med": 0.5,
+        "cal_start_med": 1.217
+      },
+      "02_ep2_3": {
+        "n": 12,
+        "ir": 1,
+        "ir_pct": 8.3,
+        "cal_tail3_med": 0.5,
+        "cal_start_med": 1.383
+      },
+      "03_ep4_10": {
+        "n": 37,
+        "ir": 7,
+        "ir_pct": 18.9,
+        "cal_tail3_med": 0.6,
+        "cal_start_med": 1.2
+      },
+      "04_ep11_30": {
+        "n": 63,
+        "ir": 24,
+        "ir_pct": 38.1,
+        "cal_tail3_med": 1.3,
+        "cal_start_med": 1.433
+      },
+      "05_ep31_100": {
+        "n": 4,
+        "ir": 4,
+        "ir_pct": 100.0,
+        "cal_tail3_med": 3.45,
+        "cal_start_med": 3.317
+      }
+    }
+  },
+  "drift_by_minutes_since_cal": {
+    "glove_win_01": {
+      "01_lt1m": {
+        "n": 22,
+        "ir": 2,
+        "ir_pct": 9.1,
+        "cal_tail3_med": 0.4
+      },
+      "02_1_5m": {
+        "n": 61,
+        "ir": 41,
+        "ir_pct": 67.2,
+        "cal_tail3_med": 1.5
+      },
+      "03_5_15m": {
+        "n": 56,
+        "ir": 11,
+        "ir_pct": 19.6,
+        "cal_tail3_med": 0.617
+      }
+    },
+    "glove_win_02": {
+      "01_lt1m": {
+        "n": 677,
+        "ir": 240,
+        "ir_pct": 35.5,
+        "cal_tail3_med": 0.6
+      },
+      "02_1_5m": {
+        "n": 1064,
+        "ir": 432,
+        "ir_pct": 40.6,
+        "cal_tail3_med": 0.967
+      },
+      "03_5_15m": {
+        "n": 1265,
+        "ir": 374,
+        "ir_pct": 29.6,
+        "cal_tail3_med": 0.6
+      },
+      "04_15_30m": {
+        "n": 376,
+        "ir": 48,
+        "ir_pct": 12.8,
+        "cal_tail3_med": 0.3
+      },
+      "05_30_60m": {
+        "n": 64,
+        "ir": 10,
+        "ir_pct": 15.6,
+        "cal_tail3_med": 0.1
+      }
+    },
+    "glove_win_03": {
+      "01_lt1m": {
+        "n": 19,
+        "ir": 3,
+        "ir_pct": 15.8,
+        "cal_tail3_med": 0.733
+      },
+      "02_1_5m": {
+        "n": 88,
+        "ir": 30,
+        "ir_pct": 34.1,
+        "cal_tail3_med": 0.817
+      },
+      "03_5_15m": {
+        "n": 15,
+        "ir": 4,
+        "ir_pct": 26.7,
+        "cal_tail3_med": 0.433
+      }
+    }
+  },
+  "version_evidence_by_device_and_date": {
+    "glove_win_01": {
+      "2026-12-28": {
+        "n_eps": 139,
+        "first_ts": "2026-12-28T05:11:32.896+00:00",
+        "last_ts": "2026-12-28T10:57:20.682+00:00",
+        "software_versions": {
+          "0.1.0": 139
+        },
+        "driver_versions": {
+          "0.1.0": 139
+        },
+        "firmware_versions": {
+          "unknown": 139
+        },
+        "model_versions": {
+          "v0_initial": 139
+        },
+        "schema_versions": {
+          "2.0.0": 139
+        },
+        "used_calibrated_qc_wrench": {
+          "": 139
+        },
+        "movement_artefacts_count": 13,
+        "movement_artefacts_pct": 9.4,
+        "stored_max_jerk_max": 600.0,
+        "stored_jerk_gt_500_count": 1,
+        "sample_batch_ids": [
+          "B20261228-SOFT-FRESH",
+          "B20261228-SOFT-STALE",
+          "B20261228-WHITE-FRESH",
+          "B20261228-WHITE-STALE"
+        ],
+        "has_device_namespaced_batch": false
+      }
+    },
+    "glove_win_02": {
+      "2026-12-28": {
+        "n_eps": 187,
+        "first_ts": "2026-12-28T06:53:38.852+00:00",
+        "last_ts": "2026-12-28T11:49:56.639+00:00",
+        "software_versions": {
+          "0.1.0": 187
+        },
+        "driver_versions": {
+          "0.1.0": 187
+        },
+        "firmware_versions": {
+          "unknown": 187
+        },
+        "model_versions": {
+          "v0_initial": 187
+        },
+        "schema_versions": {
+          "2.0.0": 187
+        },
+        "used_calibrated_qc_wrench": {
+          "": 187
+        },
+        "movement_artefacts_count": 92,
+        "movement_artefacts_pct": 49.2,
+        "stored_max_jerk_max": 4300.0,
+        "stored_jerk_gt_500_count": 38,
+        "sample_batch_ids": [
+          "B20261228-SOFT-FRESH",
+          "B20261228-WHITE-FRESH"
+        ],
+        "has_device_namespaced_batch": false
+      },
+      "2026-12-29": {
+        "n_eps": 1412,
+        "first_ts": "2026-12-29T02:07:54.746+00:00",
+        "last_ts": "2026-12-29T12:57:25.275+00:00",
+        "software_versions": {
+          "0.1.0": 1412
+        },
+        "driver_versions": {
+          "0.1.0": 1412
+        },
+        "firmware_versions": {
+          "unknown": 1412
+        },
+        "model_versions": {
+          "v0_initial": 1412
+        },
+        "schema_versions": {
+          "2.0.0": 1412
+        },
+        "used_calibrated_qc_wrench": {
+          "": 1412
+        },
+        "movement_artefacts_count": 60,
+        "movement_artefacts_pct": 4.2,
+        "stored_max_jerk_max": 855.4,
+        "stored_jerk_gt_500_count": 6,
+        "sample_batch_ids": [
+          "B20261228-SOFT-STALE",
+          "B20261228-WHITE-FRESH",
+          "B20261229-LAPTOPV2-CROIS-FRESH-R1",
+          "B20261229-LAPTOPV2-CROIS-STALE-R1",
+          "B20261229-LAPTOPV2-SOFT-FRESH-R1"
+        ],
+        "has_device_namespaced_batch": true
+      },
+      "2026-12-30": {
+        "n_eps": 1680,
+        "first_ts": "2026-12-30T03:22:55.768+00:00",
+        "last_ts": "2026-12-30T11:22:18.983+00:00",
+        "software_versions": {
+          "0.1.0": 1680
+        },
+        "driver_versions": {
+          "0.1.0": 1679,
+          "": 1
+        },
+        "firmware_versions": {
+          "unknown": 1679,
+          "": 1
+        },
+        "model_versions": {
+          "v0_initial": 1680
+        },
+        "schema_versions": {
+          "2.0.0": 1679,
+          "": 1
+        },
+        "used_calibrated_qc_wrench": {
+          "": 1680
+        },
+        "movement_artefacts_count": 9,
+        "movement_artefacts_pct": 0.5,
+        "stored_max_jerk_max": 368.8,
+        "stored_jerk_gt_500_count": 0,
+        "sample_batch_ids": [
+          "B20261229-LAPTOPV2-CROIS-FRESH-R2",
+          "B20261229-LAPTOPV2-CROIS-STALE-R2",
+          "B20261229-LAPTOPV2-SOFT-FRESH-R2",
+          "B20261229-LAPTOPV2-SOFT-STALE-R1",
+          "B20261229-LAPTOPV2-WHITE-FRESH-R1"
+        ],
+        "has_device_namespaced_batch": true
+      },
+      "2026-12-31": {
+        "n_eps": 167,
+        "first_ts": "2026-12-31T00:00:47.112+00:00",
+        "last_ts": "2026-12-31T02:54:31.638+00:00",
+        "software_versions": {
+          "0.1.0": 167
+        },
+        "driver_versions": {
+          "0.1.0": 167
+        },
+        "firmware_versions": {
+          "unknown": 167
+        },
+        "model_versions": {
+          "v0_initial": 167
+        },
+        "schema_versions": {
+          "2.0.0": 167
+        },
+        "used_calibrated_qc_wrench": {
+          "": 167
+        },
+        "movement_artefacts_count": 0,
+        "movement_artefacts_pct": 0.0,
+        "stored_max_jerk_max": 91.0,
+        "stored_jerk_gt_500_count": 0,
+        "sample_batch_ids": [
+          "B20261229-LAPTOPV2-SOFT-FRESH-R2"
+        ],
+        "has_device_namespaced_batch": true
+      }
+    },
+    "glove_win_03": {
+      "2026-12-28": {
+        "n_eps": 122,
+        "first_ts": "2026-12-28T09:18:35.197+00:00",
+        "last_ts": "2026-12-28T10:15:18.666+00:00",
+        "software_versions": {
+          "0.1.0": 122
+        },
+        "driver_versions": {
+          "0.1.0": 122
+        },
+        "firmware_versions": {
+          "unknown": 122
+        },
+        "model_versions": {
+          "v0_initial": 122
+        },
+        "schema_versions": {
+          "2.0.0": 122
+        },
+        "used_calibrated_qc_wrench": {
+          "": 122
+        },
+        "movement_artefacts_count": 106,
+        "movement_artefacts_pct": 86.9,
+        "stored_max_jerk_max": 3200.0,
+        "stored_jerk_gt_500_count": 46,
+        "sample_batch_ids": [
+          "B20261228-SOFT-FRESH"
+        ],
+        "has_device_namespaced_batch": false
+      }
+    }
+  }
+}
