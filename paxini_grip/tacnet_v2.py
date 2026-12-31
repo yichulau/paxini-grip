@@ -539,6 +539,11 @@ class TacNetV2:
         )
         prob_map = {c: float(probs[i]) for i, c in enumerate(self.class_names)}
         summary = dict(ep.summary)
+        pred_ood_dist = self.mahalanobis_distance(
+            z,
+            centroids=self.class_centroids[best_idx : best_idx + 1],
+        )
+        summary["predicted_class_ood_distance"] = round(float(pred_ood_dist), 4)
         marg_fr = self.marginal_freshness_probs(prob_map)
         if marg_fr:
             summary["fresh_prob_pct"] = round(float(marg_fr.get("verified_fresh", 0.0)) * 100.0, 1)

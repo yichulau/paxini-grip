@@ -82,67 +82,60 @@ DEFAULT_CHALLENGE_LOG_DIR = Path("data/sessions")
 class BreadPlausibilityEnvelope:
     """Per-class tactile plausibility envelope calibrated from recorded Gen-5 bread training shifts.
 
-    Derived strictly from recorded 2026-12-28..29 GOLD bread shifts (2F+4F pooled, zero fitting on
-    live negative sessions):
-      - ``max_ood_distance``: ``min(global_ood_threshold, train_p95 * 1.35)``
-      - ``min_compliance_mm2_per_n``: ``train_p02`` (rigid surfaces barely indent -> low Area/Fz)
-      - ``max_peak_fz_n``: ``train_p99`` (hard impacts produce excessive force without indentation)
-      - ``min_hysteresis_pct`` / ``max_hysteresis_pct``: ``[min(train_p01, 1.0), min(98.5, train_p99.5)]``
-      - ``min_peak_area_mm2``: minimum contact patch area (``20.0 mm²``, ~10 active taxels)
+    Regenerated deterministically by ``scripts/calibrate_bread_envelopes.py`` strictly from
+    deduplicated ``2026-12-28`` and ``2026-12-29`` GOLD bread shifts (2F+4F pooled, zero held-out
+    or negative data) against frozen ``models/bakery_tacnet_v2.npz``:
+      - ``max_ood_distance``          : ``round(min(global_ood_threshold, p95(predicted_class_ood_distance) * 1.35), 2)``
+      - ``min_force_norm_compliance`` : ``round(p02(compliance_mm2_per_n * sqrt(max(peak_fz_n, 0.1))), 2)``
+      - ``max_peak_fz_n``             : ``round(p99(peak_fz_n), 2)``
+      - ``min_peak_area_mm2``         : ``20.0`` (physical ~10-taxel floor against tiny-area pokes)
     """
 
     max_ood_distance: float
-    min_compliance_mm2_per_n: float
+    min_force_norm_compliance: float
     max_peak_fz_n: float
-    min_hysteresis_pct: float
-    max_hysteresis_pct: float
     min_peak_area_mm2: float = 20.0
 
 
-# Calibrated strictly from HF dataset YiChuLau/paxini-paper-bag-tactile-91hz rev f5e872b4
-# training shifts (2026-12-28..29 GOLD, 2F+4F pooled) against frozen models/bakery_tacnet_v2.npz.
+# Exact output of `scripts/calibrate_bread_envelopes.py` on HF dataset
+# YiChuLau/paxini-paper-bag-tactile-91hz rev f5e872b4 (dates: 2026-12-28, 2026-12-29;
+# 1,039 unique GOLD episodes / 1,944 pooled 2F+4F views; frozen models/bakery_tacnet_v2.npz).
 DEFAULT_GEN5_BREAD_ENVELOPES: Dict[str, BreadPlausibilityEnvelope] = {
     "croissant|verified_fresh": BreadPlausibilityEnvelope(
-        max_ood_distance=8.61,
-        min_compliance_mm2_per_n=4.38,
-        max_peak_fz_n=13.20,
-        min_hysteresis_pct=1.0,
-        max_hysteresis_pct=98.5,
+        max_ood_distance=9.25,
+        min_force_norm_compliance=16.38,
+        max_peak_fz_n=12.20,
+        min_peak_area_mm2=20.0,
     ),
     "croissant|verified_stale": BreadPlausibilityEnvelope(
-        max_ood_distance=9.23,
-        min_compliance_mm2_per_n=6.07,
-        max_peak_fz_n=7.75,
-        min_hysteresis_pct=1.0,
-        max_hysteresis_pct=98.5,
+        max_ood_distance=9.35,
+        min_force_norm_compliance=18.63,
+        max_peak_fz_n=8.76,
+        min_peak_area_mm2=20.0,
     ),
     "soft_bun|verified_fresh": BreadPlausibilityEnvelope(
-        max_ood_distance=14.53,
-        min_compliance_mm2_per_n=13.23,
-        max_peak_fz_n=6.60,
-        min_hysteresis_pct=1.0,
-        max_hysteresis_pct=97.0,
+        max_ood_distance=18.88,
+        min_force_norm_compliance=18.51,
+        max_peak_fz_n=7.08,
+        min_peak_area_mm2=20.0,
     ),
     "soft_bun|verified_stale": BreadPlausibilityEnvelope(
-        max_ood_distance=12.37,
-        min_compliance_mm2_per_n=10.25,
-        max_peak_fz_n=7.00,
-        min_hysteresis_pct=0.6,
-        max_hysteresis_pct=95.4,
+        max_ood_distance=11.95,
+        min_force_norm_compliance=16.34,
+        max_peak_fz_n=9.72,
+        min_peak_area_mm2=20.0,
     ),
     "white_sandwich_bread|verified_fresh": BreadPlausibilityEnvelope(
-        max_ood_distance=9.96,
-        min_compliance_mm2_per_n=10.95,
-        max_peak_fz_n=5.40,
-        min_hysteresis_pct=1.0,
-        max_hysteresis_pct=98.5,
+        max_ood_distance=10.63,
+        min_force_norm_compliance=20.39,
+        max_peak_fz_n=5.71,
+        min_peak_area_mm2=20.0,
     ),
     "white_sandwich_bread|verified_stale": BreadPlausibilityEnvelope(
-        max_ood_distance=8.15,
-        min_compliance_mm2_per_n=5.16,
-        max_peak_fz_n=10.40,
-        min_hysteresis_pct=1.0,
-        max_hysteresis_pct=98.5,
+        max_ood_distance=9.42,
+        min_force_norm_compliance=15.22,
+        max_peak_fz_n=11.08,
+        min_peak_area_mm2=20.0,
     ),
 }
 
@@ -208,28 +201,31 @@ def evaluate_bread_abstention(
         else float(pred.ood_threshold)
     )
 
+    s = pred.summary or {}
+    # Use predicted-class centroid Mahalanobis distance consistently with the predicted-class threshold
+    # (falls back to nearest-centroid pred.ood_distance when called on synthetic/legacy predictions).
+    class_ood_dist = float(s.get("predicted_class_ood_distance", pred.ood_distance))
+
     reasons: List[str] = []
     if pred.is_ood:
         reasons.append(f"global_ood({pred.ood_distance:.2f}>{pred.ood_threshold:.2f})")
-    elif env is not None and float(pred.ood_distance) > eff_ood_thr:
-        reasons.append(f"class_ood({pred.ood_distance:.2f}>{eff_ood_thr:.2f})")
+    elif env is not None and class_ood_dist > eff_ood_thr:
+        reasons.append(f"class_ood({class_ood_dist:.2f}>{eff_ood_thr:.2f})")
 
     if env is not None:
-        s = pred.summary or {}
-        if "compliance_mm2_per_n" in s:
+        if "compliance_mm2_per_n" in s and "peak_fz_n" in s:
             comp = float(s["compliance_mm2_per_n"])
-            if comp < env.min_compliance_mm2_per_n:
-                reasons.append(f"rigid_compliance({comp:.2f}<{env.min_compliance_mm2_per_n:.2f}mm2/N)")
+            pk_fz_for_comp = float(s["peak_fz_n"])
+            fn_comp = comp * math.sqrt(max(pk_fz_for_comp, 0.1))
+            if fn_comp < env.min_force_norm_compliance:
+                reasons.append(
+                    f"rigid_compliance(fn={fn_comp:.2f}<{env.min_force_norm_compliance:.2f}, "
+                    f"comp={comp:.2f}mm2/N@{pk_fz_for_comp:.1f}N)"
+                )
         if "peak_fz_n" in s:
             pk_fz = float(s["peak_fz_n"])
             if pk_fz > env.max_peak_fz_n:
                 reasons.append(f"excessive_force({pk_fz:.2f}>{env.max_peak_fz_n:.2f}N)")
-        if "hysteresis_pct" in s:
-            hyst = float(s["hysteresis_pct"])
-            if hyst < env.min_hysteresis_pct:
-                reasons.append(f"elastic_hysteresis({hyst:.1f}%<{env.min_hysteresis_pct:.1f}%)")
-            elif hyst > env.max_hysteresis_pct:
-                reasons.append(f"extreme_hysteresis({hyst:.1f}%>{env.max_hysteresis_pct:.1f}%)")
         if peak_area_mm2 is not None and float(peak_area_mm2) > 0.0 and float(peak_area_mm2) < env.min_peak_area_mm2:
             reasons.append(f"small_contact_area({float(peak_area_mm2):.1f}<{env.min_peak_area_mm2:.1f}mm2)")
 
@@ -396,6 +392,9 @@ def _append_challenge_telemetry_jsonl(
         "is_uncertain": bool(is_uncertain),
         "is_ood": bool(pred.is_ood),
         "ood_distance": round(float(pred.ood_distance), 3),
+        "class_ood_distance": round(
+            float(pred.summary.get("predicted_class_ood_distance", pred.ood_distance)), 3
+        ),
         "ood_threshold": round(float(pred.ood_threshold), 3),
         "class_ood_threshold": round(eff_thr, 3),
         "abstention_reasons": list(abstention_reasons),
@@ -1037,30 +1036,53 @@ def _format_reveal_markdown(
         conf_pct = pred.confidence * 100.0
         runner_disp = display_names.get(runner_up, runner_up) if runner_up else ""
         eff_ood_thr = float(effective_ood_threshold) if effective_ood_threshold is not None else float(pred.ood_threshold)
+        s = pred.summary
+        class_ood_d = float(s.get("predicted_class_ood_distance", pred.ood_distance))
         if is_not_bread or pred.is_ood:
-            title = f"🚫 NOT_BREAD — Non-Bread / Hard Surface (rejected closest: {pred.display_name})"
-            qa_shown = "NOT_BREAD"
+            title = "🚫 NOT BREAD — Non-Bread Object Detected"
+            status_line = (
+                f"**Abstention Status:** `NOT BREAD (No Bread Detected)` *(not a bakery loaf QA verdict)* · "
+                f"**Suppressed closest bread:** `{pred.display_name}` (`{conf_pct:.1f}%`, margin `{gap_pp:.1f} pp`) · "
+                f"**Source:** `{pred.source}`"
+            )
         elif is_uncertain:
             vs_txt = f" vs {runner_disp}" if runner_disp else ""
-            title = f"⚠️ UNCERTAIN — {pred.display_name}{vs_txt} (squeeze again)"
-            qa_shown = "UNCERTAIN"
+            title = f"⚠️ UNCERTAIN — Squeeze Once More ({pred.display_name}{vs_txt})"
+            status_line = (
+                f"**Abstention Status:** `UNCERTAIN (Ambiguous Touch)` · "
+                f"**Confidence:** `{conf_pct:.1f}%` (margin `{gap_pp:.1f} pp`) · **Source:** `{pred.source}`"
+            )
+        elif pred.qa_status == "REJECT":
+            title = f"{qa_icon} {pred.display_name} — STALE BREAD (QA REJECT)"
+            status_line = (
+                f"**Confidence:** `{conf_pct:.1f}%` (margin `{gap_pp:.1f} pp`) · "
+                f"**Bread QA Verdict:** `STALE_REJECT (Reject Stale Loaf)` · **Source:** `{pred.source}`"
+            )
+        elif pred.qa_status == "PASS":
+            title = f"{qa_icon} {pred.display_name} — FRESH BREAD (QA PASS)"
+            status_line = (
+                f"**Confidence:** `{conf_pct:.1f}%` (margin `{gap_pp:.1f} pp`) · "
+                f"**Bread QA Verdict:** `FRESH_PASS (Accept Fresh Loaf)` · **Source:** `{pred.source}`"
+            )
         else:
             title = f"{qa_icon} {pred.display_name}"
-            qa_shown = pred.qa_status
-        s = pred.summary
+            status_line = (
+                f"**Confidence:** `{conf_pct:.1f}%` (margin `{gap_pp:.1f} pp`) · "
+                f"**Bread QA Verdict:** `{pred.qa_status}` · **Source:** `{pred.source}`"
+            )
         ood_line = (
-            f"**OOD Distance:** `{pred.ood_distance:.2f}` (class limit `{eff_ood_thr:.2f}`, global `{pred.ood_threshold:.2f}`)"
+            f"**OOD Distance:** `{class_ood_d:.2f}` (predicted-class limit `{eff_ood_thr:.2f}`, global `{pred.ood_threshold:.2f}`)"
             if abs(eff_ood_thr - float(pred.ood_threshold)) > 1e-3
             else f"**OOD Distance:** `{pred.ood_distance:.2f}` (limit `{pred.ood_threshold:.2f}`)"
         )
         lines.extend([
             "",
             f"## {title}",
-            f"**Confidence:** `{conf_pct:.1f}%` (margin `{gap_pp:.1f} pp`) · **QA Verdict:** `{qa_shown}` · **Source:** `{pred.source}`",
+            status_line,
             ood_line,
         ])
         if abstention_reasons and (is_not_bread or is_uncertain or pred.is_ood):
-            lines.append(f"**Abstention Gate:** `{'; '.join(abstention_reasons)}`")
+            lines.append(f"**Abstention Gate (`NOT_BREAD`):** `{'; '.join(abstention_reasons)}`")
         lines.extend([
             "",
             "### 91 Hz Physics Evidence (Impossible with Camera / Load Cell)",
@@ -1217,7 +1239,12 @@ def _log_probability_bars(
 ) -> None:
     vals = np.array([float(pred.probabilities.get(c, 0.0)) * 100.0 for c in class_names], dtype=np.float32)
     rr.log("challenge/probabilities/bars", rr.BarChart(vals))
-    rr.log("challenge/ood/distance", rr.Scalars(float(pred.ood_distance)))
+    dist_val = (
+        float(pred.summary.get("predicted_class_ood_distance", pred.ood_distance))
+        if effective_ood_threshold is not None
+        else float(pred.ood_distance)
+    )
+    rr.log("challenge/ood/distance", rr.Scalars(dist_val))
     thr = float(effective_ood_threshold) if effective_ood_threshold is not None else float(pred.ood_threshold)
     rr.log("challenge/ood/threshold", rr.Scalars(thr))
 
@@ -2743,6 +2770,15 @@ def run_paper_bag_challenge(
                         _refresh_rerun_cards(t_now)
                     elif ch in ("\r", "\n", "y", "Y"):
                         if last_captured is not None and latest_pred is not None and not last_feedback_applied:
+                            if latest_not_bread or latest_pred.is_ood:
+                                status_banner = (
+                                    "🚫 Cannot confirm NOT BREAD as a bread label — press `1`-`9` to assign a real "
+                                    "bread class, or `n` in learn mode to enroll a new material."
+                                )
+                                print(f"  [BLOCKED] {status_banner}")
+                                announcer.chime("reject")
+                                _refresh_rerun_cards(t_now)
+                                continue
                             lbl = latest_pred.predicted_class
                             disp = adapter.display_names.get(lbl, lbl)
                             if is_eval_mode and eval_tracker is not None:
@@ -2754,7 +2790,7 @@ def run_paper_bag_challenge(
                                     n_touches=last_trial_touches,
                                     used_retry=last_trial_retry,
                                     is_uncertain=latest_uncertain,
-                                    is_ood=latest_pred.is_ood,
+                                    is_ood=False,
                                     exploration_id=last_exploration_id,
                                 )
                                 last_feedback_applied = True
@@ -2812,26 +2848,28 @@ def run_paper_bag_challenge(
                             target_cls = cls_list[idx]
                             disp = adapter.display_names.get(target_cls, target_cls)
                             if is_eval_mode and eval_tracker is not None and latest_pred is not None and not last_feedback_applied:
+                                eff_ood_eval = bool(latest_pred.is_ood or latest_not_bread)
+                                eff_pred_lbl = "not_bread" if eff_ood_eval else latest_pred.predicted_class
                                 eval_tracker.record(
                                     true_label=target_cls,
-                                    predicted_label=latest_pred.predicted_class,
+                                    predicted_label=eff_pred_lbl,
                                     confidence=latest_pred.confidence,
                                     recognition_time_s=last_trial_elapsed_s,
                                     n_touches=last_trial_touches,
                                     used_retry=last_trial_retry,
                                     is_uncertain=latest_uncertain,
-                                    is_ood=latest_pred.is_ood,
+                                    is_ood=eff_ood_eval,
                                     exploration_id=last_exploration_id,
                                 )
                                 last_feedback_applied = True
                                 es = eval_tracker.summary()
-                                tag_ok = "CORRECT" if (target_cls == latest_pred.predicted_class and not latest_pred.is_ood) else "MISS"
+                                tag_ok = "CORRECT" if (target_cls == eff_pred_lbl and not eff_ood_eval) else "MISS"
                                 status_banner = (
                                     f"🧪 Eval logged true=**{disp}** ({tag_ok}) · "
                                     f"Acc `{es['accuracy'] * 100:.1f}%` ({es['correct']}/{es['n_trials']})"
                                 )
                                 print(
-                                    f"  [EVAL {tag_ok}] true={target_cls} pred={latest_pred.predicted_class} | "
+                                    f"  [EVAL {tag_ok}] true={target_cls} pred={eff_pred_lbl} | "
                                     f"Running Acc={es['accuracy'] * 100:.1f}% F1={es['macro_f1'] * 100:.1f}%"
                                 )
                                 announcer.chime("confirm" if tag_ok == "CORRECT" else "correct")
@@ -3352,11 +3390,17 @@ def run_paper_bag_challenge(
                             spoken_templates=adapter.spoken_templates,
                         )
 
-                    ep_max_area = (
-                        float(np.max(np.asarray(ep_metrics, dtype=np.float64)[:, :, 0]))
-                        if ep_metrics
-                        else None
-                    )
+                    cap_areas = [
+                        float(np.max(np.asarray(c_item.metrics_seq, dtype=np.float64)[:, :, 0]))
+                        for c_item, _, _ in last_exploration_caps
+                        if c_item.metrics_seq
+                    ]
+                    if cap_areas:
+                        ep_max_area: Optional[float] = float(np.mean(cap_areas))
+                    elif ep_metrics:
+                        ep_max_area = float(np.max(np.asarray(ep_metrics, dtype=np.float64)[:, :, 0]))
+                    else:
+                        ep_max_area = None
                     abstention = evaluate_bread_abstention(
                         pred,
                         min_confidence=min_confidence,
@@ -3377,8 +3421,15 @@ def run_paper_bag_challenge(
                     last_captured = cap
                     last_feedback_applied = False
                     if game and not game.dev:
-                        game.reveal(pred, last_exploration_id, last_trial_touches,
-                                    last_trial_elapsed_s, last_trial_retry, (is_uncertain or is_not_bread))
+                        game.reveal(
+                            pred,
+                            last_exploration_id,
+                            last_trial_touches,
+                            last_trial_elapsed_s,
+                            last_trial_retry,
+                            (is_uncertain or is_not_bread),
+                            is_not_bread=is_not_bread,
+                        )
 
                     t_row = _append_challenge_telemetry_jsonl(
                         telem_path,
@@ -3465,26 +3516,31 @@ def run_paper_bag_challenge(
                         f"{k.split('-')[0]}={v:.1f}N/{t_row['per_finger_max_area_mm2'].get(k, 0):.0f}mm2"
                         for k, v in dict(t_row["per_finger_peak_fz_n"]).items()
                     )
-                    qa_label = "NOT_BREAD" if is_not_bread else ("UNCERTAIN" if is_uncertain else pred.qa_status)
+                    qa_label = (
+                        "NOT_BREAD"
+                        if is_not_bread
+                        else ("UNCERTAIN" if is_uncertain else ("STALE_REJECT" if pred.qa_status == "REJECT" else ("FRESH_PASS" if pred.qa_status == "PASS" else pred.qa_status)))
+                    )
+                    class_ood_shown = float(pred.summary.get("predicted_class_ood_distance", pred.ood_distance))
                     if is_not_bread or pred.is_ood:
                         print(
-                            f"\n  [REVEAL t={t_now:6.2f}s] NOT_BREAD (rejected closest: {pred.display_name} "
-                            f"{pred.confidence * 100:.1f}%, gap={gap_pp:.1f}pp, QA={qa_label}, "
-                            f"OOD={pred.ood_distance:.2f}/{abstention.effective_ood_threshold:.2f}, "
+                            f"\n  [ABSTAIN · NOT BREAD t={t_now:6.2f}s] NOT BREAD (no bread detected; suppressed closest: "
+                            f"{pred.display_name} {pred.confidence * 100:.1f}%, gap={gap_pp:.1f}pp, "
+                            f"ABSTENTION=NOT_BREAD, OOD={class_ood_shown:.2f}/{abstention.effective_ood_threshold:.2f}, "
                             f"reasons={reasons_str}, src={pred.source}){fault_note}"
                         )
                     elif is_uncertain:
                         print(
-                            f"\n  [REVEAL t={t_now:6.2f}s] UNCERTAIN ({pred.display_name} {pred.confidence * 100:.1f}% "
-                            f"vs {runner_up}, gap={gap_pp:.1f}pp, QA={qa_label}, "
-                            f"OOD={pred.ood_distance:.2f}/{abstention.effective_ood_threshold:.2f}, "
+                            f"\n  [ABSTAIN · UNCERTAIN t={t_now:6.2f}s] UNCERTAIN — Squeeze Once More "
+                            f"({pred.display_name} {pred.confidence * 100:.1f}% vs {runner_up}, gap={gap_pp:.1f}pp, "
+                            f"ABSTENTION=UNCERTAIN, OOD={class_ood_shown:.2f}/{abstention.effective_ood_threshold:.2f}, "
                             f"src={pred.source}){fault_note}"
                         )
                     else:
                         print(
                             f"\n  [REVEAL t={t_now:6.2f}s] {pred.display_name} ({pred.confidence * 100:.1f}%, "
-                            f"gap={gap_pp:.1f}pp vs {runner_up}, QA={qa_label}, "
-                            f"OOD={pred.ood_distance:.2f}/{abstention.effective_ood_threshold:.2f}, "
+                            f"gap={gap_pp:.1f}pp vs {runner_up}, BREAD_QA={qa_label}, "
+                            f"OOD={class_ood_shown:.2f}/{abstention.effective_ood_threshold:.2f}, "
                             f"src={pred.source}){fault_note}"
                         )
                     print(
