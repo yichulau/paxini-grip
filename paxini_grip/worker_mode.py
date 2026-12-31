@@ -962,7 +962,6 @@ class WorkerModeController:
         self.negative_session = negative_session
         self.on_negative_recorded = on_negative_recorded
         self.active_negative_label: Optional[str] = None
-        self._age_required_bag_id: Optional[str] = None
         self._session_last_class: Optional[Tuple[str, str]] = None
         self._session_class_streak: int = 0
         self.expected_fingers: Optional[Tuple[str, ...]] = (
@@ -1149,6 +1148,13 @@ class WorkerModeController:
             return WorkerPhase.BATCH_COMPLETE
         return WorkerPhase.READY
 
+    @property
+    def _pending_age_required_bag_id(self) -> Optional[str]:
+        """Durable missing-age block backed by `HierarchicalCollectionStateMachine` (survives restarts)."""
+        if self.hierarchy is None:
+            return None
+        return self.hierarchy.pending_age_required_bag_id
+
     def _enter_idle(self) -> None:
         phase = self._idle_phase()
         self.phase = phase
@@ -1157,9 +1163,9 @@ class WorkerModeController:
             if self.active_negative_label is not None:
                 self._set_instruction("pinch_bread", "action")
                 self._set_feedback("info", None)
-            elif self._age_required_bag_id is not None:
+            elif self._pending_age_required_bag_id is not None:
                 self._set_instruction("specimen_age_required", "warning")
-                self._set_guidance("specimen_age_required_detail", piece=self._age_required_bag_id)
+                self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
                 self._set_feedback("info", None)
             else:
                 if self.hierarchy is not None:
@@ -1483,7 +1489,10 @@ class WorkerModeController:
             self._session_last_class = None
             self._session_class_streak = 0
             self.sensor_health_status = SensorHealthLevel.HEALTHY.value
-            self._set_guidance("protocol_interleave_prompt")
+            if self._pending_age_required_bag_id is not None:
+                self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
+            else:
+                self._set_guidance("protocol_interleave_prompt")
             self.audio.play("calibrated")
             self._event(f"calibration complete {out.calibration.calibration_id if out.calibration else ''}")
             if self.on_calibrated is not None and out.calibration is not None:
@@ -1674,12 +1683,13 @@ class WorkerModeController:
         # (physical_specimen_id, age_tag) across app restarts.
         active_ident: Optional[SpecimenIdentity] = None
         if self.hierarchy is not None:
-            if self._age_required_bag_id is not None:
+            pending_age_bag = self._pending_age_required_bag_id
+            if pending_age_bag is not None:
                 self.audio.play("error")
-                self._set_guidance("specimen_age_required_detail", piece=self._age_required_bag_id)
+                self._set_guidance("specimen_age_required_detail", piece=pending_age_bag)
                 self._show_feedback("warning", "specimen_age_required", t_now)
                 self._event(
-                    f"pinch refused (AGE_H required for new specimen {self._age_required_bag_id}; do not record)"
+                    f"pinch refused (AGE_H required for new specimen {pending_age_bag}; do not record)"
                 )
                 return
             active_ident = self.hierarchy.active_identity()
@@ -2046,15 +2056,14 @@ class WorkerModeController:
                 physical_bag_id, storage_duration_hours=storage_duration_hours
             )
         except MissingSpecimenAgeError as exc:
-            self._age_required_bag_id = str(physical_bag_id).strip()
+            blocked_bag = self._pending_age_required_bag_id or str(physical_bag_id).strip()
             self.audio.play("error")
-            self._set_guidance("specimen_age_required_detail", piece=self._age_required_bag_id)
+            self._set_guidance("specimen_age_required_detail", piece=blocked_bag)
             self._show_feedback("warning", "specimen_age_required", t_now)
-            msg_en = t("specimen_age_required_detail", "en", piece=self._age_required_bag_id)
-            msg_id = t("specimen_age_required_detail", "id", piece=self._age_required_bag_id)
+            msg_en = t("specimen_age_required_detail", "en", piece=blocked_bag)
+            msg_id = t("specimen_age_required_detail", "id", piece=blocked_bag)
             self._event(f"age required ({exc}) | EN: {msg_en} | ID: {msg_id}")
             return None
-        self._age_required_bag_id = None
         if exploration_action is not None:
             self.set_exploration_action(exploration_action)
         if self.phase == WorkerPhase.READY:
@@ -2082,7 +2091,11 @@ class WorkerModeController:
         if raw_lower in ("neg_exit", "exit_negative", "negative|stop", "negative|exit"):
             self.stop_negative_collection()
             self.audio.play("scan")
-            self._show_feedback("info", "resumed", t_now)
+            if self._pending_age_required_bag_id is not None:
+                self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
+                self._show_feedback("warning", "specimen_age_required", t_now)
+            else:
+                self._show_feedback("info", "resumed", t_now)
             return None
         neg_candidate: Optional[str] = None
         if is_negative_label(raw_text):
@@ -2197,7 +2210,6 @@ class WorkerModeController:
         *,
         batch_age_hours: Optional[float] = None,
     ) -> BatchSelection:
-        self._age_required_bag_id = None
         if self.hierarchy is not None:
             task = sel.task
             active_b = self.hierarchy.active_batch()
@@ -2224,8 +2236,13 @@ class WorkerModeController:
                 except Exception as exc:
                     self._event(f"hierarchy batch sync skipped: {exc}")
         self.audio.play("scan")
-        self._say("batch_ready")
         self._event(f"batch {sel.task.batch_id} selected (resumed={sel.resumed})")
+        if self._pending_age_required_bag_id is not None:
+            # Never clear an active missing-age block on a bare batch QR rescan!
+            self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
+            self._show_feedback("warning", "specimen_age_required", t_now)
+            return sel
+        self._say("batch_ready")
         if sel.resumed:
             self._show_feedback("success", "batch_resumed", t_now, batch_id=sel.task.batch_id, index=sel.next_specimen_index)
         else:

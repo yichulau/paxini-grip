@@ -7,6 +7,7 @@ import pytest
 from paxini_grip.batch_collection import BatchCollectionSession, BatchTask
 from paxini_grip.episode_qc import QCConfig
 from paxini_grip.i18n import t
+from paxini_grip.negative_collection import NegativeCollectionSession
 from paxini_grip.rerun_ui import (
     COLLECTION_ROTATION_GLOVES,
     WorkerHudSnapshot,
@@ -845,6 +846,227 @@ def test_finding4_aged_batch_and_verified_stale_bare_scan_require_age_h_or_use_e
     now = _pinch(ctrl_ag, now, 1.2)
     assert sink_ag.last_saved_meta["physical_specimen_id"] == "toko_jkt-BKG01-L01-P02"
     assert sink_ag.last_saved_meta["storage_duration_hours"] == 24.0
+
+
+def test_finding5_refused_missing_age_scan_deactivates_piece_survives_all_transitions_and_restart(
+    tmp_path: Path,
+):
+    """Finding 5 regression test through the real `handle_scan()` path:
+    1. Same fresh batch, P01 explicitly scanned at AGE_H=24 and 1 touch recorded on P01.
+    2. Bare scan of new bag P02 is REFUSED for missing AGE_H:
+       - Deactivates P01 immediately (`active_identity() is None`, HUD no longer shows P01 24h 1/3).
+       - Persists the block durably in `HierarchicalCollectionStateMachine`.
+    3. NONE of these non-bag transitions may clear the block or save a pinch on P01 or P02:
+       - Rescanning the same batch QR (without a bag)
+       - Scanning a different batch QR (without a bag)
+       - Negative-mode entry (`negative|table`) and exit (`NEG_EXIT`)
+       - Recalibration (`request_recalibration` + open-hand frames)
+       - Another invalid scan (`GARBAGE_CODE`)
+       - Undo (`ctrl.undo()`)
+       - App restart (fresh `WorkerModeController` + `HierarchicalCollectionStateMachine` on same dir)
+    4. Only a valid bag scan — tested for BOTH deliberate rescan of original P01 AND explicit
+       `BAG=toko_jkt-BKG01-L01-P02|AGE_H=24` — clears the block and resumes recording cleanly.
+    """
+    fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Ring-Tip")
+    hier_dir = tmp_path / "f5_hier"
+    batch_dir = tmp_path / "f5_batch"
+    neg_dir = tmp_path / "f5_neg"
+    shift_dir = tmp_path / "f5_shift"
+    zero_pts = [(0, 0, 0)] * 85
+    batch_qr_same = "PROD=white_sandwich_bread|BATCH=B20261231-F5|COND=verified_fresh|TARGET=20"
+    batch_qr_other = "PROD=baguette|BATCH=B20261231-F5B|COND=verified_fresh|TARGET=20"
+    bag_p1 = "toko_jkt-BKG01-L01-P01"
+    bag_p2 = "toko_jkt-BKG01-L01-P02"
+
+    def _pts(lsb: int) -> list[tuple[int, int, int]]:
+        return [(0, 0, lsb)] * 10 + [(0, 0, 0)] * 75
+
+    def _calibrate(ctrl: WorkerModeController, start_t: float) -> float:
+        now = start_t
+        for _ in range(10):
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=now,
+                    forces_n={f: (0.0, 0.0, 0.01) for f in fingers},
+                    distributed_lsb={f: zero_pts for f in fingers},
+                ),
+                now=now,
+            )
+            now += 0.02
+        ctrl.tick(now + 0.1)
+        return now + 0.12
+
+    def _start_controller(session_id: str):
+        bs = BatchCollectionSession(batch_dir, worker_id="op_f5")
+        hi = HierarchicalCollectionStateMachine(hier_dir, worker_id="op_f5", session_id=session_id, glove_id="glove_win_01")
+        ns = NegativeCollectionSession(neg_dir, session_id=session_id, operator_id="op_f5", glove_id="glove_win_01")
+        sink = WorkerDatasetSink(shift_dir, device_id="glove_win_01", run_qc=True)
+        cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05)
+        ctrl = WorkerModeController(
+            bs,
+            lang="en",
+            calibration=cal,
+            quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05),
+            episode_sink=sink,
+            hierarchy=hi,
+            expected_fingers=fingers,
+            negative_session=ns,
+            validate_undo=sink.validate_undo,
+        )
+        ctrl.on_glove_connected(fingers, now=0.0)
+        now = _calibrate(ctrl, 0.02)
+        return ctrl, hi, bs, sink, now
+
+    def _pinch(ctrl: WorkerModeController, start_t: float, scale: float) -> float:
+        cur_t = start_t
+        for fz in [x * scale for x in (0.7, 1.3, 2.0, 2.5, 2.6, 2.4, 2.1, 1.6, 1.0, 0.5)] + [0.01] * 10:
+            pts = _pts(int(round(10 * scale))) if fz >= 0.4 else zero_pts
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=cur_t,
+                    forces_n={f: (0.05, 0.0, fz) for f in fingers},
+                    distributed_lsb={f: pts for f in fingers},
+                ),
+                now=cur_t,
+            )
+            cur_t += 0.03
+        ctrl.tick(cur_t + 0.1)
+        return cur_t + 0.12
+
+    # 1. Record touch 1/3 on P01 explicitly at AGE_H=24 inside fresh batch B20261231-F5
+    ctrl, hi, bs, sink, now = _start_controller("f5_launch_1")
+    ctrl.handle_scan(batch_qr_same, now=now)
+    ctrl.handle_scan(f"BAG={bag_p1}|AGE_H=24", now=now)
+    ctrl.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(ctrl, now, 1.0)
+    assert bs.progress().accepted == 1
+    assert sink.last_saved_meta["physical_specimen_id"] == bag_p1
+    assert sink.last_saved_meta["storage_duration_hours"] == 24.0
+    snap_p1 = ctrl.hud_snapshot()
+    assert snap_p1.piece_id == bag_p1 and snap_p1.touch_index == 1
+
+    # 2. Bare scan of new bag P02 -> REFUSED; P01 MUST be deactivated immediately!
+    ctrl.handle_scan(bag_p2, now=now)
+    assert ctrl.instruction_key == "specimen_age_required"
+    assert ctrl.guidance_key == "specimen_age_required_detail"
+    assert hi.active_identity() is None
+    assert hi.pending_age_required_bag_id == bag_p2
+    snap_blocked = ctrl.hud_snapshot()
+    assert snap_blocked.piece_id is None
+    assert snap_blocked.next_specimen_id is None
+    assert snap_blocked.touch_index is None
+    status_blocked_md = format_worker_status_markdown(snap_blocked)
+    assert bag_p1 not in status_blocked_md
+    assert "Touch 1/3" not in status_blocked_md
+
+    # 3a. Exact reviewer repro: rescan the SAME batch QR (not a bag) -> MUST stay blocked, pinch NOT saved!
+    ctrl.handle_scan(batch_qr_same, now=now)
+    assert ctrl.instruction_key == "specimen_age_required"
+    assert hi.active_identity() is None
+    assert hi.pending_age_required_bag_id == bag_p2
+    ctrl.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(ctrl, now, 1.1)
+    assert bs.progress().accepted == 1
+    assert hi.summary()["total_accepted_touches"] == 1
+
+    # 3b. Scan a DIFFERENT batch QR (without a bag) -> MUST stay blocked, pinch NOT saved!
+    ctrl.handle_scan(batch_qr_other, now=now)
+    assert ctrl.instruction_key == "specimen_age_required"
+    assert hi.active_identity() is None
+    assert hi.pending_age_required_bag_id == bag_p2
+    ctrl.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(ctrl, now, 1.15)
+    assert hi.summary()["total_accepted_touches"] == 1
+    # Return to original batch QR (still without a bag) -> STILL blocked!
+    ctrl.handle_scan(batch_qr_same, now=now)
+    assert hi.pending_age_required_bag_id == bag_p2
+
+    # 3c. Negative-mode entry + exit -> MUST NOT clear the bread block or restore P01!
+    ctrl.handle_scan("negative|table", now=now)
+    ctrl.handle_scan("NEG_EXIT", now=now)
+    assert ctrl.active_negative_label is None
+    assert ctrl.instruction_key == "specimen_age_required"
+    assert hi.active_identity() is None
+    ctrl.tick(now + 0.1)
+    now += 0.12
+    now = _pinch(ctrl, now, 1.2)
+    assert bs.progress().accepted == 1
+    assert hi.summary()["total_accepted_touches"] == 1
+
+    # 3d. Recalibration -> MUST NOT clear the block or restore P01!
+    ctrl.request_recalibration(now=now)
+    now = _calibrate(ctrl, now + 0.02)
+    assert ctrl.instruction_key == "specimen_age_required"
+    assert hi.active_identity() is None
+    now = _pinch(ctrl, now, 1.25)
+    assert bs.progress().accepted == 1
+    assert hi.summary()["total_accepted_touches"] == 1
+
+    # 3e. Another invalid scan -> MUST NOT clear the block or restore P01!
+    ctrl.handle_scan("INVALID_NOT_A_BAG", now=now)
+    ctrl.tick(now + 0.1)
+    now += 0.12
+    assert ctrl.instruction_key == "specimen_age_required"
+    assert hi.active_identity() is None
+    now = _pinch(ctrl, now, 1.3)
+    assert bs.progress().accepted == 1
+    assert hi.summary()["total_accepted_touches"] == 1
+
+    # 3f. App restart while blocked -> block MUST survive restart, P01 MUST NOT be restored!
+    ctrl2, hi2, bs2, sink2, now2 = _start_controller("f5_launch_2_restarted")
+    assert hi2.pending_age_required_bag_id == bag_p2
+    assert hi2.active_identity() is None
+    assert ctrl2.instruction_key == "specimen_age_required"
+    snap_r = ctrl2.hud_snapshot()
+    assert snap_r.piece_id is None
+    assert bag_p1 not in format_worker_status_markdown(snap_r)
+    now2 = _pinch(ctrl2, now2, 1.35)
+    assert bs2.progress().accepted == 1
+    assert hi2.summary()["total_accepted_touches"] == 1
+
+    # 3g. Undo while blocked -> undoes P01's touch count WITHOUT clearing the block or restoring P01!
+    ctrl2.undo(now=now2)
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    assert hi2.pending_age_required_bag_id == bag_p2
+    assert hi2.active_identity() is None
+    assert ctrl2.instruction_key == "specimen_age_required"
+    now2 = _pinch(ctrl2, now2, 1.4)
+    assert bs2.progress().accepted == 0
+    assert hi2.summary()["total_accepted_touches"] == 0
+
+    # 4a. Valid scan of P02 WITH explicit AGE_H=24 -> clears block and resumes recording on P02 at 24h!
+    ctrl2.handle_scan(f"BAG={bag_p2}|AGE_H=24", now=now2)
+    assert hi2.pending_age_required_bag_id is None
+    assert hi2.active_identity() is not None
+    assert hi2.active_identity().physical_specimen_id == bag_p2
+    assert hi2.active_identity().storage_duration_hours == 24.0
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    now2 = _pinch(ctrl2, now2, 1.45)
+    assert sink2.last_saved_meta["physical_specimen_id"] == bag_p2
+    assert sink2.last_saved_meta["storage_duration_hours"] == 24.0
+    assert bs2.progress().accepted == 1
+
+    # 4b. Trigger block again with bare P03, then deliberate rescan of original P01 -> resumes P01 at its own 24h!
+    ctrl2.handle_scan("toko_jkt-BKG01-L01-P03", now=now2)
+    assert hi2.pending_age_required_bag_id == "toko_jkt-BKG01-L01-P03"
+    assert hi2.active_identity() is None
+    ctrl2.handle_scan(bag_p1, now=now2)
+    assert hi2.pending_age_required_bag_id is None
+    assert hi2.active_identity() is not None
+    assert hi2.active_identity().physical_specimen_id == bag_p1
+    assert hi2.active_identity().storage_duration_hours == 24.0
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    now2 = _pinch(ctrl2, now2, 1.55)
+    assert sink2.last_saved_meta["physical_specimen_id"] == bag_p1
+    assert sink2.last_saved_meta["storage_duration_hours"] == 24.0
+    assert bs2.progress().accepted == 2
+
 
 
 

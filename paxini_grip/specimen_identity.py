@@ -887,6 +887,7 @@ def _fresh_hierarchy_state() -> Dict[str, Any]:
         "active_piece_id": None,  # canonical toko-bungkus-loaf-potong physical_specimen_id
         "active_age_hours": 0.0,
         "active_split_tag": "train",
+        "pending_age_required_bag_id": None,  # durable Finding-5 block until a valid bag is scanned
         "batches": {},      # f"{bakery_id}/{batch_id}" -> batch dict
         "pieces": {},       # physical_specimen_id -> piece dict (with checkpoints map)
         "touches": [],      # chronological list of touch dicts
@@ -1157,11 +1158,24 @@ class HierarchicalCollectionStateMachine:
             st["active_slice_id"] = slice_id
             st["active_piece_id"] = piece["physical_specimen_id"]
             st["active_age_hours"] = age_h
+            st["pending_age_required_bag_id"] = None
             st["state"] = (
                 CollectionState.CHECKPOINT_COMPLETE.value
                 if ck["complete"]
                 else CollectionState.PIECE_ACTIVE.value
             )
+
+        elif etype == "piece_selection_blocked_age_required":
+            # Durable Finding-5 guard: deactivate the previous active piece and persist the block
+            # across batch rescans, app restarts, undo, calibration, negative-mode, and invalid scans
+            # until a valid bag scan succeeds (`piece_selected`).
+            st["active_piece_id"] = None
+            st["active_slice_id"] = None
+            st["pending_age_required_bag_id"] = str(p.get("bag_id") or "") or None
+            if st.get("active_batch_id"):
+                st["state"] = CollectionState.BATCH_READY.value
+            else:
+                st["state"] = CollectionState.IDLE.value
 
         elif etype == "touch_started":
             if st.get("state") not in (
@@ -1255,14 +1269,20 @@ class HierarchicalCollectionStateMachine:
                 if ck["accepted_touches"] < int(b["touches_per_piece"]):
                     ck["complete"] = False
                 self._recompute_batch_completion(st, bkey, ident.age_tag)
-                st["active_bakery_id"] = ident.bakery_id
-                st["active_batch_id"] = ident.batch_id
-                st["active_pack_id"] = ident.pack_id
-                st["active_loaf_id"] = ident.loaf_id
-                st["active_slice_id"] = ident.slice_id
-                st["active_piece_id"] = ident.physical_specimen_id
-                st["active_age_hours"] = ident.age_hours
-                st["state"] = CollectionState.PIECE_ACTIVE.value
+                if st.get("pending_age_required_bag_id"):
+                    # Never clear a persisted missing-age block or restore the previous piece on undo.
+                    st["active_piece_id"] = None
+                    st["active_slice_id"] = None
+                    st["state"] = CollectionState.BATCH_READY.value
+                else:
+                    st["active_bakery_id"] = ident.bakery_id
+                    st["active_batch_id"] = ident.batch_id
+                    st["active_pack_id"] = ident.pack_id
+                    st["active_loaf_id"] = ident.loaf_id
+                    st["active_slice_id"] = ident.slice_id
+                    st["active_piece_id"] = ident.physical_specimen_id
+                    st["active_age_hours"] = ident.age_hours
+                    st["state"] = CollectionState.PIECE_ACTIVE.value
             else:
                 ck["rejected_touches"] = max(0, int(ck["rejected_touches"]) - 1)
 
@@ -1276,6 +1296,11 @@ class HierarchicalCollectionStateMachine:
     @property
     def state(self) -> CollectionState:
         return CollectionState(self._state["state"])
+
+    @property
+    def pending_age_required_bag_id(self) -> Optional[str]:
+        val = self._state.get("pending_age_required_bag_id")
+        return str(val) if val else None
 
     def active_batch(self) -> Optional[Dict[str, Any]]:
         bk = self._state.get("active_bakery_id")
@@ -1363,6 +1388,7 @@ class HierarchicalCollectionStateMachine:
         return {
             "state": self.state.value,
             "session_id": self.session_id,
+            "pending_age_required_bag_id": self.pending_age_required_bag_id,
             "bakery_id": self._state.get("active_bakery_id"),
             "batch_id": self._state.get("active_batch_id"),
             "production_batch_id": self._state.get("active_batch_id"),
@@ -1588,6 +1614,17 @@ class HierarchicalCollectionStateMachine:
                 if batch_explicit_age is not None and float(batch_explicit_age) > 0.0:
                     eff_age = normalize_age_hours(batch_explicit_age)
                 elif batch_cond == "verified_stale" or active_age_h > 0.0:
+                    # Durably deactivate the previous active piece and persist the missing-age block
+                    # BEFORE raising so restarts, batch rescans, undo, etc. cannot fall back to the old piece.
+                    self._commit(
+                        "piece_selection_blocked_age_required",
+                        {
+                            "bag_id": target_phys_id,
+                            "batch_id": b["batch_id"],
+                            "verified_condition": batch_cond,
+                            "active_age_hours": active_age_h,
+                        },
+                    )
                     raise MissingSpecimenAgeError(
                         f"AGE_H is required for new specimen {target_phys_id!r} in "
                         f"batch {b['batch_id']!r} (condition={batch_cond!r}, active_age_hours={active_age_h:g}h). "
