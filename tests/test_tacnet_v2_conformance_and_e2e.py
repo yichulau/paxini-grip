@@ -2547,3 +2547,204 @@ def test_explore_and_multivote_interim_abstentions_hide_class_pct_and_stale_flag
     assert len(explore_bars) == 3
     for idx, b in enumerate(explore_bars):
         assert all(v == 0.0 for v in b), f"Multi-vote bar #{idx} leaked: {b}"
+
+
+@pytest.mark.parametrize("run_mode", ["learn", "eval"])
+@pytest.mark.parametrize("multi_mode", ["explore", "votes"])
+@pytest.mark.parametrize(
+    "direction",
+    [
+        "abstain_then_good_bread",
+        "accepted_bread_then_abstain",
+        "accepted_bread_then_other_bread",
+    ],
+)
+def test_cross_trial_interim_clears_pending_feedback_and_updates_display_flags(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+    run_mode: str,
+    multi_mode: str,
+    direction: str,
+):
+    """Cross-trial regression guard for both learn & eval, explore & votes, and all directions:
+    - Trial 1 completes and is left pending (no feedback pressed yet).
+    - Trial 2 Touch 1 arrives (interim touch before Trial 2 completes).
+    - Pressing 'y' or '1'/'2' during Trial 2 Touch 1 MUST NOT confirm/relabel/score Trial 1
+      with Trial 2's prediction/flags or save Trial 1's captures as GOLD or EVAL CORRECT.
+    - Rerun interim card MUST reflect Trial 2 Touch 1's fresh abstention/acceptance flags
+      (never stale flags from Trial 1), hide pending-feedback prompts, and preserve leak freedom.
+    """
+    import re
+    from types import SimpleNamespace
+    from paxini_grip.blind_classifier import EMBED_DIM, BlindPrediction
+    from paxini_grip.tacnet_v2 import DEFAULT_BAKERY_JOINT_CLASSES
+
+    manifest = _load_recorded_fixture_manifest()
+    entry = next(e for e in manifest["fixtures"] if e["file"] == "croissant_fresh_4f.npz")
+    finger_names, one_pinch = _recorded_npz_to_replay_frames(
+        RECORDED_FIXTURE_DIR / entry["file"],
+        entry["finger_names"],
+        finger_indices=entry["top2_indices"],
+        lead_idle=8,
+        tail_idle=35,
+    )
+
+    def _mk(cls: str, disp: str, conf: float, second: str, second_conf: float, ood_d: float, comp: float, fz: float) -> BlindPrediction:
+        rem = max(0.0, 1.0 - conf - second_conf)
+        others = [c for c in DEFAULT_BAKERY_JOINT_CLASSES if c not in (cls, second)]
+        probs = {c: rem / len(others) for c in others}
+        probs[cls] = conf
+        probs[second] = second_conf
+        return BlindPrediction(
+            predicted_class=cls,
+            display_name=disp,
+            confidence=conf,
+            probabilities=probs,
+            is_ood=False,
+            ood_distance=ood_d,
+            ood_threshold=21.334,
+            qa_status="REJECT" if "stale" in cls else "PASS",
+            spoken_text=f"{disp}!",
+            embedding=np.zeros((EMBED_DIM,), dtype=np.float32),
+            summary={
+                "predicted_class_ood_distance": ood_d,
+                "compliance_mm2_per_n": comp,
+                "peak_fz_n": fz,
+                "hysteresis_pct": 35.0,
+                "springback_pct": 65.0,
+            },
+            source="tacnet_v2_spatial",
+        )
+
+    pred_fresh = _mk("croissant|verified_fresh", "Fresh Croissant", 0.92, "soft_bun|verified_fresh", 0.04, 4.5, 25.0, 2.5)
+    pred_stale = _mk("croissant|verified_stale", "Stale Croissant", 0.91, "soft_bun|verified_stale", 0.04, 4.6, 18.0, 3.0)
+    pred_nb = _mk("white_sandwich_bread|verified_stale", "Stale White Sandwich Bread", 0.88, "white_sandwich_bread|verified_fresh", 0.05, 14.8, 3.0, 13.5)
+
+    if direction == "abstain_then_good_bread":
+        # Trial 1 (2 touches): NOT BREAD -> left pending; Trial 2 Touch 1: good Fresh Croissant (interim)
+        pred_list = [pred_nb, pred_nb, pred_fresh]
+        digit_key = "1"
+    elif direction == "accepted_bread_then_abstain":
+        # Trial 1 (2 touches): accepted Stale Croissant -> left pending; Trial 2 Touch 1: NOT BREAD (interim)
+        pred_list = [pred_stale, pred_stale, pred_nb]
+        digit_key = "2"
+    else:
+        # Trial 1 (2 touches): accepted Stale Croissant -> left pending; Trial 2 Touch 1: Fresh Croissant (interim)
+        pred_list = [pred_stale, pred_stale, pred_fresh]
+        digit_key = "1"
+
+    pred_iter = iter(pred_list)
+    if run_mode == "eval":
+        monkeypatch.setattr(challenge_runner.OnlineRecursiveAdapter, "predict_frozen", lambda self, ep: next(pred_iter))
+    else:
+        monkeypatch.setattr(challenge_runner.OnlineRecursiveAdapter, "predict", lambda self, ep: next(pred_iter))
+
+    update_calls: List[object] = []
+    monkeypatch.setattr(
+        challenge_runner.OnlineRecursiveAdapter,
+        "update_exploration",
+        lambda self, *a, **kw: update_calls.append((a, kw)) or 1,
+    )
+    eval_calls: List[Dict[str, object]] = []
+    orig_record = challenge_runner.EvaluationSessionTracker.record
+
+    def _spy_record(self, **kwargs):
+        row = orig_record(self, **kwargs)
+        eval_calls.append(dict(row))
+        return row
+
+    monkeypatch.setattr(challenge_runner.EvaluationSessionTracker, "record", _spy_record)
+
+    logged_docs: List[str] = []
+    logged_bars: List[List[float]] = []
+
+    class _SpyRR:
+        def init(self, *a, **kw): return None
+        def send_blueprint(self, *a, **kw): return None
+        def set_time(self, *a, **kw): return None
+        def SeriesLines(self, *a, **kw): return SimpleNamespace()
+        def TextDocument(self, text, **kw): return SimpleNamespace(_text=str(text))
+        def BarChart(self, vals): return SimpleNamespace(_bars=[float(v) for v in vals])
+        def Scalars(self, val): return SimpleNamespace(_val=val)
+        def Image(self, *a, **kw): return SimpleNamespace()
+        def Points3D(self, *a, **kw): return SimpleNamespace()
+        def Arrows3D(self, *a, **kw): return SimpleNamespace()
+        def log(self, entity, obj, **kw):
+            if entity == "challenge/reveal" and hasattr(obj, "_text"):
+                logged_docs.append(obj._text)
+            elif entity == "challenge/probabilities/bars" and hasattr(obj, "_bars"):
+                logged_bars.append(obj._bars)
+
+    monkeypatch.setattr(challenge_runner, "_import_rerun", lambda: (_SpyRR(), SimpleNamespace()))
+    monkeypatch.setattr(challenge_runner, "_connect_or_spawn_rerun", lambda *a, **kw: None)
+    monkeypatch.setattr(challenge_runner, "build_challenge_blueprint", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(challenge_runner, "log_finger_frame", lambda *a, **kw: None)
+
+    clock = _FakeClock()
+    monkeypatch.setattr(challenge_runner.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(challenge_runner.time, "sleep", lambda _s: None)
+    all_frames = one_pinch * 3
+    worker = _RecordedReplayBoardWorker(board_idx=0, finger_names=finger_names, frames=all_frames)
+    specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+    monkeypatch.setattr(
+        challenge_runner,
+        "_open_boards",
+        lambda ports, baud, cal: ([worker], specs, {n: (worker, n) for n in finger_names}, {n: 85 for n in finger_names}),
+    )
+    # Schedule 'y' and digit_key right AFTER Trial 2 Touch 1 releases (near end of 3rd pinch)
+    n_total = len(all_frames)
+    monkeypatch.setattr(
+        challenge_runner,
+        "_TerminalKeyReader",
+        lambda: _ScriptedKeyReader({n_total - 14: "y", n_total - 8: digit_key}, worker),
+    )
+
+    state_p = tmp_path / f"ct_{run_mode}_{multi_mode}_{direction}_state.npz"
+    live_dir = tmp_path / f"ct_{run_mode}_{multi_mode}_{direction}_live"
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=SHIPPED_V2_PATH,
+        online_state_path=state_p,
+        live_dataset_dir=live_dir,
+        blind=True,
+        audio=False,
+        spawn=False,
+        no_viewer=False,
+        explore=(multi_mode == "explore"),
+        min_touches=2,
+        max_touches=2,
+        votes=(1 if multi_mode == "explore" else 2),
+        telemetry_log_path=tmp_path / f"ct_{run_mode}_{multi_mode}_{direction}_telem.jsonl",
+        mode=run_mode,
+        frozen_eval=(run_mode == "eval"),
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+
+    # 1. Cross-trial safety: pressing 'y' and digit_key during Trial 2 Touch 1 MUST NEVER confirm/score/save Trial 1!
+    assert update_calls == [], f"Cross-trial leak: update_exploration called on stale Trial 1 ({run_mode}/{multi_mode}/{direction})"
+    assert eval_calls == [], f"Cross-trial leak: eval_tracker.record called on stale Trial 1 ({run_mode}/{multi_mode}/{direction})"
+    assert not state_p.exists()
+    assert "[GOLD CONFIRM" not in out
+    assert "[GOLD CORRECTION" not in out
+    assert "[EVAL CORRECT]" not in out
+    assert "[EVAL MISS]" not in out
+
+    # 2. Interim stale-flag display check on the final Rerun reveal card (Trial 2 Touch 1)
+    assert len(logged_docs) >= 4
+    interim_doc = logged_docs[-1]
+    interim_body = interim_doc.replace(challenge_runner.BLIND_BANNER_TEXT, "").split("### 1-Key Stage Controls", 1)[0]
+    assert "Awaiting 1-Key Feedback" not in interim_body
+    assert "Log Ground Truth" not in interim_body
+    if direction == "accepted_bread_then_abstain":
+        assert "NOT BREAD" in interim_body
+        assert "STALE BREAD (QA REJECT)" not in interim_body
+        for leak_tok in ("croissant", "white sandwich", "white_sandwich_bread", "9.42", "15.22", "11.08", "%"):
+            assert leak_tok not in interim_body.lower(), f"Leak {leak_tok!r} in interim abstention card: {interim_body!r}"
+        assert not re.search(r"\b\d+(?:\.\d+)?\s*pp\b", interim_body.lower())
+        assert all(v == 0.0 for v in logged_bars[-1])
+    else:
+        # Trial 2 Touch 1 is good Fresh Croissant -> stale NOT BREAD or Stale Croissant flags cleared!
+        assert "Fresh Croissant" in interim_body
+        assert "NOT BREAD" not in interim_body
+        assert "Stale Croissant" not in interim_body
