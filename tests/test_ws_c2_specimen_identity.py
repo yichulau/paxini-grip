@@ -580,6 +580,7 @@ def test_run_worker_mode_live_path_wires_hierarchy_and_keeps_one_physical_specim
         batch_qr="PROD=white_sandwich_bread|BATCH=B20261231-LIVE|COND=verified_fresh|TARGET=20",
         physical_bag_id=bag_id,
         exploration_action="P2",
+        expected_fingers=("Thumb-Tip", "Index-Tip"),
         duration=25.0,
     )
     assert rc == 0

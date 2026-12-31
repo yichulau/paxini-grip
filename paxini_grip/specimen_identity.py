@@ -106,7 +106,12 @@ def _iso(dt: datetime) -> str:
 
 def normalize_bakery_id(raw: str) -> str:
     """Normalize and validate a bakery (toko) identifier slug (hyphens normalized to `_`)."""
-    s = re.sub(r"[^0-9a-z._]+", "_", str(raw or "").strip().lower()).strip("_")
+    raw_s = str(raw or "").strip()
+    if raw_s.upper().startswith("NEG-") or raw_s.lower() in ("neg", "negative") or raw_s.lower().startswith("negative|"):
+        raise SpecimenIdentityError(
+            f"Refusing negative-namespace identifier {raw!r} as bread bakery_id."
+        )
+    s = re.sub(r"[^0-9a-z._]+", "_", raw_s.lower()).strip("_")
     if not s or not _SLUG_ID_RE.match(s):
         raise SpecimenIdentityError(
             f"Invalid bakery_id {raw!r}; expected non-empty ASCII slug (max 64 chars)."
@@ -231,6 +236,10 @@ def format_physical_bag_id(bakery_id: str, pack_id: str, loaf_id: str, slice_id:
 def parse_physical_bag_id(bag_id: str) -> Tuple[str, str, str, str]:
     """Parse ``toko-bungkus-loaf-potong`` into ``(bakery_id, pack_id, loaf_id, slice_id)``."""
     text = str(bag_id or "").strip()
+    if text.upper().startswith("NEG-") or text.lower().startswith("negative|"):
+        raise SpecimenIdentityError(
+            f"Refusing negative-namespace ID {bag_id!r} as bread physical_specimen_id."
+        )
     parts = text.split("-")
     if len(parts) != 4 or any(not p.strip() for p in parts):
         raise SpecimenIdentityError(

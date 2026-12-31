@@ -35,6 +35,162 @@ import numpy as np
 
 from .voxel_map import is_fingertip_contact
 
+# Canonical four-sensor Indonesian bakery glove expected fingertip names (checked by NAME, never index).
+DEFAULT_FOUR_SENSOR_GLOVE_FINGERS: Tuple[str, ...] = (
+    "Index-Tip",
+    "Middle-Tip",
+    "Ring-Tip",
+    "Little-Tip",
+)
+
+
+@dataclass(frozen=True)
+class PreShiftSensorGateResult:
+    """Result of the pre-shift named-sensor health gate (checked by sensor NAME, never array index)."""
+
+    passed: bool
+    expected_fingers: Tuple[str, ...]
+    present_fingers: Tuple[str, ...]
+    missing_fingers: Tuple[str, ...]
+    silent_or_zero_fingers: Tuple[str, ...]
+    unresponsive_fingers: Tuple[str, ...]
+    message_en: str
+    message_id: str
+    detail: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "passed": bool(self.passed),
+            "expected_fingers": list(self.expected_fingers),
+            "present_fingers": list(self.present_fingers),
+            "missing_fingers": list(self.missing_fingers),
+            "silent_or_zero_fingers": list(self.silent_or_zero_fingers),
+            "unresponsive_fingers": list(self.unresponsive_fingers),
+            "message_en": self.message_en,
+            "message_id": self.message_id,
+            "detail": self.detail,
+        }
+
+
+def evaluate_pre_shift_sensor_gate(
+    discovered_fingers: Sequence[str],
+    *,
+    expected_fingers: Sequence[str] = DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    probe_frames: Sequence[Any] = (),
+    saturation_fz_n: float = 24.5,
+    require_nonzero_response: bool = False,
+) -> PreShiftSensorGateResult:
+    """Refuse to start recording unless EVERY expected named fingertip sensor is present and responding.
+
+    Checks strictly by sensor NAME (never array index or finger count):
+      - Missing ``Index-Tip`` in ``(Thumb-Tip, Middle-Tip, Ring-Tip, Little-Tip)`` -> REFUSED.
+      - Missing ``Ring-Tip`` in 3-sensor ``(Index-Tip, Middle-Tip, Little-Tip)`` -> REFUSED.
+      - Silent, 0-taxel, faulted, NaN/Inf, saturated, or zero-stuck expected sensor -> REFUSED.
+    """
+    exp = tuple(str(f).strip() for f in expected_fingers if str(f).strip())
+    present = tuple(str(f).strip() for f in discovered_fingers if str(f).strip())
+    present_set = set(present)
+
+    missing: List[str] = [name for name in exp if name not in present_set]
+    silent_or_zero: List[str] = []
+
+    if probe_frames:
+        # Inspect probe frames per expected sensor by name
+        any_peer_nonzero = False
+        per_finger_all_zero: Dict[str, bool] = {}
+        for name in exp:
+            if name in missing:
+                continue
+            seen_in_any_frame = False
+            any_bad_health = False
+            any_nonzero = False
+            for fr in probe_frames:
+                faulted = set(getattr(fr, "faulted_fingers", ()) or ())
+                if name in faulted:
+                    any_bad_health = True
+                    break
+                forces_map = getattr(fr, "forces_n", {}) or {}
+                dist_map = getattr(fr, "distributed_lsb", {}) or {}
+                if name not in forces_map:
+                    continue
+                seen_in_any_frame = True
+                fx, fy, fz = forces_map[name]
+                pts = dist_map.get(name, ())
+                if not (math.isfinite(float(fx)) and math.isfinite(float(fy)) and math.isfinite(float(fz))):
+                    any_bad_health = True
+                    break
+                if max(abs(float(fx)), abs(float(fy)), abs(float(fz))) >= saturation_fz_n:
+                    any_bad_health = True
+                    break
+                if len(pts) == 0:
+                    any_bad_health = True
+                    break
+                if any(
+                    not (math.isfinite(float(p[0])) and math.isfinite(float(p[1])) and math.isfinite(float(p[2])))
+                    for p in pts
+                ):
+                    any_bad_health = True
+                    break
+                if (
+                    abs(float(fx)) > 1e-6
+                    or abs(float(fy)) > 1e-6
+                    or abs(float(fz)) > 1e-6
+                    or any(int(p[0]) != 0 or int(p[1]) != 0 or int(p[2]) != 0 for p in pts)
+                ):
+                    any_nonzero = True
+            if not seen_in_any_frame:
+                missing.append(name)
+            elif any_bad_health:
+                silent_or_zero.append(name)
+            else:
+                per_finger_all_zero[name] = not any_nonzero
+                if any_nonzero:
+                    any_peer_nonzero = True
+
+        # Detect sensors stuck at exact zero while peers respond (or when live response required)
+        if len(probe_frames) >= 2 and (any_peer_nonzero or require_nonzero_response):
+            for name in exp:
+                if name not in missing and name not in silent_or_zero and per_finger_all_zero.get(name, False):
+                    silent_or_zero.append(name)
+
+    missing_t = tuple(dict.fromkeys(missing))
+    silent_t = tuple(dict.fromkeys(silent_or_zero))
+    unresponsive_t = tuple(n for n in exp if n in missing_t or n in silent_t)
+    passed = len(unresponsive_t) == 0
+
+    if passed:
+        msg_en = f"All {len(exp)} expected sensors ready ({', '.join(exp)})."
+        msg_id = f"Semua {len(exp)} sensor siap ({', '.join(exp)})."
+        detail = "Pre-shift named-sensor gate passed."
+    else:
+        names_str = ", ".join(unresponsive_t)
+        msg_en = (
+            f"Recording blocked: expected sensor not responding ({names_str}). "
+            "Check glove cables and reconnect."
+        )
+        msg_id = (
+            f"Rekaman diblokir: sensor tidak merespons ({names_str}). "
+            "Periksa kabel sarung tangan dan hubungkan ulang."
+        )
+        parts: List[str] = []
+        if missing_t:
+            parts.append(f"missing={list(missing_t)}")
+        if silent_t:
+            parts.append(f"silent_or_zero={list(silent_t)}")
+        detail = f"Pre-shift gate REFUSED ({'; '.join(parts)}; present={list(present)})."
+
+    return PreShiftSensorGateResult(
+        passed=passed,
+        expected_fingers=exp,
+        present_fingers=present,
+        missing_fingers=missing_t,
+        silent_or_zero_fingers=silent_t,
+        unresponsive_fingers=unresponsive_t,
+        message_en=msg_en,
+        message_id=msg_id,
+        detail=detail,
+    )
+
 
 # ---------------------------------------------------------------------------
 # 1. Sensor-Health Diagnostics (Dead Taxel / Drift / Stuck Baseline)
@@ -1211,11 +1367,13 @@ def build_pipeline_parity_audit() -> List[ParityDivergence]:
 
 
 __all__ = [
+    "DEFAULT_FOUR_SENSOR_GLOVE_FINGERS",
     "FingerHealthReport",
     "GloveSensorHealthReport",
     "IncompleteReleaseCause",
     "IncompleteReleaseTrace",
     "ParityDivergence",
+    "PreShiftSensorGateResult",
     "SensorHealthConfig",
     "SensorHealthLevel",
     "SensorHealthMonitor",
@@ -1223,4 +1381,5 @@ __all__ = [
     "analyze_incomplete_release_trace",
     "audit_shifts_incomplete_release",
     "build_pipeline_parity_audit",
+    "evaluate_pre_shift_sensor_gate",
 ]

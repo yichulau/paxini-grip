@@ -147,6 +147,8 @@ _EN: Dict[str, str] = {
     "alert_baseline_drift": "Baseline drift",
     "alert_dead_taxel": "Weak finger sensor — check glove",
     "alert_stuck_baseline": "Sensor not at zero — open hand and recalibrate",
+    "pre_shift_sensor_blocked": "Sensor missing: {sensors}.",
+    "pre_shift_sensor_blocked_detail": "Recording blocked until all sensors respond ({sensors}). Check glove cables.",
     "alert_recalibration_refused_under_load": (
         "Recalibration refused: the glove is under pressure. Open your hand and release the bread first."
     ),
@@ -303,6 +305,8 @@ _ZH: Dict[str, str] = {
     "alert_baseline_drift": "基线漂移",
     "alert_dead_taxel": "指尖传感器偏弱——请检查手套",
     "alert_stuck_baseline": "传感器未归零——请张开手重新校准",
+    "pre_shift_sensor_blocked": "缺少传感器：{sensors}。",
+    "pre_shift_sensor_blocked_detail": "所有预期传感器响应前已阻止录制（{sensors}）。请检查手套线缆。",
     "alert_recalibration_refused_under_load": "已拒绝重新校准：手套正在受压。请先张开手并松开面包。",
     "batch_none_selected": "尚未选择批次。",
     "batch_scan_prompt": "请扫描批次二维码或条形码以开始。",
@@ -452,6 +456,8 @@ _MS: Dict[str, str] = {
     "alert_baseline_drift": "Anjakan garis dasar",
     "alert_dead_taxel": "Sensor jari lemah — semak sarung tangan",
     "alert_stuck_baseline": "Sensor tidak sifar — buka tangan dan kalibrasi semula",
+    "pre_shift_sensor_blocked": "Sensor tiada: {sensors}.",
+    "pre_shift_sensor_blocked_detail": "Rakaman disekat sehingga semua sensor bertindak balas ({sensors}). Periksa kabel sarung tangan.",
     "alert_recalibration_refused_under_load": (
         "Kalibrasi semula ditolak: sarung tangan sedang ditekan. Buka tangan dan lepaskan roti dahulu."
     ),
@@ -611,6 +617,8 @@ _ID: Dict[str, str] = {
     "alert_baseline_drift": "Sensor bergeser",
     "alert_dead_taxel": "Sensor jari melemah — periksa sarung tangan",
     "alert_stuck_baseline": "Sensor tidak nol — buka tangan, kalibrasi ulang",
+    "pre_shift_sensor_blocked": "Sensor tidak terbaca: {sensors}.",
+    "pre_shift_sensor_blocked_detail": "Rekaman diblokir sampai semua sensor merespons ({sensors}). Periksa kabel sarung tangan.",
     "alert_recalibration_refused_under_load": (
         "Kalibrasi ulang belum bisa: sarung tangan tertekan. Buka tangan, lepaskan roti dulu."
     ),
