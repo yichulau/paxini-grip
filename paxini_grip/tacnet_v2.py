@@ -365,6 +365,10 @@ class TacNetV2:
         self.accuracy_history: List[Dict[str, Any]] = list(meta.get("accuracy_history", []))
         self.ablation: Dict[str, Any] = dict(meta.get("ablation", {}))
         self.metrics: Dict[str, Any] = dict(meta.get("metrics", {}))
+        raw_banner = meta.get("model_banner")
+        self.model_banner: Optional[str] = str(raw_banner).strip() if raw_banner else None
+        raw_sha = meta.get("model_sha256")
+        self.model_sha256: Optional[str] = str(raw_sha).strip() if raw_sha else None
 
     def _validate_shapes(self, n_classes: int) -> None:
         expected = {
@@ -566,10 +570,14 @@ class TacNetV2:
     def weight_dict(self) -> Dict[str, np.ndarray]:
         out = {k: getattr(self, k) for k in REQUIRED_V2_WEIGHT_KEYS}
         out["architecture"] = np.array(TACNET_V2_ARCH)
+        if self.model_banner:
+            out["model_banner"] = np.array(self.model_banner)
+        if self.model_sha256:
+            out["model_sha256"] = np.array(self.model_sha256)
         return out
 
     def metadata_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "schema": self.schema,
             "architecture": self.architecture,
             "model_generation": self.model_generation,
@@ -583,6 +591,47 @@ class TacNetV2:
             "ablation": dict(self.ablation),
             "metrics": dict(self.metrics),
         }
+        if self.model_banner:
+            out["model_banner"] = self.model_banner
+        if self.model_sha256:
+            out["model_sha256"] = self.model_sha256
+        return out
+
+    def canonical_model_sha256(self) -> str:
+        """Deterministic SHA-256 over sorted ``REQUIRED_V2_WEIGHT_KEYS`` matching Round 2 export contract."""
+        h = hashlib.sha256()
+        for k in sorted(REQUIRED_V2_WEIGHT_KEYS):
+            arr = np.ascontiguousarray(np.asarray(getattr(self, k), dtype=np.float32))
+            h.update(k.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(str(arr.shape).encode("utf-8"))
+            h.update(b"\x00")
+            h.update(arr.tobytes())
+        return h.hexdigest()
+
+    def round2_backbone_fingerprint(self) -> str:
+        """Deterministic SHA-256 matching Round 2 Colab sidecar ``_meta.json['backbone_fingerprint']``."""
+        h = hashlib.sha256()
+        h.update(b"paxini_backbone:TacNetV2\x00")
+        header = json.dumps(
+            {
+                "model_type": "TacNetV2",
+                "schema": str(self.schema),
+                "architecture": str(self.architecture),
+                "model_generation": int(self.model_generation),
+                "class_names": list(self.class_names),
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        h.update(f"header:{len(header)}:".encode("ascii"))
+        h.update(header)
+        for k in REQUIRED_V2_WEIGHT_KEYS:
+            arr = np.ascontiguousarray(np.asarray(getattr(self, k), dtype=np.float32))
+            h.update(k.encode("utf-8"))
+            h.update(str(arr.shape).encode("ascii"))
+            h.update(arr.tobytes())
+        return h.hexdigest()
 
     def backbone_fingerprint(self) -> str:
         """Deterministic SHA-256 fingerprint covering model type, schema/version, all weights/norm/OOD params, and ordered class names."""
@@ -654,6 +703,12 @@ class TacNetV2:
         try:
             with np.load(w_path, allow_pickle=False) as data:
                 weights = {k: np.array(data[k]) for k in data.files if k in REQUIRED_V2_WEIGHT_KEYS}
+                if "model_banner" in data.files:
+                    val = data["model_banner"]
+                    meta["model_banner"] = str(val.item() if val.ndim == 0 else val)
+                if "model_sha256" in data.files:
+                    val = data["model_sha256"]
+                    meta["model_sha256"] = str(val.item() if val.ndim == 0 else val)
         except Exception as exc:
             raise ValueError(f"Invalid or corrupted TacNetV2 checkpoint {w_path}: {exc}") from exc
         return cls(weights=weights, meta=meta)

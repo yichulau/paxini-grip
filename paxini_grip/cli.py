@@ -798,6 +798,48 @@ def cmd_set_default_language(a):
     _print({"pilot_config": str(path), "worker_choice_cleared": cleared, "effective": res.to_dict()})
 
 
+def cmd_compare_models(a):
+    """Run the 4-model frozen side-by-side comparison in live hardware or deterministic --replay mode."""
+    from .four_model_compare import (
+        HardwareContentionError,
+        HoldoutGuardError,
+        ManifestVerificationError,
+        run_four_model_compare,
+    )
+
+    ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
+    selected_models = [s.strip() for s in a.models.split(",") if s.strip()] if a.models else None
+    try:
+        run_four_model_compare(
+            ports=ports,
+            baud=int(a.baud),
+            calibrate=bool(a.calibrate),
+            auto_tare=not bool(a.no_auto_tare),
+            threshold_n=float(a.threshold_n),
+            threshold_lsb=int(a.threshold_lsb),
+            sensor_part=a.sensor_part,
+            min_confidence=float(a.min_confidence),
+            min_margin_pp=float(a.min_margin),
+            pinch_mode=str(a.pinch_mode),
+            eval_dir=Path(a.eval_dir),
+            session_id=a.session_id,
+            manifest_json=(Path(a.manifest) if a.manifest else None),
+            selected_models=selected_models,
+            replay_paths=(list(a.replay) if a.replay else None),
+            replay_limit=a.replay_limit,
+            replay_view=str(a.replay_view),
+            split_manifest_path=(Path(a.split_manifest) if a.split_manifest else None),
+            save_rrd=(Path(a.save_rrd) if a.save_rrd else None),
+            headless=bool(a.headless),
+            spawn=bool(a.spawn),
+            no_viewer=bool(a.no_viewer),
+            hw_lock_path=Path(a.hw_lock),
+        )
+    except (HardwareContentionError, ManifestVerificationError, HoldoutGuardError, FileNotFoundError, ValueError) as exc:
+        print(f"[compare-models ERROR] {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
+
 def cmd_worker(a):
     from .i18n import validate_language
     from .worker_mode import run_worker_mode
@@ -1417,6 +1459,70 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--record-verified", action="store_true", help="save verified GOLD .npz episodes in --game mode for continuous training while keeping weights frozen")
     p.add_argument("--operator", "--operator-id", dest="operator", default="", help="operator/worker name saved into verified episode metadata")
     p.set_defaults(func=cmd_challenge)
+
+    p = sub.add_parser(
+        "compare-models",
+        help="100%% Rerun 4-model frozen side-by-side comparison (Gen5_Prod vs B', C', E') with single-capture live hardware or --replay",
+    )
+    p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")
+    p.add_argument("--baud", type=int, default=921600, help="GEN4 serial baud rate (default: 921600)")
+    p.add_argument("--calibrate", action="store_true", help="zero all connected boards before streaming")
+    p.add_argument("--no-auto-tare", action="store_true", help="disable rolling glove drift auto-tare")
+    p.add_argument("--threshold-n", type=float, default=0.35, help="normal force Fz activation threshold in Newtons")
+    p.add_argument("--threshold-lsb", type=int, default=3, help="per-taxel Fz LSB activation threshold")
+    p.add_argument("--sensor-part", default=None, help="override 3D dome layout (default: PXSR-STDDP03E for 85-pt)")
+    p.add_argument("--min-confidence", type=float, default=0.50, help="minimum top-1 probability (0..1) before flagging UNCERTAIN")
+    p.add_argument("--min-margin", type=float, default=10.0, help="minimum top-1 vs top-2 margin in percentage points before flagging UNCERTAIN")
+    p.add_argument(
+        "--pinch-mode",
+        choices=["auto", "2F_index_middle", "4F", "negative"],
+        default="auto",
+        help="pinch mode tag stored in evaluation metadata (default: auto)",
+    )
+    p.add_argument(
+        "--eval-dir",
+        type=Path,
+        default=Path("data/eval_recordings/four_model_compare"),
+        help="output root for timestamped evaluation_only 91 Hz sessions",
+    )
+    p.add_argument("--session-id", default=None, help="optional explicit session folder name under --eval-dir")
+    p.add_argument("--manifest", type=Path, default=None, help="optional custom frozen model manifest JSON path")
+    p.add_argument(
+        "--models",
+        default=None,
+        help="optional comma-separated subset of model IDs (omit to enforce all 4 frozen models)",
+    )
+    p.add_argument(
+        "--replay",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="deterministic replay from .npz episode(s), episode directory, or HF dataset snapshot (independent_val only)",
+    )
+    p.add_argument("--replay-limit", type=int, default=None, help="maximum number of replay episodes to evaluate")
+    p.add_argument(
+        "--replay-view",
+        choices=["full", "sim2f-im"],
+        default="full",
+        help="finger view in --replay mode: full (all recorded fingers) or sim2f-im (strict by-name Index-Tip+Middle-Tip)",
+    )
+    p.add_argument(
+        "--split-manifest",
+        type=Path,
+        default=Path("reports/ws_d/round2_verified/splits/partition_6class_conservative_f5e872b4.json"),
+        help="WS-B split partition JSON used to select independent_val and hard-block untouched_final_holdout",
+    )
+    p.add_argument("--save-rrd", type=Path, default=None, help="save Rerun .rrd recording to this path")
+    p.add_argument("--headless", action="store_true", help="run Rerun headless without spawning a GUI window")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun viewer window")
+    p.add_argument("--no-viewer", action="store_true", help="disable Rerun logging unless --save-rrd is specified")
+    p.add_argument(
+        "--hw-lock",
+        type=Path,
+        default=Path("/Users/yclau/.paxini-hw/owner.lock"),
+        help="hardware owner lock file checked before opening serial ports in live mode",
+    )
+    p.set_defaults(func=cmd_compare_models)
 
     p = sub.add_parser(
         "factory-setup",
