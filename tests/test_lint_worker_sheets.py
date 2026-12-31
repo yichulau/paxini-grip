@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+
 from scripts import lint_worker_sheets, verify_paxini_gates
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
