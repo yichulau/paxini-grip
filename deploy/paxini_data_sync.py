@@ -17,9 +17,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import zipfile
 
@@ -93,10 +95,16 @@ def _atomic_write_json_gz(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     try:
-        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as fh:
-            json.dump(data, fh, separators=(",", ":"))
-        with tmp.open("rb") as fh:
-            os.fsync(fh.fileno())
+        with tmp.open("wb") as raw_fh:
+            with gzip.GzipFile(filename="", mode="wb", compresslevel=1, fileobj=raw_fh) as gz_fh:
+                text_fh = io.TextIOWrapper(gz_fh, encoding="utf-8", newline="\n")
+                try:
+                    json.dump(data, text_fh, separators=(",", ":"))
+                    text_fh.flush()
+                finally:
+                    text_fh.detach()
+            raw_fh.flush()
+            os.fsync(raw_fh.fileno())
         os.replace(tmp, path)
     finally:
         if tmp.exists():
@@ -544,8 +552,12 @@ def _inspect_zip_cached(
     if info.get("valid"):
         try:
             _save_cached_archive_info(cache_dir, info)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"[data-sync] warning: failed to save archive cache for {zpath.name}: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
     return info, False
 
 

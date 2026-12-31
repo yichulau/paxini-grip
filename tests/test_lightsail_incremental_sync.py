@@ -21,10 +21,12 @@ performs any network I/O.
 """
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -743,3 +745,94 @@ def test_pull_all_shifts_revision_and_files_metadata_incremental_reuse(
         token="",
     )
     assert _normalized_sync_summary(st3) == _normalized_sync_summary(st_fresh)
+
+
+def test_atomic_write_json_gz_and_cache_use_writable_fsync_fd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression guard for Windows: os.fsync must only run on writable fds (never O_RDONLY).
+
+    On Windows, os.fsync(fd) calls _commit()/FlushFileBuffers(), which fails with EBADF
+    when called on a read-only ("rb") handle. Enforce that invariant on POSIX too so any
+    regression is caught on every CI OS.
+    """
+    sync_mod = _load_data_sync_module()
+
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        fcntl = None  # Windows natively enforces writable-handle fsync
+
+    orig_fsync = os.fsync
+    fsync_calls = 0
+
+    def _windows_strict_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        if fcntl is not None:
+            acc_mode = fcntl.fcntl(fd, fcntl.F_GETFL) & getattr(os, "O_ACCMODE", 3)
+            if acc_mode == os.O_RDONLY:
+                raise OSError(
+                    errno.EBADF,
+                    "Bad file descriptor (Windows os.fsync requires a writable file descriptor)",
+                )
+        fsync_calls += 1
+        orig_fsync(fd)
+
+    monkeypatch.setattr(sync_mod.os, "fsync", _windows_strict_fsync)
+
+    # 1. Direct _atomic_write_json_gz creation + atomic overwrite
+    out_gz = tmp_path / "cache" / "sample.json.gz"
+    payload_v1 = {"schema": "paxini_archive_inspect_cache_v1", "items": [1, 2, 3], "nested": {"ok": True}}
+    sync_mod._atomic_write_json_gz(out_gz, payload_v1)
+    assert fsync_calls >= 1
+    assert out_gz.exists()
+    assert [p.name for p in out_gz.parent.iterdir()] == [out_gz.name]
+    with gzip.open(out_gz, "rt", encoding="utf-8") as fh:
+        assert json.load(fh) == payload_v1
+
+    prev_calls = fsync_calls
+    payload_v2 = {"schema": "paxini_archive_inspect_cache_v1", "items": [4, 5], "updated": True}
+    sync_mod._atomic_write_json_gz(out_gz, payload_v2)
+    assert fsync_calls > prev_calls
+    assert [p.name for p in out_gz.parent.iterdir()] == [out_gz.name]
+    with gzip.open(out_gz, "rt", encoding="utf-8") as fh:
+        assert json.load(fh) == payload_v2
+
+    # 2. End-to-end cold -> warm run_data_sync under Windows-strict fsync
+    var_dir = tmp_path / "var_win"
+    log_dir = tmp_path / "log_win"
+    _populate_synthetic_dataset(var_dir, include_shift2_extra=False)
+
+    orig_inspect = sync_mod._inspect_zip
+    inspected: List[str] = []
+
+    def _spied_inspect(zpath: Path, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        inspected.append(Path(zpath).name)
+        return orig_inspect(zpath, *args, **kwargs)
+
+    monkeypatch.setattr(sync_mod, "_inspect_zip", _spied_inspect)
+
+    cold_state = sync_mod.run_data_sync(
+        var_dir=var_dir,
+        log_dir=log_dir,
+        dataset_repo="",
+        specimen_trigger=10,
+        token="",
+    )
+    cache_files = sorted((var_dir / "state" / "archive_cache").glob("*.json.gz"))
+    assert len(cache_files) == 3
+    assert len(inspected) == 3
+
+    inspected.clear()
+    warm_state = sync_mod.run_data_sync(
+        var_dir=var_dir,
+        log_dir=log_dir,
+        dataset_repo="",
+        specimen_trigger=10,
+        token="",
+    )
+    assert inspected == []
+    assert warm_state["archive_cache_hits"] == 3
+    assert warm_state["archive_cache_misses"] == 0
+    assert _normalized_sync_summary(warm_state) == _normalized_sync_summary(cold_state)
