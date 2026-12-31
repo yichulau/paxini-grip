@@ -1,0 +1,68 @@
+{
+  "dataset_repo": "YiChuLau/paxini-paper-bag-tactile-91hz",
+  "dataset_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "model_path": "models/bakery_tacnet_v2.npz",
+  "model_sha256": "01bee60782b910157c72c6b8d0809f7f90a32afadc36d2b5132051939f44cdc7",
+  "dates": [
+    "2026-12-28",
+    "2026-12-29"
+  ],
+  "unique_episodes": {
+    "croissant|verified_fresh": 200,
+    "croissant|verified_stale": 198,
+    "soft_bun|verified_fresh": 259,
+    "soft_bun|verified_stale": 62,
+    "white_sandwich_bread|verified_fresh": 100,
+    "white_sandwich_bread|verified_stale": 220
+  },
+  "envelopes": {
+    "croissant|verified_fresh": {
+      "max_ood_distance": 9.25,
+      "min_force_norm_compliance": 16.38,
+      "max_peak_fz_n": 12.2,
+      "min_peak_area_mm2": 20.0,
+      "n_views": 400,
+      "n_unique_episodes": 200
+    },
+    "croissant|verified_stale": {
+      "max_ood_distance": 9.35,
+      "min_force_norm_compliance": 18.63,
+      "max_peak_fz_n": 8.76,
+      "min_peak_area_mm2": 20.0,
+      "n_views": 396,
+      "n_unique_episodes": 198
+    },
+    "soft_bun|verified_fresh": {
+      "max_ood_distance": 18.88,
+      "min_force_norm_compliance": 18.51,
+      "max_peak_fz_n": 7.08,
+      "min_peak_area_mm2": 20.0,
+      "n_views": 518,
+      "n_unique_episodes": 259
+    },
+    "soft_bun|verified_stale": {
+      "max_ood_distance": 11.95,
+      "min_force_norm_compliance": 16.34,
+      "max_peak_fz_n": 9.72,
+      "min_peak_area_mm2": 20.0,
+      "n_views": 124,
+      "n_unique_episodes": 62
+    },
+    "white_sandwich_bread|verified_fresh": {
+      "max_ood_distance": 10.63,
+      "min_force_norm_compliance": 20.39,
+      "max_peak_fz_n": 5.71,
+      "min_peak_area_mm2": 20.0,
+      "n_views": 200,
+      "n_unique_episodes": 100
+    },
+    "white_sandwich_bread|verified_stale": {
+      "max_ood_distance": 9.42,
+      "min_force_norm_compliance": 15.22,
+      "max_peak_fz_n": 11.08,
+      "min_peak_area_mm2": 20.0,
+      "n_views": 306,
+      "n_unique_episodes": 220
+    }
+  }
+}

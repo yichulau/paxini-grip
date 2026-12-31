@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -42,6 +43,11 @@ from paxini_grip.tacnet_v2 import TacNetV2, load_tactile_model
 DEFAULT_TRAIN_DATES: Tuple[str, ...] = ("2026-12-28", "2026-12-29")
 DEFAULT_MIN_PEAK_AREA_MM2: float = 20.0
 DEFAULT_OOD_SAFETY_MULTIPLIER: float = 1.35
+DEFAULT_RECORD_PATH: Path = REPO_ROOT / "scripts" / "gen5_bread_envelopes.json"
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def force_normalized_compliance(compliance_mm2_per_n: float, peak_fz_n: float) -> float:
@@ -195,14 +201,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Training shift date folders under shifts/ (default: 2026-12-28 2026-12-29)",
     )
     parser.add_argument(
+        "--record",
+        type=Path,
+        default=DEFAULT_RECORD_PATH,
+        help="Committed calibration record JSON (default: scripts/gen5_bread_envelopes.json)",
+    )
+    parser.add_argument(
+        "--write-record",
+        action="store_true",
+        help="Write the calibrated JSON payload to --record",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify that paxini_grip.challenge_runner.DEFAULT_GEN5_BREAD_ENVELOPES matches regenerated values exactly",
+        help="Verify that DEFAULT_GEN5_BREAD_ENVELOPES and --record match regenerated values exactly",
     )
     args = parser.parse_args(argv)
 
     envelopes, unique_by_class = calibrate_envelopes(args.hf_snapshot, args.model, dates=args.dates)
-    print(json.dumps({"dates": args.dates, "unique_episodes": unique_by_class, "envelopes": envelopes}, indent=2))
+    payload: Dict[str, Any] = {
+        "dataset_repo": "YiChuLau/paxini-paper-bag-tactile-91hz",
+        "dataset_revision": args.hf_snapshot.name,
+        "model_path": str(args.model),
+        "model_sha256": _file_sha256(args.model),
+        "dates": list(args.dates),
+        "unique_episodes": unique_by_class,
+        "envelopes": envelopes,
+    }
+    print(json.dumps(payload, indent=2))
+    if args.write_record:
+        args.record.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote calibration record: {args.record}")
 
     if args.check:
         from paxini_grip.challenge_runner import DEFAULT_GEN5_BREAD_ENVELOPES
@@ -218,12 +247,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 exp = float(cal[field])
                 if abs(got - exp) > 1e-6:
                     mismatches.append(f"{cls_name}.{field}: shipped={got} != calibrated={exp}")
+        if args.record.is_file():
+            committed = json.loads(args.record.read_text(encoding="utf-8"))
+            if committed.get("model_sha256") != payload["model_sha256"]:
+                mismatches.append(
+                    f"record.model_sha256={committed.get('model_sha256')} != {payload['model_sha256']}"
+                )
+            comm_envs = committed.get("envelopes") or {}
+            for cls_name, cal in envelopes.items():
+                rec_c = comm_envs.get(cls_name)
+                if rec_c is None:
+                    mismatches.append(f"Missing record envelope for {cls_name!r}")
+                    continue
+                for field in ("max_ood_distance", "min_force_norm_compliance", "max_peak_fz_n", "min_peak_area_mm2"):
+                    if abs(float(rec_c[field]) - float(cal[field])) > 1e-6:
+                        mismatches.append(f"record.{cls_name}.{field}: {rec_c[field]} != calibrated={cal[field]}")
+        else:
+            mismatches.append(f"Calibration record not found: {args.record}")
         if mismatches:
-            print("MISMATCH between shipped DEFAULT_GEN5_BREAD_ENVELOPES and regenerated constants:", file=sys.stderr)
+            print("MISMATCH between shipped DEFAULT_GEN5_BREAD_ENVELOPES/record and regenerated constants:", file=sys.stderr)
             for m in mismatches:
                 print(f"  - {m}", file=sys.stderr)
             return 1
-        print("OK: shipped DEFAULT_GEN5_BREAD_ENVELOPES matches calibrated constants exactly.")
+        print("OK: shipped DEFAULT_GEN5_BREAD_ENVELOPES and committed record match calibrated constants exactly.")
     return 0
 
 
