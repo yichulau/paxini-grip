@@ -677,3 +677,248 @@ def test_l3_abbreviated_write_flags_rejected_by_cli_and_g4_guard(tmp_path):
         assert any("--write" in e for e in errs), (abbr, errs)
         assert any("exact G4 command" in e for e in errs), (abbr, errs)
 
+
+def test_re_review_1_scope_direct_declarations_with_nested_rule_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    sheet.write_text(
+        src.replace("</style>", "  @scope (.lang) { color: #abcdef; b { font-weight: 900; } }\n</style>"),
+        encoding="utf-8",
+    )
+    rep = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep["ok"] is False
+    assert any(nv["rule"] == "undeclared-color" and "#abcdef" in nv["detail"] for nv in rep["new_violations"]), rep["new_violations"]
+    assert any(nv["rule"] == "unsupported-css-construct" for nv in rep["new_violations"]), rep["new_violations"]
+
+
+def test_re_review_2_escaped_css_property_names_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    sheet.write_text(
+        src.replace(".meta {", r".meta { c\6f lor: #abcdef; \63 olor: #123456; "),
+        encoding="utf-8",
+    )
+    rep = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep["ok"] is False
+    assert any(nv["rule"] == "unsupported-css-construct" and "escaped CSS property name" in nv["detail"] for nv in rep["new_violations"]), rep["new_violations"]
+    assert any(nv["rule"] == "undeclared-color" and "#abcdef" in nv["detail"] for nv in rep["new_violations"]), rep["new_violations"]
+    assert any(nv["rule"] == "undeclared-color" and "#123456" in nv["detail"] for nv in rep["new_violations"]), rep["new_violations"]
+
+
+def test_re_review_3_cascade_reset_values_and_persistent_gradient_background_image(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 3a. Higher-priority `background: transparent` resets dark background, leaving #ffffff text on white
+    sheet.write_text(
+        src.replace("</style>", "  .chip-r { background: #10262c; color: #fff; }\n  #chip-reset { background: transparent; }\n</style>").replace(
+            '<div class="meta">', '<div id="chip-reset" class="chip-r">white on white</div>\n  <div class="meta">'
+        ),
+        encoding="utf-8",
+    )
+    rep_bg_reset = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_bg_reset["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#ffffff on #ffffff" in nv["detail"]
+        for nv in rep_bg_reset["new_violations"]
+    ), rep_bg_reset["new_violations"]
+
+    # 3b. Higher-priority `color: inherit` resets #fff on dark #10262c box -> inherits #111 -> fails contrast
+    sheet.write_text(
+        src.replace("</style>", "  .dark-r { background: #10262c; color: #fff; }\n  #dark-inh { color: inherit; }\n</style>").replace(
+            '<div class="meta">', '<div id="dark-inh" class="dark-r">dark on dark</div>\n  <div class="meta">'
+        ),
+        encoding="utf-8",
+    )
+    rep_c_reset = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_c_reset["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#111111 on #10262c" in nv["detail"]
+        for nv in rep_c_reset["new_violations"]
+    ), rep_c_reset["new_violations"]
+
+    # 3c. Later `background-color: #ffffff` must NOT clear indeterminate gradient `background-image`
+    sheet.write_text(
+        src.replace(
+            "</style>",
+            "  .grad-box { background-image: linear-gradient(to right, #10262c, #ffffff); background-color: #ffffff; }\n</style>",
+        ).replace('<div class="meta">', '<div class="grad-box">text over gradient</div>\n  <div class="meta">'),
+        encoding="utf-8",
+    )
+    rep_grad = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_grad["ok"] is False
+    assert any(nv["rule"] == "indeterminate-contrast" for nv in rep_grad["new_violations"]), rep_grad["new_violations"]
+
+
+def test_re_review_4_unparseable_selectors_pseudo_isolation_and_media_isolation(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 4a. Unparseable selectors (:is, :not, :where, :has, escaped selector) setting ONLY background or opacity fail closed
+    for sel, decl in (
+        (":is(.page)", "background: #10262c;"),
+        (":not(.missing)", "opacity: 0.1;"),
+        (":where(.meta)", "background-color: #10262c;"),
+        (".page:has(.meta)", "opacity: 0.1;"),
+        (r".foo\:bar", "background: #10262c;"),
+    ):
+        sheet.write_text(src.replace("</style>", f"  {sel} {{ {decl} }}\n</style>"), encoding="utf-8")
+        rep = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep["ok"] is False, (sel, decl)
+        assert any(nv["rule"] == "indeterminate-contrast" and nv["selector"] == sel for nv in rep["new_violations"]), (sel, rep["new_violations"])
+
+    # 4b. :hover / ::before must NOT override normal state's failing dark background
+    sheet.write_text(
+        src.replace(
+            "</style>",
+            "  .meta { background: #10262c; }\n  .meta:hover { background: #ffffff; }\n  .meta::before { background: #ffffff; }\n</style>",
+        ),
+        encoding="utf-8",
+    )
+    rep_pseudo = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_pseudo["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#444444 on #10262c" in nv["detail"]
+        for nv in rep_pseudo["new_violations"]
+    ), rep_pseudo["new_violations"]
+
+    # 4c. @media screen must NOT override @media print's failing dark background
+    sheet.write_text(
+        src.replace(
+            "</style>",
+            "  @media print { .meta { background: #10262c; } }\n  @media screen { .meta { background: #ffffff; } }\n</style>",
+        ),
+        encoding="utf-8",
+    )
+    rep_media = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_media["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#444444 on #10262c" in nv["detail"]
+        for nv in rep_media["new_violations"]
+    ), rep_media["new_violations"]
+
+
+def test_re_review_5_border_image_webkit_shadow_text_emphasis_generic_scan_and_html_attrs(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    sheet.write_text(
+        src.replace(
+            ".meta {",
+            ".meta { border-image: linear-gradient(to right, #111, #123456) 1; "
+            "-webkit-box-shadow: 0 1px 2px #234567; text-emphasis: dot #345678; "
+            "text-emphasis-color: #456789; --custom-c: #56789a; -moz-custom: oklch(0.7 0.2 120); ",
+        ).replace(
+            '<body', '<body link="#6789ab"'
+        ).replace(
+            '<div class="meta">',
+            '<hr color="#789abc"><table bordercolor="#89abcd"><tr><td background="tile.png">x</td></tr></table><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep["ok"] is False
+    details = {(nv["rule"], nv["detail"]) for nv in rep["new_violations"]}
+    for expected in (
+        ("undeclared-color", "border-image: #123456"),
+        ("undeclared-color", "-webkit-box-shadow: #234567"),
+        ("undeclared-color", "text-emphasis: #345678"),
+        ("undeclared-color", "text-emphasis-color: #456789"),
+        ("undeclared-color", "--custom-c: #56789a"),
+        ("unparseable-color", "-moz-custom: oklch(0.7 0.2 120)"),
+        ("undeclared-color", "link: #6789ab"),
+        ("undeclared-color", "color: #789abc"),
+        ("undeclared-color", "bordercolor: #89abcd"),
+        ("unparseable-color", "background: tile.png"),
+    ):
+        assert expected in details, (expected, details)
+
+
+def test_re_review_6_color_changing_filters_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # filter: opacity(0.15) composites into low-contrast-text
+    sheet.write_text(src.replace(".meta {", ".meta { filter: opacity(0.15); "), encoding="utf-8")
+    rep_op = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_op["ok"] is False
+    assert any(nv["rule"] == "low-contrast-text" and nv["selector"] == ".meta" for nv in rep_op["new_violations"]), rep_op["new_violations"]
+
+    # brightness(), contrast(), invert() fail closed as indeterminate-contrast
+    for fn in ("brightness(0.1)", "contrast(0.1)", "invert(1)"):
+        sheet.write_text(src.replace(".meta {", f".meta {{ filter: {fn}; "), encoding="utf-8")
+        rep = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep["ok"] is False, fn
+        assert any(nv["rule"] == "indeterminate-contrast" and fn in nv["detail"] for nv in rep["new_violations"]), (fn, rep["new_violations"])
+
+
+def test_re_review_8_em_parent_scaling_zoom_transform_viewbox_and_svg_path_polygon_backdrops(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 8a. `em` computed against parent (.box is 9.6pt = 12.8px -> 0.5em = 6.40px, NOT 8.00px)
+    sheet.write_text(
+        src.replace("</style>", "  .box .tiny-em { font-size: 0.5em; }\n</style>").replace(
+            "<h3>Warna di layar</h3>", '<h3>Warna di layar</h3><span class="tiny-em">tiny</span>'
+        ),
+        encoding="utf-8",
+    )
+    rep_em = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_em["ok"] is False
+    assert any(
+        nv["rule"] == "min-font-size" and "6.40px" in nv["detail"]
+        for nv in rep_em["new_violations"]
+    ), rep_em["new_violations"]
+
+    # 8b. zoom and transform: scale(...) shrinking text below 8pt
+    for prop_decl in ("zoom: 0.4;", "transform: scale(0.4);"):
+        sheet.write_text(src.replace(".say {", f".say {{ {prop_decl} "), encoding="utf-8")
+        rep_sc = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep_sc["ok"] is False, prop_decl
+        assert any(nv["rule"] == "min-font-size" and nv["selector"] == ".say" for nv in rep_sc["new_violations"]), (prop_decl, rep_sc["new_violations"])
+
+    # 8c. SVG viewBox scaling shrinks font-size below readability floor
+    sheet.write_text(
+        src.replace(
+            '<svg viewBox="0 0 240 120" aria-hidden="true">',
+            '<svg viewBox="0 0 1200 600" aria-hidden="true">',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    rep_vb = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_vb["ok"] is False
+    assert any(nv["rule"] == "min-font-size" and "scaled to" in nv["detail"] for nv in rep_vb["new_violations"]), rep_vb["new_violations"]
+
+    # 8d. Filled SVG <path> and <polygon> backdrops evaluated for dark text contrast
+    sheet.write_text(
+        src.replace(
+            '<div class="meta">',
+            '<svg viewBox="0 0 100 40"><path d="M0 0 L100 0 L100 40 L0 40 Z" fill="#10262c"/>'
+            '<text x="20" y="25" font-size="10" fill="#111111">onpath</text></svg>'
+            '<svg viewBox="0 0 100 40"><polygon points="0,0 100,0 100,40 0,40" fill="#10262c"/>'
+            '<text x="20" y="25" font-size="10" fill="#111111">onpoly</text></svg><div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_poly = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_poly["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "text('onpath')" in nv["selector"] and "#111111 on #10262c" in nv["detail"]
+        for nv in rep_poly["new_violations"]
+    ), rep_poly["new_violations"]
+    assert any(
+        nv["rule"] == "low-contrast-text" and "text('onpoly')" in nv["selector"] and "#111111 on #10262c" in nv["detail"]
+        for nv in rep_poly["new_violations"]
+    ), rep_poly["new_violations"]
+
+

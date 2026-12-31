@@ -10,23 +10,31 @@ Fail-closed checks:
      and pins the required worker-sheet set (`docs/quick_start/*.html`,
      `packaging/macos/quick_start/*.html`) against both `frontend_path_patterns` and
      the baseline's `files_scanned` list.
-  2. `unsupported-css-construct`: Rejects unlinted CSS nesting (`{` inside declarations)
-     and unrecognised block at-rules; recursively parses `@media`, `@supports`, `@layer`,
-     `@container`, and `@scope`.
+  2. `unsupported-css-construct`: Rejects unlinted CSS nesting (`{` inside declarations),
+     escaped CSS property names (`c\\6f lor`), direct bare declarations inside `@scope`
+     or top-level stylesheets, and unrecognised block/statement at-rules; recursively
+     parses `@media`, `@supports`, `@layer`, `@container`, and `@scope`.
   3. `undeclared-color` & `unparseable-color`: Checks all 148 CSS Color 4 named colours,
-     hex/rgb/rgba/hsl/hsla (including alpha), gradients, `box-shadow`, `text-shadow`,
-     `filter: drop-shadow(...)`, `-webkit-text-fill-color`, `border-block*`/`border-inline*`,
-     SVG `fill`/`stroke`/`stop-color`/`flood-color`/`lighting-color`, and legacy HTML
-     `bgcolor`/`<font color>`. Partial alpha and unknown colour functions fail closed.
+     hex/rgb/rgba/hsl/hsla (including alpha), gradients, `border-image*`, `box-shadow`,
+     `-webkit-box-shadow`, `text-shadow`, `text-emphasis*`, `filter: drop-shadow(...)`,
+     `-webkit-text-fill-color`, `border-block*`/`border-inline*`, SVG colour attributes,
+     HTML colour attributes (`bgcolor`, `bordercolor`, `background`, `hr[color]`,
+     `font[color]`, `body[text|link|vlink|alink]`), plus a general colour-syntax scan
+     across all remaining CSS declarations.
   4. `low-contrast-text` & `indeterminate-contrast`: WCAG 2.1 AA text contrast
      (>= 4.5:1 normal, >= 3.0:1 large) with real CSS cascade (specificity + `!important`
-     + attribute selectors + source order), alpha/`opacity`/`fill-opacity` sRGB compositing,
-     DOM-inherited foreground/background re-checks on child text nodes, SVG `currentColor`,
-     SVG `<text>` and `<tspan>`, and fail-closed `indeterminate-contrast` when backgrounds
-     cannot be determined reliably.
+     + reset values `transparent`/`none`/`inherit`/`initial`/`unset` + separate
+     `background-color`/`background-image` tracking + attribute selectors + isolated
+     `@media` contexts + non-overriding `:hover`/`::before`/`::after` pseudo rules),
+     alpha/`opacity`/`fill-opacity`/`filter: opacity()` compositing, fail-closed checks
+     on colour-changing filters (`brightness`/`contrast`/`invert`/etc.) and unparseable
+     selectors (`:not`, `:is`, `:where`, `:has`, escaped selectors), DOM-inherited
+     foreground/background re-checks, SVG `currentColor`, SVG `<text>`/`<tspan>`, and
+     filled SVG `<path>`/`<polygon>` backdrops.
   5. `inline-style`: Flags `style="..."` attributes violating `owns_internal_spacing: true`.
   6. `undeclared-font-size` & `min-font-size`: Checks `font-size`, `font` shorthand
-     (including `%`, `vw`, `calc()`, `var()`), and SVG `<text>`/`<tspan>` `font-size`.
+     (including `%`, `vw`, `calc()`, `var()`), parent-relative `em`, CSS `zoom` and
+     `transform: scale(...)`, and SVG `viewBox` scaling on `<text>`/`<tspan>`.
   7. `undeclared-spacing`, `negative-margin`, `undeclared-radius`,
      `forbidden-overflow-hidden`, `external-stylesheet`, `missing-component-slot`.
   8. Strict baseline parity: fails closed on any new violation, any increased count,
@@ -239,6 +247,8 @@ PURE_COLOR_PROPERTIES = frozenset(
         "color",
         "-webkit-text-fill-color",
         "-webkit-text-stroke-color",
+        "text-emphasis-color",
+        "-webkit-text-emphasis-color",
         "background-color",
         "border-color",
         "border-top-color",
@@ -280,10 +290,16 @@ SHORTHAND_COLOR_PROPERTIES = frozenset(
         "border-inline",
         "border-inline-start",
         "border-inline-end",
+        "border-image",
+        "border-image-source",
         "outline",
         "box-shadow",
+        "-webkit-box-shadow",
+        "-moz-box-shadow",
         "text-shadow",
         "text-decoration",
+        "text-emphasis",
+        "-webkit-text-emphasis",
         "column-rule",
         "-webkit-text-stroke",
         "filter",
@@ -292,16 +308,37 @@ SHORTHAND_COLOR_PROPERTIES = frozenset(
     }
 )
 
+CONTRAST_AFFECTING_PROPERTIES = frozenset(
+    {
+        "color",
+        "-webkit-text-fill-color",
+        "fill",
+        "stroke",
+        "background",
+        "background-color",
+        "background-image",
+        "opacity",
+        "fill-opacity",
+        "filter",
+        "-webkit-filter",
+        "backdrop-filter",
+    }
+)
+
 SVG_COLOR_ATTRS = ("fill", "stroke", "color", "stop-color", "flood-color", "lighting-color")
 
-NON_COLOR_FILTER_FUNCTIONS = frozenset(
-    {"blur", "brightness", "contrast", "grayscale", "hue-rotate", "invert", "opacity", "saturate", "sepia"}
+# Colour-changing CSS filter functions (fail closed for contrast when applied)
+COLOR_CHANGING_FILTER_FUNCTIONS = frozenset(
+    {"brightness", "contrast", "invert", "grayscale", "sepia", "saturate", "hue-rotate"}
 )
+
+NON_COLOR_FILTER_FUNCTIONS = frozenset({"blur"})
 
 NON_COLOR_SHORTHAND_KEYWORDS: Dict[str, frozenset[str]] = {
     "border": frozenset(
         {"none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset", "thin", "medium", "thick"}
     ),
+    "border-image": frozenset({"none", "fill", "stretch", "repeat", "round", "space", "auto", "/"}),
     "outline": frozenset(
         {"none", "auto", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset", "thin", "medium", "thick"}
     ),
@@ -336,6 +373,9 @@ NON_COLOR_SHORTHAND_KEYWORDS: Dict[str, frozenset[str]] = {
     "text-decoration": frozenset(
         {"none", "underline", "overline", "line-through", "blink", "solid", "double", "dotted", "dashed", "wavy", "from-font"}
     ),
+    "text-emphasis": frozenset(
+        {"none", "filled", "open", "dot", "circle", "double-circle", "triangle", "sesame"}
+    ),
     "text-stroke": frozenset({"none", "thin", "medium", "thick"}),
     "filter": frozenset({"none"}),
 }
@@ -348,6 +388,24 @@ GRADIENT_FUNCTIONS = frozenset(
         "repeating-radial-gradient",
         "conic-gradient",
         "repeating-conic-gradient",
+    }
+)
+
+COLOR_LIKE_FUNCTIONS = GRADIENT_FUNCTIONS | frozenset(
+    {
+        "rgb",
+        "rgba",
+        "hsl",
+        "hsla",
+        "oklch",
+        "oklab",
+        "lab",
+        "lch",
+        "hwb",
+        "color",
+        "color-mix",
+        "light-dark",
+        "drop-shadow",
     }
 )
 
@@ -385,6 +443,7 @@ GRADIENT_NON_COLOR_KEYWORDS = frozenset(
 )
 
 NESTED_AT_RULES = ("@media", "@supports", "@layer", "@container", "@scope")
+BENIGN_STATEMENT_AT_RULES = ("@charset", "@namespace")
 
 SPACING_PROPERTIES = frozenset(
     {
@@ -463,9 +522,12 @@ _ANGLE_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(deg|rad|grad|turn)$", re.
 _NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 _TRANSLATE_RE = re.compile(r"translate\(\s*([+-]?\d*\.?\d+)(?:[\s,]+([+-]?\d*\.?\d+))?\s*\)")
 _SCALE_RE = re.compile(r"scale\(\s*([+-]?\d*\.?\d+)(?:[\s,]+([+-]?\d*\.?\d+))?\s*\)")
+_CSS_SCALE_FN_RE = re.compile(r"scale([xy])?\(\s*([+-]?\d*\.?\d+)(?:[\s,]+([+-]?\d*\.?\d+))?\s*\)", re.IGNORECASE)
 _ATTR_SEL_RE = re.compile(
     r"^\[\s*([a-zA-Z0-9_:-]+)(?:\s*([~|^$*]?=)\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\]\"']+))(?:\s+([iIsS]))?)?\s*\]$"
 )
+_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?")
+_CSS_CHAR_ESCAPE_RE = re.compile(r"\\(.)")
 
 
 @dataclass
@@ -475,6 +537,7 @@ class CSSDeclaration:
     tokens: List[str]
     line: int = 0
     important: bool = False
+    raw_prop: Optional[str] = None
 
 
 @dataclass
@@ -572,8 +635,17 @@ def parse_html_dom(source: str) -> DOMNode:
 
 
 # ---------------------------------------------------------------------------
-# Deterministic CSS Tokenizer & Parser (fail-closed on nesting/unknown at-rules)
+# Deterministic CSS Tokenizer & Parser (fail-closed on nesting, escapes, @scope)
 # ---------------------------------------------------------------------------
+
+def _unescape_css_ident(ident: str) -> str:
+    def _hex_repl(m: re.Match[str]) -> str:
+        cp = int(m.group(1), 16)
+        return chr(cp) if 0 < cp <= 0x10FFFF else "\ufffd"
+
+    step1 = _CSS_HEX_ESCAPE_RE.sub(_hex_repl, ident)
+    return _CSS_CHAR_ESCAPE_RE.sub(r"\1", step1)
+
 
 def _strip_css_comments(css: str) -> str:
     """Remove /* ... */ comments while preserving newlines and respecting quoted CSS strings."""
@@ -736,7 +808,7 @@ def _tokenize_css_value(value: str) -> List[str]:
 
 
 def parse_css_declarations(block: str, base_line: int = 1) -> Tuple[List[CSSDeclaration], List[Tuple[int, str]]]:
-    """Parse CSS declarations and return `(declarations, unsupported_nested_blocks)`."""
+    """Parse CSS declarations and return `(declarations, unsupported_constructs)`."""
     cleaned = _strip_css_comments(block)
     decls: List[CSSDeclaration] = []
     unsupported: List[Tuple[int, str]] = []
@@ -753,7 +825,12 @@ def parse_css_declarations(block: str, base_line: int = 1) -> Tuple[List[CSSDecl
         colon = chunk.find(":")
         if colon <= 0:
             continue
-        prop = chunk[:colon].strip().lower()
+        raw_prop = chunk[:colon].strip()
+        if "\\" in raw_prop:
+            unsupported.append((decl_line, f"escaped CSS property name: {raw_prop}"))
+            prop = _unescape_css_ident(raw_prop).strip().lower()
+        else:
+            prop = raw_prop.lower()
         val = chunk[colon + 1 :].strip()
         important = False
         m_imp = re.search(r"!\s*important\s*$", val, re.IGNORECASE)
@@ -769,6 +846,7 @@ def parse_css_declarations(block: str, base_line: int = 1) -> Tuple[List[CSSDecl
                 tokens=_tokenize_css_value(val),
                 line=decl_line,
                 important=important,
+                raw_prop=raw_prop if "\\" in raw_prop else None,
             )
         )
     return decls, unsupported
@@ -780,7 +858,7 @@ def parse_css_stylesheet(
     at_rule: Optional[str] = None,
     base_line: int = 1,
 ) -> List[CSSRule]:
-    """Parse a CSS stylesheet into line-accurate CSSRule objects, fail-closed on nesting & unknown at-rules."""
+    """Parse a CSS stylesheet into line-accurate CSSRule objects, fail-closed on nesting, @scope bare decls & unknown at-rules."""
     cleaned = _strip_css_comments(css)
     rules: List[CSSRule] = []
     i = 0
@@ -815,10 +893,44 @@ def parse_css_stylesheet(
             i += 1
         prelude = " ".join(cleaned[start:i].split())
         if i >= n:
+            if prelude:
+                # Trailing bare declaration without `;` (e.g., last decl directly inside `@scope`)
+                decls, nested_errs = parse_css_declarations(prelude, base_line=rule_line)
+                if decls:
+                    rules.append(
+                        CSSRule(
+                            selectors=[at_rule or "(top-level)"],
+                            declarations=decls,
+                            at_rule=at_rule,
+                            line=rule_line,
+                        )
+                    )
+                rules.append(
+                    CSSRule(
+                        selectors=[at_rule or prelude],
+                        declarations=[],
+                        at_rule=at_rule,
+                        line=rule_line,
+                        unsupported_reason=f"direct bare declaration/statement inside {at_rule or 'stylesheet'}: {prelude}",
+                    )
+                )
+                for nline, nreason in nested_errs:
+                    rules.append(
+                        CSSRule(
+                            selectors=[at_rule or prelude],
+                            declarations=[],
+                            at_rule=at_rule,
+                            line=nline,
+                            unsupported_reason=nreason,
+                        )
+                    )
             break
         if cleaned[i] == ";":
             i += 1
-            if prelude.lower().startswith("@import"):
+            if not prelude:
+                continue
+            low_p = prelude.lower()
+            if low_p.startswith("@import"):
                 rules.append(
                     CSSRule(
                         selectors=[prelude],
@@ -828,6 +940,50 @@ def parse_css_stylesheet(
                         is_import=True,
                     )
                 )
+            elif low_p.startswith("@"):
+                at_head = low_p.split(None, 1)[0]
+                if at_head not in BENIGN_STATEMENT_AT_RULES:
+                    rules.append(
+                        CSSRule(
+                            selectors=[prelude],
+                            declarations=[],
+                            at_rule=prelude,
+                            line=rule_line,
+                            unsupported_reason=f"unrecognised statement at-rule: {prelude}",
+                        )
+                    )
+            else:
+                # Direct declaration inside `@scope` (or bare statement at stylesheet level):
+                # lint its declarations AND fail closed so it can never be silently dropped.
+                decls, nested_errs = parse_css_declarations(prelude, base_line=rule_line)
+                if decls:
+                    rules.append(
+                        CSSRule(
+                            selectors=[at_rule or "(top-level)"],
+                            declarations=decls,
+                            at_rule=at_rule,
+                            line=rule_line,
+                        )
+                    )
+                rules.append(
+                    CSSRule(
+                        selectors=[at_rule or prelude],
+                        declarations=[],
+                        at_rule=at_rule,
+                        line=rule_line,
+                        unsupported_reason=f"direct declaration inside {at_rule or 'stylesheet'}: {prelude}",
+                    )
+                )
+                for nline, nreason in nested_errs:
+                    rules.append(
+                        CSSRule(
+                            selectors=[at_rule or prelude],
+                            declarations=[],
+                            at_rule=at_rule,
+                            line=nline,
+                            unsupported_reason=nreason,
+                        )
+                    )
             continue
         # Match balanced '{ ... }'
         i += 1
@@ -864,7 +1020,6 @@ def parse_css_stylesheet(
             if at_head in NESTED_AT_RULES:
                 nested = parse_css_stylesheet(body, at_rule=prelude, base_line=body_base_line)
                 if not nested and body.strip():
-                    # e.g. @scope with bare declarations or unparsed content -> fail closed
                     rules.append(
                         CSSRule(
                             selectors=[prelude],
@@ -931,7 +1086,7 @@ def parse_css_stylesheet(
 
 
 # ---------------------------------------------------------------------------
-# Color Parsing (Fail-Closed + Alpha-Aware) & WCAG 2.1 Contrast Utilities
+# Color Parsing (Fail-Closed + Alpha-Aware + Generic Token Scan) & Contrast
 # ---------------------------------------------------------------------------
 
 def _clamp_byte(val: float) -> int:
@@ -1133,17 +1288,63 @@ def _extract_drop_shadow_colors(func_token: str) -> Tuple[List[Tuple[str, float]
     return (parsed, unparseable)
 
 
+def _inspect_filter_declaration(
+    decl: CSSDeclaration,
+) -> Tuple[List[Tuple[str, float]], List[str], float, List[str]]:
+    """Inspect `filter`/`-webkit-filter`/`backdrop-filter`.
+
+    Returns `(parsed_colors, unparseable_tokens, opacity_factor, contrast_altering_fns)`.
+    """
+    parsed: List[Tuple[str, float]] = []
+    unparseable: List[str] = []
+    opacity_factor = 1.0
+    contrast_altering: List[str] = []
+
+    for tok in _tokenize_css_value(decl.value):
+        low = tok.strip().lower()
+        if not low or low in CSS_COLOR_KEYWORDS_IGNORE or low == "none":
+            continue
+        lpar = low.find("(")
+        if lpar > 0 and low.endswith(")"):
+            fn_name = low[:lpar]
+            inner = tok[lpar + 1 : -1].strip()
+            if fn_name == "drop-shadow":
+                ds_parsed, ds_unparseable = _extract_drop_shadow_colors(tok)
+                parsed.extend(ds_parsed)
+                unparseable.extend(ds_unparseable)
+            elif fn_name == "opacity":
+                p_op = _parse_alpha_token(inner)
+                if p_op is None:
+                    contrast_altering.append(tok)
+                else:
+                    opacity_factor = _clamp_alpha(opacity_factor * p_op)
+            elif fn_name in COLOR_CHANGING_FILTER_FUNCTIONS:
+                contrast_altering.append(tok)
+            elif fn_name in NON_COLOR_FILTER_FUNCTIONS:
+                continue
+            else:
+                unparseable.append(tok)
+                contrast_altering.append(tok)
+        else:
+            unparseable.append(tok)
+    return (parsed, unparseable, opacity_factor, contrast_altering)
+
+
 def _shorthand_keyword_set(prop: str) -> frozenset[str]:
+    if prop.startswith("border-image"):
+        return NON_COLOR_SHORTHAND_KEYWORDS["border-image"]
     if prop.startswith("border") or prop == "column-rule":
         return NON_COLOR_SHORTHAND_KEYWORDS["border"]
     if prop == "outline":
         return NON_COLOR_SHORTHAND_KEYWORDS["outline"]
-    if prop in ("box-shadow", "text-shadow"):
+    if prop in ("box-shadow", "-webkit-box-shadow", "-moz-box-shadow", "text-shadow"):
         return NON_COLOR_SHORTHAND_KEYWORDS["shadow"]
     if prop in ("background", "background-image"):
         return NON_COLOR_SHORTHAND_KEYWORDS["background"]
     if prop == "text-decoration":
         return NON_COLOR_SHORTHAND_KEYWORDS["text-decoration"]
+    if prop in ("text-emphasis", "-webkit-text-emphasis"):
+        return NON_COLOR_SHORTHAND_KEYWORDS["text-emphasis"]
     if prop == "-webkit-text-stroke":
         return NON_COLOR_SHORTHAND_KEYWORDS["text-stroke"]
     if prop in ("filter", "-webkit-filter", "backdrop-filter"):
@@ -1155,11 +1356,9 @@ def inspect_declaration_colors(decl: CSSDeclaration) -> Tuple[List[Tuple[str, fl
     """Extract colours from a CSS declaration fail-closed.
 
     Returns `(parsed_rgba_list, unparseable_tokens, has_non_solid_bg)`.
+    Also scans non-colour properties for colour-like syntax (hex, rgb/hsl/oklch/gradients).
     """
     prop = decl.prop
-    if prop not in PURE_COLOR_PROPERTIES and prop not in SHORTHAND_COLOR_PROPERTIES:
-        return ([], [], False)
-
     parsed: List[Tuple[str, float]] = []
     unparseable: List[str] = []
     has_non_solid_bg = False
@@ -1178,57 +1377,79 @@ def inspect_declaration_colors(decl: CSSDeclaration) -> Tuple[List[Tuple[str, fl
         return (parsed, unparseable, False)
 
     if prop in ("filter", "-webkit-filter", "backdrop-filter"):
-        for tok in _tokenize_css_value(decl.value):
-            low = tok.strip().lower()
-            if not low or low in CSS_COLOR_KEYWORDS_IGNORE or low == "none":
-                continue
-            lpar = low.find("(")
-            if lpar > 0 and low.endswith(")"):
-                fn_name = low[:lpar]
-                if fn_name == "drop-shadow":
-                    ds_parsed, ds_unparseable = _extract_drop_shadow_colors(tok)
-                    parsed.extend(ds_parsed)
-                    unparseable.extend(ds_unparseable)
-                elif fn_name in NON_COLOR_FILTER_FUNCTIONS:
+        f_parsed, f_unparseable, _, _ = _inspect_filter_declaration(decl)
+        return (f_parsed, f_unparseable, False)
+
+    if prop in SHORTHAND_COLOR_PROPERTIES:
+        allowed_kw = _shorthand_keyword_set(prop)
+        for layer in _split_top_level(decl.value, ","):
+            for tok in _tokenize_css_value(layer.strip()):
+                low = tok.strip().lower()
+                if not low or low in CSS_COLOR_KEYWORDS_IGNORE or low in allowed_kw:
                     continue
+                if _is_numeric_or_length_or_angle(low):
+                    continue
+                if (tok.startswith('"') and tok.endswith('"')) or (tok.startswith("'") and tok.endswith("'")):
+                    if prop in ("text-emphasis", "-webkit-text-emphasis"):
+                        continue
+                if "/" in low and not low.startswith(("rgb", "hsl", "oklch", "oklab", "lab", "lch", "hwb", "color")):
+                    slash_parts = [p for p in low.split("/") if p]
+                    if slash_parts and all(_is_numeric_or_length_or_angle(p) or p in allowed_kw for p in slash_parts):
+                        continue
+                lpar = low.find("(")
+                if lpar > 0 and low.endswith(")"):
+                    fn_name = low[:lpar]
+                    if fn_name in GRADIENT_FUNCTIONS:
+                        has_non_solid_bg = True
+                        g_parsed, g_unparseable = _extract_gradient_colors(tok)
+                        parsed.extend(g_parsed)
+                        unparseable.extend(g_unparseable)
+                        continue
+                    if fn_name == "url" and prop in ("background", "background-image", "border-image", "border-image-source"):
+                        has_non_solid_bg = True
+                        unparseable.append(tok)
+                        continue
+                col = parse_color_rgba(tok)
+                if col is not None:
+                    parsed.append(col)
                 else:
                     unparseable.append(tok)
-            else:
-                unparseable.append(tok)
-        return (parsed, unparseable, False)
+        return (parsed, unparseable, has_non_solid_bg)
 
-    # Shorthand color properties (background, border*, outline, box-shadow, text-shadow, -webkit-text-stroke)
-    allowed_kw = _shorthand_keyword_set(prop)
+    # Generic fallback colour-syntax scan across ALL other CSS properties
+    # (catches vendor-prefixed properties, custom properties, mask/list-style gradients, etc.)
     for layer in _split_top_level(decl.value, ","):
         for tok in _tokenize_css_value(layer.strip()):
+            if (tok.startswith('"') and tok.endswith('"')) or (tok.startswith("'") and tok.endswith("'")):
+                continue
             low = tok.strip().lower()
-            if not low or low in CSS_COLOR_KEYWORDS_IGNORE or low in allowed_kw:
+            if not low:
                 continue
-            if _is_numeric_or_length_or_angle(low):
+            if low.startswith("#"):
+                col = parse_color_rgba(tok)
+                if col is not None:
+                    parsed.append(col)
+                else:
+                    unparseable.append(tok)
                 continue
-            if "/" in low and not low.startswith(("rgb", "hsl", "oklch", "oklab", "lab", "lch", "hwb", "color")):
-                slash_parts = [p for p in low.split("/") if p]
-                if slash_parts and all(_is_numeric_or_length_or_angle(p) or p in allowed_kw for p in slash_parts):
-                    continue
             lpar = low.find("(")
             if lpar > 0 and low.endswith(")"):
                 fn_name = low[:lpar]
                 if fn_name in GRADIENT_FUNCTIONS:
-                    has_non_solid_bg = True
                     g_parsed, g_unparseable = _extract_gradient_colors(tok)
                     parsed.extend(g_parsed)
                     unparseable.extend(g_unparseable)
-                    continue
-                if fn_name == "url" and prop in ("background", "background-image"):
-                    has_non_solid_bg = True
-                    unparseable.append(tok)
-                    continue
-            col = parse_color_rgba(tok)
-            if col is not None:
-                parsed.append(col)
-            else:
-                unparseable.append(tok)
-    return (parsed, unparseable, has_non_solid_bg)
+                elif fn_name == "drop-shadow":
+                    ds_parsed, ds_unparseable = _extract_drop_shadow_colors(tok)
+                    parsed.extend(ds_parsed)
+                    unparseable.extend(ds_unparseable)
+                elif fn_name in COLOR_LIKE_FUNCTIONS:
+                    col = parse_color_rgba(tok)
+                    if col is not None:
+                        parsed.append(col)
+                    else:
+                        unparseable.append(tok)
+    return (parsed, unparseable, False)
 
 
 def _relative_luminance(hex_color: str) -> float:
@@ -1249,8 +1470,8 @@ def contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def parse_length_px(token: str) -> Optional[Tuple[float, str]]:
-    """Return `(px_value, normalized_css_token)` for an absolute/rem/em CSS length, or None."""
+def parse_length_px(token: str, *, parent_font_size_px: Optional[float] = None) -> Optional[Tuple[float, str]]:
+    """Return `(px_value, normalized_css_token)` for a CSS length (`em` resolved against `parent_font_size_px`)."""
     t = token.strip().lower()
     if t == "0":
         return (0.0, "0")
@@ -1269,8 +1490,12 @@ def parse_length_px(token: str) -> Optional[Tuple[float, str]]:
         return (val * CM_TO_PX, t)
     if unit == "in":
         return (val * IN_TO_PX, t)
-    if unit in ("rem", "em"):
+    if unit == "rem":
         return (val * REM_TO_PX, t)
+    if unit == "em":
+        if parent_font_size_px is None:
+            return None
+        return (val * parent_font_size_px, t)
     return None
 
 
@@ -1310,7 +1535,11 @@ def _split_font_size_slash(token: str) -> str:
     return token.strip()
 
 
-def _parse_font_shorthand(tokens: Sequence[str]) -> Tuple[Optional[Tuple[float, str]], Optional[int], Optional[str]]:
+def _parse_font_shorthand(
+    tokens: Sequence[str],
+    *,
+    parent_font_size_px: Optional[float] = None,
+) -> Tuple[Optional[Tuple[float, str]], Optional[int], Optional[str]]:
     """Parse CSS `font` shorthand fail-closed into `((px, css_tok), weight_or_None, unparseable_size_or_None)`."""
     if not tokens:
         return (None, None, None)
@@ -1333,40 +1562,60 @@ def _parse_font_shorthand(tokens: Sequence[str]) -> Tuple[Optional[Tuple[float, 
                 pass
         if low in FONT_STYLE_OR_VARIANT_KEYWORDS:
             continue
-        # First non-prefix token in `font:` shorthand MUST be <font-size>[/<line-height>]
         size_part = _split_font_size_slash(raw)
-        parsed = parse_length_px(size_part)
+        parsed = parse_length_px(size_part, parent_font_size_px=parent_font_size_px)
         if parsed is not None:
             return (parsed, weight, None)
         return (None, weight, size_part)
     return (None, weight, " ".join(tokens))
 
 
+def _parse_css_scale_factor(transform_val: str) -> Tuple[float, bool]:
+    """Return `(min_scale_factor, is_indeterminate)` from CSS `transform` value."""
+    low = transform_val.strip().lower()
+    if not low or low == "none":
+        return (1.0, False)
+    if "matrix(" in low or "matrix3d(" in low or "scale3d(" in low:
+        return (1.0, True)
+    scale = 1.0
+    for m in _CSS_SCALE_FN_RE.finditer(low):
+        s1 = abs(float(m.group(2)))
+        s2 = abs(float(m.group(3))) if m.group(3) is not None else s1
+        scale *= min(s1, s2)
+    return (scale, False)
+
+
 # ---------------------------------------------------------------------------
-# CSS Selector Matcher (with Attribute Selectors & Real Specificity)
+# CSS Selector Matcher (Attribute Selectors, Specificity, No Pseudo Override)
 # ---------------------------------------------------------------------------
 
-def _tokenize_simple_selector(simple: str) -> Optional[Tuple[Optional[str], List[str], List[str], List[str]]]:
-    """Parse simple selector into `(tag, ids, classes, attr_exprs)` or None if unsupported."""
-    # Strip pseudo-elements / known benign pseudo-classes? Fail closed on complex functional pseudos
-    if ":not(" in simple or ":has(" in simple or ":is(" in simple or ":where(" in simple:
-        return None
-    s = simple
-    # Remove trailing simple pseudo-element/class like :hover, ::before
-    base_parts: List[str] = []
+def _selector_has_pseudo(selector: str) -> bool:
+    """Return True if selector contains any pseudo-class/pseudo-element (`:` outside `[...]`)."""
     depth_br = 0
-    for idx, ch in enumerate(s):
-        if ch == "[":
+    quote: Optional[str] = None
+    for ch in selector:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "[":
             depth_br += 1
-            base_parts.append(ch)
         elif ch == "]":
             depth_br = max(0, depth_br - 1)
-            base_parts.append(ch)
         elif ch == ":" and depth_br == 0:
-            break
-        else:
-            base_parts.append(ch)
-    base = "".join(base_parts)
+            return True
+    return False
+
+
+def _tokenize_simple_selector(simple: str) -> Optional[Tuple[Optional[str], List[str], List[str], List[str]]]:
+    """Parse a static (non-pseudo, non-escaped) simple selector into `(tag, ids, classes, attr_exprs)`."""
+    if "\\" in simple:
+        return None
+    if _selector_has_pseudo(simple):
+        return None
+    base = simple.strip()
     if not base:
         return None
 
@@ -1404,7 +1653,10 @@ def _tokenize_simple_selector(simple: str) -> Optional[Tuple[Optional[str], List
             end = base.find("]", i)
             if end < 0:
                 return None
-            attrs.append(base[i : end + 1])
+            expr = base[i : end + 1]
+            if not _ATTR_SEL_RE.match(expr):
+                return None
+            attrs.append(expr)
             i = end + 1
         else:
             return None
@@ -1465,7 +1717,7 @@ def _matches_simple_selector(node: DOMNode, simple: str) -> bool:
 def _parse_selector_chain(selector: str) -> Optional[List[Tuple[Optional[str], str]]]:
     """Parse selector into list of `(combinator_before, simple_selector)` pairs respecting `[...]`."""
     s = selector.strip()
-    if not s or s.startswith("@"):
+    if not s or s.startswith("@") or "\\" in s:
         return None
     tokens: List[str] = []
     buf: List[str] = []
@@ -1517,7 +1769,7 @@ def _parse_selector_chain(selector: str) -> Optional[List[Tuple[Optional[str], s
 
 
 def selector_specificity(selector: str) -> Tuple[int, int, int]:
-    """Compute CSS `(ids, classes+attrs+pseudoclasses, tags)` specificity tuple."""
+    """Compute CSS `(ids, classes+attrs, tags)` specificity tuple."""
     chain = _parse_selector_chain(selector)
     if not chain:
         return (0, 0, 0)
@@ -1545,7 +1797,7 @@ def _prev_element_sibling(node: DOMNode) -> Optional[DOMNode]:
 
 
 def selector_matches_node(node: DOMNode, selector: str) -> bool:
-    """Return True if a CSS selector matches the given DOMNode."""
+    """Return True if a static CSS selector matches the given DOMNode."""
     chain = _parse_selector_chain(selector)
     if not chain:
         return False
@@ -1638,7 +1890,7 @@ def _matches_px_scale(val_px: float, scale: Sequence[float]) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# CSS Cascade Resolver (Specificity + !important + Opacity + HTML attrs)
+# CSS Cascade Resolver (Specificity, !important, Reset Values, Separate BG layers)
 # ---------------------------------------------------------------------------
 
 def _iter_dom(node: DOMNode) -> Iterable[DOMNode]:
@@ -1651,11 +1903,21 @@ def _compute_node_styles(
     all_nodes: Sequence[DOMNode],
     stylesheet_rules: Sequence[CSSRule],
 ) -> Dict[int, Dict[str, Any]]:
-    """Resolve cascaded CSS + inline + HTML-attribute properties per DOM node."""
+    """Resolve cascaded CSS + inline + HTML-attribute properties per DOM node (top-down for `em`)."""
     styles: Dict[int, Dict[str, Any]] = {}
     for node in all_nodes:
-        # Priority key: (important: int, is_inline: int, spec: (a,b,c), order: int)
-        # Normal HTML presentation attrs (bgcolor, <font color>) sit below author CSS at (-1, 0, (0,0,0), 0)
+        # Parent font-size already computed since `_iter_dom` visits parents before children
+        parent_fs: Optional[float] = None
+        anc = node.parent
+        while anc is not None and anc.tag != "#document":
+            pst = styles.get(id(anc))
+            if pst and pst["font_size_px"] is not None:
+                parent_fs = float(pst["font_size_px"])
+                break
+            anc = anc.parent
+        if parent_fs is None:
+            parent_fs = REM_TO_PX
+
         candidates: List[Tuple[Tuple[int, int, Tuple[int, int, int], int], CSSDeclaration]] = []
         order = 0
 
@@ -1669,6 +1931,15 @@ def _compute_node_styles(
                 )
             )
             order += 1
+        if "background" in node.attrs and node.attrs["background"].strip():
+            raw_bgi = node.attrs["background"].strip()
+            candidates.append(
+                (
+                    (0, -1, (0, 0, 0), order),
+                    CSSDeclaration(prop="background-image", value=f"url({raw_bgi})", tokens=[f"url({raw_bgi})"], line=node.line),
+                )
+            )
+            order += 1
         if node.tag == "font" and "color" in node.attrs and node.attrs["color"].strip():
             raw_fc = node.attrs["color"].strip()
             candidates.append(
@@ -1678,8 +1949,17 @@ def _compute_node_styles(
                 )
             )
             order += 1
+        if node.tag == "body" and "text" in node.attrs and node.attrs["text"].strip():
+            raw_bt = node.attrs["text"].strip()
+            candidates.append(
+                (
+                    (0, -1, (0, 0, 0), order),
+                    CSSDeclaration(prop="color", value=raw_bt, tokens=[raw_bt], line=node.line),
+                )
+            )
+            order += 1
 
-        # Stylesheet rules sorted by real CSS cascade
+        # Stylesheet rules sorted by real CSS cascade (static selectors only; pseudo rules never override normal state)
         for rule in stylesheet_rules:
             if rule.unsupported_reason or rule.is_import:
                 continue
@@ -1707,54 +1987,151 @@ def _compute_node_styles(
         candidates.sort(key=lambda item: item[0])
 
         st: Dict[str, Any] = {
-            "background": None,           # (hex, alpha)
+            "background": None,                  # (hex, alpha) from background-color / background
+            "background_color_indeterminate": False,
+            "background_image_indeterminate": False,
             "background_indeterminate": False,
-            "color": None,                # (hex, alpha)
-            "color_declared_here": False,
-            "fill": None,                 # (hex, alpha)
+            "color": None,                       # (hex, alpha) or None (inherit)
+            "color_indeterminate": False,
+            "fill": None,                        # (hex, alpha)
             "opacity": 1.0,
             "fill_opacity": 1.0,
+            "filter_opacity": 1.0,
+            "filter_indeterminate": False,
             "font_size_px": None,
             "font_weight": None,
+            "zoom": 1.0,
+            "transform_scale": 1.0,
+            "transform_indeterminate": False,
+            "max_height_px": None,
+            "width_px": None,
+            "height_px": None,
         }
         for _, decl in candidates:
-            if decl.prop in ("background", "background-color", "background-image"):
-                cols, unparseable, non_solid = inspect_declaration_colors(decl)
-                if non_solid or unparseable:
+            low_val = decl.value.strip().lower()
+            if decl.prop == "background":
+                # Shorthand resets both background-color and background-image before applying specified values
+                st["background"] = None
+                st["background_color_indeterminate"] = False
+                st["background_image_indeterminate"] = False
+                if low_val not in ("none", "transparent", "inherit", "initial", "unset", "revert"):
+                    cols, unparseable, non_solid = inspect_declaration_colors(decl)
+                    if non_solid:
+                        st["background_image_indeterminate"] = True
+                    if unparseable:
+                        st["background_color_indeterminate"] = True
+                    if cols and not non_solid:
+                        st["background"] = cols[0]
+            elif decl.prop == "background-color":
+                # Only updates background-color layer; NEVER clears background_image_indeterminate!
+                if low_val in ("transparent", "none", "initial", "unset", "revert"):
                     st["background"] = None
-                    st["background_indeterminate"] = True
-                elif cols:
-                    st["background"] = cols[0]
-                    st["background_indeterminate"] = False
+                    st["background_color_indeterminate"] = False
+                elif low_val == "inherit":
+                    st["background"] = None
+                    st["background_color_indeterminate"] = False
+                else:
+                    cols, unparseable, _ = inspect_declaration_colors(decl)
+                    if unparseable:
+                        st["background"] = None
+                        st["background_color_indeterminate"] = True
+                    elif cols:
+                        st["background"] = cols[0]
+                        st["background_color_indeterminate"] = False
+            elif decl.prop == "background-image":
+                if low_val in ("none", "initial", "unset", "revert"):
+                    st["background_image_indeterminate"] = False
+                else:
+                    _, unparseable, non_solid = inspect_declaration_colors(decl)
+                    st["background_image_indeterminate"] = bool(non_solid or unparseable or low_val)
             elif decl.prop in ("color", "-webkit-text-fill-color"):
-                cols, _, _ = inspect_declaration_colors(decl)
-                if cols:
-                    st["color"] = cols[0]
-                    st["color_declared_here"] = True
+                if low_val in ("inherit", "currentcolor", "unset", "revert"):
+                    st["color"] = None
+                    st["color_indeterminate"] = False
+                elif low_val == "initial":
+                    st["color"] = ("#000000", 1.0)
+                    st["color_indeterminate"] = False
+                elif low_val == "transparent":
+                    st["color"] = ("#000000", 0.0)
+                    st["color_indeterminate"] = False
+                else:
+                    cols, unparseable, _ = inspect_declaration_colors(decl)
+                    if unparseable:
+                        st["color"] = None
+                        st["color_indeterminate"] = True
+                    elif cols:
+                        st["color"] = cols[0]
+                        st["color_indeterminate"] = False
             elif decl.prop == "fill":
-                cols, _, _ = inspect_declaration_colors(decl)
-                if cols:
-                    st["fill"] = cols[0]
+                if low_val == "none":
+                    st["fill"] = None
+                else:
+                    cols, _, _ = inspect_declaration_colors(decl)
+                    if cols:
+                        st["fill"] = cols[0]
             elif decl.prop == "opacity":
-                parsed_op = _parse_alpha_token(decl.value)
-                if parsed_op is not None:
-                    st["opacity"] = parsed_op
+                if low_val in ("initial", "unset", "revert"):
+                    st["opacity"] = 1.0
+                else:
+                    parsed_op = _parse_alpha_token(decl.value)
+                    if parsed_op is not None:
+                        st["opacity"] = parsed_op
             elif decl.prop == "fill-opacity":
-                parsed_fo = _parse_alpha_token(decl.value)
-                if parsed_fo is not None:
-                    st["fill_opacity"] = parsed_fo
+                if low_val in ("initial", "unset", "revert"):
+                    st["fill_opacity"] = 1.0
+                else:
+                    parsed_fo = _parse_alpha_token(decl.value)
+                    if parsed_fo is not None:
+                        st["fill_opacity"] = parsed_fo
+            elif decl.prop in ("filter", "-webkit-filter", "backdrop-filter"):
+                if low_val in ("none", "initial", "unset", "revert"):
+                    st["filter_opacity"] = 1.0
+                    st["filter_indeterminate"] = False
+                else:
+                    _, _, f_op, f_alt = _inspect_filter_declaration(decl)
+                    st["filter_opacity"] = f_op
+                    st["filter_indeterminate"] = bool(f_alt)
             elif decl.prop == "font-size" and decl.tokens:
-                parsed = parse_length_px(decl.tokens[0])
+                parsed = parse_length_px(decl.tokens[0], parent_font_size_px=parent_fs)
                 if parsed is not None:
                     st["font_size_px"] = parsed[0]
             elif decl.prop == "font":
-                parsed, weight, _ = _parse_font_shorthand(decl.tokens)
+                parsed, weight, _ = _parse_font_shorthand(decl.tokens, parent_font_size_px=parent_fs)
                 if parsed is not None:
                     st["font_size_px"] = parsed[0]
                 if weight is not None:
                     st["font_weight"] = weight
             elif decl.prop == "font-weight":
                 st["font_weight"] = _parse_font_weight(decl.value)
+            elif decl.prop == "zoom":
+                if low_val in ("normal", "initial", "unset"):
+                    st["zoom"] = 1.0
+                else:
+                    p_z = _parse_alpha_token(decl.value) if decl.value.strip().endswith("%") else None
+                    if p_z is None and _NUM_RE.match(low_val):
+                        p_z = max(0.0, float(low_val))
+                    if p_z is not None:
+                        st["zoom"] = p_z
+            elif decl.prop == "transform":
+                sc, indet = _parse_css_scale_factor(decl.value)
+                st["transform_scale"] = sc
+                st["transform_indeterminate"] = indet
+            elif decl.prop == "max-height" and decl.tokens:
+                p_mh = parse_length_px(decl.tokens[0], parent_font_size_px=parent_fs)
+                if p_mh is not None:
+                    st["max_height_px"] = p_mh[0]
+            elif decl.prop == "width" and decl.tokens:
+                p_w = parse_length_px(decl.tokens[0], parent_font_size_px=parent_fs)
+                if p_w is not None:
+                    st["width_px"] = p_w[0]
+            elif decl.prop == "height" and decl.tokens:
+                p_h = parse_length_px(decl.tokens[0], parent_font_size_px=parent_fs)
+                if p_h is not None:
+                    st["height_px"] = p_h[0]
+
+        st["background_indeterminate"] = (
+            st["background_color_indeterminate"] or st["background_image_indeterminate"]
+        )
         styles[id(node)] = st
     return styles
 
@@ -1769,13 +2146,12 @@ def _resolve_inherited_background(
     while cur is not None and cur.tag != "#document":
         st = node_styles.get(id(cur))
         if st:
-            if st["background_indeterminate"]:
+            if st["background_indeterminate"] or st["filter_indeterminate"]:
                 return (None, True)
             if st["background"] is not None:
                 bg_hex, bg_alpha = st["background"]
                 chain.append((bg_hex, bg_alpha))
                 if bg_alpha >= 1.0 - 1e-6:
-                    # Composite top-down from opaque ancestor to node
                     eff = bg_hex
                     for top_hex, top_alpha in reversed(chain[:-1]):
                         eff = composite_over(top_hex, top_alpha, eff)
@@ -1787,32 +2163,38 @@ def _resolve_inherited_background(
 def _resolve_inherited_color(
     node: DOMNode,
     node_styles: Dict[int, Dict[str, Any]],
-) -> Optional[Tuple[str, float]]:
+) -> Tuple[Optional[Tuple[str, float]], bool]:
     cur: Optional[DOMNode] = node
     while cur is not None and cur.tag != "#document":
         st = node_styles.get(id(cur))
-        if st and st["color"] is not None:
-            return st["color"]
+        if st:
+            if st["color_indeterminate"]:
+                return (None, True)
+            if st["color"] is not None:
+                return (st["color"], False)
         cur = cur.parent
-    return None
+    return (None, False)
 
 
 def _resolve_effective_opacity(
     node: DOMNode,
     node_styles: Dict[int, Dict[str, Any]],
-) -> float:
+) -> Tuple[float, bool]:
     op = 1.0
+    indet = False
     cur: Optional[DOMNode] = node
     while cur is not None and cur.tag != "#document":
         st = node_styles.get(id(cur))
         if st:
-            op *= float(st["opacity"])
+            if st["filter_indeterminate"]:
+                indet = True
+            op *= float(st["opacity"]) * float(st["filter_opacity"])
         if "opacity" in cur.attrs:
             parsed_attr = _parse_alpha_token(cur.attrs["opacity"])
             if parsed_attr is not None:
                 op *= parsed_attr
         cur = cur.parent
-    return _clamp_alpha(op)
+    return (_clamp_alpha(op), indet)
 
 
 def _resolve_inherited_font(
@@ -1821,16 +2203,125 @@ def _resolve_inherited_font(
 ) -> Tuple[float, int]:
     size_px: Optional[float] = None
     weight: Optional[int] = None
+    scale = 1.0
     cur: Optional[DOMNode] = node
     while cur is not None and cur.tag != "#document":
         st = node_styles.get(id(cur))
         if st:
             if size_px is None and st["font_size_px"] is not None:
-                size_px = st["font_size_px"]
+                size_px = float(st["font_size_px"])
             if weight is None and st["font_weight"] is not None:
-                weight = st["font_weight"]
+                weight = int(st["font_weight"])
+            scale *= float(st["zoom"]) * float(st["transform_scale"])
         cur = cur.parent
-    return (size_px if size_px is not None else 10.0 * PT_TO_PX, weight if weight is not None else 400)
+    base_size = size_px if size_px is not None else 10.0 * PT_TO_PX
+    return (base_size * scale, weight if weight is not None else 400)
+
+
+# ---------------------------------------------------------------------------
+# SVG Path / Polygon Backdrop Geometry Helpers
+# ---------------------------------------------------------------------------
+
+def _parse_svg_points(raw: str) -> List[Tuple[float, float]]:
+    nums = [float(m) for m in re.findall(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", raw)]
+    return [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+
+
+def _parse_svg_path_vertices(d_attr: str) -> Tuple[List[Tuple[float, float]], bool]:
+    """Extract polyline/control vertices from SVG path `d` and whether the path is closed (`Z`)."""
+    tokens = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]|[+-]?(?:\d+(?:\.\d+)?|\.\d+)", d_attr)
+    pts: List[Tuple[float, float]] = []
+    closed = False
+    cmd = ""
+    cx, cy = 0.0, 0.0
+    sx, sy = 0.0, 0.0
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.isalpha():
+            cmd = tok
+            i += 1
+            if cmd in ("Z", "z"):
+                closed = True
+                cx, cy = sx, sy
+            continue
+        if cmd in ("M", "L", "T") and i + 1 < n:
+            cx, cy = float(tokens[i]), float(tokens[i + 1])
+            if cmd == "M":
+                sx, sy = cx, cy
+                cmd = "L"
+            pts.append((cx, cy))
+            i += 2
+        elif cmd in ("m", "l", "t") and i + 1 < n:
+            cx, cy = cx + float(tokens[i]), cy + float(tokens[i + 1])
+            if cmd == "m":
+                sx, sy = cx, cy
+                cmd = "l"
+            pts.append((cx, cy))
+            i += 2
+        elif cmd == "H":
+            cx = float(tokens[i])
+            pts.append((cx, cy))
+            i += 1
+        elif cmd == "h":
+            cx += float(tokens[i])
+            pts.append((cx, cy))
+            i += 1
+        elif cmd == "V":
+            cy = float(tokens[i])
+            pts.append((cx, cy))
+            i += 1
+        elif cmd == "v":
+            cy += float(tokens[i])
+            pts.append((cx, cy))
+            i += 1
+        elif cmd in ("Q", "S") and i + 3 < n:
+            pts.append((float(tokens[i]), float(tokens[i + 1])))
+            cx, cy = float(tokens[i + 2]), float(tokens[i + 3])
+            pts.append((cx, cy))
+            i += 4
+        elif cmd in ("q", "s") and i + 3 < n:
+            pts.append((cx + float(tokens[i]), cy + float(tokens[i + 1])))
+            cx, cy = cx + float(tokens[i + 2]), cy + float(tokens[i + 3])
+            pts.append((cx, cy))
+            i += 4
+        elif cmd == "C" and i + 5 < n:
+            pts.append((float(tokens[i]), float(tokens[i + 1])))
+            pts.append((float(tokens[i + 2]), float(tokens[i + 3])))
+            cx, cy = float(tokens[i + 4]), float(tokens[i + 5])
+            pts.append((cx, cy))
+            i += 6
+        elif cmd == "c" and i + 5 < n:
+            pts.append((cx + float(tokens[i]), cy + float(tokens[i + 1])))
+            pts.append((cx + float(tokens[i + 2]), cy + float(tokens[i + 3])))
+            cx, cy = cx + float(tokens[i + 4]), cy + float(tokens[i + 5])
+            pts.append((cx, cy))
+            i += 6
+        elif cmd in ("A", "a") and i + 6 < n:
+            if cmd == "A":
+                cx, cy = float(tokens[i + 5]), float(tokens[i + 6])
+            else:
+                cx, cy = cx + float(tokens[i + 5]), cy + float(tokens[i + 6])
+            pts.append((cx, cy))
+            i += 7
+        else:
+            i += 1
+    return (pts, closed)
+
+
+def _point_in_polygon(px: float, py: float, poly: Sequence[Tuple[float, float]]) -> bool:
+    if len(poly) < 3:
+        return False
+    inside = False
+    j = len(poly) - 1
+    for i in range(len(poly)):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
 
 
 # ---------------------------------------------------------------------------
@@ -1881,6 +2372,7 @@ def _lint_declarations(
     node_styles: Dict[int, Dict[str, Any]],
     is_inline: bool,
     selector_supported: bool,
+    is_pseudo: bool,
     violations: List[Violation],
     reported_contrast_nodes: set[Tuple[int, str, str]],
 ) -> None:
@@ -1889,11 +2381,28 @@ def _lint_declarations(
     bg_indeterminate = False
     local_opacity = 1.0
     local_fill_opacity = 1.0
+    local_filter_indet = False
     font_size_px: Optional[float] = None
     font_weight: Optional[int] = None
+    has_contrast_affecting_decl = False
+    contrast_decl_line = default_line
+
+    # Resolve parent font-size for `em` evaluation on matched nodes
+    em_parent_fs: Optional[float] = None
+    if matched_nodes:
+        first_parent = matched_nodes[0].parent
+        if first_parent is not None and first_parent.tag != "#document":
+            pfs, _ = _resolve_inherited_font(first_parent, node_styles)
+            em_parent_fs = pfs
+        else:
+            em_parent_fs = REM_TO_PX
 
     for decl in decls:
         dline = decl.line or default_line
+
+        if decl.prop in CONTRAST_AFFECTING_PROPERTIES:
+            has_contrast_affecting_decl = True
+            contrast_decl_line = dline
 
         if decl.prop == "opacity":
             p_op = _parse_alpha_token(decl.value)
@@ -1903,48 +2412,84 @@ def _lint_declarations(
             p_fo = _parse_alpha_token(decl.value)
             if p_fo is not None:
                 local_fill_opacity = p_fo
-
-        # 1. Fail-closed color token compliance (incl. alpha)
-        if decl.prop in PURE_COLOR_PROPERTIES or decl.prop in SHORTHAND_COLOR_PROPERTIES:
-            cols, unparseable, non_solid = inspect_declaration_colors(decl)
-            for bad_tok in unparseable:
-                violations.append(
-                    Violation(
-                        file=rel_file,
-                        rule="unparseable-color",
-                        selector=selector,
-                        detail=f"{decl.prop}: {bad_tok}",
-                        line=dline,
+        elif decl.prop in ("filter", "-webkit-filter", "backdrop-filter"):
+            _, _, f_op, f_alt = _inspect_filter_declaration(decl)
+            local_opacity = _clamp_alpha(local_opacity * f_op)
+            if f_alt:
+                local_filter_indet = True
+                for fn_tok in f_alt:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="indeterminate-contrast",
+                            selector=selector,
+                            detail=f"{decl.prop}: colour-altering filter {fn_tok}",
+                            line=dline,
+                        )
                     )
-                )
-            for color_hex, alpha in cols:
-                _check_color_token(
-                    rel_file=rel_file,
-                    selector=selector,
-                    prop=decl.prop,
-                    color_hex=color_hex,
-                    alpha=alpha,
-                    tokens=tokens,
-                    line=dline,
-                    violations=violations,
-                )
-            if decl.prop in ("color", "-webkit-text-fill-color") and cols:
-                fg_entries.append((decl.prop, cols[0][0], cols[0][1], dline))
-            elif decl.prop in ("fill", "stroke") and cols and not _selector_targets_non_text_svg_shape_only(selector):
-                fg_entries.append((decl.prop, cols[0][0], cols[0][1], dline))
-            elif decl.prop in ("background", "background-color", "background-image"):
-                if non_solid or unparseable:
-                    bg_rgba = None
-                    bg_indeterminate = True
-                elif cols:
-                    bg_rgba = cols[0]
-                    bg_indeterminate = False
 
-        # 2. Font size & shorthand (fail-closed on %, vw, calc(), var()) + readability floor
+        # 1. Fail-closed color token compliance (explicit colour props + generic colour-syntax scan)
+        cols, unparseable, non_solid = inspect_declaration_colors(decl)
+        for bad_tok in unparseable:
+            violations.append(
+                Violation(
+                    file=rel_file,
+                    rule="unparseable-color",
+                    selector=selector,
+                    detail=f"{decl.prop}: {bad_tok}",
+                    line=dline,
+                )
+            )
+        for color_hex, alpha in cols:
+            _check_color_token(
+                rel_file=rel_file,
+                selector=selector,
+                prop=decl.prop,
+                color_hex=color_hex,
+                alpha=alpha,
+                tokens=tokens,
+                line=dline,
+                violations=violations,
+            )
+        if decl.prop in ("color", "-webkit-text-fill-color"):
+            if decl.value.strip().lower() == "transparent":
+                fg_entries.append((decl.prop, "#000000", 0.0, dline))
+            elif cols:
+                fg_entries.append((decl.prop, cols[0][0], cols[0][1], dline))
+        elif decl.prop in ("fill", "stroke") and cols and not _selector_targets_non_text_svg_shape_only(selector):
+            fg_entries.append((decl.prop, cols[0][0], cols[0][1], dline))
+        elif decl.prop == "background":
+            low_bg = decl.value.strip().lower()
+            if low_bg in ("transparent", "none", "inherit", "initial", "unset", "revert"):
+                bg_rgba = None
+                bg_indeterminate = False
+            elif non_solid or unparseable:
+                bg_rgba = None
+                bg_indeterminate = True
+            elif cols:
+                bg_rgba = cols[0]
+                bg_indeterminate = False
+        elif decl.prop == "background-color":
+            low_bg = decl.value.strip().lower()
+            if low_bg in ("transparent", "none", "inherit", "initial", "unset", "revert"):
+                bg_rgba = None
+            elif unparseable:
+                bg_rgba = None
+                bg_indeterminate = True
+            elif cols:
+                bg_rgba = cols[0]
+        elif decl.prop == "background-image":
+            low_bg = decl.value.strip().lower()
+            if low_bg in ("none", "initial", "unset", "revert"):
+                bg_indeterminate = False
+            else:
+                bg_indeterminate = True
+
+        # 2. Font size, shorthand, `em`, `zoom`, `transform: scale(...)`
         if decl.prop == "font-size" and decl.tokens:
             raw_tok = decl.tokens[0].strip().lower()
             if raw_tok not in ("inherit", "initial", "unset"):
-                parsed = parse_length_px(raw_tok)
+                parsed = parse_length_px(raw_tok, parent_font_size_px=em_parent_fs)
                 if parsed is not None:
                     px, css_tok = parsed
                     font_size_px = px
@@ -1979,7 +2524,7 @@ def _lint_declarations(
                         )
                     )
         elif decl.prop == "font":
-            parsed, sh_weight, bad_size = _parse_font_shorthand(decl.tokens)
+            parsed, sh_weight, bad_size = _parse_font_shorthand(decl.tokens, parent_font_size_px=em_parent_fs)
             if sh_weight is not None:
                 font_weight = sh_weight
             if parsed is not None:
@@ -2017,6 +2562,56 @@ def _lint_declarations(
                 )
         elif decl.prop == "font-weight":
             font_weight = _parse_font_weight(decl.value)
+        elif decl.prop == "zoom":
+            low_z = decl.value.strip().lower()
+            if low_z not in ("normal", "initial", "unset"):
+                zf = _parse_alpha_token(low_z) if low_z.endswith("%") else (float(low_z) if _NUM_RE.match(low_z) else None)
+                if zf is None:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="min-font-size",
+                            selector=selector,
+                            detail=f"zoom: {decl.value} (indeterminate text scaling)",
+                            line=dline,
+                        )
+                    )
+                elif zf < 1.0 - 1e-6:
+                    eff_base = font_size_px if font_size_px is not None else (em_parent_fs or 10.0 * PT_TO_PX)
+                    if eff_base * zf < MIN_CSS_FONT_SIZE_PX - 1e-6:
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="min-font-size",
+                                selector=selector,
+                                detail=f"zoom: {decl.value} scales text to {eff_base * zf:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px",
+                                line=dline,
+                            )
+                        )
+        elif decl.prop == "transform":
+            sc, sc_indet = _parse_css_scale_factor(decl.value)
+            if sc_indet:
+                violations.append(
+                    Violation(
+                        file=rel_file,
+                        rule="min-font-size",
+                        selector=selector,
+                        detail=f"transform: {decl.value} (indeterminate text scaling)",
+                        line=dline,
+                    )
+                )
+            elif sc < 1.0 - 1e-6:
+                eff_base = font_size_px if font_size_px is not None else (em_parent_fs or 10.0 * PT_TO_PX)
+                if eff_base * sc < MIN_CSS_FONT_SIZE_PX - 1e-6:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="min-font-size",
+                            selector=selector,
+                            detail=f"transform: {decl.value} scales text to {eff_base * sc:.2f}px < {MIN_CSS_FONT_SIZE_PX:.2f}px",
+                            line=dline,
+                        )
+                    )
 
         # 3. Spacing tokens & negative margin guard
         if decl.prop in SPACING_PROPERTIES:
@@ -2024,7 +2619,7 @@ def _lint_declarations(
                 low = tok.strip().lower()
                 if low in ("0", "auto", "inherit", "initial", "unset"):
                     continue
-                parsed = parse_length_px(low)
+                parsed = parse_length_px(low, parent_font_size_px=em_parent_fs)
                 if parsed is None:
                     continue
                 px, css_tok = parsed
@@ -2081,25 +2676,58 @@ def _lint_declarations(
                 )
             )
 
-    # 6. WCAG AA text contrast on CSS rule (compositing alpha + opacity + real DOM cascade)
-    for fg_prop, fg_hex, fg_alpha, fg_line in fg_entries:
-        extra_op = local_opacity * (local_fill_opacity if fg_prop == "fill" else 1.0)
-        if not selector_supported and not is_inline:
+    # 6. Fail-closed contrast on unsupported / complex / pseudo selectors declaring ANY contrast-affecting property
+    if not selector_supported and not is_inline and has_contrast_affecting_decl:
+        if is_pseudo and fg_entries and bg_rgba is not None and bg_rgba[1] >= 1.0 - 1e-6 and not bg_indeterminate:
+            # Self-contained pseudo rule (e.g. `.btn:hover { color: #fff; background: #10262c }`): check contrast directly
+            bg_hex = bg_rgba[0]
+            for _, fg_hex, fg_alpha, fg_line in fg_entries:
+                eff_fg = composite_over(fg_hex, _clamp_alpha(fg_alpha * local_opacity), bg_hex)
+                eff_size = font_size_px if font_size_px is not None else (10.0 * PT_TO_PX)
+                eff_weight = font_weight if font_weight is not None else 400
+                required_ratio = 3.0 if _is_large_text(eff_size, eff_weight) else 4.5
+                ratio = contrast_ratio(eff_fg, bg_hex)
+                if ratio < required_ratio:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="low-contrast-text",
+                            selector=selector,
+                            detail=f"{eff_fg} on {bg_hex} ({ratio:.2f}:1 < {required_ratio:.1f}:1)",
+                            line=fg_line,
+                        )
+                    )
+        else:
+            reason_kind = "pseudo-state/element" if is_pseudo else "unsupported/complex"
             violations.append(
                 Violation(
                     file=rel_file,
                     rule="indeterminate-contrast",
                     selector=selector,
-                    detail=f"{fg_prop}: {fg_hex} selector too complex to verify cascade background",
+                    detail=f"{reason_kind} selector alters contrast-affecting properties",
+                    line=contrast_decl_line,
+                )
+            )
+        return
+
+    # 7. WCAG AA text contrast on supported CSS rule
+    for fg_prop, fg_hex, fg_alpha, fg_line in fg_entries:
+        extra_op = local_opacity * (local_fill_opacity if fg_prop == "fill" else 1.0)
+        if local_filter_indet or bg_indeterminate:
+            violations.append(
+                Violation(
+                    file=rel_file,
+                    rule="indeterminate-contrast",
+                    selector=selector,
+                    detail=f"{fg_prop}: {fg_hex} over non-solid/filtered background",
                     line=fg_line,
                 )
             )
             continue
 
-        if bg_rgba is not None and bg_rgba[1] >= 1.0 - 1e-6:
+        if bg_rgba is not None and bg_rgba[1] >= 1.0 - 1e-6 and not matched_nodes:
             bg_hex = bg_rgba[0]
-            eff_alpha = _clamp_alpha(fg_alpha * extra_op)
-            eff_fg = composite_over(fg_hex, eff_alpha, bg_hex)
+            eff_fg = composite_over(fg_hex, _clamp_alpha(fg_alpha * extra_op), bg_hex)
             eff_size = font_size_px if font_size_px is not None else (10.0 * PT_TO_PX)
             eff_weight = font_weight if font_weight is not None else 400
             required_ratio = 3.0 if _is_large_text(eff_size, eff_weight) else 4.5
@@ -2114,20 +2742,6 @@ def _lint_declarations(
                         line=fg_line,
                     )
                 )
-                for mnode in matched_nodes:
-                    reported_contrast_nodes.add((id(mnode), eff_fg, bg_hex))
-            continue
-
-        if bg_indeterminate:
-            violations.append(
-                Violation(
-                    file=rel_file,
-                    rule="indeterminate-contrast",
-                    selector=selector,
-                    detail=f"{fg_prop}: {fg_hex} over non-solid/unparseable background",
-                    line=fg_line,
-                )
-            )
             continue
 
         if matched_nodes:
@@ -2150,7 +2764,21 @@ def _lint_declarations(
                             )
                         )
                     continue
-                node_op = _resolve_effective_opacity(mnode, node_styles)
+                node_op, op_indet = _resolve_effective_opacity(mnode, node_styles)
+                if op_indet:
+                    key = ("indet-op", fg_hex)
+                    if key not in reported_pairs:
+                        reported_pairs.add(key)
+                        violations.append(
+                            Violation(
+                                file=rel_file,
+                                rule="indeterminate-contrast",
+                                selector=selector,
+                                detail=f"{fg_prop}: {fg_hex} affected by colour-altering filter",
+                                line=fg_line,
+                            )
+                        )
+                    continue
                 fo = float(node_styles[id(mnode)]["fill_opacity"]) if fg_prop == "fill" else 1.0
                 eff_alpha = _clamp_alpha(fg_alpha * node_op * fo)
                 eff_fg = composite_over(fg_hex, eff_alpha, eff_bg)
@@ -2174,8 +2802,7 @@ def _lint_declarations(
                             )
                         )
         elif not is_inline:
-            eff_alpha = _clamp_alpha(fg_alpha * extra_op)
-            eff_fg = composite_over(fg_hex, eff_alpha, "#ffffff")
+            eff_fg = composite_over(fg_hex, _clamp_alpha(fg_alpha * extra_op), "#ffffff")
             eff_size = font_size_px if font_size_px is not None else (10.0 * PT_TO_PX)
             eff_weight = font_weight if font_weight is not None else 400
             required_ratio = 3.0 if _is_large_text(eff_size, eff_weight) else 4.5
@@ -2210,13 +2837,14 @@ def _lint_inherited_html_text_contrast(
     reported_contrast_nodes: set[Tuple[int, str, str]],
     violations: List[Violation],
 ) -> None:
-    """Re-check contrast on every visible HTML text node using cascaded fg, bg, and opacity."""
+    """Re-check contrast on every visible HTML text node using cascaded fg, bg, opacity, and filters."""
     def _walk(node: DOMNode, in_svg: bool) -> None:
         now_svg = in_svg or node.tag == "svg"
         if not now_svg and node.tag not in NON_VISIBLE_HTML_TAGS:
             if node.text.strip():
-                fg_rgba = _resolve_inherited_color(node, node_styles)
+                fg_rgba, fg_indet = _resolve_inherited_color(node, node_styles)
                 eff_bg, bg_indet = _resolve_inherited_background(node, node_styles)
+                eff_op, op_indet = _resolve_effective_opacity(node, node_styles)
                 if bg_indet or eff_bg is None:
                     violations.append(
                         Violation(
@@ -2227,7 +2855,7 @@ def _lint_inherited_html_text_contrast(
                             line=node.line,
                         )
                     )
-                elif fg_rgba is None:
+                elif fg_indet or fg_rgba is None:
                     violations.append(
                         Violation(
                             file=rel_file,
@@ -2237,9 +2865,18 @@ def _lint_inherited_html_text_contrast(
                             line=node.line,
                         )
                     )
+                elif op_indet:
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="indeterminate-contrast",
+                            selector=node.selector_label(),
+                            detail="visible text affected by colour-altering filter",
+                            line=node.line,
+                        )
+                    )
                 else:
                     fg_hex, fg_alpha = fg_rgba
-                    eff_op = _resolve_effective_opacity(node, node_styles)
                     eff_fg = composite_over(fg_hex, fg_alpha * eff_op, eff_bg)
                     eff_size, eff_weight = _resolve_inherited_font(node, node_styles)
                     required_ratio = 3.0 if _is_large_text(eff_size, eff_weight) else 4.5
@@ -2282,6 +2919,40 @@ def _float_attr(node: DOMNode, name: str, default: float = 0.0) -> float:
     return float(raw)
 
 
+def _compute_svg_viewbox_scale(svg_node: DOMNode, node_styles: Dict[int, Dict[str, Any]]) -> float:
+    """Compute shrinking viewBox scale factor (<= 1.0) if explicit/CSS SVG dimensions shrink the viewBox."""
+    vb_raw = svg_node.attrs.get("viewbox", "").strip()
+    if not vb_raw:
+        return 1.0
+    parts = [float(x) for x in re.findall(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", vb_raw)]
+    if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
+        return 1.0
+    vbw, vbh = parts[2], parts[3]
+    scales: List[float] = []
+    st = node_styles.get(id(svg_node), {})
+
+    for attr_name, vb_dim in (("width", vbw), ("height", vbh)):
+        raw_dim = svg_node.attrs.get(attr_name, "").strip()
+        if raw_dim and not raw_dim.endswith("%"):
+            if _NUM_RE.match(raw_dim):
+                scales.append(float(raw_dim) / vb_dim)
+            else:
+                p = parse_length_px(raw_dim)
+                if p is not None and p[0] > 0:
+                    scales.append(p[0] / vb_dim)
+
+    if st.get("width_px") and st["width_px"] > 0:
+        scales.append(float(st["width_px"]) / vbw)
+    if st.get("height_px") and st["height_px"] > 0:
+        scales.append(float(st["height_px"]) / vbh)
+    if st.get("max_height_px") and st["max_height_px"] > 0:
+        scales.append(float(st["max_height_px"]) / vbh)
+
+    if not scales:
+        return 1.0
+    return min(1.0, min(scales))
+
+
 def _lint_svg_subtree(
     *,
     rel_file: str,
@@ -2291,11 +2962,15 @@ def _lint_svg_subtree(
     node_styles: Dict[int, Dict[str, Any]],
     violations: List[Violation],
 ) -> None:
-    """Walk an SVG subtree checking colour tokens, alpha/opacity, currentColor, `<text>`, and `<tspan>`."""
-    backdrop_boxes: List[Tuple[float, float, float, float, str, float]] = []
+    """Walk an SVG subtree checking colour tokens, alpha/opacity, currentColor, `<text>`/`<tspan>`, viewBox, and path/polygon backdrops."""
+    # Each backdrop entry: ("box", (x0,y0,x1,y1), fill_hex, alpha) or ("poly", [(x,y),...], fill_hex, alpha)
+    backdrops: List[Tuple[str, Any, str, float]] = []
     svg_bg, svg_bg_indet = _resolve_inherited_background(svg_node, node_styles)
     default_svg_bg = svg_bg if (svg_bg is not None and not svg_bg_indet) else "#ffffff"
-    svg_base_op = _resolve_effective_opacity(svg_node.parent, node_styles) if svg_node.parent else 1.0
+    svg_base_op, svg_op_indet = (
+        _resolve_effective_opacity(svg_node.parent, node_styles) if svg_node.parent else (1.0, False)
+    )
+    vb_scale = _compute_svg_viewbox_scale(svg_node, node_styles)
 
     def _walk(
         node: DOMNode,
@@ -2325,7 +3000,7 @@ def _lint_svg_subtree(
                 local_op = _clamp_alpha(local_op * p_op)
         css_st = node_styles.get(id(node))
         if css_st:
-            local_op = _clamp_alpha(local_op * float(css_st["opacity"]))
+            local_op = _clamp_alpha(local_op * float(css_st["opacity"]) * float(css_st["filter_opacity"]))
 
         local_fill_op = inherited_fill_opacity
         if "fill-opacity" in node.attrs:
@@ -2348,7 +3023,7 @@ def _lint_svg_subtree(
                 if low == "currentcolor":
                     if attr_name == "fill":
                         fill_is_current_color = True
-                        inh_c = _resolve_inherited_color(node, node_styles)
+                        inh_c, _ = _resolve_inherited_color(node, node_styles)
                         local_fill = inh_c
                     continue
                 if low in CSS_COLOR_KEYWORDS_IGNORE:
@@ -2394,7 +3069,7 @@ def _lint_svg_subtree(
             if _NUM_RE.match(raw_fs):
                 local_font_size = float(raw_fs)
             else:
-                parsed_len = parse_length_px(raw_fs)
+                parsed_len = parse_length_px(raw_fs, parent_font_size_px=inherited_font_size)
                 if parsed_len is not None:
                     local_font_size = parsed_len[0]
                 else:
@@ -2425,20 +3100,30 @@ def _lint_svg_subtree(
                 w = _float_attr(node, "width") * sx
                 h = _float_attr(node, "height") * sy
                 if w > 0 and h > 0:
-                    backdrop_boxes.append((x, y, x + w, y + h, f_hex, eff_shape_alpha))
+                    backdrops.append(("box", (x, y, x + w, y + h), f_hex, eff_shape_alpha))
             elif node.tag == "circle":
                 cx = ox + _float_attr(node, "cx") * sx
                 cy = oy + _float_attr(node, "cy") * sy
                 r = _float_attr(node, "r") * min(sx, sy)
                 if r > 0:
-                    backdrop_boxes.append((cx - r, cy - r, cx + r, cy + r, f_hex, eff_shape_alpha))
+                    backdrops.append(("box", (cx - r, cy - r, cx + r, cy + r), f_hex, eff_shape_alpha))
             elif node.tag == "ellipse":
                 cx = ox + _float_attr(node, "cx") * sx
                 cy = oy + _float_attr(node, "cy") * sy
                 rx = _float_attr(node, "rx") * sx
                 ry = _float_attr(node, "ry") * sy
                 if rx > 0 and ry > 0:
-                    backdrop_boxes.append((cx - rx, cy - ry, cx + rx, cy + ry, f_hex, eff_shape_alpha))
+                    backdrops.append(("box", (cx - rx, cy - ry, cx + rx, cy + ry), f_hex, eff_shape_alpha))
+            elif node.tag == "polygon" and "points" in node.attrs:
+                raw_pts = _parse_svg_points(node.attrs["points"])
+                if len(raw_pts) >= 3:
+                    tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
+                    backdrops.append(("poly", tpts, f_hex, eff_shape_alpha))
+            elif node.tag == "path" and "d" in node.attrs:
+                raw_pts, is_closed = _parse_svg_path_vertices(node.attrs["d"])
+                if is_closed and len(raw_pts) >= 3:
+                    tpts = [(ox + px * sx, oy + py * sy) for px, py in raw_pts]
+                    backdrops.append(("poly", tpts, f_hex, eff_shape_alpha))
 
         cur_anchor = text_anchor_pos
         if node.tag in ("text", "tspan"):
@@ -2449,18 +3134,34 @@ def _lint_svg_subtree(
 
             direct_label = " ".join(node.text.split())
             if direct_label:
-                if local_font_size is not None and local_font_size < MIN_SVG_FONT_SIZE_UNITS - 1e-6:
+                eff_size_units = (local_font_size * min(sx, sy) * vb_scale) if local_font_size is not None else None
+                if eff_size_units is not None and eff_size_units < MIN_SVG_FONT_SIZE_UNITS - 1e-6:
+                    detail_val = (
+                        f"svg font-size: {local_font_size:g} < {MIN_SVG_FONT_SIZE_UNITS:g}"
+                        if abs(vb_scale * min(sx, sy) - 1.0) < 1e-6
+                        else f"svg font-size: {local_font_size:g} scaled to {eff_size_units:.2f} < {MIN_SVG_FONT_SIZE_UNITS:g}"
+                    )
                     violations.append(
                         Violation(
                             file=rel_file,
                             rule="min-font-size",
                             selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
-                            detail=f"svg font-size: {local_font_size:g} < {MIN_SVG_FONT_SIZE_UNITS:g}",
+                            detail=detail_val,
                             line=node.line,
                         )
                     )
 
-                if fill_is_current_color and local_fill is None:
+                if svg_op_indet or (css_st and css_st["filter_indeterminate"]):
+                    violations.append(
+                        Violation(
+                            file=rel_file,
+                            rule="indeterminate-contrast",
+                            selector=f"svg[{svg_index}] {node.tag}({direct_label!r})",
+                            detail="svg text affected by colour-altering filter",
+                            line=node.line,
+                        )
+                    )
+                elif fill_is_current_color and local_fill is None:
                     violations.append(
                         Violation(
                             file=rel_file,
@@ -2480,14 +3181,18 @@ def _lint_svg_subtree(
                     tx_pos, ty_pos = cur_anchor
                     probe_y = ty_pos - (local_font_size or 10.0) * 0.35
                     bg = default_svg_bg
-                    # Composite all matching backdrop shapes in paint order
-                    for bx0, by0, bx1, by1, fill_hex, b_alpha in backdrop_boxes:
-                        if bx0 <= tx_pos <= bx1 and by0 <= probe_y <= by1:
-                            bg = composite_over(fill_hex, b_alpha, bg)
+                    for kind, geom, fill_hex, b_alpha in backdrops:
+                        if kind == "box":
+                            bx0, by0, bx1, by1 = geom
+                            if bx0 <= tx_pos <= bx1 and by0 <= probe_y <= by1:
+                                bg = composite_over(fill_hex, b_alpha, bg)
+                        elif kind == "poly":
+                            if _point_in_polygon(tx_pos, probe_y, geom):
+                                bg = composite_over(fill_hex, b_alpha, bg)
 
                     eff_fg_alpha = _clamp_alpha(fg_alpha * local_op * (local_fill_op if local_fill is not None else 1.0))
                     eff_fg = composite_over(fg_hex, eff_fg_alpha, bg)
-                    eff_size = (local_font_size or 10.0) * sx
+                    eff_size = (local_font_size or 10.0) * min(sx, sy) * vb_scale
                     required_ratio = 3.0 if _is_large_text(eff_size, local_font_weight) else 4.5
                     ratio = contrast_ratio(eff_fg, bg)
                     if ratio < required_ratio:
@@ -2592,6 +3297,42 @@ def _check_component_anatomy(rel_file: str, dom: DOMNode, violations: List[Viola
                 )
 
 
+def _check_html_color_attr(
+    *,
+    rel_file: str,
+    node: DOMNode,
+    attr_name: str,
+    tokens: ContractTokens,
+    violations: List[Violation],
+) -> None:
+    raw = node.attrs.get(attr_name, "").strip()
+    if not raw:
+        return
+    sel = f"{node.selector_label()}[{attr_name}]"
+    parsed = parse_color_rgba(raw)
+    if parsed is None:
+        violations.append(
+            Violation(
+                file=rel_file,
+                rule="unparseable-color",
+                selector=sel,
+                detail=f"{attr_name}: {raw}",
+                line=node.line,
+            )
+        )
+    else:
+        _check_color_token(
+            rel_file=rel_file,
+            selector=sel,
+            prop=attr_name,
+            color_hex=parsed[0],
+            alpha=parsed[1],
+            tokens=tokens,
+            line=node.line,
+            violations=violations,
+        )
+
+
 def lint_html_file(
     html_path: Path,
     *,
@@ -2610,7 +3351,7 @@ def lint_html_file(
     violations: List[Violation] = []
     reported_contrast_nodes: set[Tuple[int, str, str]] = set()
 
-    # 0. Reject unlinted external stylesheets & check legacy HTML colour attributes (bgcolor, <font color>)
+    # 0. Reject unlinted external stylesheets & check legacy HTML colour/background attributes
     for node in all_nodes:
         if node.tag == "link":
             rels = {r.lower() for r in node.attrs.get("rel", "").split()}
@@ -2626,54 +3367,26 @@ def lint_html_file(
                         line=node.line,
                     )
                 )
-        if "bgcolor" in node.attrs and node.attrs["bgcolor"].strip():
-            raw_bg = node.attrs["bgcolor"].strip()
-            parsed_bg = parse_color_rgba(raw_bg)
-            if parsed_bg is None:
-                violations.append(
-                    Violation(
-                        file=rel_file,
-                        rule="unparseable-color",
-                        selector=f"{node.selector_label()}[bgcolor]",
-                        detail=f"bgcolor: {raw_bg}",
-                        line=node.line,
-                    )
-                )
-            else:
-                _check_color_token(
-                    rel_file=rel_file,
-                    selector=f"{node.selector_label()}[bgcolor]",
-                    prop="bgcolor",
-                    color_hex=parsed_bg[0],
-                    alpha=parsed_bg[1],
-                    tokens=tokens,
+        if "bgcolor" in node.attrs:
+            _check_html_color_attr(rel_file=rel_file, node=node, attr_name="bgcolor", tokens=tokens, violations=violations)
+        if "bordercolor" in node.attrs:
+            _check_html_color_attr(rel_file=rel_file, node=node, attr_name="bordercolor", tokens=tokens, violations=violations)
+        if "background" in node.attrs and node.attrs["background"].strip():
+            violations.append(
+                Violation(
+                    file=rel_file,
+                    rule="unparseable-color",
+                    selector=f"{node.selector_label()}[background]",
+                    detail=f"background: {node.attrs['background'].strip()}",
                     line=node.line,
-                    violations=violations,
                 )
-        if node.tag == "font" and "color" in node.attrs and node.attrs["color"].strip():
-            raw_fc = node.attrs["color"].strip()
-            parsed_fc = parse_color_rgba(raw_fc)
-            if parsed_fc is None:
-                violations.append(
-                    Violation(
-                        file=rel_file,
-                        rule="unparseable-color",
-                        selector="font[color]",
-                        detail=f"color: {raw_fc}",
-                        line=node.line,
-                    )
-                )
-            else:
-                _check_color_token(
-                    rel_file=rel_file,
-                    selector="font[color]",
-                    prop="color",
-                    color_hex=parsed_fc[0],
-                    alpha=parsed_fc[1],
-                    tokens=tokens,
-                    line=node.line,
-                    violations=violations,
-                )
+            )
+        if node.tag in ("font", "hr") and "color" in node.attrs:
+            _check_html_color_attr(rel_file=rel_file, node=node, attr_name="color", tokens=tokens, violations=violations)
+        if node.tag == "body":
+            for battr in ("text", "link", "vlink", "alink"):
+                if battr in node.attrs:
+                    _check_html_color_attr(rel_file=rel_file, node=node, attr_name=battr, tokens=tokens, violations=violations)
 
     # 1. Parse every <style> block with exact source line numbers
     all_rules: List[CSSRule] = []
@@ -2705,15 +3418,22 @@ def lint_html_file(
                 else:
                     all_rules.append(rule)
 
-    # Compute cascaded DOM styles (specificity + !important + attribute selectors + opacity)
-    node_styles = _compute_node_styles(all_nodes, all_rules)
+    # Partition base rules vs conditional `@media`/`@supports`/`@container`/`@scope` contexts
+    # so e.g. `@media screen` and `@media print` are evaluated independently and never override each other.
+    base_rules = [r for r in all_rules if r.at_rule is None or r.at_rule.lower().startswith("@page")]
+    conditional_contexts = sorted(
+        {r.at_rule for r in all_rules if r.at_rule is not None and not r.at_rule.lower().startswith("@page")}
+    )
 
-    # 2. Lint stylesheet rules
-    for rule in all_rules:
+    base_node_styles = _compute_node_styles(all_nodes, base_rules)
+
+    # 2a. Lint base stylesheet rules against base_node_styles
+    for rule in base_rules:
         for sel in rule.selectors:
             is_at = sel.startswith("@")
+            is_pseudo = (not is_at) and _selector_has_pseudo(sel)
             supported = is_at or (_parse_selector_chain(sel) is not None)
-            matched = [] if is_at else [n for n in all_nodes if selector_matches_node(n, sel)]
+            matched = [] if (is_at or not supported) else [n for n in all_nodes if selector_matches_node(n, sel)]
             _lint_declarations(
                 rel_file=rel_file,
                 selector=sel,
@@ -2721,12 +3441,46 @@ def lint_html_file(
                 tokens=tokens,
                 default_line=rule.line,
                 matched_nodes=matched,
-                node_styles=node_styles,
+                node_styles=base_node_styles,
                 is_inline=False,
                 selector_supported=supported,
+                is_pseudo=is_pseudo,
                 violations=violations,
                 reported_contrast_nodes=reported_contrast_nodes,
             )
+
+    # 2b. Lint each conditional context independently (base_rules + that context ONLY)
+    for ctx in conditional_contexts:
+        ctx_rules = [r for r in all_rules if r.at_rule == ctx]
+        ctx_node_styles = _compute_node_styles(all_nodes, base_rules + ctx_rules)
+        ctx_reported: set[Tuple[int, str, str]] = set(reported_contrast_nodes)
+        for rule in ctx_rules:
+            for sel in rule.selectors:
+                is_at = sel.startswith("@")
+                is_pseudo = (not is_at) and _selector_has_pseudo(sel)
+                supported = is_at or (_parse_selector_chain(sel) is not None)
+                matched = [] if (is_at or not supported) else [n for n in all_nodes if selector_matches_node(n, sel)]
+                _lint_declarations(
+                    rel_file=rel_file,
+                    selector=sel,
+                    decls=rule.declarations,
+                    tokens=tokens,
+                    default_line=rule.line,
+                    matched_nodes=matched,
+                    node_styles=ctx_node_styles,
+                    is_inline=False,
+                    selector_supported=supported,
+                    is_pseudo=is_pseudo,
+                    violations=violations,
+                    reported_contrast_nodes=ctx_reported,
+                )
+        _lint_inherited_html_text_contrast(
+            rel_file=rel_file,
+            dom=dom,
+            node_styles=ctx_node_styles,
+            reported_contrast_nodes=ctx_reported,
+            violations=violations,
+        )
 
     # 3. Lint inline style="..." attributes (enforces owns_internal_spacing: true)
     for node in all_nodes:
@@ -2761,23 +3515,24 @@ def lint_html_file(
                 tokens=tokens,
                 default_line=node.line,
                 matched_nodes=[node],
-                node_styles=node_styles,
+                node_styles=base_node_styles,
                 is_inline=True,
                 selector_supported=True,
+                is_pseudo=False,
                 violations=violations,
                 reported_contrast_nodes=reported_contrast_nodes,
             )
 
-    # 4. Re-check inherited text colour against child backgrounds across the HTML DOM
+    # 4. Re-check inherited text colour against child backgrounds across the HTML DOM (base context)
     _lint_inherited_html_text_contrast(
         rel_file=rel_file,
         dom=dom,
-        node_styles=node_styles,
+        node_styles=base_node_styles,
         reported_contrast_nodes=reported_contrast_nodes,
         violations=violations,
     )
 
-    # 5. Lint SVG subtrees (colors, alpha/opacity, currentColor, <text>/<tspan>, geometry contrast)
+    # 5. Lint SVG subtrees (colors, alpha/opacity, currentColor, <text>/<tspan>, viewBox, path/polygon backdrops)
     svg_index = 0
     for node in all_nodes:
         if node.tag == "svg":
@@ -2787,7 +3542,7 @@ def lint_html_file(
                 svg_node=node,
                 svg_index=svg_index,
                 tokens=tokens,
-                node_styles=node_styles,
+                node_styles=base_node_styles,
                 violations=violations,
             )
 
