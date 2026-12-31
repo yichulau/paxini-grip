@@ -7,6 +7,9 @@ Three separate records:
    - Evidence branch ws-c/glove-win-02-qc-evidence at 578e3925925abd3dd95ccd21af815c0611c49b00: deleted PILOT_PROTOCOL_DRAFT_ID_EN.md; authoritative protocol PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md; checker defaults fixed at 10-15 accepted GOLD, max 3 per specimen or bag, fresh remote revision check.
    - PR #25 ws-c/parity-health-incomplete-release at a44f38a5f6c6dd7fc8094e02c6cc6cfa2da36032: removed the drift-monitor ceiling abs(fz) < 1.5, so steady unloaded drift is detected when resting force reaches 1.5 N. Regression test: tests/test_worker_hardware.py::test_baseline_drift_detected_when_unloaded_resting_force_reaches_1_5_n.
    - Earlier PR #25 integrity fixes remain at ed69418d409a6d4ecdf474a090a7ed37d058863b. These are software changes, not physical validation.
+   - Evidence branch later commit f23a3117da547930f341852a3d36ea6ecde83626: --layout no longer drops episodes, and the stale report instructions were marked superseded.
+   - PR #25 later commit 42174578a3420ab64bfb5eb7578db3de898e7035: baseline-drift and stuck-baseline messages tell the worker to stop and call the supervisor, and not to recalibrate. Windows CI run 53006628536 on 4217457 succeeded: 584 passed, 5 skipped.
+   - Current PR #25 head is 42174578a3420ab64bfb5eb7578db3de898e7035. Mentions of ed69418 below are the earlier Windows-build check, not the current head.
 3. Physical hardware validation: NONE so far. Do not call glove_win_02 healthy until a physical pilot passes.
 
 ## 1,215 versus 1,221
@@ -255,6 +258,6 @@ Based strictly on `.github/workflows/build-windows-installer.yml`, `packaging/wi
    & $PXG worker-status --no-sync
    ```
    - Ensure each station's provisioned `expected_fingers` matches its physical 4-sensor glove layout (and if any laptop was still on legacy `0.1.0-209ee3b` repo config, re-run `provision-worker` per `ADMIN_PROVISIONING.md` Section 6 with `--dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz`).
-6. **Run the 3-minute Short Pilot + `pilot_checker.py` gate BEFORE starting a full shift:**
+6. **Run the authoritative 10-15 accepted-pinch pilot + `pilot_checker.py` gate BEFORE starting a full shift:**
    - Forward the authoritative protocol in [`PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md`](PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md) to workers.
    - Run `pilot_checker.py` on the uploaded pilot shift zip; authorize the full shift **only** when `verdict == "PASS"`.

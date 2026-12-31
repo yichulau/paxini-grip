@@ -765,7 +765,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", "-i", type=Path, nargs="+", required=True, help="Shift .zip file(s) or directory(ies) to inspect.")
     ap.add_argument("--min-episodes", type=int, default=10, help="Deprecated compatibility flag. Accepted GOLD count is fixed at 10-15.")
-    ap.add_argument("--layout", type=str, default=None, help="Optional pipe-separated finger_names filter.")
+    ap.add_argument("--layout", type=str, default=None, help="Deprecated. Layout is no longer filtered; non-matching episodes stay in the evaluation.")
     ap.add_argument("--remote-snapshot", type=Path, default=None, help="Optional local HF snapshot dir to verify remote arrival.")
     ap.add_argument("--remote-manifest", type=Path, default=None, help="Optional remote shift_meta.json / manifest.json to verify arrival.")
     ap.add_argument("--hf-repo", type=str, default=None, help="HF dataset repo id. Independent arrival requires --fresh-hf-download-dir.")
