@@ -1,0 +1,128 @@
+{
+  "candidate": "E_prime_scratch",
+  "strategy": "E_combined_full_plus_im",
+  "init_mode": "scratch",
+  "shortcut_defences": true,
+  "train_start_utc": "2026-12-31T09:53:09.354959+00:00",
+  "completed_utc": "2026-12-31T09:57:52.331445+00:00",
+  "total_seconds": 282.98,
+  "epochs": 140,
+  "final_train_loss": 0.2147,
+  "final_val_loss": 3.0521,
+  "temperature": 0.9332,
+  "ood_ratio": 2.986,
+  "pytorch_numpy_max_abs_diff": 4.112720489501953e-06,
+  "retry_info": null,
+  "primary_6class": {
+    "split": "train(890)->independent_val(475)",
+    "metrics_4f": {
+      "n": 475,
+      "joint_acc": 0.1579,
+      "macro_f1": 0.1525,
+      "nll": 3.2082,
+      "brier": 1.2486,
+      "ece": 0.5444,
+      "blind_3sku_acc": 0.2653,
+      "blind_freshness_acc": 0.4189,
+      "known_sku_freshness_acc": 0.5832
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 475,
+      "joint_acc": 0.1579,
+      "macro_f1": 0.1524,
+      "nll": 3.2612,
+      "brier": 1.2726,
+      "ece": 0.5438,
+      "blind_3sku_acc": 0.2421,
+      "blind_freshness_acc": 0.4105,
+      "known_sku_freshness_acc": 0.5242
+    },
+    "metrics_sim2f_top2": {
+      "n": 475,
+      "joint_acc": 0.16,
+      "macro_f1": 0.1619,
+      "nll": 3.1392,
+      "brier": 1.2667,
+      "ece": 0.5376,
+      "blind_3sku_acc": 0.2463,
+      "blind_freshness_acc": 0.4,
+      "known_sku_freshness_acc": 0.5495
+    },
+    "metrics_real2f": {
+      "n": 0,
+      "status": "UNKNOWN"
+    }
+  },
+  "strict_4class_batch_disjoint": {
+    "split": "train(674)->independent_val(403)",
+    "metrics_4f": {
+      "n": 403,
+      "joint_acc": 0.2134,
+      "macro_f1": 0.2095,
+      "nll": 2.6568,
+      "brier": 1.2384,
+      "ece": 0.5609
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 403,
+      "joint_acc": 0.2159,
+      "macro_f1": 0.2046,
+      "nll": 2.5606,
+      "brier": 1.1867,
+      "ece": 0.5196
+    },
+    "metrics_sim2f_top2": {
+      "n": 403,
+      "joint_acc": 0.2184,
+      "macro_f1": 0.2117,
+      "nll": 2.5615,
+      "brier": 1.1977,
+      "ece": 0.5299
+    }
+  },
+  "secondary_specimen_cv_nonholdout_1365": {
+    "note": "SECONDARY HISTORICAL COMPARISON ONLY (non-holdout 1,365 eps; 440 untouched_final_holdout excluded)",
+    "metrics_4f": {
+      "n": 1365,
+      "joint_acc": 0.7802,
+      "macro_f1": 0.7688,
+      "nll": 0.6794,
+      "brier": 0.3161,
+      "ece": 0.0354,
+      "blind_3sku_acc": 0.8161,
+      "blind_freshness_acc": 0.852,
+      "known_sku_freshness_acc": 0.9216
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 1365,
+      "joint_acc": 0.759,
+      "macro_f1": 0.7479,
+      "nll": 0.7777,
+      "brier": 0.3554,
+      "ece": 0.0439,
+      "blind_3sku_acc": 0.7978,
+      "blind_freshness_acc": 0.8388,
+      "known_sku_freshness_acc": 0.9018
+    }
+  },
+  "open_set": {
+    "ood_threshold": 23.4995,
+    "empty_pinch_n": 20,
+    "empty_pinch_ood_flag_rate": 0.0,
+    "empty_pinch_reject_rate_ood_or_conf80": 0.1,
+    "empty_pinch_mean_conf": 0.8655,
+    "empty_pinch_mean_margin": 0.7911,
+    "empty_pinch_mean_maha_dist": 12.6316,
+    "indep_val_sim2f_im_bread_retention_not_ood": 0.9221,
+    "indep_val_sim2f_im_bread_retention_not_ood_and_conf80": 0.4021,
+    "indep_val_sim2f_im_acc_on_retained_conf80": 0.1728
+  },
+  "export": {
+    "npz_path": "/content/paxini_ces_ws_d/round2_verified/artifacts/bakery_tacnet_E_prime_scratch_f5e872b4.npz",
+    "meta_path": "/content/paxini_ces_ws_d/round2_verified/artifacts/bakery_tacnet_E_prime_scratch_f5e872b4_meta.json",
+    "model_banner": "PAXINI TacNetV2 | candidate=E_prime_scratch | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1579 | indep_val_sim2F_IM=0.1579 | model_sha256=d1d706bb9e4ee58a",
+    "model_sha256": "d1d706bb9e4ee58a695befb53b58e2aa8f7567330bfd5b08e6522bd9f88c1a3e",
+    "file_sha256": "b13202782ac44dd8514a4c109a69963dfd3431c0920c556b2fbb0e5522020be4",
+    "backbone_fingerprint": "1b9af7cef37233e70d43ccf7399249da75de3a353c2b32dac12ca1d73121afb8"
+  }
+}

@@ -1,0 +1,128 @@
+{
+  "candidate": "C_prime_scratch",
+  "strategy": "C_fixed_index_middle",
+  "init_mode": "scratch",
+  "shortcut_defences": true,
+  "train_start_utc": "2026-12-31T09:39:01.047728+00:00",
+  "completed_utc": "2026-12-31T09:41:33.562923+00:00",
+  "total_seconds": 152.52,
+  "epochs": 140,
+  "final_train_loss": 0.2343,
+  "final_val_loss": 3.1795,
+  "temperature": 0.9413,
+  "ood_ratio": 2.8878,
+  "pytorch_numpy_max_abs_diff": 3.337860107421875e-06,
+  "retry_info": null,
+  "primary_6class": {
+    "split": "train(890)->independent_val(475)",
+    "metrics_4f": {
+      "n": 475,
+      "joint_acc": 0.1326,
+      "macro_f1": 0.1279,
+      "nll": 3.307,
+      "brier": 1.3377,
+      "ece": 0.5939,
+      "blind_3sku_acc": 0.2337,
+      "blind_freshness_acc": 0.4105,
+      "known_sku_freshness_acc": 0.5684
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 475,
+      "joint_acc": 0.1768,
+      "macro_f1": 0.1751,
+      "nll": 3.3277,
+      "brier": 1.2764,
+      "ece": 0.5526,
+      "blind_3sku_acc": 0.2421,
+      "blind_freshness_acc": 0.4274,
+      "known_sku_freshness_acc": 0.52
+    },
+    "metrics_sim2f_top2": {
+      "n": 475,
+      "joint_acc": 0.16,
+      "macro_f1": 0.1607,
+      "nll": 3.2219,
+      "brier": 1.3074,
+      "ece": 0.5768,
+      "blind_3sku_acc": 0.2484,
+      "blind_freshness_acc": 0.4084,
+      "known_sku_freshness_acc": 0.5768
+    },
+    "metrics_real2f": {
+      "n": 0,
+      "status": "UNKNOWN"
+    }
+  },
+  "strict_4class_batch_disjoint": {
+    "split": "train(674)->independent_val(403)",
+    "metrics_4f": {
+      "n": 403,
+      "joint_acc": 0.1588,
+      "macro_f1": 0.1423,
+      "nll": 2.8127,
+      "brier": 1.3461,
+      "ece": 0.6392
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 403,
+      "joint_acc": 0.2159,
+      "macro_f1": 0.2081,
+      "nll": 2.5841,
+      "brier": 1.1858,
+      "ece": 0.5159
+    },
+    "metrics_sim2f_top2": {
+      "n": 403,
+      "joint_acc": 0.2407,
+      "macro_f1": 0.2485,
+      "nll": 2.4581,
+      "brier": 1.1527,
+      "ece": 0.4944
+    }
+  },
+  "secondary_specimen_cv_nonholdout_1365": {
+    "note": "SECONDARY HISTORICAL COMPARISON ONLY (non-holdout 1,365 eps; 440 untouched_final_holdout excluded)",
+    "metrics_4f": {
+      "n": 1365,
+      "joint_acc": 0.5773,
+      "macro_f1": 0.5518,
+      "nll": 1.2532,
+      "brier": 0.5982,
+      "ece": 0.1325,
+      "blind_3sku_acc": 0.6425,
+      "blind_freshness_acc": 0.6938,
+      "known_sku_freshness_acc": 0.8403
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 1365,
+      "joint_acc": 0.7516,
+      "macro_f1": 0.7342,
+      "nll": 0.7939,
+      "brier": 0.3645,
+      "ece": 0.0511,
+      "blind_3sku_acc": 0.7978,
+      "blind_freshness_acc": 0.833,
+      "known_sku_freshness_acc": 0.9011
+    }
+  },
+  "open_set": {
+    "ood_threshold": 22.2853,
+    "empty_pinch_n": 20,
+    "empty_pinch_ood_flag_rate": 0.0,
+    "empty_pinch_reject_rate_ood_or_conf80": 0.45,
+    "empty_pinch_mean_conf": 0.7668,
+    "empty_pinch_mean_margin": 0.6562,
+    "empty_pinch_mean_maha_dist": 13.777,
+    "indep_val_sim2f_im_bread_retention_not_ood": 0.9558,
+    "indep_val_sim2f_im_bread_retention_not_ood_and_conf80": 0.4337,
+    "indep_val_sim2f_im_acc_on_retained_conf80": 0.1942
+  },
+  "export": {
+    "npz_path": "/content/paxini_ces_ws_d/round2_verified/artifacts/bakery_tacnet_C_prime_scratch_f5e872b4.npz",
+    "meta_path": "/content/paxini_ces_ws_d/round2_verified/artifacts/bakery_tacnet_C_prime_scratch_f5e872b4_meta.json",
+    "model_banner": "PAXINI TacNetV2 | candidate=C_prime_scratch | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1326 | indep_val_sim2F_IM=0.1768 | model_sha256=0f3e145a4c71f903",
+    "model_sha256": "0f3e145a4c71f9035d86c9f3566776f994eb89cd20ef861ab64801e9d70fb2f1",
+    "file_sha256": "68380c6c41e29ef26cf34101d4ef6bfd85b27d8796ad381ef9cd58b40ab58e18",
+    "backbone_fingerprint": "0a1a61a6c91b3a93926bb7fee6cb3f4b017128b27fd7fc657d2ffe9f07c4eb10"
+  }
+}

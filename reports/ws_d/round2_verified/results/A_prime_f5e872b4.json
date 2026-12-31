@@ -1,0 +1,128 @@
+{
+  "candidate": "A_prime",
+  "strategy": "A_gen5",
+  "init_mode": "scratch",
+  "shortcut_defences": true,
+  "train_start_utc": "2026-12-31T09:27:09.600573+00:00",
+  "completed_utc": "2026-12-31T09:34:14.657702+00:00",
+  "total_seconds": 425.06,
+  "epochs": 140,
+  "final_train_loss": 0.1812,
+  "final_val_loss": 3.043,
+  "temperature": 0.9319,
+  "ood_ratio": 1.2562,
+  "pytorch_numpy_max_abs_diff": 2.9802322387695312e-06,
+  "retry_info": null,
+  "primary_6class": {
+    "split": "train(890)->independent_val(475)",
+    "metrics_4f": {
+      "n": 475,
+      "joint_acc": 0.16,
+      "macro_f1": 0.1498,
+      "nll": 3.2009,
+      "brier": 1.2654,
+      "ece": 0.5455,
+      "blind_3sku_acc": 0.2421,
+      "blind_freshness_acc": 0.4084,
+      "known_sku_freshness_acc": 0.5537
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 475,
+      "joint_acc": 0.16,
+      "macro_f1": 0.1382,
+      "nll": 3.1327,
+      "brier": 1.2652,
+      "ece": 0.5457,
+      "blind_3sku_acc": 0.2253,
+      "blind_freshness_acc": 0.4421,
+      "known_sku_freshness_acc": 0.5958
+    },
+    "metrics_sim2f_top2": {
+      "n": 475,
+      "joint_acc": 0.1432,
+      "macro_f1": 0.1396,
+      "nll": 3.2091,
+      "brier": 1.2712,
+      "ece": 0.5375,
+      "blind_3sku_acc": 0.2337,
+      "blind_freshness_acc": 0.3811,
+      "known_sku_freshness_acc": 0.5579
+    },
+    "metrics_real2f": {
+      "n": 0,
+      "status": "UNKNOWN"
+    }
+  },
+  "strict_4class_batch_disjoint": {
+    "split": "train(674)->independent_val(403)",
+    "metrics_4f": {
+      "n": 403,
+      "joint_acc": 0.2233,
+      "macro_f1": 0.2364,
+      "nll": 2.3643,
+      "brier": 1.159,
+      "ece": 0.5161
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 403,
+      "joint_acc": 0.2655,
+      "macro_f1": 0.2673,
+      "nll": 2.3056,
+      "brier": 1.1182,
+      "ece": 0.4734
+    },
+    "metrics_sim2f_top2": {
+      "n": 403,
+      "joint_acc": 0.2258,
+      "macro_f1": 0.2392,
+      "nll": 2.3548,
+      "brier": 1.1374,
+      "ece": 0.5088
+    }
+  },
+  "secondary_specimen_cv_nonholdout_1365": {
+    "note": "SECONDARY HISTORICAL COMPARISON ONLY (non-holdout 1,365 eps; 440 untouched_final_holdout excluded)",
+    "metrics_4f": {
+      "n": 1365,
+      "joint_acc": 0.7832,
+      "macro_f1": 0.7785,
+      "nll": 0.6839,
+      "brier": 0.3153,
+      "ece": 0.0452,
+      "blind_3sku_acc": 0.8183,
+      "blind_freshness_acc": 0.8579,
+      "known_sku_freshness_acc": 0.9165
+    },
+    "metrics_sim2f_index_middle": {
+      "n": 1365,
+      "joint_acc": 0.6755,
+      "macro_f1": 0.6561,
+      "nll": 1.0043,
+      "brier": 0.4647,
+      "ece": 0.101,
+      "blind_3sku_acc": 0.7333,
+      "blind_freshness_acc": 0.7941,
+      "known_sku_freshness_acc": 0.8777
+    }
+  },
+  "open_set": {
+    "ood_threshold": 10.8508,
+    "empty_pinch_n": 20,
+    "empty_pinch_ood_flag_rate": 0.05,
+    "empty_pinch_reject_rate_ood_or_conf80": 0.35,
+    "empty_pinch_mean_conf": 0.8221,
+    "empty_pinch_mean_margin": 0.7345,
+    "empty_pinch_mean_maha_dist": 8.1302,
+    "indep_val_sim2f_im_bread_retention_not_ood": 0.9663,
+    "indep_val_sim2f_im_bread_retention_not_ood_and_conf80": 0.3895,
+    "indep_val_sim2f_im_acc_on_retained_conf80": 0.1568
+  },
+  "export": {
+    "npz_path": "/content/paxini_ces_ws_d/round2_verified/artifacts/bakery_tacnet_A_prime_f5e872b4.npz",
+    "meta_path": "/content/paxini_ces_ws_d/round2_verified/artifacts/bakery_tacnet_A_prime_f5e872b4_meta.json",
+    "model_banner": "PAXINI TacNetV2 | candidate=A_prime | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.1600 | indep_val_sim2F_IM=0.1600 | model_sha256=6f7a43fc83e2ca84",
+    "model_sha256": "6f7a43fc83e2ca845df408e2cf0ff57cc1193cdfa0265547cdc69fca009dc529",
+    "file_sha256": "29857671bc1b037e3eb4e58f7e9db0e9d803f5324fe42360f86d5871109ea052",
+    "backbone_fingerprint": "3c664c06f83b3e873561b236d289552023dc367903d90c22d2917056dc1b8201"
+  }
+}
