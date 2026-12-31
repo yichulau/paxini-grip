@@ -2144,9 +2144,14 @@ class WorkerModeController:
                 bag_val = kv.get("bag") or kv.get("physical_specimen_id")
                 if bag_val and not has_batch_def:
                     bag_candidate = bag_val
-                    if kv.get("age_h") or kv.get("storage_duration_hours"):
+                    raw_age_str = (
+                        kv.get("storage_duration_hours")
+                        if kv.get("storage_duration_hours") not in (None, "")
+                        else kv.get("age_h")
+                    )
+                    if raw_age_str not in (None, ""):
                         try:
-                            age_candidate = float(kv.get("storage_duration_hours") or kv.get("age_h") or 0.0)
+                            age_candidate = float(raw_age_str)
                         except ValueError:
                             age_candidate = None
                     action_candidate = kv.get("action") or kv.get("exploration_action")
@@ -2181,9 +2186,14 @@ class WorkerModeController:
                     k, v = part.split("=", 1)
                     kv2[k.strip().lower()] = v.strip()
             bag_in_batch_qr = kv2.get("bag") or kv2.get("physical_specimen_id")
-            if kv2.get("age_h") or kv2.get("storage_duration_hours"):
+            raw_age_str2 = (
+                kv2.get("storage_duration_hours")
+                if kv2.get("storage_duration_hours") not in (None, "")
+                else kv2.get("age_h")
+            )
+            if raw_age_str2 not in (None, ""):
                 try:
-                    age_in_batch_qr = float(kv2.get("storage_duration_hours") or kv2.get("age_h") or 0.0)
+                    age_in_batch_qr = float(raw_age_str2)
                 except ValueError:
                     age_in_batch_qr = None
             action_in_batch_qr = kv2.get("action") or kv2.get("exploration_action")

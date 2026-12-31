@@ -1068,6 +1068,194 @@ def test_finding5_refused_missing_age_scan_deactivates_piece_survives_all_transi
     assert bs2.progress().accepted == 2
 
 
+def test_finding5_batch_switch_restart_and_multi_bag_refusal_never_bypass_unresolved_age_required(
+    tmp_path: Path,
+):
+    """Finding 5 delta-review regression tests through the real `handle_scan()` path:
+    1. Fresh batch A -> BAG=P01|AGE_H=24 (1 pinch) -> bare P02 refused ->
+       batch B -> batch A -> bare P02 -> pinch MUST save NOTHING (NOT P02 at 0h!).
+    2. Same sequence across app restart: restart -> batch B -> bare P02 -> pinch saves NOTHING!
+    3. Multiple unresolved refused bags: refuse bare P02 AND bare P03, then switch to fresh batch B
+       and bare-scan P02 -> P02 is STILL remembered as refused and blocked!
+    4. Selecting another valid never-refused bag (P04 in fresh batch B) succeeds and records at 0h,
+       WHILE still remembering P02 and P03 so a later bare scan of P02 still refuses!
+    5. Scanning P02 with an explicit age (`BAG=P02|AGE_H=0` as deliberate choice, or `AGE_H=24`)
+       clears P02's unresolved refusal and resumes recording cleanly (leaving P03 still tracked).
+    """
+    fingers = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Ring-Tip")
+    hier_dir = tmp_path / "f5d_hier"
+    batch_dir = tmp_path / "f5d_batch"
+    shift_dir = tmp_path / "f5d_shift"
+    zero_pts = [(0, 0, 0)] * 85
+    batch_a = "PROD=white_sandwich_bread|BATCH=B20261231-F5A|COND=verified_fresh|TARGET=20"
+    batch_b = "PROD=baguette|BATCH=B20261231-F5B|COND=verified_fresh|TARGET=20"
+    bag_p1 = "toko_jkt-BKG01-L01-P01"
+    bag_p2 = "toko_jkt-BKG01-L01-P02"
+    bag_p3 = "toko_jkt-BKG01-L01-P03"
+    bag_p4_fresh = "toko_jkt-BKG02-L01-P04"
+
+    def _pts(lsb: int) -> list[tuple[int, int, int]]:
+        return [(0, 0, lsb)] * 10 + [(0, 0, 0)] * 75
+
+    def _start(session_id: str):
+        bs = BatchCollectionSession(batch_dir, worker_id="op_f5d")
+        hi = HierarchicalCollectionStateMachine(hier_dir, worker_id="op_f5d", session_id=session_id, glove_id="glove_win_01")
+        sink = WorkerDatasetSink(shift_dir, device_id="glove_win_01", run_qc=True)
+        cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05)
+        ctrl = WorkerModeController(
+            bs,
+            lang="en",
+            calibration=cal,
+            quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05),
+            episode_sink=sink,
+            hierarchy=hi,
+            expected_fingers=fingers,
+        )
+        ctrl.on_glove_connected(fingers, now=0.0)
+        now = 0.02
+        for _ in range(10):
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=now,
+                    forces_n={f: (0.0, 0.0, 0.01) for f in fingers},
+                    distributed_lsb={f: zero_pts for f in fingers},
+                ),
+                now=now,
+            )
+            now += 0.02
+        ctrl.tick(now + 0.1)
+        return ctrl, hi, bs, sink, now + 0.12
+
+    def _pinch(ctrl: WorkerModeController, start_t: float, scale: float) -> float:
+        cur_t = start_t
+        for fz in [x * scale for x in (0.7, 1.3, 2.0, 2.5, 2.6, 2.4, 2.1, 1.6, 1.0, 0.5)] + [0.01] * 10:
+            pts = _pts(int(round(10 * scale))) if fz >= 0.4 else zero_pts
+            ctrl.process_frame(
+                HardwareFrameSample(
+                    timestamp_s=cur_t,
+                    forces_n={f: (0.05, 0.0, fz) for f in fingers},
+                    distributed_lsb={f: pts for f in fingers},
+                ),
+                now=cur_t,
+            )
+            cur_t += 0.03
+        ctrl.tick(cur_t + 0.1)
+        return cur_t + 0.12
+
+    # 1. Exact Opus repro: fresh batch A -> BAG=P01|AGE_H=24 (1 pinch) -> bare P02 refused ->
+    #    batch B -> batch A -> bare P02 -> pinch MUST save NOTHING!
+    ctrl1, hi1, bs1, sink1, now1 = _start("f5d_s1")
+    ctrl1.handle_scan(batch_a, now=now1)
+    ctrl1.handle_scan(f"BAG={bag_p1}|AGE_H=24", now=now1)
+    ctrl1.tick(now1 + 0.1)
+    now1 += 0.12
+    now1 = _pinch(ctrl1, now1, 1.0)
+    assert hi1.summary()["total_accepted_touches"] == 1
+
+    # Refuse bare P02
+    ctrl1.handle_scan(bag_p2, now=now1)
+    assert hi1.pending_age_required_bag_id == bag_p2
+    assert bag_p2 in hi1.unresolved_age_required_bags
+    assert hi1.active_identity() is None
+
+    # Switch B -> A -> bare P02 -> MUST STILL REFUSE and save NOTHING!
+    ctrl1.handle_scan(batch_b, now=now1)
+    ctrl1.handle_scan(batch_a, now=now1)
+    ctrl1.handle_scan(bag_p2, now=now1)
+    assert ctrl1.instruction_key == "specimen_age_required"
+    assert hi1.active_identity() is None
+    assert hi1.pending_age_required_bag_id == bag_p2
+    ctrl1.tick(now1 + 0.1)
+    now1 += 0.12
+    now1 = _pinch(ctrl1, now1, 1.1)
+    assert hi1.summary()["total_accepted_touches"] == 1
+
+    # Also test fresh batch B directly -> bare P02 -> MUST STILL REFUSE!
+    ctrl1.handle_scan(batch_b, now=now1)
+    ctrl1.handle_scan(bag_p2, now=now1)
+    assert ctrl1.instruction_key == "specimen_age_required"
+    assert hi1.active_identity() is None
+    ctrl1.tick(now1 + 0.1)
+    now1 += 0.12
+    now1 = _pinch(ctrl1, now1, 1.15)
+    assert hi1.summary()["total_accepted_touches"] == 1
+
+    # 2. Refuse a second bare bag P03 (under aged context) -> BOTH P02 and P03 must be tracked!
+    ctrl1.handle_scan(batch_a, now=now1)
+    ctrl1.handle_scan(bag_p1, now=now1)  # deliberate rescan of P01@24h
+    assert hi1.active_identity().physical_specimen_id == bag_p1
+    assert bag_p2 in hi1.unresolved_age_required_bags  # P02 NOT forgotten!
+    ctrl1.handle_scan(bag_p3, now=now1)  # bare P03 refused
+    assert set(hi1.unresolved_age_required_bags) == {bag_p2, bag_p3}
+    assert hi1.pending_age_required_bag_id == bag_p3
+
+    # 3. App restart -> batch B -> bare P02 MUST STILL BE REFUSED and save NOTHING!
+    ctrl2, hi2, bs2, sink2, now2 = _start("f5d_s2_restart")
+    assert set(hi2.unresolved_age_required_bags) == {bag_p2, bag_p3}
+    ctrl2.handle_scan(batch_b, now=now2)
+    ctrl2.handle_scan(bag_p2, now=now2)
+    assert ctrl2.instruction_key == "specimen_age_required"
+    assert hi2.active_identity() is None
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    now2 = _pinch(ctrl2, now2, 1.2)
+    assert hi2.summary()["total_accepted_touches"] == 1
+
+    # 4. A genuinely new, NEVER-refused bag P04 in fresh batch B works cleanly at 0h,
+    #    while P02 and P03 remain tracked as unresolved!
+    ctrl2.handle_scan(bag_p4_fresh, now=now2)
+    assert hi2.pending_age_required_bag_id is None
+    assert hi2.active_identity().physical_specimen_id == bag_p4_fresh
+    assert hi2.active_identity().storage_duration_hours == 0.0
+    assert set(hi2.unresolved_age_required_bags) == {bag_p2, bag_p3}
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    now2 = _pinch(ctrl2, now2, 1.25)
+    assert sink2.last_saved_meta["physical_specimen_id"] == bag_p4_fresh
+    assert sink2.last_saved_meta["storage_duration_hours"] == 0.0
+    assert hi2.summary()["total_accepted_touches"] == 2
+
+    # Bare P02 STILL refused even after P04 succeeded in fresh batch B!
+    ctrl2.handle_scan(bag_p2, now=now2)
+    assert ctrl2.instruction_key == "specimen_age_required"
+    assert hi2.active_identity() is None
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    now2 = _pinch(ctrl2, now2, 1.3)
+    assert hi2.summary()["total_accepted_touches"] == 2
+
+    # 5. Explicit AGE_H=0 on P02 (deliberate operator choice) resolves P02 and resumes recording,
+    #    while P03 remains unresolved!
+    ctrl2.handle_scan(f"BAG={bag_p2}|AGE_H=0", now=now2)
+    assert hi2.pending_age_required_bag_id is None
+    assert bag_p2 not in hi2.unresolved_age_required_bags
+    assert bag_p3 in hi2.unresolved_age_required_bags
+    assert hi2.active_identity().physical_specimen_id == bag_p2
+    assert hi2.active_identity().storage_duration_hours == 0.0
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    now2 = _pinch(ctrl2, now2, 1.35)
+    assert sink2.last_saved_meta["physical_specimen_id"] == bag_p2
+    assert sink2.last_saved_meta["storage_duration_hours"] == 0.0
+    assert hi2.summary()["total_accepted_touches"] == 3
+
+    # Bare P03 STILL refused until scanned with explicit AGE_H=24!
+    ctrl2.handle_scan(bag_p3, now=now2)
+    assert ctrl2.instruction_key == "specimen_age_required"
+    assert hi2.active_identity() is None
+    ctrl2.handle_scan(f"BAG={bag_p3}|AGE_H=24", now=now2)
+    assert hi2.unresolved_age_required_bags == ()
+    assert hi2.active_identity().physical_specimen_id == bag_p3
+    assert hi2.active_identity().storage_duration_hours == 24.0
+    ctrl2.tick(now2 + 0.1)
+    now2 += 0.12
+    now2 = _pinch(ctrl2, now2, 1.45)
+    assert sink2.last_saved_meta["physical_specimen_id"] == bag_p3
+    assert sink2.last_saved_meta["storage_duration_hours"] == 24.0
+    assert hi2.summary()["total_accepted_touches"] == 4
+
+
+
 
 
 

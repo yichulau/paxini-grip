@@ -888,6 +888,7 @@ def _fresh_hierarchy_state() -> Dict[str, Any]:
         "active_age_hours": 0.0,
         "active_split_tag": "train",
         "pending_age_required_bag_id": None,  # durable Finding-5 block until a valid bag is scanned
+        "unresolved_age_required_bags": [],   # all bags ever refused for missing AGE_H until resolved with explicit AGE_H
         "batches": {},      # f"{bakery_id}/{batch_id}" -> batch dict
         "pieces": {},       # physical_specimen_id -> piece dict (with checkpoints map)
         "touches": [],      # chronological list of touch dicts
@@ -1159,6 +1160,10 @@ class HierarchicalCollectionStateMachine:
             st["active_piece_id"] = piece["physical_specimen_id"]
             st["active_age_hours"] = age_h
             st["pending_age_required_bag_id"] = None
+            if p.get("explicit_age"):
+                unresolved = st.setdefault("unresolved_age_required_bags", [])
+                if piece["physical_specimen_id"] in unresolved:
+                    unresolved.remove(piece["physical_specimen_id"])
             st["state"] = (
                 CollectionState.CHECKPOINT_COMPLETE.value
                 if ck["complete"]
@@ -1166,12 +1171,18 @@ class HierarchicalCollectionStateMachine:
             )
 
         elif etype == "piece_selection_blocked_age_required":
-            # Durable Finding-5 guard: deactivate the previous active piece and persist the block
-            # across batch rescans, app restarts, undo, calibration, negative-mode, and invalid scans
-            # until a valid bag scan succeeds (`piece_selected`).
+            # Durable Finding-5 guard: deactivate the previous active piece and persist BOTH
+            # the active block AND the unresolved refused bag set across batch switches,
+            # app restarts, undo, calibration, negative-mode, and other valid piece selections
+            # until that refused bag is explicitly scanned with AGE_H.
             st["active_piece_id"] = None
             st["active_slice_id"] = None
-            st["pending_age_required_bag_id"] = str(p.get("bag_id") or "") or None
+            blocked_bag = str(p.get("bag_id") or "") or None
+            st["pending_age_required_bag_id"] = blocked_bag
+            if blocked_bag:
+                unresolved = st.setdefault("unresolved_age_required_bags", [])
+                if blocked_bag not in unresolved:
+                    unresolved.append(blocked_bag)
             if st.get("active_batch_id"):
                 st["state"] = CollectionState.BATCH_READY.value
             else:
@@ -1302,6 +1313,10 @@ class HierarchicalCollectionStateMachine:
         val = self._state.get("pending_age_required_bag_id")
         return str(val) if val else None
 
+    @property
+    def unresolved_age_required_bags(self) -> Tuple[str, ...]:
+        return tuple(str(x) for x in (self._state.get("unresolved_age_required_bags") or ()) if str(x))
+
     def active_batch(self) -> Optional[Dict[str, Any]]:
         bk = self._state.get("active_bakery_id")
         bid = self._state.get("active_batch_id")
@@ -1389,6 +1404,7 @@ class HierarchicalCollectionStateMachine:
             "state": self.state.value,
             "session_id": self.session_id,
             "pending_age_required_bag_id": self.pending_age_required_bag_id,
+            "unresolved_age_required_bags": list(self.unresolved_age_required_bags),
             "bakery_id": self._state.get("active_bakery_id"),
             "batch_id": self._state.get("active_batch_id"),
             "production_batch_id": self._state.get("active_batch_id"),
@@ -1585,9 +1601,27 @@ class HierarchicalCollectionStateMachine:
             eff_sl = piece_id_for(piece_index)
 
         target_phys_id = format_physical_bag_id(b["bakery_id"], eff_pk, eff_lf, eff_sl)
-        if raw_age is not None:
+        explicit_age_given = raw_age is not None
+        if explicit_age_given:
             eff_age = normalize_age_hours(raw_age)
         else:
+            unresolved_bags = set(self.unresolved_age_required_bags)
+            if target_phys_id in unresolved_bags:
+                # A bag previously refused for missing AGE_H MUST STILL require an explicit AGE_H
+                # on any bare rescan, regardless of batch switches, restarts, or other piece scans.
+                self._commit(
+                    "piece_selection_blocked_age_required",
+                    {
+                        "bag_id": target_phys_id,
+                        "batch_id": b["batch_id"],
+                        "verified_condition": str(b.get("verified_condition") or ""),
+                        "active_age_hours": float(self._state.get("active_age_hours", 0.0) or 0.0),
+                    },
+                )
+                raise MissingSpecimenAgeError(
+                    f"AGE_H is still required for previously refused specimen {target_phys_id!r}. "
+                    "Scan with explicit AGE_H (e.g. AGE_H=0/24/48/72)."
+                )
             existing_piece = self._state.get("pieces", {}).get(target_phys_id)
             if isinstance(existing_piece, Mapping):
                 # Re-selecting the SAME physical specimen keeps THAT specimen's own recorded age.
@@ -1641,6 +1675,7 @@ class HierarchicalCollectionStateMachine:
                 "slice_id": eff_sl,
                 "piece_index": piece_index,
                 "age_hours": eff_age,
+                "explicit_age": explicit_age_given,
             },
         )
         ident = self.active_identity()
