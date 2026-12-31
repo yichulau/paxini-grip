@@ -28,7 +28,7 @@ on:
           - request_changes
           - escalate
       actor:
-        description: "Verifier actor identifier"
+        description: "Verifier actor identifier (^[A-Za-z0-9._@-]+$)"
         required: false
         type: string
         default: "github-actions"
@@ -37,6 +37,16 @@ on:
         required: false
         type: string
         default: ""
+      expected_sha:
+        description: "Full 40-char hex commit SHA (required when verifier_role=independent_verifier)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Pass --dry-run to aevo-verify all (forces G6 INCOMPLETE so exercises cannot mint PASS)"
+        required: false
+        type: boolean
+        default: false
       g6_evidence_note:
         description: "Optional G6 review evidence note"
         required: false
@@ -44,7 +54,7 @@ on:
         default: ""
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.verifier_role || 'ci' }}
+  group: ${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}-{2}-{3}', github.workflow, github.ref, inputs.verifier_role || 'ci', github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: true
 
 permissions:
@@ -132,7 +142,7 @@ jobs:
           }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /? | Select-Object -First 3
 
-      - name: Resolve dynamic baseline ref and verifier identity
+      - name: Resolve dynamic baseline ref and validate verifier identity
         id: base
         shell: pwsh
         env:
@@ -141,7 +151,10 @@ jobs:
           INPUT_G6_VERDICT: ${{ inputs.g6_verdict }}
           INPUT_ACTOR: ${{ inputs.actor }}
           INPUT_AUTHOR_ACTOR: ${{ inputs.author_actor }}
+          INPUT_EXPECTED_SHA: ${{ inputs.expected_sha }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_G6_EVIDENCE_NOTE: ${{ inputs.g6_evidence_note }}
+          GITHUB_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -163,59 +176,13 @@ jobs:
           }
           $baseSha = (git rev-parse --verify "${baseRef}^{commit}").Trim()
           $candidateSha = (git rev-parse --verify "HEAD^{commit}").Trim()
-
-          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
-            $verifierRole = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERIFIER_ROLE)) { $env:INPUT_VERIFIER_ROLE.Trim() } else { "ci" }
-            $g6Verdict = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_G6_VERDICT)) { $env:INPUT_G6_VERDICT.Trim() } else { "none" }
-            $actor = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_ACTOR)) { $env:INPUT_ACTOR.Trim() } else { "github-actions" }
-            $authorActor = if ($null -ne $env:INPUT_AUTHOR_ACTOR) { $env:INPUT_AUTHOR_ACTOR.Trim() } else { "" }
-            $g6Note = if ($null -ne $env:INPUT_G6_EVIDENCE_NOTE) { $env:INPUT_G6_EVIDENCE_NOTE.Trim() } else { "" }
-          } else {
-            $verifierRole = "ci"
-            $g6Verdict = "none"
-            $actor = "github-actions"
-            $authorActor = ""
-            $g6Note = ""
-          }
-
-          if ($verifierRole -notin @("ci", "independent_verifier")) {
-            throw "Invalid verifier_role: $verifierRole"
-          }
-          if ($g6Verdict -notin @("none", "pass", "fail", "request_changes", "escalate")) {
-            throw "Invalid g6_verdict: $g6Verdict"
-          }
-          if ([string]::IsNullOrWhiteSpace($actor)) {
-            throw "actor must not be empty"
-          }
-
-          $g6EvidenceFile = ""
-          if ($verifierRole -eq "independent_verifier") {
-            if ([string]::IsNullOrWhiteSpace($authorActor)) {
-              throw "verifier_role=independent_verifier requires non-empty author_actor"
-            }
-            if ($actor.ToLowerInvariant() -eq $authorActor.ToLowerInvariant()) {
-              throw "verifier_role=independent_verifier requires actor ($actor) != author_actor ($authorActor)"
-            }
-            if (-not [string]::IsNullOrWhiteSpace($g6Note)) {
-              New-Item -ItemType Directory -Force -Path ".aevo-verify" | Out-Null
-              $g6EvidenceFile = ".aevo-verify/g6-evidence-note.txt"
-              Set-Content -Path $g6EvidenceFile -Value $g6Note -Encoding utf8
-            }
-          } elseif ($g6Verdict -ne "none") {
-            throw "g6_verdict=$g6Verdict is only permitted when verifier_role=independent_verifier"
-          }
-
           "base_ref=$baseRef" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "base_sha=$baseSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "candidate_sha=$candidateSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "verifier_role=$verifierRole" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "g6_verdict=$g6Verdict" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "actor=$actor" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "author_actor=$authorActor" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "g6_evidence_file=$g6EvidenceFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $env:CANDIDATE_SHA = $candidateSha
+
+          python scripts/aevo_dispatch_guard.py validate --repo-dir . --github-output "$env:GITHUB_OUTPUT"
 
           Write-Host "Resolved baseline: $baseRef ($baseSha) -> candidate: $candidateSha"
-          Write-Host "Verifier identity: role=$verifierRole actor=$actor author_actor=$authorActor g6_verdict=$g6Verdict"
           $dirty = git status --porcelain
           if ($dirty) {
             Write-Host $dirty
@@ -229,10 +196,17 @@ jobs:
           VERIFIER_ROLE: ${{ steps.base.outputs.verifier_role }}
           VERIFIER_ACTOR: ${{ steps.base.outputs.actor }}
           AUTHOR_ACTOR: ${{ steps.base.outputs.author_actor }}
+          SESSION_ID: ${{ steps.base.outputs.session_id }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $cliArgs = @("scripts/aevo-verify", "doctor", "--base", $env:BASE_REF, "--role", $env:VERIFIER_ROLE, "--actor", $env:VERIFIER_ACTOR)
+          $cliArgs = @(
+            "scripts/aevo-verify", "doctor",
+            "--base", $env:BASE_REF,
+            "--role", $env:VERIFIER_ROLE,
+            "--actor", $env:VERIFIER_ACTOR,
+            "--session-id", $env:SESSION_ID
+          )
           if (-not [string]::IsNullOrWhiteSpace($env:AUTHOR_ACTOR)) {
             $cliArgs += @("--author-actor", $env:AUTHOR_ACTOR)
           }
@@ -257,10 +231,19 @@ jobs:
           AUTHOR_ACTOR: ${{ steps.base.outputs.author_actor }}
           G6_VERDICT: ${{ steps.base.outputs.g6_verdict }}
           G6_EVIDENCE_FILE: ${{ steps.base.outputs.g6_evidence_file }}
+          SESSION_ID: ${{ steps.base.outputs.session_id }}
+          DRY_RUN: ${{ steps.base.outputs.dry_run }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $cliArgs = @("scripts/aevo-verify", "all", "--base", $env:BASE_REF, "--timeout", "1800", "--role", $env:VERIFIER_ROLE, "--actor", $env:VERIFIER_ACTOR)
+          $cliArgs = @(
+            "scripts/aevo-verify", "all",
+            "--base", $env:BASE_REF,
+            "--timeout", "1800",
+            "--role", $env:VERIFIER_ROLE,
+            "--actor", $env:VERIFIER_ACTOR,
+            "--session-id", $env:SESSION_ID
+          )
           if (-not [string]::IsNullOrWhiteSpace($env:AUTHOR_ACTOR)) {
             $cliArgs += @("--author-actor", $env:AUTHOR_ACTOR)
           }
@@ -270,8 +253,21 @@ jobs:
           if (-not [string]::IsNullOrWhiteSpace($env:G6_EVIDENCE_FILE)) {
             $cliArgs += @("--g6-evidence", $env:G6_EVIDENCE_FILE)
           }
-          $cliArgs += "--json"
-          python @cliArgs
+          if ($env:DRY_RUN -eq "true") {
+            $cliArgs += "--dry-run"
+            $cliArgs += "--json"
+            New-Item -ItemType Directory -Force -Path ".aevo-verify" | Out-Null
+            $dryOut = Join-Path (Get-Location) ".aevo-verify/dry-run-all-output.json"
+            $rawLines = & python @cliArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $rawText = ($rawLines -join "`n") + "`n"
+            Write-Host $rawText
+            [System.IO.File]::WriteAllText($dryOut, $rawText, [System.Text.UTF8Encoding]::new($false))
+            python scripts/aevo_dispatch_guard.py persist-dry-run --input-json $dryOut --repo-dir .
+          } else {
+            $cliArgs += "--json"
+            python @cliArgs
+          }
 
       - name: Validate generated verification receipts
         shell: pwsh
@@ -307,8 +303,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aevo-verify-receipts-${{ steps.base.outputs.candidate_sha || github.event.pull_request.head.sha || github.sha }}
-          path: .aevo-verify/receipts/*.json
+          name: ${{ steps.base.outputs.artifact_name || format('aevo-verify-receipts-{0}', github.event.pull_request.head.sha || github.sha) }}
+          path: |
+            .aevo-verify/receipts/*.json
+            .aevo-verify/g6-evidence-note.txt
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
