@@ -1,0 +1,99 @@
+=== A–E FIXED INDEX-TIP + MIDDLE-TIP (BY NAME) GPU ABLATION ===
+Start UTC: 2026-12-31T08:45:04.054318+00:00
+Python: 3.13.18 | PyTorch: 2.14.1+cu130 | CUDA: True
+GPU: NVIDIA L4 | VRAM: 23.66 GB
+Output dir: /content/paxini_ces_ws_d/ablation_ae | Epochs: 140 | EarlyStop patience: 25
+Loading audited strictly-by-name feature cache from /content/paxini_ces_ws_d/ablation_ae/features_byname_f5e872b4_v1.npz ...
+Manifest summary: {
+  "total_episodes": 2239,
+  "unique_specimen_ids": 2166,
+  "dataset_sha256_fingerprint": "4d410decd6f5ff8c3828c32efae8778ec3147a6d139d21775ba880c514a79f64",
+  "sensor_layout_counts": {
+    "Thumb-Tip|Index-Tip|Middle-Tip|Ring-Tip": 78,
+    "Index-Tip|Middle-Tip|Ring-Tip|Little-Tip": 2027,
+    "Index-Tip|Middle-Tip|Little-Tip": 134
+  },
+  "episodes_where_index_middle_is_not_01": 78,
+  "episodes_where_top2_equals_index_middle": 245
+}
+Split protocol: EXPLORATORY (pre-WS-B provisional 5-fold StratifiedGroupKFold by physical_specimen_id) | eval episodes=2239 | folds=5
+
+--- Running Candidate A: Frozen Shipped Gen 5 ---
+A DONE | 4F=0.9406 (F1=0.9425) | sim2F(I+M by-name)=0.8133 (F1=0.8125) | sim2F(top2)=0.9406 | naive01=0.8021 | OOD_FAR(I+M)=0.0366 | lat=5.0381ms
+  Forensic Thumb+Index+Middle+Ring subset: {'n': 78, 'g5_4f_acc': 1.0, 'g5_sim2f_top2_acc': 1.0, 'g5_naive01_thumb_index_acc': 0.4231, 'g5_true_index_middle_acc': 0.7436}
+
+--- Running Candidate B: B_strongest_top2 (mode=B_strongest_top2) | start=2026-12-31T08:45:50.290169+00:00 ---
+  [B fold1/5] ep  35/140 | train_loss=0.2714 | val_loss=0.9025 | best=0.8683@ep23 | elapsed=12.5s | eta=37.4s
+  [B fold2/5] ep  35/140 | train_loss=0.2694 | val_loss=0.9106 | best=0.9106@ep35 | elapsed=11.6s | eta=34.7s
+  [B fold3/5] ep  35/140 | train_loss=0.2709 | val_loss=1.0295 | best=0.9963@ep22 | elapsed=11.8s | eta=35.3s
+  [B fold3/5] ep  70/140 | train_loss=0.2570 | val_loss=0.9882 | best=0.9742@ep66 | elapsed=23.7s | eta=23.7s
+  [B fold3/5] ep 105/140 | train_loss=0.2547 | val_loss=0.9759 | best=0.9599@ep88 | elapsed=35.5s | eta=11.8s
+  [B fold4/5] ep  35/140 | train_loss=0.2698 | val_loss=0.9080 | best=0.9046@ep33 | elapsed=11.6s | eta=34.9s
+  [B fold4/5] ep  70/140 | train_loss=0.2570 | val_loss=0.8818 | best=0.8737@ep51 | elapsed=23.4s | eta=23.4s
+  [B fold5/5] ep  35/140 | train_loss=0.2684 | val_loss=0.8570 | best=0.8332@ep34 | elapsed=11.7s | eta=35.1s
+  [B final_all_eval] ep  35/140 | train_loss=0.2738 | val_loss=nan | best=inf@ep0 | elapsed=14.4s | eta=43.1s
+  [B final_all_eval] ep  70/140 | train_loss=0.2577 | val_loss=nan | best=inf@ep0 | elapsed=28.9s | eta=28.9s
+  [B final_all_eval] ep 105/140 | train_loss=0.2544 | val_loss=nan | best=inf@ep0 | elapsed=43.5s | eta=14.5s
+  [B final_all_eval] ep 140/140 | train_loss=0.2533 | val_loss=nan | best=inf@ep0 | elapsed=58.0s | eta=0.0s
+B DONE (197.13s) | 4F=0.7258 (F1=0.7243) | sim2F(I+M by-name)=0.5444 (F1=0.5355) | sim2F(top2)=0.6883 | parity=3.04e-06 | lat=5.2234ms
+
+--- Running Candidate C: C_fixed_index_middle (mode=C_fixed_im_only) | start=2026-12-31T08:49:07.421035+00:00 ---
+  [C fold1/5] ep  35/140 | train_loss=0.2835 | val_loss=1.0139 | best=0.9495@ep33 | elapsed=6.1s | eta=18.4s
+  [C fold1/5] ep  70/140 | train_loss=0.2609 | val_loss=0.9645 | best=0.9437@ep63 | elapsed=12.2s | eta=12.2s
+  [C fold2/5] ep  35/140 | train_loss=0.2792 | val_loss=1.0681 | best=1.0144@ep27 | elapsed=6.0s | eta=17.9s
+  [C fold2/5] ep  70/140 | train_loss=0.2610 | val_loss=1.0328 | best=1.0032@ep47 | elapsed=12.0s | eta=12.0s
+  [C fold3/5] ep  35/140 | train_loss=0.2771 | val_loss=0.9809 | best=0.9505@ep33 | elapsed=6.1s | eta=18.2s
+  [C fold3/5] ep  70/140 | train_loss=0.2605 | val_loss=0.9240 | best=0.9171@ep69 | elapsed=12.2s | eta=12.2s
+  [C fold4/5] ep  35/140 | train_loss=0.2779 | val_loss=0.9534 | best=0.9144@ep31 | elapsed=6.1s | eta=18.2s
+  [C fold5/5] ep  35/140 | train_loss=0.2784 | val_loss=0.9451 | best=0.9212@ep22 | elapsed=6.0s | eta=18.0s
+  [C final_all_eval] ep  35/140 | train_loss=0.2829 | val_loss=nan | best=inf@ep0 | elapsed=7.6s | eta=22.7s
+  [C final_all_eval] ep  70/140 | train_loss=0.2608 | val_loss=nan | best=inf@ep0 | elapsed=15.1s | eta=15.1s
+  [C final_all_eval] ep 105/140 | train_loss=0.2578 | val_loss=nan | best=inf@ep0 | elapsed=22.7s | eta=7.6s
+  [C final_all_eval] ep 140/140 | train_loss=0.2567 | val_loss=nan | best=inf@ep0 | elapsed=30.4s | eta=0.0s
+C DONE (98.89s) | 4F=0.4386 (F1=0.4292) | sim2F(I+M by-name)=0.6905 (F1=0.6897) | sim2F(top2)=0.4672 | parity=5.19e-06 | lat=5.3103ms
+
+--- Running Candidate D: D_random_missing_finger (mode=D_random_missing) | start=2026-12-31T08:50:46.311682+00:00 ---
+  [D fold1/5] ep  35/140 | train_loss=0.3049 | val_loss=1.1103 | best=1.0669@ep30 | elapsed=30.4s | eta=91.3s
+  [D fold2/5] ep  35/140 | train_loss=0.3028 | val_loss=1.1712 | best=1.0886@ep26 | elapsed=29.5s | eta=88.4s
+  [D fold3/5] ep  35/140 | train_loss=0.3041 | val_loss=1.1805 | best=1.1551@ep31 | elapsed=29.4s | eta=88.3s
+  [D fold3/5] ep  70/140 | train_loss=0.2690 | val_loss=1.1442 | best=1.1278@ep69 | elapsed=59.1s | eta=59.1s
+  [D fold3/5] ep 105/140 | train_loss=0.2601 | val_loss=1.1509 | best=1.1159@ep93 | elapsed=88.6s | eta=29.5s
+  [D fold4/5] ep  35/140 | train_loss=0.3049 | val_loss=1.0317 | best=1.0004@ep34 | elapsed=29.4s | eta=88.2s
+  [D fold5/5] ep  35/140 | train_loss=0.3027 | val_loss=1.0832 | best=1.0752@ep32 | elapsed=29.3s | eta=87.8s
+  [D final_all_eval] ep  35/140 | train_loss=0.3141 | val_loss=nan | best=inf@ep0 | elapsed=36.8s | eta=110.4s
+  [D final_all_eval] ep  70/140 | train_loss=0.2739 | val_loss=nan | best=inf@ep0 | elapsed=73.4s | eta=73.4s
+  [D final_all_eval] ep 105/140 | train_loss=0.2602 | val_loss=nan | best=inf@ep0 | elapsed=110.2s | eta=36.7s
+  [D final_all_eval] ep 140/140 | train_loss=0.2577 | val_loss=nan | best=inf@ep0 | elapsed=146.8s | eta=0.0s
+D DONE (463.24s) | 4F=0.7115 (F1=0.7071) | sim2F(I+M by-name)=0.5842 (F1=0.5785) | sim2F(top2)=0.6449 | parity=5.90e-06 | lat=5.0736ms
+
+--- Running Candidate E: E_combined_full_plus_im (mode=E_combined_full_plus_im) | start=2026-12-31T08:58:29.556383+00:00 ---
+  [E fold1/5] ep  35/140 | train_loss=0.2784 | val_loss=0.9178 | best=0.9178@ep35 | elapsed=11.8s | eta=35.4s
+  [E fold2/5] ep  35/140 | train_loss=0.2790 | val_loss=0.9455 | best=0.9381@ep23 | elapsed=11.7s | eta=35.0s
+  [E fold2/5] ep  70/140 | train_loss=0.2607 | val_loss=0.9456 | best=0.9239@ep59 | elapsed=23.4s | eta=23.4s
+  [E fold3/5] ep  35/140 | train_loss=0.2801 | val_loss=0.9808 | best=0.9709@ep33 | elapsed=11.7s | eta=35.0s
+  [E fold3/5] ep  70/140 | train_loss=0.2606 | val_loss=0.9581 | best=0.9453@ep53 | elapsed=23.4s | eta=23.4s
+  [E fold4/5] ep  35/140 | train_loss=0.2789 | val_loss=0.9099 | best=0.8948@ep26 | elapsed=11.7s | eta=35.2s
+  [E fold4/5] ep  70/140 | train_loss=0.2606 | val_loss=0.8813 | best=0.8806@ep51 | elapsed=23.7s | eta=23.7s
+  [E fold4/5] ep 105/140 | train_loss=0.2565 | val_loss=0.8825 | best=0.8665@ep81 | elapsed=35.5s | eta=11.8s
+  [E fold5/5] ep  35/140 | train_loss=0.2771 | val_loss=1.0158 | best=0.9962@ep31 | elapsed=11.7s | eta=35.2s
+  [E final_all_eval] ep  35/140 | train_loss=0.2802 | val_loss=nan | best=inf@ep0 | elapsed=14.5s | eta=43.4s
+  [E final_all_eval] ep  70/140 | train_loss=0.2619 | val_loss=nan | best=inf@ep0 | elapsed=29.0s | eta=29.0s
+  [E final_all_eval] ep 105/140 | train_loss=0.2569 | val_loss=nan | best=inf@ep0 | elapsed=43.4s | eta=14.5s
+  [E final_all_eval] ep 140/140 | train_loss=0.2543 | val_loss=nan | best=inf@ep0 | elapsed=57.8s | eta=0.0s
+E DONE (193.69s) | 4F=0.7066 (F1=0.7039) | sim2F(I+M by-name)=0.6798 (F1=0.6746) | sim2F(top2)=0.6128 | parity=1.67e-06 | lat=5.1201ms
+
+# PAXINI-CES-ML-001 — A–E Fixed `Index-Tip + Middle-Tip` (Strictly By Name) GPU Ablation (f5e872b4)
+- **Protocol:** EXPLORATORY (pre-WS-B provisional 5-fold StratifiedGroupKFold by physical_specimen_id)
+- **HF Revision:** `f5e872b406ffda029930e7fd7c828658adadd386` | **SHA-256 Fingerprint:** `4d410decd6f5ff8c3828c32efae8778ec3147a6d139d21775ba880c514a79f64`
+- **Episodes:** `2239` (`2166` unique specimen IDs) | **0 genuine 2F episodes — ALL 2F metrics below are `simulated 2F`**
+- **Best Fixed-Pair Candidate:** **`C` (`C_fixed_index_middle`)** -> exported to `best_fixed_pair_tacnet_v2.npz`
+
+| Cand | Strategy | 4F Joint / F1 | 4F 3-SKU / BlindFr / KnownFr | Simulated 2F (I+M by-name) Joint / F1 | Sim-2F (I+M) 3-SKU / BlindFr / KnownFr | Simulated 2F (Top-2) Joint / F1 | Sim-2F (I+M) ECE / Brier / NLL | CPU ms | Parity |
+|---|---|---|---|---|---|---|---|---|---|
+| **A** | A_frozen_gen5 | 0.9406 / 0.9425 | 0.9437 / 0.971 / 0.9763 | **0.8133 / 0.8125** | 0.849 / 0.8848 / 0.9245 | 0.9406 / 0.9432 | 0.046 / 0.2682 / 0.598 | 5.0381 | N/A (frozen) |
+| **B** | B_strongest_top2 | 0.7258 / 0.7243 | 0.7838 / 0.8339 / 0.8834 | **0.5444 / 0.5355** | 0.6414 / 0.7186 / 0.7937 | 0.6883 / 0.6837 | 0.1221 / 0.6303 / 1.3203 | 5.2234 | 3.04e-06 |
+| **C** | C_fixed_index_middle | 0.4386 / 0.4292 | 0.5529 / 0.6503 / 0.7432 | **0.6905 / 0.6897** | 0.7664 / 0.8017 / 0.8548 | 0.4672 / 0.4572 | 0.0211 / 0.4344 / 0.9204 | 5.3103 | 5.19e-06 |
+| **D** | D_random_missing_finger | 0.7115 / 0.7071 | 0.7758 / 0.8151 / 0.8776 | **0.5842 / 0.5785** | 0.6798 / 0.7423 / 0.8164 | 0.6449 / 0.6377 | 0.0613 / 0.5529 / 1.1486 | 5.0736 | 5.90e-06 |
+| **E** | E_combined_full_plus_im | 0.7066 / 0.7039 | 0.7794 / 0.8173 / 0.8745 | **0.6798 / 0.6746** | 0.753 / 0.7946 / 0.8589 | 0.6128 / 0.5929 | 0.0278 / 0.4522 / 0.9525 | 5.1201 | 1.67e-06 |
+
+A–E ABLATION COMPLETE! All results & artifacts saved under /content/paxini_ces_ws_d/ablation_ae

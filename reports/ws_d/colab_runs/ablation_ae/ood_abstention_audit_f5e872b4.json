@@ -1,0 +1,250 @@
+{
+  "real_non_bread_episodes_in_hf_f5e872b4": 0,
+  "qc_rejected_episodes_evaluated": 18,
+  "synthetic_empty_pinch_probes": 20,
+  "candidates": {
+    "A": {
+      "name": "A_frozen_gen5",
+      "ood_threshold": 21.3335,
+      "id_ood_metrics": {
+        "ood_threshold": 21.3335,
+        "id_false_alarm_rate_4f": 0.0103,
+        "id_false_alarm_rate_sim2f_im": 0.0366,
+        "id_false_alarm_rate_sim2f_top2": 0.0071,
+        "id_mahalanobis_p50_sim2f_im": 8.3665,
+        "id_mahalanobis_p95_sim2f_im": 20.76
+      },
+      "sim2f_im_accuracy_vs_coverage": {
+        "0.50": {
+          "coverage": 0.8883,
+          "acc": 0.8758,
+          "n_accepted": 1989
+        },
+        "0.60": {
+          "coverage": 0.8196,
+          "acc": 0.8981,
+          "n_accepted": 1835
+        },
+        "0.70": {
+          "coverage": 0.7575,
+          "acc": 0.921,
+          "n_accepted": 1696
+        },
+        "0.80": {
+          "coverage": 0.678,
+          "acc": 0.9466,
+          "n_accepted": 1518
+        },
+        "0.90": {
+          "coverage": 0.4431,
+          "acc": 0.9728,
+          "n_accepted": 992
+        }
+      },
+      "qc_rejected_ood_flag_rate": 0.1111,
+      "qc_rejected_reject_rate_ood_or_conf70": 0.7222,
+      "qc_rejected_reject_rate_ood_or_conf80": 0.7778,
+      "synthetic_empty_pinch_ood_flag_rate": 0.05,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf70": 0.1,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf80": 0.25,
+      "synthetic_empty_pinch_mean_conf": 0.8533,
+      "synthetic_empty_pinch_mean_maha_dist": 16.0487
+    },
+    "B": {
+      "name": "B_strongest_top2",
+      "ood_threshold": 6.7316,
+      "id_ood_metrics": {
+        "ood_threshold_unseen_p98": 6.7316,
+        "ood_far_4f_at_21_33": 0.0,
+        "ood_far_sim2f_im_at_21_33": 0.0,
+        "ood_far_4f_at_unseen_p98": 0.021,
+        "ood_far_sim2f_im_at_unseen_p98": 0.0192,
+        "ood_oof_p50_sim2f_im": 4.6381,
+        "ood_oof_p95_sim2f_im": 6.1371,
+        "ood_oof_p98_sim2f_im": 6.7206
+      },
+      "sim2f_im_accuracy_vs_coverage": {
+        "0.50": {
+          "coverage": 0.7378,
+          "acc": 0.6065,
+          "n_accepted": 1652
+        },
+        "0.60": {
+          "coverage": 0.6146,
+          "acc": 0.6381,
+          "n_accepted": 1376
+        },
+        "0.70": {
+          "coverage": 0.4752,
+          "acc": 0.6805,
+          "n_accepted": 1064
+        },
+        "0.80": {
+          "coverage": 0.3417,
+          "acc": 0.7412,
+          "n_accepted": 765
+        },
+        "0.90": {
+          "coverage": 0.1385,
+          "acc": 0.8194,
+          "n_accepted": 310
+        }
+      },
+      "qc_rejected_ood_flag_rate": 0.2778,
+      "qc_rejected_reject_rate_ood_or_conf70": 0.6667,
+      "qc_rejected_reject_rate_ood_or_conf80": 0.6667,
+      "synthetic_empty_pinch_ood_flag_rate": 1.0,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf70": 1.0,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf80": 1.0,
+      "synthetic_empty_pinch_mean_conf": 0.6142,
+      "synthetic_empty_pinch_mean_maha_dist": 9.9563
+    },
+    "C": {
+      "name": "C_fixed_index_middle",
+      "ood_threshold": 6.2843,
+      "id_ood_metrics": {
+        "ood_threshold_unseen_p98": 6.2843,
+        "ood_far_4f_at_21_33": 0.0,
+        "ood_far_sim2f_im_at_21_33": 0.0,
+        "ood_far_4f_at_unseen_p98": 0.0116,
+        "ood_far_sim2f_im_at_unseen_p98": 0.0286,
+        "ood_oof_p50_sim2f_im": 4.2604,
+        "ood_oof_p95_sim2f_im": 6.0044,
+        "ood_oof_p98_sim2f_im": 6.5014
+      },
+      "sim2f_im_accuracy_vs_coverage": {
+        "0.50": {
+          "coverage": 0.7892,
+          "acc": 0.7691,
+          "n_accepted": 1767
+        },
+        "0.60": {
+          "coverage": 0.6664,
+          "acc": 0.813,
+          "n_accepted": 1492
+        },
+        "0.70": {
+          "coverage": 0.5435,
+          "acc": 0.8603,
+          "n_accepted": 1217
+        },
+        "0.80": {
+          "coverage": 0.3962,
+          "acc": 0.9121,
+          "n_accepted": 887
+        },
+        "0.90": {
+          "coverage": 0.1952,
+          "acc": 0.9474,
+          "n_accepted": 437
+        }
+      },
+      "qc_rejected_ood_flag_rate": 0.1111,
+      "qc_rejected_reject_rate_ood_or_conf70": 0.3889,
+      "qc_rejected_reject_rate_ood_or_conf80": 0.6667,
+      "synthetic_empty_pinch_ood_flag_rate": 0.95,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf70": 1.0,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf80": 1.0,
+      "synthetic_empty_pinch_mean_conf": 0.4083,
+      "synthetic_empty_pinch_mean_maha_dist": 7.1422
+    },
+    "D": {
+      "name": "D_random_missing_finger",
+      "ood_threshold": 7.9209,
+      "id_ood_metrics": {
+        "ood_threshold_unseen_p98": 7.9209,
+        "ood_far_4f_at_21_33": 0.0,
+        "ood_far_sim2f_im_at_21_33": 0.0,
+        "ood_far_4f_at_unseen_p98": 0.0188,
+        "ood_far_sim2f_im_at_unseen_p98": 0.0214,
+        "ood_oof_p50_sim2f_im": 5.4696,
+        "ood_oof_p95_sim2f_im": 7.4608,
+        "ood_oof_p98_sim2f_im": 7.9273
+      },
+      "sim2f_im_accuracy_vs_coverage": {
+        "0.50": {
+          "coverage": 0.7267,
+          "acc": 0.6736,
+          "n_accepted": 1627
+        },
+        "0.60": {
+          "coverage": 0.5806,
+          "acc": 0.7285,
+          "n_accepted": 1300
+        },
+        "0.70": {
+          "coverage": 0.4426,
+          "acc": 0.7952,
+          "n_accepted": 991
+        },
+        "0.80": {
+          "coverage": 0.2841,
+          "acc": 0.8475,
+          "n_accepted": 636
+        },
+        "0.90": {
+          "coverage": 0.0572,
+          "acc": 0.9062,
+          "n_accepted": 128
+        }
+      },
+      "qc_rejected_ood_flag_rate": 0.1111,
+      "qc_rejected_reject_rate_ood_or_conf70": 0.5,
+      "qc_rejected_reject_rate_ood_or_conf80": 0.7222,
+      "synthetic_empty_pinch_ood_flag_rate": 0.95,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf70": 0.95,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf80": 0.95,
+      "synthetic_empty_pinch_mean_conf": 0.5068,
+      "synthetic_empty_pinch_mean_maha_dist": 12.859
+    },
+    "E": {
+      "name": "E_combined_full_plus_im",
+      "ood_threshold": 20.7943,
+      "id_ood_metrics": {
+        "ood_threshold_unseen_p98": 20.7943,
+        "ood_far_4f_at_21_33": 0.0143,
+        "ood_far_sim2f_im_at_21_33": 0.0147,
+        "ood_far_4f_at_unseen_p98": 0.0192,
+        "ood_far_sim2f_im_at_unseen_p98": 0.021,
+        "ood_oof_p50_sim2f_im": 9.3801,
+        "ood_oof_p95_sim2f_im": 18.0833,
+        "ood_oof_p98_sim2f_im": 20.9126
+      },
+      "sim2f_im_accuracy_vs_coverage": {
+        "0.50": {
+          "coverage": 0.7901,
+          "acc": 0.7535,
+          "n_accepted": 1769
+        },
+        "0.60": {
+          "coverage": 0.6784,
+          "acc": 0.79,
+          "n_accepted": 1519
+        },
+        "0.70": {
+          "coverage": 0.5686,
+          "acc": 0.8288,
+          "n_accepted": 1273
+        },
+        "0.80": {
+          "coverage": 0.4364,
+          "acc": 0.8639,
+          "n_accepted": 977
+        },
+        "0.90": {
+          "coverage": 0.1871,
+          "acc": 0.9236,
+          "n_accepted": 419
+        }
+      },
+      "qc_rejected_ood_flag_rate": 0.1111,
+      "qc_rejected_reject_rate_ood_or_conf70": 0.2222,
+      "qc_rejected_reject_rate_ood_or_conf80": 0.5,
+      "synthetic_empty_pinch_ood_flag_rate": 0.1,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf70": 0.1,
+      "synthetic_empty_pinch_reject_rate_ood_or_conf80": 0.15,
+      "synthetic_empty_pinch_mean_conf": 0.8394,
+      "synthetic_empty_pinch_mean_maha_dist": 14.4459
+    }
+  }
+}

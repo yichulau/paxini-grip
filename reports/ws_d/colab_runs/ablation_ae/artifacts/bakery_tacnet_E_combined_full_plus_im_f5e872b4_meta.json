@@ -1,0 +1,165 @@
+{
+  "schema": "paxini_tacnet_v2",
+  "architecture": "tacnet_v2_spatial",
+  "model_generation": 6,
+  "class_names": [
+    "croissant|verified_fresh",
+    "croissant|verified_stale",
+    "soft_bun|verified_fresh",
+    "soft_bun|verified_stale",
+    "white_sandwich_bread|verified_fresh",
+    "white_sandwich_bread|verified_stale"
+  ],
+  "display_names": {
+    "croissant|verified_fresh": "Fresh Croissant",
+    "croissant|verified_stale": "Stale Croissant",
+    "soft_bun|verified_fresh": "Fresh Soft Bun",
+    "soft_bun|verified_stale": "Stale Soft Bun",
+    "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread",
+    "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread"
+  },
+  "qa_status_map": {
+    "croissant|verified_fresh": "PASS",
+    "croissant|verified_stale": "REJECT",
+    "soft_bun|verified_fresh": "PASS",
+    "soft_bun|verified_stale": "REJECT",
+    "white_sandwich_bread|verified_fresh": "PASS",
+    "white_sandwich_bread|verified_stale": "REJECT"
+  },
+  "spoken_templates": {
+    "croissant|verified_fresh": "Fresh Croissant! {confidence_pct:.0f} percent sure \u2014 crisp flaky crust, pass.",
+    "croissant|verified_stale": "Stale Croissant! {confidence_pct:.0f} percent sure \u2014 reject.",
+    "soft_bun|verified_fresh": "Fresh Soft Bun! {confidence_pct:.0f} percent sure \u2014 springy crumb, pass.",
+    "soft_bun|verified_stale": "Stale Soft Bun! {confidence_pct:.0f} percent sure \u2014 hardened crumb, reject.",
+    "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 soft rebound, pass.",
+    "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 firm stale crumb, reject."
+  },
+  "total_episodes": 2239,
+  "holdout_accuracy": 0.6798,
+  "accuracy_history": [],
+  "ablation": {},
+  "metrics": {
+    "4f": {
+      "n": 2239,
+      "joint_6class_acc": 0.7066,
+      "joint_6class_macro_f1": 0.7039,
+      "blind_3sku_acc": 0.7794,
+      "blind_freshness_acc": 0.8173,
+      "known_sku_freshness_acc": 0.8745,
+      "nll": 0.8547,
+      "brier": 0.4032,
+      "ece": 0.0321,
+      "coverage_at_conf80": 0.4368,
+      "acc_at_conf80": 0.9213,
+      "accuracy_vs_coverage": {
+        "0.50": {
+          "coverage": 0.8044,
+          "acc": 0.7923,
+          "n_accepted": 1801
+        },
+        "0.60": {
+          "coverage": 0.6936,
+          "acc": 0.8339,
+          "n_accepted": 1553
+        },
+        "0.70": {
+          "coverage": 0.5793,
+          "acc": 0.8782,
+          "n_accepted": 1297
+        },
+        "0.80": {
+          "coverage": 0.4368,
+          "acc": 0.9213,
+          "n_accepted": 978
+        },
+        "0.90": {
+          "coverage": 0.1983,
+          "acc": 0.955,
+          "n_accepted": 444
+        }
+      }
+    },
+    "simulated_2f_index_middle_byname": {
+      "n": 2239,
+      "joint_6class_acc": 0.6798,
+      "joint_6class_macro_f1": 0.6746,
+      "blind_3sku_acc": 0.753,
+      "blind_freshness_acc": 0.7946,
+      "known_sku_freshness_acc": 0.8589,
+      "nll": 0.9525,
+      "brier": 0.4522,
+      "ece": 0.0278,
+      "coverage_at_conf80": 0.4364,
+      "acc_at_conf80": 0.8639,
+      "accuracy_vs_coverage": {
+        "0.50": {
+          "coverage": 0.7901,
+          "acc": 0.7535,
+          "n_accepted": 1769
+        },
+        "0.60": {
+          "coverage": 0.6784,
+          "acc": 0.79,
+          "n_accepted": 1519
+        },
+        "0.70": {
+          "coverage": 0.5686,
+          "acc": 0.8288,
+          "n_accepted": 1273
+        },
+        "0.80": {
+          "coverage": 0.4364,
+          "acc": 0.8639,
+          "n_accepted": 977
+        },
+        "0.90": {
+          "coverage": 0.1871,
+          "acc": 0.9236,
+          "n_accepted": 419
+        }
+      }
+    },
+    "simulated_2f_strongest_top2": {
+      "n": 2239,
+      "joint_6class_acc": 0.6128,
+      "joint_6class_macro_f1": 0.5929,
+      "blind_3sku_acc": 0.7017,
+      "blind_freshness_acc": 0.7633,
+      "known_sku_freshness_acc": 0.8187,
+      "nll": 1.1149,
+      "brier": 0.5304,
+      "ece": 0.0748,
+      "coverage_at_conf80": 0.3854,
+      "acc_at_conf80": 0.8378,
+      "accuracy_vs_coverage": {
+        "0.50": {
+          "coverage": 0.7794,
+          "acc": 0.6934,
+          "n_accepted": 1745
+        },
+        "0.60": {
+          "coverage": 0.6543,
+          "acc": 0.7406,
+          "n_accepted": 1465
+        },
+        "0.70": {
+          "coverage": 0.5257,
+          "acc": 0.7791,
+          "n_accepted": 1177
+        },
+        "0.80": {
+          "coverage": 0.3854,
+          "acc": 0.8378,
+          "n_accepted": 863
+        },
+        "0.90": {
+          "coverage": 0.1492,
+          "acc": 0.9012,
+          "n_accepted": 334
+        }
+      }
+    },
+    "temperature": 1.2049,
+    "ood_threshold_unseen_p98": 20.7943
+  }
+}
