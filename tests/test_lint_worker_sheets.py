@@ -433,3 +433,247 @@ def test_missing_baseline_fails_closed(tmp_path):
     report = lint_worker_sheets.run_lint(repo_root=repo)
     assert report["ok"] is False
     assert any("Missing lint baseline file" in e for e in report["errors"])
+
+
+def test_m1_css_nesting_scope_container_and_unknown_at_rules_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1. CSS nesting `.n { .x { color: #abcdef } }` fails closed
+    sheet.write_text(src.replace("</style>", "  .n { .x { color: #abcdef; } }\n</style>"), encoding="utf-8")
+    rep_nest = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_nest["ok"] is False
+    assert any(nv["rule"] == "unsupported-css-construct" for nv in rep_nest["new_violations"]), rep_nest["new_violations"]
+
+    # 2. @container and @scope are parsed & linted (not skipped)
+    sheet.write_text(
+        src.replace(
+            "</style>",
+            "  @container (min-width: 100px) { .meta { background: #123456; } }\n"
+            "  @scope (.page) { .meta { border-color: #654321; } }\n</style>",
+        ),
+        encoding="utf-8",
+    )
+    rep_at = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_at["ok"] is False
+    details = [nv["detail"] for nv in rep_at["new_violations"] if nv["rule"] == "undeclared-color"]
+    assert any("#123456" in d for d in details), details
+    assert any("#654321" in d for d in details), details
+
+    # 3. Unrecognised block at-rule fails closed
+    sheet.write_text(
+        src.replace("</style>", "  @keyframes fade { from { color: #abcdef; } }\n</style>"),
+        encoding="utf-8",
+    )
+    rep_unk = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_unk["ok"] is False
+    assert any(
+        nv["rule"] == "unsupported-css-construct" and "@keyframes" in nv["detail"]
+        for nv in rep_unk["new_violations"]
+    ), rep_unk["new_violations"]
+
+
+def test_m2_extra_color_props_html_attrs_alpha_and_opacity_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1. -webkit-text-fill-color, border-block-start, border-inline-end, filter: drop-shadow(...)
+    sheet.write_text(
+        src.replace(
+            ".meta {",
+            ".meta { -webkit-text-fill-color: #ffecb3; border-block-start: 1px solid #123456; "
+            "border-inline-end: 1px solid lightyellow; filter: drop-shadow(0 2px 4px #654321); ",
+        ),
+        encoding="utf-8",
+    )
+    rep_props = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_props["ok"] is False
+    new_v = rep_props["new_violations"]
+    assert any(nv["rule"] == "low-contrast-text" and nv["selector"] == ".meta" for nv in new_v), new_v
+    assert any(nv["rule"] == "undeclared-color" and "border-block-start: #123456" == nv["detail"] for nv in new_v), new_v
+    assert any(nv["rule"] == "undeclared-color" and "border-inline-end: #ffffe0" == nv["detail"] for nv in new_v), new_v
+    assert any(nv["rule"] == "undeclared-color" and "filter: #654321" == nv["detail"] for nv in new_v), new_v
+
+    # 2. HTML bgcolor= and <font color=>
+    sheet.write_text(
+        src.replace('<div class="meta">', '<div class="meta" bgcolor="#123456"><font color="#654321">x</font>'),
+        encoding="utf-8",
+    )
+    rep_html = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_html["ok"] is False
+    assert any(nv["rule"] == "undeclared-color" and "bgcolor: #123456" == nv["detail"] for nv in rep_html["new_violations"])
+    assert any(nv["rule"] == "undeclared-color" and "color: #654321" == nv["detail"] for nv in rep_html["new_violations"])
+
+    # 3. Partial alpha rgba(17,17,17,0.15) and #11111120 fail BOTH token and contrast checks
+    sheet.write_text(src.replace(".say b.ok { color: #1d7a43; }", ".say b.ok { color: rgba(17, 17, 17, 0.15); }"), encoding="utf-8")
+    rep_rgba = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_rgba["ok"] is False
+    assert any(nv["rule"] == "undeclared-color" and "alpha=0.15" in nv["detail"] for nv in rep_rgba["new_violations"])
+    assert any(nv["rule"] == "low-contrast-text" and nv["selector"] == ".say b.ok" for nv in rep_rgba["new_violations"])
+
+    sheet.write_text(src.replace(".say b.ok { color: #1d7a43; }", ".say b.ok { color: #11111120; }"), encoding="utf-8")
+    rep_hex8 = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_hex8["ok"] is False
+    assert any(nv["rule"] == "undeclared-color" and "alpha=" in nv["detail"] for nv in rep_hex8["new_violations"])
+    assert any(nv["rule"] == "low-contrast-text" and nv["selector"] == ".say b.ok" for nv in rep_hex8["new_violations"])
+
+    # 4. CSS opacity and SVG fill-opacity fail contrast check
+    sheet.write_text(src.replace(".meta {", ".meta { opacity: 0.15; "), encoding="utf-8")
+    rep_op = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_op["ok"] is False
+    assert any(nv["rule"] == "low-contrast-text" and nv["selector"] == ".meta" for nv in rep_op["new_violations"])
+
+    sheet.write_text(
+        src.replace('<text x="182" y="113"', '<text x="182" y="113" fill-opacity="0.15"'),
+        encoding="utf-8",
+    )
+    rep_fop = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_fop["ok"] is False
+    assert any(nv["rule"] == "low-contrast-text" and "HIJAU = SIAP" in nv["selector"] for nv in rep_fop["new_violations"])
+
+
+def test_l1_font_shorthand_percent_vw_calc_var_fail_closed(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    for bad_font in (
+        "font: 50% sans-serif;",
+        "font: 2vw sans-serif;",
+        "font: calc(6px + 1px) sans-serif;",
+        "font: var(--fs) sans-serif;",
+        "font: bold calc(6px + 1px)/1.2 sans-serif;",
+    ):
+        sheet.write_text(src.replace(".meta {", f".meta {{ {bad_font} "), encoding="utf-8")
+        rep = lint_worker_sheets.run_lint(repo_root=repo)
+        assert rep["ok"] is False, bad_font
+        assert any(nv["rule"] == "undeclared-font-size" for nv in rep["new_violations"]), (bad_font, rep["new_violations"])
+
+
+def test_l2_cascade_specificity_important_attr_inherited_bg_and_svg_currentcolor_tspan(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    sheet = repo / ID_SHEET_REL
+    src = sheet.read_text(encoding="utf-8")
+
+    # 1. Text colour inherited into a child with a different dark background
+    sheet.write_text(
+        src.replace("</style>", "  .dark-child { background: #10262c; }\n</style>").replace(
+            '<div class="meta">', '<div class="dark-child">inherited dark text</div>\n  <div class="meta">'
+        ),
+        encoding="utf-8",
+    )
+    rep_inh = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_inh["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#111111 on #10262c" in nv["detail"]
+        for nv in rep_inh["new_violations"]
+    ), rep_inh["new_violations"]
+
+    # 2. Specificity beats source order (#dark-id before .meta still applies #10262c background)
+    sheet.write_text(
+        src.replace("<style>", "<style>\n  #dark-meta { background: #10262c; }").replace(
+            ".meta {", ".meta { background: #fff; "
+        ).replace('<div class="meta">', '<div id="dark-meta" class="meta">'),
+        encoding="utf-8",
+    )
+    rep_spec = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_spec["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#444444 on #10262c" in nv["detail"]
+        for nv in rep_spec["new_violations"]
+    ), rep_spec["new_violations"]
+
+    # 3. !important beats later source-order declaration
+    sheet.write_text(
+        src.replace(
+            "</style>",
+            "  .meta { background: #10262c !important; }\n  .meta { background: #fff; }\n</style>",
+        ),
+        encoding="utf-8",
+    )
+    rep_imp = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_imp["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#444444 on #10262c" in nv["detail"]
+        for nv in rep_imp["new_violations"]
+    ), rep_imp["new_violations"]
+
+    # 4. Attribute selector background applied to contrast
+    sheet.write_text(
+        src.replace("</style>", '  [data-dark="1"] { background: #10262c; }\n</style>').replace(
+            '<div class="meta">', '<div data-dark="1">dark attr text</div>\n  <div class="meta">'
+        ),
+        encoding="utf-8",
+    )
+    rep_attr = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_attr["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "#111111 on #10262c" in nv["detail"]
+        for nv in rep_attr["new_violations"]
+    ), rep_attr["new_violations"]
+
+    # 5. SVG fill="currentColor" resolves inherited CSS colour (low contrast #ffecb3 on #ffffff)
+    sheet.write_text(
+        src.replace("</style>", "  .cc-wrap { color: #ffecb3; background: #10262c; }\n</style>").replace(
+            '<div class="meta">',
+            '<div class="cc-wrap"><svg viewBox="0 0 100 30"><rect x="0" y="0" width="100" height="30" fill="#ffffff"/>'
+            '<text x="10" y="20" font-size="10" fill="currentColor">hello</text></svg></div>\n  <div class="meta">',
+        ),
+        encoding="utf-8",
+    )
+    rep_cc = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_cc["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "text('hello')" in nv["selector"] and "#ffecb3 on #ffffff" in nv["detail"]
+        for nv in rep_cc["new_violations"]
+    ), rep_cc["new_violations"]
+
+    # 6. SVG <tspan> text contrast & percentage font-size checked
+    sheet.write_text(
+        src.replace(
+            '<text x="182" y="113" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="900" text-anchor="middle" fill="#1d7a43">HIJAU = SIAP</text>',
+            '<text x="182" y="113" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="900" text-anchor="middle" fill="#1d7a43">HIJAU = SIAP'
+            '<tspan fill="#ffecb3" font-size="50%">sub</tspan></text>',
+        ),
+        encoding="utf-8",
+    )
+    rep_ts = lint_worker_sheets.run_lint(repo_root=repo)
+    assert rep_ts["ok"] is False
+    assert any(
+        nv["rule"] == "low-contrast-text" and "tspan('sub')" in nv["selector"]
+        for nv in rep_ts["new_violations"]
+    ), rep_ts["new_violations"]
+    assert any(
+        nv["rule"] == "undeclared-font-size" and "50%" in nv["detail"]
+        for nv in rep_ts["new_violations"]
+    ), rep_ts["new_violations"]
+
+
+def test_l3_abbreviated_write_flags_rejected_by_cli_and_g4_guard(tmp_path):
+    repo = _stage_repo_fixture(tmp_path)
+    bpath = repo / ".aevo" / "worker-sheets-lint-baseline.json"
+    orig_bytes = bpath.read_bytes()
+
+    for abbr in ("--write", "--write-base", "--write-b"):
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "lint_worker_sheets.py"), "--repo-root", str(repo), abbr],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 2, (abbr, res.returncode, res.stdout, res.stderr)
+        assert bpath.read_bytes() == orig_bytes
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / ".github" / "workflows" / "aevo-verification.yml", wf_dir / "aevo-verification.yml")
+    for abbr in ("--write", "--write-base"):
+        manifest = json.loads((REPO_ROOT / ".aevo-verify.json").read_text(encoding="utf-8"))
+        manifest["mandatory_invariants"][1]["command"] = f"python scripts/lint_worker_sheets.py {abbr}"
+        (tmp_path / ".aevo-verify.json").write_text(json.dumps(manifest), encoding="utf-8")
+        errs = verify_paxini_gates.check_verification_config_invariant(tmp_path)
+        assert any("--write" in e for e in errs), (abbr, errs)
+        assert any("exact G4 command" in e for e in errs), (abbr, errs)
+

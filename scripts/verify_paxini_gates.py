@@ -48,7 +48,7 @@ FORBIDDEN_COMMAND_PATTERNS: Sequence[tuple[str, re.Pattern[str]]] = (
     ("|| exit 0", re.compile(r"\|\|\s*exit\s+0\b", re.IGNORECASE)),
     ("; true", re.compile(r";\s*true\b", re.IGNORECASE)),
     ("--no-verify", re.compile(r"--no-verify\b", re.IGNORECASE)),
-    ("--write-baseline", re.compile(r"--write-baseline\b", re.IGNORECASE)),
+    ("--write-baseline / abbreviated --write flag", re.compile(r"(?:^|\s)--write(?:[a-z0-9_-]*)(?:=|\s|$)", re.IGNORECASE)),
 )
 
 
