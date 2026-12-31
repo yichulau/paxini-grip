@@ -139,7 +139,7 @@ Across all three gloves, the dominant physical/algorithmic mechanism behind `inc
 
 ## 2. Quarantine Proposal (Read-Only — Nothing Deleted)
 
-Full episode-level SHA-256 manifest saved to [`quarantine_episodes_manifest.csv`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/quarantine_episodes_manifest.csv) and session summary to [`quarantine_proposal.csv`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/quarantine_proposal.csv).
+Full episode-level SHA-256 manifest saved to [`quarantine_episodes_manifest.csv`](quarantine_episodes_manifest.csv) and session summary to [`quarantine_proposal.csv`](quarantine_proposal.csv).
 
 | Tier | Action | Scope (Device / Shift / Session / Layout) | Count | Reason |
 | :--- | :--- | :--- | ---: | :--- |
@@ -152,7 +152,7 @@ Full episode-level SHA-256 manifest saved to [`quarantine_episodes_manifest.csv`
 | **CLEAN_KEEP** | Eligible verified 4-sensor clean `GOLD` | `glove_win_02` (`20261228`: 35, `20261229`: 459, `20261230`: 657, `20261231`: 64) = **1,215**; `glove_win_01` (`20261228`: 27); `glove_win_03` (`20261228`: 4) | **1,246** | Verified 4-sensor layout, `GOLD`, clean unloaded tail `< 0.45 N`, clean calibration epoch. |
 
 ### Can Collection Continue on Healthy Devices?
-- **Conditional YES — ONLY after upgrading to PR #25 AND passing the 3-minute Short Pilot (`pilot_checker.py` == `PASS`).**
+- **Historical statement, superseded.** Collection must not resume on a conditional software result. Physical hardware validation is NONE so far. Do not call glove_win_02 healthy until a physical pilot passes the authoritative 10-15 pinch protocol.
 - None of the three gloves (`glove_win_01`, `glove_win_02`, `glove_win_03`) should run a full shift on the currently deployed pre-PR #25 builds: `glove_win_01` and `glove_win_03` are still on **2026-12-28 pre-`fbc738f` builds** (causing `86.9%` movement-artefact rejections on `glove_win_03` and `38.9%` IR on `glove_win_01`), and `glove_win_02` has the **49.1% IR spike on 2026-12-31** plus intermittent `Index-Tip` / `Ring-Tip` cable drops.
 - Once PR #25 is merged, rebuilt, and installed on healthy stations (bringing the 4-sensor named pre-shift gate, `SensorHealthMonitor` unbounded drift/stuck-baseline alerts, calibrated-wrench QC, and localized `quality_incomplete_release` guidance), **a glove may resume collection only after it passes the authoritative pilot: 10-15 accepted pinches and stop at 15, at most 3 per specimen, all four named sensors functioning, zero QC failures, complete release on every pinch, and a fresh remote upload check. Stop immediately on any warning and call the supervisor. Never recalibrate. Physical hardware validation is NONE so far, and glove_win_02 is not healthy until a physical pilot passes.** Inspect `glove_win_02`'s `Ring-Tip` and `Index-Tip` FPC connectors and strap tightness before its pilot.
 
@@ -160,10 +160,12 @@ Full episode-level SHA-256 manifest saved to [`quarantine_episodes_manifest.csv`
 
 ## 3. Short Pilot Protocol & Automated Pass/Fail Checker Dry Run
 
-- **Authoritative pilot protocol (Bahasa Indonesia + English):** [`PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md)
-- **Zero-Relaxation Automatic Pass/Fail Checker:** [`pilot_checker.py`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/pilot_checker.py) — uses unmodified `paxini_grip.episode_qc.QCConfig` + `evaluate_episode_qc` + `VERIFIED_FOUR_SENSOR_LAYOUTS` (by sensor NAME), requires zero new commands from workers, and verifies remote ingestion arrival (`--remote-snapshot`, `--remote-manifest`, or `--hf-repo`).
+- **Authoritative pilot protocol (Bahasa Indonesia + English):** [`PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md`](PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md)
+- **Zero-Relaxation Automatic Pass/Fail Checker:** [`pilot_checker.py`](pilot_checker.py) — uses unmodified `paxini_grip.episode_qc.QCConfig` + `evaluate_episode_qc` + `VERIFIED_FOUR_SENSOR_LAYOUTS` (by sensor NAME), requires zero new commands from workers, and verifies remote arrival only by a fresh download of the live Hugging Face revision, newer than the pre-pilot revision. `--remote-snapshot` and `--remote-manifest` always fail.
 
 ### Dry-Run Results on Existing Recorded Data (`pilot_checker_dry_run.json`)
+
+**Historical dry run, superseded.** These rows used the old checker, including `min_episodes=5` and a cached snapshot as remote proof. The 6-episode PASS below is not a current pass. The current checker requires 10-15 accepted GOLD pinches and a fresh remote download.
 
 | Dry-Run Case | Input Archive / Slice | Unique Eps | Verdict | Failed Gates | Remote Arrival (`7_remote_ingestion_arrival`) |
 | :--- | :--- | ---: | :---: | :--- | :--- |
@@ -254,5 +256,5 @@ Based strictly on `.github/workflows/build-windows-installer.yml`, `packaging/wi
    ```
    - Ensure each station's provisioned `expected_fingers` matches its physical 4-sensor glove layout (and if any laptop was still on legacy `0.1.0-209ee3b` repo config, re-run `provision-worker` per `ADMIN_PROVISIONING.md` Section 6 with `--dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz`).
 6. **Run the 3-minute Short Pilot + `pilot_checker.py` gate BEFORE starting a full shift:**
-   - Forward the Bahasa Indonesia draft in [`PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md) to workers.
+   - Forward the authoritative protocol in [`PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md`](PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md) to workers.
    - Run `pilot_checker.py` on the uploaded pilot shift zip; authorize the full shift **only** when `verdict == "PASS"`.

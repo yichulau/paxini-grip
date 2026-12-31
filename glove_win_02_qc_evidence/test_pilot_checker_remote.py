@@ -111,3 +111,67 @@ def test_missing_hash_fails(monkeypatch, tmp_path: Path):
     assert result["passed"] is False
     assert result["found_unique_hashes"] == 0
     assert result["missing_hashes"] == ["0" * 64]
+
+
+def _hash_of(payload: bytes) -> str:
+    return pc.compute_raw_tactile_sha256_from_npz(io.BytesIO(payload))
+
+
+def _install_remote(monkeypatch, remote_zip: Path, live_date: str, pre_date: str, live: str = "live"):
+    class Resp:
+        def __init__(self, data: bytes):
+            self.data = data
+        def read(self):
+            return self.data
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=60):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "/commits/" + live in url:
+            return Resp(json.dumps([{"id": live, "date": live_date}]).encode())
+        if "/commits/pre" in url:
+            return Resp(json.dumps([{"id": "pre", "date": pre_date}]).encode())
+        if "/api/datasets/" in url:
+            return Resp(json.dumps({"sha": live, "siblings": [{"rfilename": "shifts/pilot.zip"}]}).encode())
+        return Resp(remote_zip.read_bytes())
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+
+def test_matching_hash_on_newer_revision_passes(monkeypatch, tmp_path: Path):
+    payload = _npz_bytes()
+    remote_zip = tmp_path / "remote.zip"
+    _zip_with_npz(remote_zip, payload)
+    _install_remote(monkeypatch, remote_zip, "2027-01-01T00:00:00.000Z", "2026-12-31T00:00:00.000Z")
+    digest = _hash_of(payload)
+    result = pc._fresh_hf_remote_check([digest], hf_repo="example/repo", pre_pilot_revision="pre")
+    assert result["passed"] is True
+    assert result["found_unique_hashes"] == 1
+    assert result["independent_of_local_cache"] is True
+    assert Path(result["download_dir"]).name.startswith("paxini_pilot_remote_")
+
+
+def test_older_revision_fails(monkeypatch, tmp_path: Path):
+    payload = _npz_bytes()
+    remote_zip = tmp_path / "remote.zip"
+    _zip_with_npz(remote_zip, payload)
+    _install_remote(monkeypatch, remote_zip, "2026-12-30T00:00:00.000Z", "2026-12-31T00:00:00.000Z")
+    result = pc._fresh_hf_remote_check([_hash_of(payload)], hf_repo="example/repo", pre_pilot_revision="pre")
+    assert result["passed"] is False
+    assert "not newer" in result["detail"]
+
+
+def test_layout_filter_does_not_hide_other_layouts(tmp_path: Path):
+    zpath = tmp_path / "mixed.zip"
+    payload = _npz_bytes()
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("episodes/a_meta.json", json.dumps({"finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"]}))
+        zf.writestr("episodes/a.npz", payload)
+        zf.writestr("episodes/b_meta.json", json.dumps({"finger_names": ["Index-Tip", "Middle-Tip", "Little-Tip"]}))
+        zf.writestr("episodes/b.npz", payload)
+    kept, _ = pc._load_episodes_from_zip(zpath, layout_filter="Index-Tip|Middle-Tip|Ring-Tip|Little-Tip")
+    assert len(kept) == 2

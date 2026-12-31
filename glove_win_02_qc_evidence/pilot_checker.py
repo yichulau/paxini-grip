@@ -64,8 +64,7 @@ def _load_episodes_from_zip(zip_path: Path, *, layout_filter: Optional[str] = No
                 continue
             meta = json.loads(zf.read(mf))
             fnames = list(meta.get("finger_names") or (meta.get("finger_configuration") or {}).get("finger_names") or [])
-            if layout_filter and "|".join(fnames) != layout_filter:
-                continue
+            # --layout must not hide episodes. A non-matching layout stays in the evaluation.
             episodes.append({
                 "source": f"{zip_path.name}::{mf}",
                 "zip_path": str(zip_path),
@@ -89,8 +88,7 @@ def _load_episodes_from_dir(dir_path: Path, *, layout_filter: Optional[str] = No
             continue
         meta = json.loads(mf.read_text(encoding="utf-8"))
         fnames = list(meta.get("finger_names") or (meta.get("finger_configuration") or {}).get("finger_names") or [])
-        if layout_filter and "|".join(fnames) != layout_filter:
-            continue
+        # --layout must not hide episodes. A non-matching layout stays in the evaluation.
         episodes.append({
             "source": str(mf.relative_to(dir_path)),
             "zip_path": None,
