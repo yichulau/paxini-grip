@@ -1,3 +1,5 @@
+> During the pre-shift pilot, the authoritative pilot protocol takes precedence. On any warning, stop immediately and call the supervisor. Never recalibrate.
+
 # Paxini Grip — Worker Quick Guide (1 page)
 
 > 🇮🇩 **Bahasa Indonesia:** [`worker_quick_guide_id.md`](worker_quick_guide_id.md) · PDF 1 halaman:
@@ -37,7 +39,7 @@ flowchart LR
 | :---: | :--- | :--- |
 | 🟢 Green | Connected / Ready / Sample recorded / Synced | Keep going |
 | 🔵 Blue | Working (calibrating, syncing) or next instruction | Follow the big instruction |
-| 🟡 Amber | Warning: reconnecting, drift warning, queued offline, rejected sample | Read the amber line, then try again |
+| 🟡 Amber | Warning: reconnecting, drift warning, queued offline, rejected sample | During the pilot: stop immediately and call the supervisor. Do not recalibrate. |
 | 🔴 Red | Glove disconnected, recalibration required, no batch selected, error | See below; ask a supervisor if it stays red |
 | ⚪ Grey | Saved on this computer only (no cloud configured) | Nothing — data is safe |
 
@@ -47,11 +49,11 @@ flowchart LR
 | :--- | :--- |
 | **Please connect your glove.** / **Reconnecting** | Re-seat the glove USB cable for 2 seconds. The app reconnects by itself. |
 | **Please release the bread.** + *Pressure detected* | Open your hand completely, put the bread down, keep still. |
-| **Recalibration refused: the glove is under pressure** | Release the bread first, then click **Recalibrate** (or press **R** in terminal) again. |
+| **Recalibration refused: the glove is under pressure** | Stop immediately and call the supervisor. Do not recalibrate. |
 | **Hand moved during calibration** | Hold your hand open and still for one second. |
 | **A fingertip sensor is missing** / *Sensor problem* | Check the glove cables are clicked in. Tell your supervisor if it repeats. |
 | **Sensor baseline has drifted** (amber *Drift warning*) | Stop immediately and call the supervisor. Do not recalibrate. |
-| **The pinch was too light / too short / too hard / one fingertip** | Just pinch the same specimen again — nothing was counted. |
+| **The pinch was too light / too short / too hard / one fingertip** | During the pilot: stop immediately and call the supervisor. Do not recalibrate. |
 | **Scan the batch QR code** / *No batch selected* | Click **Next task** (`.app` mode with preassigned `batch_tasks.json`), or scan the rack tag in a focused terminal (`paxini-grip worker`). Pinches without a batch are not saved. |
 | **Batch code not recognised** / *conflicts with the verified batch record* | Do not guess — call your supervisor. |
 | **Batch complete!** | Click **Next task** for the next preassigned rack (or scan the next rack tag in terminal mode). |
