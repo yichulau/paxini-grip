@@ -1,6 +1,6 @@
 # Four-Finger to Two-Finger Domain Bridging Analysis (WS-D Train + Independent Val)
 
-- **Generated UTC:** `2026-12-31T13:35:19.350914+00:00`
+- **Generated UTC:** `2026-12-31T14:15:11.722776+00:00`
 - **Dataset Revision:** `f5e872b406ffda029930e7fd7c828658adadd386`
 - **Split Manifest SHA-256:** `2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282`
 - **Splits Analyzed:** `train, independent_val` (`n = 1365` episodes; `{'independent_val': 475, 'train': 890}`)

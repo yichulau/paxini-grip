@@ -948,6 +948,7 @@ class Native2FCollectionStore:
         self._specimen_planned_target: Dict[str, Dict[str, Any]] = {}
         self._specimen_locked_meta: Dict[str, Dict[str, Any]] = {}
         self._specimen_accepted_count: Dict[str, int] = {}
+        self._specimen_max_pinch_index: Dict[str, int] = {}
         self._episode_counter_by_role: Dict[str, int] = {
             SPLIT_ROLE_COLLECTION: 0,
             SPLIT_ROLE_EVAL: 0,
@@ -985,6 +986,11 @@ class Native2FCollectionStore:
                 else:
                     self._episode_counter_by_role[role] += 1
 
+                # Track max pinch_index across ALL episodes (voided + active) so pinch_index never repeats
+                ep_pidx = int(ep.get("pinch_index", 0) or 0)
+                if ep_pidx > self._specimen_max_pinch_index.get(sid, 0):
+                    self._specimen_max_pinch_index[sid] = ep_pidx
+
                 if bool(ep.get("voided", False)):
                     continue
 
@@ -1010,6 +1016,15 @@ class Native2FCollectionStore:
 
     def accepted_count_for_specimen(self, specimen_id: str) -> int:
         return int(self._specimen_accepted_count.get(str(specimen_id), 0))
+
+    def next_pinch_index_for_specimen(self, specimen_id: str) -> int:
+        """Return next strictly monotonic, unique ``pinch_index`` for ``specimen_id`` (never repeats after void)."""
+        return int(self._specimen_max_pinch_index.get(str(specimen_id), 0)) + 1
+
+    def specimen_locked_provenance(self, specimen_id: str) -> Optional[Dict[str, Any]]:
+        """Return saved label/batch/bakery metadata for an in-progress specimen, or ``None``."""
+        meta = self._specimen_locked_meta.get(str(specimen_id))
+        return dict(meta) if meta is not None else None
 
     def total_accepted(self, split_role: Optional[str] = None) -> int:
         if split_role is not None:
@@ -1192,21 +1207,65 @@ class Native2FCollectionStore:
         utc_now = datetime.now(timezone.utc).isoformat()
 
         if act == "void":
+            after_snapshot = {**before_snapshot, "voided": True}
+        else:
+            # Validate EVERYTHING (GT, split role, target specimen split ownership, consistency, max-3) BEFORE any write!
+            gt = validate_explicit_ground_truth(new_ground_truth)
+            if gt.split_role != target_role:
+                raise SplitSeparationError(
+                    f"Cannot relabel episode {episode_id!r} from split_role={target_role!r} to {gt.split_role!r}."
+                )
+            target_sid = gt.physical_specimen_id.strip()
+            existing_target_role = self._specimen_role_map.get(target_sid)
+            if existing_target_role is not None and existing_target_role != target_role:
+                raise SplitSeparationError(
+                    f"Refusing to relabel episode {episode_id!r} onto specimen {target_sid!r}: "
+                    f"specimen belongs to split_role={existing_target_role!r}, not {target_role!r}."
+                )
+            self._check_specimen_consistency(gt, exclude_episode_id=str(episode_id))
+            old_sid = str(ep_entry["physical_specimen_id"])
+            is_active_ep = not bool(ep_entry.get("voided", False))
+            if is_active_ep and target_sid != old_sid:
+                target_active_count = sum(
+                    1
+                    for ep in self.episodes_by_role[target_role]
+                    if ep["episode_id"] != str(episode_id)
+                    and not bool(ep.get("voided", False))
+                    and str(ep["physical_specimen_id"]) == target_sid
+                )
+                if target_active_count >= self.max_pinches_per_specimen:
+                    raise MaxPinchesExceededError(
+                        f"Cannot relabel episode {episode_id!r} onto specimen {target_sid!r}: "
+                        f"target specimen already has {target_active_count}/{self.max_pinches_per_specimen} accepted pinches."
+                    )
+            new_pinch_index = (
+                self.next_pinch_index_for_specimen(target_sid)
+                if target_sid != old_sid
+                else int(ep_entry.get("pinch_index", 1))
+            )
+            after_snapshot = {
+                "voided": bool(ep_entry.get("voided", False)),
+                "physical_specimen_id": target_sid,
+                "ground_truth_kind": gt.ground_truth_kind,
+                "ground_truth_label": gt.label,
+                "negative_category": gt.negative_category,
+                "batch_id": gt.batch_id,
+                "bakery": gt.bakery,
+                "grip": gt.grip,
+                "pinch_index": new_pinch_index,
+            }
+
+        # All validations passed — now apply mutations and write atomically
+        if act == "void":
             ep_entry["voided"] = True
             ep_entry["void_reason"] = clean_reason
             ep_entry["voided_at_utc"] = utc_now
             ep_meta["voided"] = True
             ep_meta["void_reason"] = clean_reason
             ep_meta["voided_at_utc"] = utc_now
-            after_snapshot = {**before_snapshot, "voided": True}
         else:
-            gt = validate_explicit_ground_truth(new_ground_truth)
-            if gt.split_role != target_role:
-                raise SplitSeparationError(
-                    f"Cannot relabel episode {episode_id!r} from split_role={target_role!r} to {gt.split_role!r}."
-                )
-            self._check_specimen_consistency(gt, exclude_episode_id=str(episode_id))
-            ep_entry["physical_specimen_id"] = gt.physical_specimen_id
+            ep_entry["physical_specimen_id"] = after_snapshot["physical_specimen_id"]
+            ep_entry["pinch_index"] = after_snapshot["pinch_index"]
             ep_entry["ground_truth_kind"] = gt.ground_truth_kind
             ep_entry["ground_truth_label"] = gt.label
             ep_entry["negative_category"] = gt.negative_category
@@ -1214,7 +1273,8 @@ class Native2FCollectionStore:
             ep_entry["bakery"] = gt.bakery
             ep_entry["grip"] = gt.grip
             ep_entry["label_entry_mode"] = gt.label_entry_mode
-            ep_meta["physical_specimen_id"] = gt.physical_specimen_id
+            ep_meta["physical_specimen_id"] = after_snapshot["physical_specimen_id"]
+            ep_meta["pinch_index"] = after_snapshot["pinch_index"]
             ep_meta["ground_truth"] = gt.to_dict()
             ep_meta["ground_truth_kind"] = gt.ground_truth_kind
             ep_meta["ground_truth_label"] = gt.label
@@ -1223,16 +1283,6 @@ class Native2FCollectionStore:
             ep_meta["bakery"] = gt.bakery
             ep_meta["grip"] = gt.grip
             ep_meta["label_entry_mode"] = gt.label_entry_mode
-            after_snapshot = {
-                "voided": bool(ep_entry.get("voided", False)),
-                "physical_specimen_id": gt.physical_specimen_id,
-                "ground_truth_kind": gt.ground_truth_kind,
-                "ground_truth_label": gt.label,
-                "negative_category": gt.negative_category,
-                "batch_id": gt.batch_id,
-                "bakery": gt.bakery,
-                "grip": gt.grip,
-            }
 
         audit_rec = {
             "audit_seq": len(self.audit_log) + 1,
@@ -1302,14 +1352,15 @@ class Native2FCollectionStore:
         # 2. Enforce strict specimen consistency against planned target & earlier non-voided pinches
         self._check_specimen_consistency(gt)
 
-        # 3. Enforce hard max-3-pinches per physical specimen (non-voided)
+        # 3. Enforce hard max-3-pinches per physical specimen (non-voided) & monotonic unique pinch_index
         prev_count = self.accepted_count_for_specimen(sid)
         if prev_count >= self.max_pinches_per_specimen:
             raise MaxPinchesExceededError(
                 f"Specimen {sid!r} already has {prev_count}/{self.max_pinches_per_specimen} accepted pinches. "
                 f"Max {self.max_pinches_per_specimen} accepted pinches per physical specimen is strictly enforced."
             )
-        pinch_index = prev_count + 1
+        accepted_pinch_number = prev_count + 1
+        pinch_index = self.next_pinch_index_for_specimen(sid)
 
         # 4. Strict by-name sensor keying (invariant to hardware sensor ordering)
         keyed = key_recording_arrays_by_sensor_name(
@@ -1375,6 +1426,7 @@ class Native2FCollectionStore:
             "device_id": np.array(resolved_device),
             "grip": np.array(gt.grip),
             "pinch_index": np.array(pinch_index, dtype=np.int64),
+            "accepted_pinch_number": np.array(accepted_pinch_number, dtype=np.int64),
             "split_role": np.array(role),
             "dataset_role": np.array(dataset_role),
             "exclude_from_training": np.array(True),
@@ -1432,6 +1484,7 @@ class Native2FCollectionStore:
             },
             "physical_specimen_id": sid,
             "pinch_index": int(pinch_index),
+            "accepted_pinch_number": int(accepted_pinch_number),
             "max_pinches_per_specimen": int(self.max_pinches_per_specimen),
             "batch_id": gt.batch_id,
             "bakery": gt.bakery,
@@ -1481,7 +1534,8 @@ class Native2FCollectionStore:
 
         self._episode_counter_by_role[role] = next_num
         self._specimen_role_map[sid] = role
-        self._specimen_accepted_count[sid] = pinch_index
+        self._specimen_accepted_count[sid] = accepted_pinch_number
+        self._specimen_max_pinch_index[sid] = max(self._specimen_max_pinch_index.get(sid, 0), pinch_index)
         self._specimen_locked_meta[sid] = {
             "ground_truth_kind": gt.ground_truth_kind,
             "label": gt.label,
@@ -1505,6 +1559,7 @@ class Native2FCollectionStore:
             "assigned_split": None,
             "physical_specimen_id": sid,
             "pinch_index": int(pinch_index),
+            "accepted_pinch_number": int(accepted_pinch_number),
             "batch_id": gt.batch_id,
             "bakery": gt.bakery,
             "operator": gt.operator,
@@ -1682,6 +1737,7 @@ def prompt_native_2f_pinch_review(
     last_negative_batch_id: str = "",
     last_negative_source: str = "",
     last_grip: str = "index_middle_pinch",
+    specimen_provenance_lookup: Optional[Callable[[str], Optional[Mapping[str, Any]]]] = None,
     input_fn: Callable[[str], str] = input,
     print_fn: Callable[..., None] = print,
 ) -> Tuple[str, Optional[ExplicitGroundTruth], Optional[str]]:
@@ -1781,8 +1837,14 @@ def prompt_native_2f_pinch_review(
                 break
             print_fn("  Physical specimen ID is required.", flush=True)
 
-        # 3. Batch ID & Bakery/Source — strictly separated between bread and negatives!
-        if gt_kind == "bread_6class":
+        # 3. Batch ID & Bakery/Source — pre-fill from in-progress specimen on resume; strictly separated bread vs negative!
+        specimen_prev = specimen_provenance_lookup(specimen_id) if specimen_provenance_lookup is not None else None
+        if specimen_prev is not None and str(specimen_prev.get("ground_truth_kind", "")) == gt_kind:
+            prev_batch = str(specimen_prev.get("batch_id") or "")
+            prev_source = str(specimen_prev.get("bakery") or "")
+            source_prompt_label = "Bakery provenance" if gt_kind == "bread_6class" else "Negative object source / location"
+            source_example = "e.g. TiongBahruBakery" if gt_kind == "bread_6class" else "e.g. LabBenchNegatives"
+        elif gt_kind == "bread_6class":
             prev_batch = last_bread_batch_id
             prev_source = last_bread_bakery
             source_prompt_label = "Bakery provenance"
@@ -2162,6 +2224,23 @@ def run_native_2f_collection(
         last_neg_source = ""
         last_grip = str(grip or "index_middle_pinch")
 
+        # On resume, pre-fill batch & bakery/source from the in-progress specimen (or most recent matching episode)
+        if store.resumed:
+            next_slot = store.next_planned_slot(split_role)
+            if next_slot is not None:
+                in_prog = store.specimen_locked_provenance(next_slot.specimen_id)
+                if in_prog is not None:
+                    if in_prog.get("ground_truth_kind") == "bread_6class":
+                        if not last_bread_batch:
+                            last_bread_batch = str(in_prog.get("batch_id") or "")
+                        if not last_bread_bakery:
+                            last_bread_bakery = str(in_prog.get("bakery") or "")
+                    else:
+                        if not last_neg_batch:
+                            last_neg_batch = str(in_prog.get("batch_id") or "")
+                        if not last_neg_source:
+                            last_neg_source = str(in_prog.get("bakery") or "")
+
         def _handle_captured_episode(ep_data: Dict[str, Any]) -> bool:
             nonlocal last_bread_batch, last_bread_bakery, last_neg_batch, last_neg_source, last_grip
             planned = store.next_planned_slot(split_role)
@@ -2180,6 +2259,7 @@ def run_native_2f_collection(
                     last_negative_batch_id=last_neg_batch,
                     last_negative_source=last_neg_source,
                     last_grip=last_grip,
+                    specimen_provenance_lookup=store.specimen_locked_provenance,
                     input_fn=input_fn,
                     print_fn=print_fn,
                 )
@@ -2238,9 +2318,14 @@ def run_native_2f_collection(
                     last_neg_source = gt.bakery
                 last_grip = gt.grip
                 saved_records.append(saved)
+                pinch_desc = (
+                    f"accepted {saved['accepted_pinch_number']}/{store.max_pinches_per_specimen}, pinch #{saved['pinch_index']}"
+                    if saved["pinch_index"] != saved["accepted_pinch_number"]
+                    else f"pinch {saved['pinch_index']}/{store.max_pinches_per_specimen}"
+                )
                 print_fn(
                     f"  [SAVED {saved['episode_id']}] specimen={saved['physical_specimen_id']} "
-                    f"(pinch {saved['pinch_index']}/{store.max_pinches_per_specimen}) | "
+                    f"({pinch_desc}) | "
                     f"gt={saved['ground_truth_label']}"
                     + (f":{saved['negative_category']}" if saved["negative_category"] else "")
                     + f" | view={saved['view_type']} | file={saved['npz_path']}",

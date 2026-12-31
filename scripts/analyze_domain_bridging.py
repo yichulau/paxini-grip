@@ -198,14 +198,19 @@ def load_ws_d_train_val_biomechanics(
 
     records_list = list(found_records.values())
     summary = summarize_four_finger_coupling(records_list)
+    try:
+        manifest_display = resolved_manifest.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        manifest_display = str(split_manifest_path)
+    scanned_root_display = f"<HF_SNAPSHOT:{Path(hf_snapshot_dir).name}>/shifts"
     return {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "dataset_revision": part.get("hf_revision", "f5e872b406ffda029930e7fd7c828658adadd386"),
-        "split_manifest": str(resolved_manifest),
+        "split_manifest": manifest_display,
         "split_manifest_sha256": actual_split_sha,
         "allowed_splits": list(allowed_splits),
         "io_audit": {
-            "scanned_root": str(shifts_root),
+            "scanned_root": scanned_root_display,
             "opened_date_dirs": sorted(opened_date_dirs),
             "zip_archives_opened": zip_archives_opened,
             "npz_members_hashed_for_guard": npz_members_hashed,

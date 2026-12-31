@@ -341,7 +341,8 @@ def test_max_3_pinches_and_specimen_consistency_and_void_relabel(tmp_path: Path)
     assert raw_npz_3.exists()  # raw file NEVER deleted!
     assert store.accepted_count_for_specimen("N2F-COL-CROIS-FR-S01") == 2
 
-    # Now replacement pinch 3 succeeds cleanly (and gets a fresh episode_id n2f_col_0004)
+    # Note 2: Replacement pinch gets unique monotonic pinch_index=4 (never repeats 3!),
+    # while accepted_pinch_number=3 tracks non-voided quota!
     saved_repl = store.save_accepted_pinch(
         timestamps_s=ts,
         tactile_taxels=tax,
@@ -352,7 +353,89 @@ def test_max_3_pinches_and_specimen_consistency_and_void_relabel(tmp_path: Path)
         calibration_and_tare_state={"calibrated_at_start": True},
     )
     assert saved_repl["episode_id"] == "n2f_col_0004"
-    assert saved_repl["pinch_index"] == 3
+    assert saved_repl["pinch_index"] == 4
+    assert saved_repl["accepted_pinch_number"] == 3
+    assert store.accepted_count_for_specimen("N2F-COL-CROIS-FR-S01") == 3
+
+    # Note 1: Relabel validation runs BEFORE any write (cross-split & target max-3 leave meta/manifest untouched)
+    other_gt = ExplicitGroundTruth(
+        ground_truth_kind="bread_6class",
+        label="croissant|verified_fresh",
+        negative_category=None,
+        physical_specimen_id="N2F-COL-CROIS-FR-S02",
+        batch_id="B20261231-YC-01",
+        bakery="ArtisanBakerySG",
+        grip="index_middle_pinch",
+        split_role=SPLIT_ROLE_COLLECTION,
+        operator="YC",
+        label_entry_mode="digit_1_6",
+    )
+    s2_ep = store.save_accepted_pinch(
+        timestamps_s=ts,
+        tactile_taxels=tax,
+        resultant_wrench=wr,
+        finger_names=["Index-Tip", "Middle-Tip"],
+        contact_metrics=met,
+        ground_truth=other_gt,
+        calibration_and_tare_state={"calibrated_at_start": True},
+    )
+    meta_before = Path(s2_ep["meta_path"]).read_text(encoding="utf-8")
+    manifest_before = (tmp_path / "n2f" / "collection" / "manifest.json").read_text(encoding="utf-8")
+
+    # 1a. Refused relabel onto an eval specimen (even with split_role="collection") leaves files unchanged
+    with pytest.raises(SplitSeparationError):
+        store.void_or_relabel_episode(
+            s2_ep["episode_id"],
+            action="relabel",
+            reason="wrong_split_target",
+            new_ground_truth=ExplicitGroundTruth(
+                ground_truth_kind="bread_6class",
+                label="croissant|verified_fresh",
+                negative_category=None,
+                physical_specimen_id="N2F-EVAL-CROIS-FR-S01",
+                batch_id="B20261231-YC-01",
+                bakery="ArtisanBakerySG",
+                grip="index_middle_pinch",
+                split_role=SPLIT_ROLE_COLLECTION,
+                label_entry_mode="digit_1_6",
+            ),
+        )
+    assert Path(s2_ep["meta_path"]).read_text(encoding="utf-8") == meta_before
+    assert (tmp_path / "n2f" / "collection" / "manifest.json").read_text(encoding="utf-8") == manifest_before
+
+    # 1b. Refused relabel onto target specimen already at max-3 leaves files unchanged
+    with pytest.raises(MaxPinchesExceededError):
+        store.void_or_relabel_episode(
+            s2_ep["episode_id"],
+            action="relabel",
+            reason="move_to_full_specimen",
+            new_ground_truth=gt,  # N2F-COL-CROIS-FR-S01 already has 3 accepted pinches!
+        )
+    assert Path(s2_ep["meta_path"]).read_text(encoding="utf-8") == meta_before
+    assert (tmp_path / "n2f" / "collection" / "manifest.json").read_text(encoding="utf-8") == manifest_before
+
+    # 1c. Valid relabel onto an eligible specimen (<3 pinches) succeeds & appends audit trail
+    s3_gt = ExplicitGroundTruth(
+        ground_truth_kind="bread_6class",
+        label="croissant|verified_fresh",
+        negative_category=None,
+        physical_specimen_id="N2F-COL-CROIS-FR-S03",
+        batch_id="B20261231-YC-01",
+        bakery="ArtisanBakerySG",
+        grip="index_middle_pinch",
+        split_role=SPLIT_ROLE_COLLECTION,
+        label_entry_mode="digit_1_6",
+    )
+    relabel_audit = store.void_or_relabel_episode(
+        s2_ep["episode_id"],
+        action="relabel",
+        reason="misread_specimen_sticker",
+        new_ground_truth=s3_gt,
+    )
+    assert relabel_audit["action"] == "relabel"
+    assert relabel_audit["after"]["physical_specimen_id"] == "N2F-COL-CROIS-FR-S03"
+    assert store.accepted_count_for_specimen("N2F-COL-CROIS-FR-S02") == 0
+    assert store.accepted_count_for_specimen("N2F-COL-CROIS-FR-S03") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -857,12 +940,13 @@ def test_resumability_across_restarts_and_plan_mismatch_warning(tmp_path: Path):
         if slot4["ground_truth_kind"] == "negative_control"
         else slot4["target_label"]
     )
+    # Note 3: On restart, in-progress specimen's saved batch & bakery are pre-filled as 'ok' defaults!
     inputs_run2 = [
         "a",
         "4",
         "ok",
-        "B20261231-YC-01",
-        "TiongBahruBakery",
+        "ok",  # pre-filled from resumed in-progress specimen: B20261231-YC-01!
+        "ok",  # pre-filled from resumed in-progress specimen: TiongBahruBakery!
         "1",
         "y",
         "a",
@@ -888,6 +972,8 @@ def test_resumability_across_restarts_and_plan_mismatch_warning(tmp_path: Path):
     assert res2["saved_count"] == 2
     assert res2["total_accepted_in_split"] == 4
     assert res2["saved_episodes"][0]["physical_specimen_id"] == first_specimen
+    assert res2["saved_episodes"][0]["batch_id"] == "B20261231-YC-01"
+    assert res2["saved_episodes"][0]["bakery"] == "TiongBahruBakery"
     assert res2["saved_episodes"][0]["pinch_index"] == 3
     assert res2["saved_episodes"][1]["physical_specimen_id"] != first_specimen
     assert res2["saved_episodes"][1]["pinch_index"] == 1
@@ -1104,3 +1190,18 @@ def test_biomechanics_and_native_vs_derived_comparison_min_n_guard():
     assert full_comp["overall"]["domain_classifier"]["status"] == "ok"
     assert full_comp["overall"]["domain_classifier"]["logreg_roc_auc"] >= 0.90
     assert "2F grip on the 4F glove" in full_comp["confounding_and_control_plan"]["disentangling_control"]
+
+
+def test_committed_report_repo_relative_paths_and_docs_void_command():
+    # Note 6: Committed domain-bridging JSON must store repo-relative split_manifest & zero author absolute paths
+    report_json_path = REPO_ROOT / "reports" / "domain_bridging" / "four_to_two_finger_analysis_f5e872b4.json"
+    raw_txt = report_json_path.read_text(encoding="utf-8")
+    data = json.loads(raw_txt)
+    assert data["split_manifest"] == "reports/ws_d/round2_verified/splits/partition_6class_conservative_f5e872b4.json"
+    assert "/Users/" not in raw_txt
+    assert "t3/worktrees" not in raw_txt
+
+    # Note 7: Docs void example must be self-contained with cd into /Users/yclau/Desktop/paxini-grip-native2f
+    docs_txt = (REPO_ROOT / "docs" / "native_2f_collection.md").read_text(encoding="utf-8")
+    assert "cd /Users/yclau/Desktop/paxini-grip-native2f && " in docs_txt
+    assert "--void-episode n2f_col_0003" in docs_txt

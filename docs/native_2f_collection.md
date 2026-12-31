@@ -58,10 +58,7 @@ cd /Users/yclau/Desktop/paxini-grip-native2f && /Users/yclau/Desktop/paxini-grip
    - Before saving: enter `r` and provide the reason (e.g. `slipped`, `partial_contact`, `too_light`, `wrong_spot`). Discarded pinches are logged in `plan_manifest.json` and do **not** consume your 3-pinch quota.
    - After saving: void an erroneous episode without deleting the raw `.npz` file:
      ```bash
-     /Users/yclau/Desktop/paxini-grip/.venv/bin/python -m paxini_grip.cli collect-native-2f \
-         --out-dir data/native_2f_collection \
-         --void-episode n2f_col_0003 \
-         --audit-reason "wrong specimen picked up"
+     cd /Users/yclau/Desktop/paxini-grip-native2f && /Users/yclau/Desktop/paxini-grip/.venv/bin/python -m paxini_grip.cli collect-native-2f --out-dir data/native_2f_collection --void-episode n2f_col_0003 --audit-reason "wrong specimen picked up"
      ```
 8. **Keep eval specimens strictly separate:** Never touch eval specimens during collection, and never reuse collection specimens in `--split-role eval`. The runner hard-blocks mixing any specimen ID across `collection/` and `eval/`.
 

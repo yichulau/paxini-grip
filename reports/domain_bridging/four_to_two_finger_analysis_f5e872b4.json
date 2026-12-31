@@ -1,14 +1,14 @@
 {
-  "generated_at_utc": "2026-12-31T13:35:19.350914+00:00",
+  "generated_at_utc": "2026-12-31T14:15:11.722776+00:00",
   "dataset_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
-  "split_manifest": "/Users/yclau/.t3/worktrees/paxini-grip/feat-native-2f-collecti-f1aa07f011169c7a/reports/ws_d/round2_verified/splits/partition_6class_conservative_f5e872b4.json",
+  "split_manifest": "reports/ws_d/round2_verified/splits/partition_6class_conservative_f5e872b4.json",
   "split_manifest_sha256": "2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282",
   "allowed_splits": [
     "train",
     "independent_val"
   ],
   "io_audit": {
-    "scanned_root": "/Users/yclau/.cache/paxini-hf-shared/datasets--YiChuLau--paxini-paper-bag-tactile-91hz/snapshots/f5e872b406ffda029930e7fd7c828658adadd386/shifts",
+    "scanned_root": "<HF_SNAPSHOT:f5e872b406ffda029930e7fd7c828658adadd386>/shifts",
     "opened_date_dirs": [
       "2026-12-29",
       "2026-12-30"
