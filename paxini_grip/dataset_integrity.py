@@ -1707,3 +1707,587 @@ def render_ws_b4_markdown(report: Mapping[str, Any]) -> str:
         ])
 
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# YC Provenance Categories A-E & Non-Destructive Correction Manifest
+# ---------------------------------------------------------------------------
+
+CORRECTION_MANIFEST_SCHEMA = "paxini_ws_b2_correction_manifest_v1"
+
+PROVENANCE_CATEGORY_DEFINITIONS: Dict[str, Dict[str, str]] = {
+    "A": {
+        "name": "Verified Multi-Batch Clean 4F",
+        "policy_action": "eligible_primary_clean_4f",
+        "description": (
+            "Clean 4-finger B20261229-LAPTOPV2-* GOLD recordings belonging to classes with >= 2 "
+            "independent production batches and unique (non-duplicate) physical_specimen_id."
+        ),
+    },
+    "B": {
+        "name": "Single-Batch Clean 4F (Chronological/Embargo Isolation)",
+        "policy_action": "eligible_with_single_batch_caveat_collect_more_batches",
+        "description": (
+            "Clean 4-finger B20261229-LAPTOPV2-* GOLD recordings in classes with only 1 clean batch "
+            "at rev f5e872b4 (soft_bun|verified_stale, white_sandwich_bread|verified_fresh); isolated "
+            "via chronological contiguous blocks + embargo buffers pending >= 2 new batches."
+        ),
+    },
+    "C": {
+        "name": "Clean 4F Same-Device Duplicate Specimen ID (Kept Atomic)",
+        "policy_action": "keep_atomic_group_and_annotate_duplicate_id",
+        "description": (
+            "Clean 4-finger B20261229-LAPTOPV2-* GOLD recordings whose physical_specimen_id appears "
+            "> 1 time in GOLD (same-device counter collision or 3F->4F resume overlap, plus legacy-schema "
+            "ep_0799). Never deleted; forced atomic inside one split with non-destructive schema/ID overlay."
+        ),
+    },
+    "D": {
+        "name": "Hardware-Confounded 3F Missing Ring-Tip (Quarantined)",
+        "policy_action": "quarantine_hardware_confound_3f",
+        "description": (
+            "GOLD 3-finger recordings (Index-Tip, Middle-Tip, Little-Tip; Ring-Tip absent) in "
+            "B20261229-LAPTOPV2-WHITE-STALE-R1. 100% map to one class (white_sandwich_bread|verified_stale), "
+            "creating a deterministic hardware-failure shortcut; quarantined non-destructively."
+        ),
+    },
+    "E": {
+        "name": "Dec 28 Un-Namespaced / Colliding / Label-Disputed (Quarantined)",
+        "policy_action": "quarantine_do_not_train_or_eval",
+        "description": (
+            "GOLD recordings from the un-namespaced B20261228-* schedule (recorded Dec 28 and Dec 29 "
+            "morning before commit b9afec2). Exhibit cross-device specimen ID collisions (60 IDs), "
+            "pre-hardware-tare/pre-QC-fix sensor regime, non-canonical Thumb-Tip layout, and severe "
+            "empirical label disagreement (e.g. B20261228-SOFT-STALE Dec 29 showing 80% freshness inversion)."
+        ),
+    },
+}
+
+
+def build_provenance_and_correction_manifest(
+    gold_episodes: Sequence[Mapping[str, Any]],
+    manifest_6class: Mapping[str, Any],
+    *,
+    hf_revision: str,
+    immutable_manifest_path: Optional[Path] = None,
+    upstream_corrections: Sequence[Mapping[str, Any]] = (),
+    legacy_format_gold_shas: Iterable[str] = (),
+) -> Dict[str, Any]:
+    """Classify 100% of GOLD recordings into YC Provenance Categories A-E and emit a non-destructive correction manifest.
+
+    Guarantees:
+      - Zero raw files deleted and zero raw ground-truth labels silently overwritten.
+      - Mutually exclusive, collectively exhaustive A-E assignment over all GOLD shift recordings.
+      - Cross-references the immutable 6-class partition manifest by path and SHA-256 without modifying it.
+    """
+    # Map sha -> partition split name from immutable Manifest A
+    sha_to_split: Dict[str, str] = {}
+    for split_name, rows in (manifest_6class.get("splits") or {}).items():
+        for row in rows:
+            sha_to_split[str(row["raw_tactile_sha256"])] = str(split_name)
+
+    # Identify multi-batch vs single-batch clean 4F classes
+    clean_4f_batches_by_cls: Dict[str, Set[str]] = defaultdict(set)
+    sid_counts: Counter[str] = Counter()
+    for r in gold_episodes:
+        sid = str(r.get("physical_specimen_id") or "")
+        if sid:
+            sid_counts[sid] += 1
+        if str(r.get("batch_id") or "").startswith("B20261229") and int(r.get("n_fingers") or 0) == 4:
+            clean_4f_batches_by_cls[str(r["joint_class"])].add(str(r["batch_id"]))
+
+    multi_batch_classes = {cls for cls, bs in clean_4f_batches_by_cls.items() if len(bs) >= 2}
+    legacy_sha_set = {str(s).strip().lower() for s in legacy_format_gold_shas}
+
+    category_counts: Counter[str] = Counter()
+    category_by_class: Dict[str, Counter[str]] = defaultdict(Counter)
+    category_by_split: Dict[str, Counter[str]] = defaultdict(Counter)
+    records_overlay: List[Dict[str, Any]] = []
+
+    for r in sorted(gold_episodes, key=lambda x: (str(x.get("recorded_at_utc") or ""), str(x["raw_tactile_sha256"]))):
+        sha = str(r["raw_tactile_sha256"])
+        bid = str(r.get("batch_id") or "")
+        day = str(r.get("first_date_dir") or "")
+        sid = str(r.get("physical_specimen_id") or "")
+        n_f = int(r.get("n_fingers") or len(r.get("finger_names") or []))
+        jcls = str(r["joint_class"])
+
+        flags: List[str] = []
+        if bid.startswith("B20261228") or day == "2026-12-28":
+            cat = "E"
+            flags.extend(_classify_dec28_dispute_reasons(r))
+            if sid and sid_counts[sid] > 1:
+                flags.append("cross_device_or_duplicate_specimen_id")
+            atomic_group = f"quarantine_dec28::{bid}::{r.get('device_id', '')}::{sid}"
+        elif n_f != 4:
+            cat = "D"
+            flags.append("3f_missing_ring_tip_100pct_single_class_confound")
+            if sid and sid_counts[sid] > 1:
+                flags.append("duplicate_specimen_id_across_3f_and_4f")
+            atomic_group = f"quarantine_3f::{bid}::{sid}"
+        elif sid and sid_counts[sid] > 1:
+            cat = "C"
+            flags.append("same_device_duplicate_physical_specimen_id")
+            if sha in legacy_sha_set:
+                flags.append("legacy_missing_worker_collection_record_upgraded_nondestructively")
+            atomic_group = f"atomic_dup_sid::{bid}::{sid}"
+        elif jcls not in multi_batch_classes:
+            cat = "B"
+            flags.append("single_clean_batch_only_requires_embargo_and_future_batches")
+            atomic_group = f"single_batch_sid::{bid}::{sid}"
+        else:
+            cat = "A"
+            atomic_group = f"clean_4f_sid::{bid}::{sid}"
+
+        if sha in legacy_sha_set and "legacy_missing_worker_collection_record_upgraded_nondestructively" not in flags:
+            flags.append("legacy_missing_worker_collection_record_upgraded_nondestructively")
+
+        part_split = sha_to_split.get(sha, "UNASSIGNED")
+        category_counts[cat] += 1
+        category_by_class[cat][jcls] += 1
+        category_by_split[cat][part_split] += 1
+
+        records_overlay.append(
+            {
+                "raw_tactile_sha256": sha,
+                "episode_id": str(r.get("episode_id") or ""),
+                "physical_specimen_id": sid,
+                "provenance_category": cat,
+                "provenance_category_name": PROVENANCE_CATEGORY_DEFINITIONS[cat]["name"],
+                "non_destructive_action": PROVENANCE_CATEGORY_DEFINITIONS[cat]["policy_action"],
+                "original_label_preserved": jcls,
+                "raw_label_overwritten": False,
+                "partition_6class_split": part_split,
+                "atomic_group_id": atomic_group,
+                "batch_id": bid,
+                "device_id": str(r.get("device_id") or ""),
+                "first_date_dir": day,
+                "n_fingers": n_f,
+                "audit_flags": flags,
+            }
+        )
+
+    if sum(category_counts.values()) != len(gold_episodes):
+        raise AssertionError("Provenance Categories A-E must partition 100% of GOLD episodes")
+
+    imm_ref: Dict[str, Any] = {"path": None, "sha256": None}
+    if immutable_manifest_path is not None and immutable_manifest_path.exists():
+        imm_ref = {
+            "path": immutable_manifest_path.as_posix(),
+            "sha256": _sha256_file(immutable_manifest_path),
+        }
+
+    return {
+        "schema": CORRECTION_MANIFEST_SCHEMA,
+        "generated_at_utc": _utc_now(),
+        "hf_revision": hf_revision,
+        "non_destructive_guarantees": {
+            "non_destructive": True,
+            "raw_files_deleted": 0,
+            "raw_labels_overwritten": 0,
+            "raw_zips_modified": 0,
+            "shipped_weights_modified": 0,
+            "mechanism": "overlay_quarantine_and_atomic_grouping_manifest",
+        },
+        "immutable_partition_manifest_ref": imm_ref,
+        "total_gold_classified": len(gold_episodes),
+        "category_definitions": PROVENANCE_CATEGORY_DEFINITIONS,
+        "category_summary": {
+            cat: {
+                "name": PROVENANCE_CATEGORY_DEFINITIONS[cat]["name"],
+                "policy_action": PROVENANCE_CATEGORY_DEFINITIONS[cat]["policy_action"],
+                "count": int(category_counts.get(cat, 0)),
+                "pct_of_gold": round(100.0 * category_counts.get(cat, 0) / max(len(gold_episodes), 1), 2),
+                "by_class": dict(sorted(category_by_class[cat].items())),
+                "by_partition_6class_split": dict(sorted(category_by_split[cat].items())),
+            }
+            for cat in ("A", "B", "C", "D", "E")
+        },
+        "upstream_corrections_jsonl_audit": {
+            "count": len(upstream_corrections),
+            "note": "All upstream corrections.jsonl undo entries target already-quarantined REVIEW episodes; preserved read-only.",
+            "records": list(upstream_corrections),
+        },
+        "records": records_overlay,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Explicit Evaluation Protocols A-I Matrix
+# ---------------------------------------------------------------------------
+
+PROTOCOLS_MATRIX_SCHEMA = "paxini_ws_b4_protocols_a_to_i_v1"
+
+
+def build_evaluation_protocols_a_to_i(
+    ws_b1_report: Mapping[str, Any],
+    ws_b2_report: Mapping[str, Any],
+    ws_b3_report: Mapping[str, Any],
+    ws_b4_report: Mapping[str, Any],
+    *,
+    hf_revision: str,
+) -> Dict[str, Any]:
+    """Build explicit Evaluation Protocols A-I matrix from audited WS-B1/B2/B3/B4 reports.
+
+    Strictly separates Simulated-2F (Protocol D) from Real-2F (Protocol E) and marks
+    every unmeasured or unsupported protocol strictly as ``UNKNOWN``.
+    """
+    claimed = ws_b4_report.get("shipped_meta_claimed_cv_metrics") or {}
+    claimed_2f = claimed.get("unseen_2f_metrics") or {}
+    n4_unseen = ws_b4_report["native_4f"]["post_cutoff_4f_unseen"]
+    n4_in = ws_b4_report["native_4f"]["pre_cutoff_4f_insample"]
+    s2_im_unseen = ws_b4_report["simulated_2f_index_middle"]["post_cutoff_sim2f_index_middle_unseen"]
+    s2_im_in = ws_b4_report["simulated_2f_index_middle"]["pre_cutoff_sim2f_index_middle_insample"]
+    s2_t2_unseen = ws_b4_report["simulated_2f_top2_force"]["post_cutoff_sim2f_top2_force_unseen"]
+    real2f = ws_b4_report["real_2f_factory_bakery_6class"]
+    aux_leg = ws_b4_report.get("real_2f_auxiliary_legacy_391_probe") or {}
+    b3 = ws_b3_report["shortcut_and_physics_baselines"]
+    dc = ws_b3_report["device_concentration"]
+    m6 = ws_b2_report["manifest_6class_summary"]
+    m4 = ws_b2_report["manifest_4class_strict_summary"]
+
+    protocols: List[Dict[str, Any]] = [
+        {
+            "protocol": "A",
+            "title": "Specimen-ID 5-Fold CV (Leaked / Confounded Historical Baseline)",
+            "finger_view": "4F_NATIVE_AND_SIM2F_TOP2",
+            "scientific_validity": "INVALID_LEAKED_CONFOUNDED",
+            "supported_at_rev": True,
+            "n_episodes": 2039,
+            "frozen_gen5_metrics": {
+                "status": "NOT_FROZEN_HISTORICAL_CV_ONLY",
+                "claimed_4f_bread_identity_acc": claimed.get("marginal_3sku_acc", UNKNOWN),
+                "claimed_4f_blind_freshness_acc": claimed.get("marginal_blind_freshness_acc", UNKNOWN),
+                "claimed_4f_known_sku_freshness_acc": claimed.get("sku_conditioned_freshness_acc", UNKNOWN),
+                "claimed_4f_joint_acc": claimed.get("joint_6class_acc", UNKNOWN),
+                "claimed_4f_joint_macro_f1": claimed.get("joint_6class_macro_f1", UNKNOWN),
+                "claimed_sim2f_top2_joint_acc": claimed_2f.get("joint_6class_acc", UNKNOWN),
+                "frozen_in_sample_4f_memorization_acc": n4_in["joint_acc"],
+            },
+            "confounder_audit_baselines": {
+                "metadata_timestamp_1nn_6class_acc": b3["metadata_timestamp_1nn"]["specimen_id_5fold_all_6class"]["joint_acc"],
+                "metadata_calibration_id_6class_acc": b3["metadata_calibration_id_only"]["specimen_id_5fold_all_6class"]["joint_acc"],
+                "resting_baseline_taxel_fz_340_6class_acc": b3["resting_baseline_taxel_fz_340"]["specimen_id_5fold_all_6class"]["joint_acc"],
+                "physics_36_masked_rf_6class_acc": b3["physics_36_with_spatial_masked_rf"]["specimen_id_5fold_all_6class"]["joint_acc"],
+            },
+            "verdict": (
+                "INVALID for generalization claims: splits consecutive ~5s pinches from the same loaf/batch/calibration "
+                "across folds; non-tactile timestamp (100.0%), calibration_id (98.1%), and zero-load resting taxels (73.6%/82.0%) "
+                "match or exceed Gen 5's claimed 74.15%."
+            ),
+        },
+        {
+            "protocol": "B",
+            "title": "Conservative 6-Class Chronological + Embargo Holdout (Manifest A, Native 4F)",
+            "finger_view": "4F_NATIVE",
+            "scientific_validity": "PARTIALLY_SUPPORTED_2_SINGLE_BATCH_CLASSES",
+            "supported_at_rev": True,
+            "n_episodes": int(m6["untouched_final_holdout"]),
+            "split_counts": {
+                "train": int(m6["train"]),
+                "independent_val": int(m6["independent_val"]),
+                "untouched_final_holdout": int(m6["untouched_final_holdout"]),
+                "embargo_buffer": int(m6["embargo_buffer_excluded"]),
+                "quarantined_dec28": int(m6["quarantined_dec28_disputed"]),
+                "quarantined_3f": int(m6["quarantined_3f_hardware_confound"]),
+            },
+            "frozen_gen5_metrics": {
+                "status": UNKNOWN,
+                "reason": "5/6 classes in Manifest A holdout are pre-cutoff (contaminated in Gen 5 train pool); uncontaminated 6-class frozen evaluation is UNKNOWN.",
+                "bread_identity_acc": UNKNOWN,
+                "blind_freshness_acc": UNKNOWN,
+                "known_sku_freshness_acc": UNKNOWN,
+                "joint_acc": UNKNOWN,
+                "joint_macro_f1": UNKNOWN,
+            },
+            "fresh_baseline_train_to_holdout": {
+                "physics_36_masked_rf": b3["physics_36_with_spatial_masked_rf"]["conservative_6class_train_to_holdout"],
+                "resting_baseline_taxel_fz_340": b3["resting_baseline_taxel_fz_340"]["conservative_6class_train_to_holdout"],
+            },
+            "verdict": (
+                "Cleanest 6-class split possible at rev f5e872b4 (quarantines Dec 28 & 3F); valid for training fresh "
+                "models from scratch, with single-batch caveat on soft_bun|verified_stale and white_sandwich_bread|verified_fresh."
+            ),
+        },
+        {
+            "protocol": "C",
+            "title": "Strict Batch + Date + Calibration Disjoint (Manifest B R1->R2 & Post-Cutoff Unseen, Native 4F)",
+            "finger_view": "4F_NATIVE",
+            "scientific_validity": "STRICT_BATCH_DISJOINT_4CLASS_AND_1CLASS_UNSEEN_FROZEN",
+            "supported_at_rev": True,
+            "n_episodes": int(m4["independent_val"] + m4["untouched_final_holdout"]),
+            "frozen_gen5_metrics": {
+                "full_4class_uncontaminated_status": UNKNOWN,
+                "post_cutoff_unseen_1class_slice": {
+                    "n_episodes": n4_unseen["n_episodes"],
+                    "present_classes": list(n4_unseen["class_support"].keys()),
+                    "bread_identity_acc": n4_unseen["bread_identity_acc"],
+                    "blind_freshness_acc": n4_unseen["blind_freshness_acc"],
+                    "known_sku_freshness_acc": n4_unseen["known_sku_freshness_acc"],
+                    "joint_acc": n4_unseen["joint_acc"],
+                    "joint_macro_f1": n4_unseen["joint_macro_f1"],
+                    "ood_flag_rate_pct": n4_unseen["ood_flag_rate_pct"],
+                },
+            },
+            "fresh_baseline_r1_to_r2_4class": {
+                "physics_36_masked_rf": b3["physics_36_with_spatial_masked_rf"]["strict_batch_disjoint_4class_r1_to_r2"],
+                "resting_baseline_taxel_fz_340": b3["resting_baseline_taxel_fz_340"]["strict_batch_disjoint_4class_r1_to_r2"],
+                "metadata_calibration_id_only": b3["metadata_calibration_id_only"]["strict_batch_disjoint_4class_r1_to_r2"],
+            },
+            "verdict": (
+                "Gold-standard batch/date/calibration-disjoint evaluation on the 4 multi-batch classes. Exposes severe "
+                "domain shift: frozen Gen 5 drops to 33.50% joint / 37.00% SKU / 67.50% blind freshness on the 200 unseen "
+                "post-cutoff soft_bun|verified_fresh episodes; resting taxel baseline collapses -67.7 pp to 14.3%."
+            ),
+        },
+        {
+            "protocol": "D",
+            "title": "Simulated-2F (Index-Tip + Middle-Tip & Top-2 Peak-Fz Crops of Native 4F — Separate from Real-2F)",
+            "finger_view": "SIMULATED_2F_ONLY",
+            "scientific_validity": "SIMULATED_PROXY_ONLY_NEVER_CONFLATE_WITH_REAL_2F",
+            "supported_at_rev": True,
+            "n_episodes": s2_im_unseen["n_episodes"],
+            "frozen_gen5_metrics": {
+                "full_6class_uncontaminated_status": UNKNOWN,
+                "post_cutoff_unseen_index_middle_1class": {
+                    "n_episodes": s2_im_unseen["n_episodes"],
+                    "bread_identity_acc": s2_im_unseen["bread_identity_acc"],
+                    "blind_freshness_acc": s2_im_unseen["blind_freshness_acc"],
+                    "known_sku_freshness_acc": s2_im_unseen["known_sku_freshness_acc"],
+                    "joint_acc": s2_im_unseen["joint_acc"],
+                    "joint_macro_f1": s2_im_unseen["joint_macro_f1"],
+                    "ood_flag_rate_pct": s2_im_unseen["ood_flag_rate_pct"],
+                },
+                "post_cutoff_unseen_top2_force_1class": {
+                    "n_episodes": s2_t2_unseen["n_episodes"],
+                    "bread_identity_acc": s2_t2_unseen["bread_identity_acc"],
+                    "blind_freshness_acc": s2_t2_unseen["blind_freshness_acc"],
+                    "known_sku_freshness_acc": s2_t2_unseen["known_sku_freshness_acc"],
+                    "joint_acc": s2_t2_unseen["joint_acc"],
+                    "joint_macro_f1": s2_t2_unseen["joint_macro_f1"],
+                    "ood_flag_rate_pct": s2_t2_unseen["ood_flag_rate_pct"],
+                },
+                "pre_cutoff_insample_index_middle_memorization_check": {
+                    "n_episodes": s2_im_in["n_episodes"],
+                    "joint_acc": s2_im_in["joint_acc"],
+                    "joint_macro_f1": s2_im_in["joint_macro_f1"],
+                },
+            },
+            "verdict": (
+                "Simulated-2F ONLY (cropped from 4-finger recordings). Strictly separate from real 2-finger hardware. "
+                "Unseen post-cutoff Index+Middle accuracy is 32.50% joint / 42.50% SKU / 57.00% blind freshness (n=200, 1 class); "
+                "full 6-class uncontaminated Sim-2F is UNKNOWN."
+            ),
+        },
+        {
+            "protocol": "E",
+            "title": "Real-2F Native 2-Finger Glove Evaluation (Strictly Separate from Simulated-2F)",
+            "finger_view": "REAL_2F_HARDWARE_ONLY",
+            "scientific_validity": "UNSUPPORTED_NO_6CLASS_REAL_2F_DATA",
+            "supported_at_rev": False,
+            "n_episodes": int(real2f["n_episodes"]),
+            "frozen_gen5_metrics": {
+                "bread_identity_acc": real2f["bread_identity_acc"],
+                "blind_freshness_acc": real2f["blind_freshness_acc"],
+                "known_sku_freshness_acc": real2f["known_sku_freshness_acc"],
+                "joint_acc": real2f["joint_acc"],
+                "joint_macro_f1": real2f["joint_macro_f1"],
+                "ood_flag_rate_pct": real2f["ood_flag_rate_pct"],
+            },
+            "auxiliary_legacy_391_real2f_probe_non_equivalent": {
+                "note": "Auxiliary legacy 7-class paper-bag transfer probe ONLY (0 stale, 0 white_sandwich_bread; NOT 6-class factory bakery evaluation).",
+                "n_real_2f_legacy_bread": (aux_leg.get("legacy_bread_fresh_only_probe") or {}).get("n_episodes", 0),
+                "legacy_bread_joint_acc": (aux_leg.get("legacy_bread_fresh_only_probe") or {}).get("joint_acc", UNKNOWN),
+                "legacy_bread_sku_acc": (aux_leg.get("legacy_bread_fresh_only_probe") or {}).get("bread_identity_acc", UNKNOWN),
+                "legacy_bread_blind_freshness_acc": (aux_leg.get("legacy_bread_fresh_only_probe") or {}).get("blind_freshness_acc", UNKNOWN),
+                "legacy_fake_foam_ood_caught_pct": (aux_leg.get("legacy_decoy_fake_foam") or {}).get("ood_caught_rate_pct", UNKNOWN),
+            },
+            "verdict": (
+                "UNKNOWN: 0 real 2-finger factory bakery recordings exist in the 151 shift archives at rev f5e872b4. "
+                "Simulated-2F (Protocol D) MUST NEVER be reported as Real-2F."
+            ),
+        },
+        {
+            "protocol": "F",
+            "title": "Cross-Device / Cross-Glove Hardware Generalization",
+            "finger_view": "4F_NATIVE",
+            "scientific_validity": "UNSUPPORTED_SINGLE_DEVICE_CONCENTRATION",
+            "supported_at_rev": False,
+            "n_episodes": 0,
+            "frozen_gen5_metrics": {
+                "bread_identity_acc": UNKNOWN,
+                "blind_freshness_acc": UNKNOWN,
+                "known_sku_freshness_acc": UNKNOWN,
+                "joint_acc": UNKNOWN,
+                "joint_macro_f1": UNKNOWN,
+            },
+            "blocking_evidence": (
+                f"{dc['dec29_to_31_shifts_by_device'].get('glove_win_02', 0)}/{dc['dec29_to_31_shift_zip_count']} (100.0%) "
+                "of clean Dec 29-31 shifts and 2,106/2,106 (100.0%) of Dec 29-31 GOLD episodes come from ONE device (glove_win_02); "
+                "glove_win_01 (71) and glove_win_03 (5) exist only in quarantined Dec 28 data with 0 croissants, and physical "
+                "glove serial/UID is untracked."
+            ),
+            "verdict": "UNKNOWN: requires multi-glove collection across >= 2 distinct physical GEN4 boards on all 6 classes.",
+        },
+        {
+            "protocol": "G",
+            "title": "Cross-Operator Generalization (Held-Out Human Operator)",
+            "finger_view": "4F_NATIVE",
+            "scientific_validity": "UNSUPPORTED_UNTRACKED_OPERATORS",
+            "supported_at_rev": False,
+            "n_episodes": 0,
+            "frozen_gen5_metrics": {
+                "bread_identity_acc": UNKNOWN,
+                "blind_freshness_acc": UNKNOWN,
+                "known_sku_freshness_acc": UNKNOWN,
+                "joint_acc": UNKNOWN,
+                "joint_macro_f1": UNKNOWN,
+            },
+            "blocking_evidence": (
+                f"operator_id == worker_id == device_id on "
+                f"{ws_b1_report['entities']['all_shift_recordings']['operator_id_equals_device_id_count']:,}/"
+                f"{ws_b1_report['entities']['all_shift_recordings']['recording_count']:,} (100.0%) recordings; "
+                "zero independent human operator pseudonyms are tracked."
+            ),
+            "verdict": "UNKNOWN: requires distinct human operator pseudonyms logged per shift across >= 2 operators.",
+        },
+        {
+            "protocol": "H",
+            "title": "Cross-Bakery / Cross-Site & Multi-Loaf Generalization",
+            "finger_view": "4F_NATIVE",
+            "scientific_validity": "UNSUPPORTED_SINGLE_SITE_NO_LOAF_ID",
+            "supported_at_rev": False,
+            "n_episodes": 0,
+            "frozen_gen5_metrics": {
+                "bread_identity_acc": UNKNOWN,
+                "blind_freshness_acc": UNKNOWN,
+                "known_sku_freshness_acc": UNKNOWN,
+                "joint_acc": UNKNOWN,
+                "joint_macro_f1": UNKNOWN,
+            },
+            "blocking_evidence": (
+                "site_id is hardcoded 'bakery_line_a' on 100% of shift recordings; notes and verified_by are empty "
+                "on 100%; no physical loaf_id exists."
+            ),
+            "verdict": "UNKNOWN: requires multi-bakery collection with explicit site_id and physical loaf_id tracking.",
+        },
+        {
+            "protocol": "I",
+            "title": "Multi-Touch Voting / Active Exploration / Online Adaptation (Factory 6-Class)",
+            "finger_view": "4F_AND_2F",
+            "scientific_validity": "UNSUPPORTED_NO_MULTI_TOUCH_LOAF_GROUPS",
+            "supported_at_rev": False,
+            "n_episodes": 0,
+            "frozen_gen5_metrics": {
+                "bread_identity_acc": UNKNOWN,
+                "blind_freshness_acc": UNKNOWN,
+                "known_sku_freshness_acc": UNKNOWN,
+                "joint_acc": UNKNOWN,
+                "joint_macro_f1": UNKNOWN,
+            },
+            "blocking_evidence": (
+                "Factory shift archives do not record exploration_id or physical loaf_id to group multi-touch sequences "
+                "on distinct unseen loaves across all 6 classes (and 5/6 classes are training-contaminated in frozen Gen 5)."
+            ),
+            "verdict": "UNKNOWN: requires uncontaminated multi-touch exploration sequences grouped by verified physical loaf_id.",
+        },
+    ]
+
+    return {
+        "schema": PROTOCOLS_MATRIX_SCHEMA,
+        "generated_at_utc": _utc_now(),
+        "hf_revision": hf_revision,
+        "frozen_model_sha256": ws_b4_report["frozen_model"]["sha256"],
+        "strict_rules_enforced": [
+            "Real-2F (Protocol E) and Simulated-2F (Protocol D) are strictly separated and never conflated.",
+            "Every protocol or metric unsupported at rev f5e872b4 is reported strictly as UNKNOWN (zero fabricated numbers).",
+            "Contaminated in-sample metrics are explicitly labeled and never presented as unseen generalization.",
+        ],
+        "protocols": protocols,
+    }
+
+
+def render_protocols_a_to_i_markdown(matrix: Mapping[str, Any]) -> str:
+    lines = [
+        "# PaXini-Grip WS-B4 — Explicit Evaluation Protocols A–I Matrix",
+        "",
+        f"- **Generated (UTC):** `{matrix['generated_at_utc']}`",
+        f"- **HF Dataset Revision:** `{matrix['hf_revision']}`",
+        f"- **Frozen Model SHA-256:** `{matrix['frozen_model_sha256']}` (`models/bakery_tacnet_v2.npz`, unmodified)",
+        "- **Reporting Policy:** Simulated-2F (**Protocol D**) and Real-2F (**Protocol E**) are strictly separated. Any protocol or metric unsupported by rev `f5e872b4` is marked **`UNKNOWN`**.",
+        "",
+        "## Protocols A–I Summary Table",
+        "",
+        "| Protocol | Evaluation Regime | Finger View | Supported at `f5e872b4`? | Frozen Gen 5 Uncontaminated Result | Reference / Baseline Evidence | Scientific Status |",
+        "| :---: | :--- | :--- | :---: | :--- | :--- | :--- |",
+    ]
+
+    for p in matrix["protocols"]:
+        pid = p["protocol"]
+        sup = "YES" if p["supported_at_rev"] else "NO"
+        fm = p["frozen_gen5_metrics"]
+        if pid == "A":
+            f_str = (
+                f"Not frozen (meta CV: `{fm['claimed_4f_joint_acc']*100:.2f}%` 4F / "
+                f"`{fm['claimed_sim2f_top2_joint_acc']*100:.2f}%` Sim-2F; frozen in-sample = `{fm['frozen_in_sample_4f_memorization_acc']*100:.2f}%`)"
+            )
+            cb = p["confounder_audit_baselines"]
+            b_str = (
+                f"Timestamp 1-NN `{cb['metadata_timestamp_1nn_6class_acc']*100:.1f}%`, "
+                f"Cal ID `{cb['metadata_calibration_id_6class_acc']*100:.1f}%`, "
+                f"Zero-load taxels `{cb['resting_baseline_taxel_fz_340_6class_acc']*100:.1f}%`"
+            )
+        elif pid == "B":
+            f_str = "`UNKNOWN` (5/6 holdout classes pre-cutoff contaminated)"
+            fb = p["fresh_baseline_train_to_holdout"]
+            b_str = (
+                f"Fresh masked physics RF: `{fb['physics_36_masked_rf']['joint_acc']*100:.1f}%` joint; "
+                f"Zero-load taxels: `{fb['resting_baseline_taxel_fz_340']['joint_acc']*100:.1f}%`"
+            )
+        elif pid == "C":
+            pc = fm["post_cutoff_unseen_1class_slice"]
+            f_str = (
+                f"Full 4-cls: `UNKNOWN`; 1-cls unseen (`n={pc['n_episodes']}`): "
+                f"Joint `{pc['joint_acc']*100:.2f}%`, SKU `{pc['bread_identity_acc']*100:.2f}%`, "
+                f"Blind Fr `{pc['blind_freshness_acc']*100:.2f}%`, Known-SKU Fr `{pc['known_sku_freshness_acc']*100:.2f}%`, Macro-F1 `UNKNOWN`"
+            )
+            fb = p["fresh_baseline_r1_to_r2_4class"]
+            b_str = (
+                f"Fresh masked physics RF `R1→R2`: `{fb['physics_36_masked_rf']['joint_acc']*100:.1f}%`; "
+                f"Zero-load taxels: `{fb['resting_baseline_taxel_fz_340']['joint_acc']*100:.1f}%`"
+            )
+        elif pid == "D":
+            im = fm["post_cutoff_unseen_index_middle_1class"]
+            t2 = fm["post_cutoff_unseen_top2_force_1class"]
+            f_str = (
+                f"Full 6-cls: `UNKNOWN`; 1-cls unseen (`n={im['n_episodes']}`): "
+                f"`Index+Middle` Joint `{im['joint_acc']*100:.2f}%` / SKU `{im['bread_identity_acc']*100:.2f}%` / Blind Fr `{im['blind_freshness_acc']*100:.2f}%`; "
+                f"`Top-2 Fz` Joint `{t2['joint_acc']*100:.2f}%` / Blind Fr `{t2['blind_freshness_acc']*100:.2f}%`; Macro-F1 `UNKNOWN`"
+            )
+            b_str = f"Pre-cutoff in-sample `Index+Middle` = `{fm['pre_cutoff_insample_index_middle_memorization_check']['joint_acc']*100:.2f}%` (Sim-2F ONLY)"
+        elif pid == "E":
+            f_str = "`UNKNOWN` (`n = 0` factory bakery real-2F episodes)"
+            ax = p["auxiliary_legacy_391_real2f_probe_non_equivalent"]
+            b_str = (
+                f"Aux legacy `391.zip` (`n={ax['n_real_2f_legacy_bread']}` fresh-only, non-equivalent): "
+                f"Joint `{ax['legacy_bread_joint_acc']*100:.2f}%`, SKU `{ax['legacy_bread_sku_acc']*100:.2f}%`, "
+                f"Decoy OOD `{ax['legacy_fake_foam_ood_caught_pct']}%`"
+            )
+        else:
+            f_str = "`UNKNOWN`"
+            b_str = p.get("blocking_evidence", "Unsupported at rev f5e872b4")
+
+        lines.append(
+            f"| **{pid}** | {p['title']} | `{p['finger_view']}` | `{sup}` | {f_str} | {b_str} | `{p['scientific_validity']}` |"
+        )
+
+    lines.extend([
+        "",
+        "## Protocol Verdicts & Unblocking Collection Requirements",
+        "",
+    ])
+    for p in matrix["protocols"]:
+        lines.append(f"- **Protocol {p['protocol']} ({p['title']}):** {p['verdict']}")
+    lines.append("")
+    return "\n".join(lines) + "\n"
+

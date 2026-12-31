@@ -350,3 +350,153 @@ def test_dataset_audit_cli_subcommand_registered():
     assert args.cmd == "dataset-audit"
     assert args.revision == "deadbeef"
     assert args.skip_npz_verify is True
+
+
+def test_incremental_upload_processor_skips_cached_zips_and_reconciles_lightsail(tmp_path: Path, monkeypatch):
+    """Prove newly uploaded shift zips are scanned incrementally without re-scanning cached archives,
+    computing exact delta counts and Lightsail sync reconciliation totals."""
+    import paxini_grip.dataset_audit as da
+
+    snap = tmp_path / "hf_snap"
+    state_file = tmp_path / "audit_state.json"
+    f4 = ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"]
+
+    # Create a tiny legacy paper_bag_joint_391.zip (2 episodes, 2 sample_ids) to test Lightsail reconciliation
+    legacy_zip = snap / "paper_bag_joint_391.zip"
+    legacy_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(legacy_zip, "w") as zf:
+        zf.writestr(
+            "merged_manifest.json",
+            json.dumps(
+                {
+                    "class_counts": {"flaky_croissant": 1, "fresh_soft_bun": 1},
+                    "trust_tier_counts": {"GOLD": 2},
+                    "episodes": [
+                        {
+                            "episode_id": "leg_01",
+                            "content_sha256": hashlib.sha256(b"leg1").hexdigest(),
+                            "split": "train",
+                            "sample_id": "S_LEG_1",
+                            "finger_names": f4,
+                            "source_dataset": "legacy",
+                        },
+                        {
+                            "episode_id": "leg_02",
+                            "content_sha256": hashlib.sha256(b"leg2").hexdigest(),
+                            "split": "test",
+                            "sample_id": "S_LEG_2",
+                            "finger_names": ["Thumb-Tip", "Index-Tip"],
+                            "source_dataset": "legacy",
+                        },
+                    ],
+                }
+            ),
+        )
+
+    sha1 = hashlib.sha256(b"inc_ep1").hexdigest()
+    sha2 = hashlib.sha256(b"inc_ep2").hexdigest()
+    sha3 = hashlib.sha256(b"inc_ep3").hexdigest()
+
+    ep1 = _make_episode_meta(
+        ep_id="ep_0001",
+        sha=sha1,
+        qc_status="GOLD",
+        product="croissant",
+        freshness="verified_fresh",
+        device_id="glove_win_02",
+        batch_id="B20261229-LAPTOPV2-CROIS-FRESH-R1",
+        specimen_id="B20261229-LAPTOPV2-CROIS-FRESH-R1-S0001",
+        recorded_at_utc="2026-12-29T06:00:00+00:00",
+        finger_names=f4,
+    )
+    _write_shift_zip(
+        snap / "shifts" / "2026-12-29" / "20261229_glove_win_02_001.zip",
+        worker_id="glove_win_02",
+        packed_at_utc="2026-12-29T06:10:00+00:00",
+        episodes=[("indextip_middletip_ringtip_littletip", ep1, _make_npz_bytes(30, 4, 3.0))],
+    )
+
+    scanned_zips: list[str] = []
+    orig_scan = da._scan_shift_zip
+
+    def _spy_scan(*args, **kwargs):
+        scanned_zips.append(str(kwargs.get("rel_zip") or args[0]))
+        return orig_scan(*args, **kwargs)
+
+    monkeypatch.setattr(da, "_scan_shift_zip", _spy_scan)
+
+    # Initial sync: scans 1 shift zip
+    r1 = run_incremental_audit(
+        snapshot_dir=snap,
+        revision="rev_001",
+        state_file=state_file,
+        training_cutoff_packed_at="2026-12-30T07:05:07.558+00:00",
+    )
+    assert scanned_zips == ["shifts/2026-12-29/20261229_glove_win_02_001.zip"]
+    assert r1["lightsail_sync_reconciliation"]["total_archives"] == 2
+    assert r1["lightsail_sync_reconciliation"]["deduplicated_gold_episodes_total"] == 3
+    assert r1["lightsail_sync_reconciliation"]["combined_unique_specimens_total"] == 3
+    assert r1["lightsail_sync_reconciliation"]["cumulative_raw_manifest_rows"] == 3
+
+    # Simulate a brand-new HF shift upload (cumulative containing ep1 + new GOLD ep2 + new REVIEW ep3)
+    ep2 = _make_episode_meta(
+        ep_id="ep_0002",
+        sha=sha2,
+        qc_status="GOLD",
+        product="soft_bun",
+        freshness="verified_fresh",
+        device_id="glove_win_02",
+        batch_id="B20261229-LAPTOPV2-SOFT-FRESH-R2",
+        specimen_id="B20261229-LAPTOPV2-SOFT-FRESH-R2-S0001",
+        recorded_at_utc="2026-12-31T01:00:00+00:00",
+        finger_names=f4,
+    )
+    ep3 = _make_episode_meta(
+        ep_id="ep_0003",
+        sha=sha3,
+        qc_status="REVIEW",
+        product="soft_bun",
+        freshness="verified_fresh",
+        device_id="glove_win_02",
+        batch_id="B20261229-LAPTOPV2-SOFT-FRESH-R2",
+        specimen_id="B20261229-LAPTOPV2-SOFT-FRESH-R2-S0002",
+        recorded_at_utc="2026-12-31T01:01:00+00:00",
+        finger_names=f4,
+        reason_codes=["incomplete_release"],
+    )
+    _write_shift_zip(
+        snap / "shifts" / "2026-12-31" / "20261231_glove_win_02_002.zip",
+        worker_id="glove_win_02",
+        packed_at_utc="2026-12-31T01:10:00+00:00",
+        episodes=[
+            ("indextip_middletip_ringtip_littletip", ep1, _make_npz_bytes(30, 4, 3.0)),
+            ("indextip_middletip_ringtip_littletip", ep2, _make_npz_bytes(30, 4, 3.2)),
+            ("indextip_middletip_ringtip_littletip", ep3, _make_npz_bytes(30, 4, 2.5)),
+        ],
+    )
+
+    scanned_zips.clear()
+    r2 = run_incremental_audit(
+        snapshot_dir=snap,
+        revision="rev_002",
+        state_file=state_file,
+        training_cutoff_packed_at="2026-12-30T07:05:07.558+00:00",
+    )
+    # CRITICAL: Only the newly uploaded shift zip was scanned; cached zip was NOT re-scanned!
+    assert scanned_zips == ["shifts/2026-12-31/20261231_glove_win_02_002.zip"]
+    assert r2["sync_stats"]["newly_scanned_zips"] == 1
+    assert r2["sync_stats"]["reused_cached_zips"] == 1
+    assert r2["incremental_delta"]["delta_total_recordings"] == 2
+    assert r2["incremental_delta"]["delta_gold"] == 1
+    assert r2["incremental_delta"]["delta_review"] == 1
+    assert r2["incremental_delta"]["delta_rejected"] == 0
+    assert r2["incremental_delta"]["delta_gold_unique_specimens"] == 1
+    assert r2["incremental_delta"]["delta_gold_by_class"] == {"soft_bun|verified_fresh": 1}
+    # Lightsail reconciliation updates cleanly: 2 shift zips + 1 legacy = 3 archives; 1+3 shift manifest rows + 2 legacy = 6
+    ls2 = r2["lightsail_sync_reconciliation"]
+    assert ls2["total_archives"] == 3
+    assert ls2["cumulative_raw_manifest_rows"] == 6
+    assert ls2["deduplicated_gold_episodes_total"] == 4
+    assert ls2["combined_unique_specimens_total"] == 4
+    assert ls2["gen5_pre_cutoff_episodes"] == 1
+    assert "Lightsail Fixed Sync Reconciliation" in render_audit_markdown(r2)

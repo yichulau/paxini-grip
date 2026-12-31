@@ -1,6 +1,6 @@
 {
   "schema": "paxini_dataset_audit_report_v1",
-  "generated_at_utc": "2026-12-31T08:33:27+00:00",
+  "generated_at_utc": "2026-12-31T08:48:07+00:00",
   "repo_id": "YiChuLau/paxini-paper-bag-tactile-91hz",
   "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
   "snapshot_dir": "/Users/yclau/.cache/paxini-hf-shared/datasets--YiChuLau--paxini-paper-bag-tactile-91hz/snapshots/f5e872b406ffda029930e7fd7c828658adadd386",
@@ -1710,6 +1710,34 @@
       },
       "total_rows": 391,
       "exact_episode_id_match_with_391_zip": true
+    }
+  },
+  "lightsail_sync_reconciliation": {
+    "total_archives": 152,
+    "shift_archives": 151,
+    "legacy_archives": 1,
+    "cumulative_raw_manifest_rows": 68523,
+    "shift_raw_manifest_rows": 68132,
+    "legacy_raw_manifest_rows": 391,
+    "cumulative_raw_meta_entries": 68516,
+    "shift_raw_meta_entries": 68125,
+    "manifest_minus_meta_rows_delta": 7,
+    "deduplicated_gold_episodes_total": 2630,
+    "shift_gold_episodes": 2239,
+    "legacy_391_gold_episodes": 391,
+    "shift_vs_legacy_sha_overlap": 0,
+    "combined_unique_specimens_total": 2260,
+    "shift_gold_unique_physical_specimen_ids": 2166,
+    "legacy_391_unique_sample_ids": 94,
+    "gen5_pre_cutoff_episodes": 2039,
+    "gen5_pre_cutoff_unique_specimens": 1969,
+    "delta_lightsail_gold_minus_gen5": 591,
+    "delta_lightsail_specimens_minus_gen5": 291,
+    "reconciliation_breakdown": {
+      "excluded_legacy_7class_taxonomy_episodes": 391,
+      "excluded_legacy_7class_specimens": 94,
+      "post_gen5_cutoff_shift_gold_episodes": 200,
+      "post_gen5_cutoff_new_shift_specimens": 197
     }
   }
 }

@@ -1,6 +1,6 @@
 # PaXini-Grip WS-B1 Dataset Reconciliation & Integrity Audit
 
-- **Generated (UTC):** `2026-12-31T08:33:27+00:00`
+- **Generated (UTC):** `2026-12-31T08:48:07+00:00`
 - **HF Dataset:** `YiChuLau/paxini-paper-bag-tactile-91hz`
 - **Pinned Revision SHA:** `f5e872b406ffda029930e7fd7c828658adadd386`
 - **Shift Archives:** `151` zips (`1.240 GiB`, `0` newly scanned / `151` cached)
@@ -102,4 +102,13 @@
 - **Sensor configs in 391 zip:** `{2: 145, 4: 246}` (`246` 4F + `145` 2F — the ONLY 2-finger recordings in the HF repo).
 - **Classes:** `{"fake_foam": 75, "flaky_croissant": 101, "fresh_soft_bun": 89, "pretzel": 45, "raw_dough": 51, "stale_baguette": 15, "water_bottle": 15}`
 - **`data/train.jsonl` + `data/test.jsonl`:** `391` total rows (`exact_episode_id_match_with_391_zip=True`).
+
+## 5. Lightsail Fixed Sync Reconciliation vs Shift Audit & Gen 5 Training Pool
+
+| Metric | Lightsail Fixed Sync (`shifts` + `391.zip`) | Shift Archives Only (`shifts/`) | Legacy Baseline (`paper_bag_joint_391.zip`) | Gen 5 Training Pool (Pre-Cutoff) | Exact Reconciliation Formula |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Archives (`.zip`) | **`152`** | `151` | `1` | `119` | `151 shift + 1 legacy = 152` |
+| Cumulative raw episode manifest rows | **`68,523`** | `68,132` | `391` | `—` | `68,132 shift manifest rows + 391 legacy = 68,523` (`68,516` raw `_meta.json` entries; `+7` cumulative manifest delta) |
+| Deduplicated GOLD episodes | **`2,630`** | `2,239` | `391` | `2039` | `2,239` shift GOLD + `391` legacy (`0` SHA overlap) = `2,630`; minus `391` legacy 7-class and `200` post-cutoff shift GOLD = `2039` Gen 5 |
+| Combined specimens | **`2,260`** | `2,166` | `94` | `1969` | `2,166` shift GOLD `physical_specimen_id` + `94` legacy `sample_id` = `2,260`; minus `94` legacy and `197` post-cutoff new specimens = `1969` Gen 5 |
 

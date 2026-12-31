@@ -1,0 +1,255 @@
+{
+  "schema": "paxini_ws_b4_protocols_a_to_i_v1",
+  "generated_at_utc": "2026-12-31T08:48:07+00:00",
+  "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "frozen_model_sha256": "01bee60782b910157c72c6b8d0809f7f90a32afadc36d2b5132051939f44cdc7",
+  "strict_rules_enforced": [
+    "Real-2F (Protocol E) and Simulated-2F (Protocol D) are strictly separated and never conflated.",
+    "Every protocol or metric unsupported at rev f5e872b4 is reported strictly as UNKNOWN (zero fabricated numbers).",
+    "Contaminated in-sample metrics are explicitly labeled and never presented as unseen generalization."
+  ],
+  "protocols": [
+    {
+      "protocol": "A",
+      "title": "Specimen-ID 5-Fold CV (Leaked / Confounded Historical Baseline)",
+      "finger_view": "4F_NATIVE_AND_SIM2F_TOP2",
+      "scientific_validity": "INVALID_LEAKED_CONFOUNDED",
+      "supported_at_rev": true,
+      "n_episodes": 2039,
+      "frozen_gen5_metrics": {
+        "status": "NOT_FROZEN_HISTORICAL_CV_ONLY",
+        "claimed_4f_bread_identity_acc": 0.8024,
+        "claimed_4f_blind_freshness_acc": 0.8372,
+        "claimed_4f_known_sku_freshness_acc": 0.8906,
+        "claimed_4f_joint_acc": 0.7415,
+        "claimed_4f_joint_macro_f1": 0.7342,
+        "claimed_sim2f_top2_joint_acc": 0.692,
+        "frozen_in_sample_4f_memorization_acc": 1.0
+      },
+      "confounder_audit_baselines": {
+        "metadata_timestamp_1nn_6class_acc": 0.9996,
+        "metadata_calibration_id_6class_acc": 0.9808,
+        "resting_baseline_taxel_fz_340_6class_acc": 0.736,
+        "physics_36_masked_rf_6class_acc": 0.5744
+      },
+      "verdict": "INVALID for generalization claims: splits consecutive ~5s pinches from the same loaf/batch/calibration across folds; non-tactile timestamp (100.0%), calibration_id (98.1%), and zero-load resting taxels (73.6%/82.0%) match or exceed Gen 5's claimed 74.15%."
+    },
+    {
+      "protocol": "B",
+      "title": "Conservative 6-Class Chronological + Embargo Holdout (Manifest A, Native 4F)",
+      "finger_view": "4F_NATIVE",
+      "scientific_validity": "PARTIALLY_SUPPORTED_2_SINGLE_BATCH_CLASSES",
+      "supported_at_rev": true,
+      "n_episodes": 440,
+      "split_counts": {
+        "train": 892,
+        "independent_val": 475,
+        "untouched_final_holdout": 440,
+        "embargo_buffer": 70,
+        "quarantined_dec28": 228,
+        "quarantined_3f": 134
+      },
+      "frozen_gen5_metrics": {
+        "status": "UNKNOWN",
+        "reason": "5/6 classes in Manifest A holdout are pre-cutoff (contaminated in Gen 5 train pool); uncontaminated 6-class frozen evaluation is UNKNOWN.",
+        "bread_identity_acc": "UNKNOWN",
+        "blind_freshness_acc": "UNKNOWN",
+        "known_sku_freshness_acc": "UNKNOWN",
+        "joint_acc": "UNKNOWN",
+        "joint_macro_f1": "UNKNOWN"
+      },
+      "fresh_baseline_train_to_holdout": {
+        "physics_36_masked_rf": {
+          "n": 440,
+          "joint_acc": 0.2659,
+          "joint_macro_f1": 0.2216,
+          "sku_acc": 0.5205,
+          "blind_freshness_acc": 0.5432
+        },
+        "resting_baseline_taxel_fz_340": {
+          "n": 440,
+          "joint_acc": 0.1159,
+          "joint_macro_f1": 0.1473,
+          "sku_acc": 0.325,
+          "blind_freshness_acc": 0.4591
+        }
+      },
+      "verdict": "Cleanest 6-class split possible at rev f5e872b4 (quarantines Dec 28 & 3F); valid for training fresh models from scratch, with single-batch caveat on soft_bun|verified_stale and white_sandwich_bread|verified_fresh."
+    },
+    {
+      "protocol": "C",
+      "title": "Strict Batch + Date + Calibration Disjoint (Manifest B R1->R2 & Post-Cutoff Unseen, Native 4F)",
+      "finger_view": "4F_NATIVE",
+      "scientific_validity": "STRICT_BATCH_DISJOINT_4CLASS_AND_1CLASS_UNSEEN_FROZEN",
+      "supported_at_rev": true,
+      "n_episodes": 771,
+      "frozen_gen5_metrics": {
+        "full_4class_uncontaminated_status": "UNKNOWN",
+        "post_cutoff_unseen_1class_slice": {
+          "n_episodes": 200,
+          "present_classes": [
+            "soft_bun|verified_fresh"
+          ],
+          "bread_identity_acc": 0.37,
+          "blind_freshness_acc": 0.675,
+          "known_sku_freshness_acc": 0.735,
+          "joint_acc": 0.335,
+          "joint_macro_f1": "UNKNOWN",
+          "ood_flag_rate_pct": 11.5
+        }
+      },
+      "fresh_baseline_r1_to_r2_4class": {
+        "physics_36_masked_rf": {
+          "n": 771,
+          "joint_acc": 0.2438,
+          "joint_macro_f1": 0.2017,
+          "sku_acc": 0.4137,
+          "blind_freshness_acc": 0.3619
+        },
+        "resting_baseline_taxel_fz_340": {
+          "n": 771,
+          "joint_acc": 0.1427,
+          "joint_macro_f1": 0.134,
+          "sku_acc": 0.3152,
+          "blind_freshness_acc": 0.3424
+        },
+        "metadata_calibration_id_only": {
+          "n": 771,
+          "joint_acc": 0.2464,
+          "joint_macro_f1": 0.0989,
+          "sku_acc": 0.4929,
+          "blind_freshness_acc": 0.5058
+        }
+      },
+      "verdict": "Gold-standard batch/date/calibration-disjoint evaluation on the 4 multi-batch classes. Exposes severe domain shift: frozen Gen 5 drops to 33.50% joint / 37.00% SKU / 67.50% blind freshness on the 200 unseen post-cutoff soft_bun|verified_fresh episodes; resting taxel baseline collapses -67.7 pp to 14.3%."
+    },
+    {
+      "protocol": "D",
+      "title": "Simulated-2F (Index-Tip + Middle-Tip & Top-2 Peak-Fz Crops of Native 4F \u2014 Separate from Real-2F)",
+      "finger_view": "SIMULATED_2F_ONLY",
+      "scientific_validity": "SIMULATED_PROXY_ONLY_NEVER_CONFLATE_WITH_REAL_2F",
+      "supported_at_rev": true,
+      "n_episodes": 200,
+      "frozen_gen5_metrics": {
+        "full_6class_uncontaminated_status": "UNKNOWN",
+        "post_cutoff_unseen_index_middle_1class": {
+          "n_episodes": 200,
+          "bread_identity_acc": 0.425,
+          "blind_freshness_acc": 0.57,
+          "known_sku_freshness_acc": 0.69,
+          "joint_acc": 0.325,
+          "joint_macro_f1": "UNKNOWN",
+          "ood_flag_rate_pct": 13.5
+        },
+        "post_cutoff_unseen_top2_force_1class": {
+          "n_episodes": 200,
+          "bread_identity_acc": 0.38,
+          "blind_freshness_acc": 0.665,
+          "known_sku_freshness_acc": 0.695,
+          "joint_acc": 0.335,
+          "joint_macro_f1": "UNKNOWN",
+          "ood_flag_rate_pct": 8.0
+        },
+        "pre_cutoff_insample_index_middle_memorization_check": {
+          "n_episodes": 1905,
+          "joint_acc": 0.8593,
+          "joint_macro_f1": 0.8512
+        }
+      },
+      "verdict": "Simulated-2F ONLY (cropped from 4-finger recordings). Strictly separate from real 2-finger hardware. Unseen post-cutoff Index+Middle accuracy is 32.50% joint / 42.50% SKU / 57.00% blind freshness (n=200, 1 class); full 6-class uncontaminated Sim-2F is UNKNOWN."
+    },
+    {
+      "protocol": "E",
+      "title": "Real-2F Native 2-Finger Glove Evaluation (Strictly Separate from Simulated-2F)",
+      "finger_view": "REAL_2F_HARDWARE_ONLY",
+      "scientific_validity": "UNSUPPORTED_NO_6CLASS_REAL_2F_DATA",
+      "supported_at_rev": false,
+      "n_episodes": 0,
+      "frozen_gen5_metrics": {
+        "bread_identity_acc": "UNKNOWN",
+        "blind_freshness_acc": "UNKNOWN",
+        "known_sku_freshness_acc": "UNKNOWN",
+        "joint_acc": "UNKNOWN",
+        "joint_macro_f1": "UNKNOWN",
+        "ood_flag_rate_pct": "UNKNOWN"
+      },
+      "auxiliary_legacy_391_real2f_probe_non_equivalent": {
+        "note": "Auxiliary legacy 7-class paper-bag transfer probe ONLY (0 stale, 0 white_sandwich_bread; NOT 6-class factory bakery evaluation).",
+        "n_real_2f_legacy_bread": 130,
+        "legacy_bread_joint_acc": 0.2231,
+        "legacy_bread_sku_acc": 0.3,
+        "legacy_bread_blind_freshness_acc": 0.5154,
+        "legacy_fake_foam_ood_caught_pct": 6.67
+      },
+      "verdict": "UNKNOWN: 0 real 2-finger factory bakery recordings exist in the 151 shift archives at rev f5e872b4. Simulated-2F (Protocol D) MUST NEVER be reported as Real-2F."
+    },
+    {
+      "protocol": "F",
+      "title": "Cross-Device / Cross-Glove Hardware Generalization",
+      "finger_view": "4F_NATIVE",
+      "scientific_validity": "UNSUPPORTED_SINGLE_DEVICE_CONCENTRATION",
+      "supported_at_rev": false,
+      "n_episodes": 0,
+      "frozen_gen5_metrics": {
+        "bread_identity_acc": "UNKNOWN",
+        "blind_freshness_acc": "UNKNOWN",
+        "known_sku_freshness_acc": "UNKNOWN",
+        "joint_acc": "UNKNOWN",
+        "joint_macro_f1": "UNKNOWN"
+      },
+      "blocking_evidence": "97/97 (100.0%) of clean Dec 29-31 shifts and 2,106/2,106 (100.0%) of Dec 29-31 GOLD episodes come from ONE device (glove_win_02); glove_win_01 (71) and glove_win_03 (5) exist only in quarantined Dec 28 data with 0 croissants, and physical glove serial/UID is untracked.",
+      "verdict": "UNKNOWN: requires multi-glove collection across >= 2 distinct physical GEN4 boards on all 6 classes."
+    },
+    {
+      "protocol": "G",
+      "title": "Cross-Operator Generalization (Held-Out Human Operator)",
+      "finger_view": "4F_NATIVE",
+      "scientific_validity": "UNSUPPORTED_UNTRACKED_OPERATORS",
+      "supported_at_rev": false,
+      "n_episodes": 0,
+      "frozen_gen5_metrics": {
+        "bread_identity_acc": "UNKNOWN",
+        "blind_freshness_acc": "UNKNOWN",
+        "known_sku_freshness_acc": "UNKNOWN",
+        "joint_acc": "UNKNOWN",
+        "joint_macro_f1": "UNKNOWN"
+      },
+      "blocking_evidence": "operator_id == worker_id == device_id on 3,707/3,707 (100.0%) recordings; zero independent human operator pseudonyms are tracked.",
+      "verdict": "UNKNOWN: requires distinct human operator pseudonyms logged per shift across >= 2 operators."
+    },
+    {
+      "protocol": "H",
+      "title": "Cross-Bakery / Cross-Site & Multi-Loaf Generalization",
+      "finger_view": "4F_NATIVE",
+      "scientific_validity": "UNSUPPORTED_SINGLE_SITE_NO_LOAF_ID",
+      "supported_at_rev": false,
+      "n_episodes": 0,
+      "frozen_gen5_metrics": {
+        "bread_identity_acc": "UNKNOWN",
+        "blind_freshness_acc": "UNKNOWN",
+        "known_sku_freshness_acc": "UNKNOWN",
+        "joint_acc": "UNKNOWN",
+        "joint_macro_f1": "UNKNOWN"
+      },
+      "blocking_evidence": "site_id is hardcoded 'bakery_line_a' on 100% of shift recordings; notes and verified_by are empty on 100%; no physical loaf_id exists.",
+      "verdict": "UNKNOWN: requires multi-bakery collection with explicit site_id and physical loaf_id tracking."
+    },
+    {
+      "protocol": "I",
+      "title": "Multi-Touch Voting / Active Exploration / Online Adaptation (Factory 6-Class)",
+      "finger_view": "4F_AND_2F",
+      "scientific_validity": "UNSUPPORTED_NO_MULTI_TOUCH_LOAF_GROUPS",
+      "supported_at_rev": false,
+      "n_episodes": 0,
+      "frozen_gen5_metrics": {
+        "bread_identity_acc": "UNKNOWN",
+        "blind_freshness_acc": "UNKNOWN",
+        "known_sku_freshness_acc": "UNKNOWN",
+        "joint_acc": "UNKNOWN",
+        "joint_macro_f1": "UNKNOWN"
+      },
+      "blocking_evidence": "Factory shift archives do not record exploration_id or physical loaf_id to group multi-touch sequences on distinct unseen loaves across all 6 classes (and 5/6 classes are training-contaminated in frozen Gen 5).",
+      "verdict": "UNKNOWN: requires uncontaminated multi-touch exploration sequences grouped by verified physical loaf_id."
+    }
+  ]
+}

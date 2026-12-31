@@ -1106,6 +1106,48 @@ def run_incremental_audit(
     shift_shas = {r["raw_tactile_sha256"] for r in reconciled_records}
     legacy_baseline = _audit_legacy_baseline(snap, shift_shas)
 
+    p391_info = legacy_baseline.get("paper_bag_joint_391") or {}
+    legacy_ep_count = int(p391_info.get("episode_count") or 0)
+    legacy_spec_count = int(p391_info.get("unique_sample_ids") or 0)
+    legacy_archive_count = 1 if legacy_baseline.get("paper_bag_joint_391_present") else 0
+    gold_unique_specs_ls = len({r["physical_specimen_id"] for r in gold_records if r["physical_specimen_id"]})
+    lightsail_sync_reconciliation = {
+        "total_archives": len(shift_zips) + legacy_archive_count,
+        "shift_archives": len(shift_zips),
+        "legacy_archives": legacy_archive_count,
+        "cumulative_raw_manifest_rows": total_raw_manifest_rows + legacy_ep_count,
+        "shift_raw_manifest_rows": total_raw_manifest_rows,
+        "legacy_raw_manifest_rows": legacy_ep_count,
+        "cumulative_raw_meta_entries": total_raw_meta + legacy_ep_count,
+        "shift_raw_meta_entries": total_raw_meta,
+        "manifest_minus_meta_rows_delta": total_raw_manifest_rows - total_raw_meta,
+        "deduplicated_gold_episodes_total": len(gold_records) + legacy_ep_count,
+        "shift_gold_episodes": len(gold_records),
+        "legacy_391_gold_episodes": legacy_ep_count,
+        "shift_vs_legacy_sha_overlap": int(p391_info.get("overlap_with_shift_zips") or 0),
+        "combined_unique_specimens_total": gold_unique_specs_ls + legacy_spec_count,
+        "shift_gold_unique_physical_specimen_ids": gold_unique_specs_ls,
+        "legacy_391_unique_sample_ids": legacy_spec_count,
+        "gen5_pre_cutoff_episodes": cutoff_analysis.get("gold_at_or_before_cutoff"),
+        "gen5_pre_cutoff_unique_specimens": cutoff_analysis.get("unique_specimens_at_or_before_cutoff"),
+        "delta_lightsail_gold_minus_gen5": (
+            (len(gold_records) + legacy_ep_count) - int(cutoff_analysis["gold_at_or_before_cutoff"])
+            if cutoff_analysis.get("gold_at_or_before_cutoff") is not None
+            else None
+        ),
+        "delta_lightsail_specimens_minus_gen5": (
+            (gold_unique_specs_ls + legacy_spec_count) - int(cutoff_analysis["unique_specimens_at_or_before_cutoff"])
+            if cutoff_analysis.get("unique_specimens_at_or_before_cutoff") is not None
+            else None
+        ),
+        "reconciliation_breakdown": {
+            "excluded_legacy_7class_taxonomy_episodes": legacy_ep_count,
+            "excluded_legacy_7class_specimens": legacy_spec_count,
+            "post_gen5_cutoff_shift_gold_episodes": cutoff_analysis.get("gold_after_cutoff"),
+            "post_gen5_cutoff_new_shift_specimens": cutoff_analysis.get("new_unique_specimens_after_cutoff"),
+        },
+    }
+
     # Reconciliation against handoff claims
     default_claims = {
         "shift_archives": 151,
@@ -1349,6 +1391,7 @@ def run_incremental_audit(
             ],
         },
         "legacy_baseline": legacy_baseline,
+        "lightsail_sync_reconciliation": lightsail_sync_reconciliation,
     }
 
     if state_file is not None:
@@ -1535,6 +1578,22 @@ def render_audit_markdown(report: Mapping[str, Any]) -> str:
                 f"- **Sensor configs in 391 zip:** `{p391['finger_count_distribution']}` (`246` 4F + `145` 2F — the ONLY 2-finger recordings in the HF repo).",
                 f"- **Classes:** `{json.dumps(p391['class_counts'], sort_keys=True)}`",
                 f"- **`data/train.jsonl` + `data/test.jsonl`:** `{jinfo.get('total_rows', 0)}` total rows (`exact_episode_id_match_with_391_zip={jinfo.get('exact_episode_id_match_with_391_zip')}`).",
+                "",
+            ]
+        )
+
+    ls = report.get("lightsail_sync_reconciliation") or {}
+    if ls:
+        lines.extend(
+            [
+                "## 5. Lightsail Fixed Sync Reconciliation vs Shift Audit & Gen 5 Training Pool",
+                "",
+                "| Metric | Lightsail Fixed Sync (`shifts` + `391.zip`) | Shift Archives Only (`shifts/`) | Legacy Baseline (`paper_bag_joint_391.zip`) | Gen 5 Training Pool (Pre-Cutoff) | Exact Reconciliation Formula |",
+                "| :--- | ---: | ---: | ---: | ---: | :--- |",
+                f"| Archives (`.zip`) | **`{ls['total_archives']}`** | `{ls['shift_archives']}` | `{ls['legacy_archives']}` | `{cut.get('zips_at_or_before_cutoff', 'N/A')}` | `{ls['shift_archives']} shift + {ls['legacy_archives']} legacy = {ls['total_archives']}` |",
+                f"| Cumulative raw episode manifest rows | **`{ls['cumulative_raw_manifest_rows']:,}`** | `{ls['shift_raw_manifest_rows']:,}` | `{ls['legacy_raw_manifest_rows']:,}` | `—` | `{ls['shift_raw_manifest_rows']:,} shift manifest rows + {ls['legacy_raw_manifest_rows']:,} legacy = {ls['cumulative_raw_manifest_rows']:,}` (`{ls['cumulative_raw_meta_entries']:,}` raw `_meta.json` entries; `+{ls['manifest_minus_meta_rows_delta']}` cumulative manifest delta) |",
+                f"| Deduplicated GOLD episodes | **`{ls['deduplicated_gold_episodes_total']:,}`** | `{ls['shift_gold_episodes']:,}` | `{ls['legacy_391_gold_episodes']:,}` | `{ls.get('gen5_pre_cutoff_episodes', 'N/A')}` | `{ls['shift_gold_episodes']:,}` shift GOLD + `{ls['legacy_391_gold_episodes']:,}` legacy (`{ls['shift_vs_legacy_sha_overlap']}` SHA overlap) = `{ls['deduplicated_gold_episodes_total']:,}`; minus `{ls['legacy_391_gold_episodes']}` legacy 7-class and `{ls['reconciliation_breakdown'].get('post_gen5_cutoff_shift_gold_episodes')}` post-cutoff shift GOLD = `{ls.get('gen5_pre_cutoff_episodes')}` Gen 5 |",
+                f"| Combined specimens | **`{ls['combined_unique_specimens_total']:,}`** | `{ls['shift_gold_unique_physical_specimen_ids']:,}` | `{ls['legacy_391_unique_sample_ids']:,}` | `{ls.get('gen5_pre_cutoff_unique_specimens', 'N/A')}` | `{ls['shift_gold_unique_physical_specimen_ids']:,}` shift GOLD `physical_specimen_id` + `{ls['legacy_391_unique_sample_ids']:,}` legacy `sample_id` = `{ls['combined_unique_specimens_total']:,}`; minus `{ls['legacy_391_unique_sample_ids']}` legacy and `{ls['reconciliation_breakdown'].get('post_gen5_cutoff_new_shift_specimens')}` post-cutoff new specimens = `{ls.get('gen5_pre_cutoff_unique_specimens')}` Gen 5 |",
                 "",
             ]
         )

@@ -13,7 +13,10 @@ from paxini_grip.dataset_integrity import (
     _extract_resting_baseline_features,
     _slice_index_middle,
     _slice_top2_peak_fz,
+    build_evaluation_protocols_a_to_i,
+    build_provenance_and_correction_manifest,
     evaluate_frozen_tacnet_v2_on_tensors,
+    render_protocols_a_to_i_markdown,
     render_ws_b2_markdown,
     render_ws_b3_markdown,
     run_confounding_bias_audit,
@@ -238,6 +241,96 @@ def test_ws_b2_quarantine_and_zero_leakage_partitions_and_ws_b3():
     assert "resting_baseline_wrench_12" in r3["shortcut_and_physics_baselines"]
     assert "metadata_calibration_id_only" in r3["shortcut_and_physics_baselines"]
     assert "Confounding" in render_ws_b3_markdown(r3)
+
+    # Provenance Categories A-E & Non-Destructive Correction Manifest
+    corr = build_provenance_and_correction_manifest(eps, m6, hf_revision="testrev123")
+    assert corr["non_destructive_guarantees"]["non_destructive"] is True
+    assert corr["non_destructive_guarantees"]["raw_files_deleted"] == 0
+    assert corr["non_destructive_guarantees"]["raw_labels_overwritten"] == 0
+    csum = corr["category_summary"]
+    assert sum(csum[k]["count"] for k in ("A", "B", "C", "D", "E")) == len(eps)
+    assert csum["E"]["count"] == 6
+    assert csum["D"]["count"] == 4
+    assert csum["C"]["count"] == 4  # 2 duplicate specimen_ids x 2 episodes each
+    assert csum["B"]["count"] == 16  # single-batch white_sandwich_bread|verified_fresh
+    assert csum["A"]["count"] == 56  # remaining multi-batch clean 4F
+    assert all(rec["raw_label_overwritten"] is False for rec in corr["records"])
+
+    # Evaluation Protocols A-I Matrix (Sim-2F vs Real-2F strictly separated; unsupported = UNKNOWN)
+    fake_b1 = {"entities": {"all_shift_recordings": {"operator_id_equals_device_id_count": 100, "recording_count": 100}}}
+    fake_b4 = {
+        "frozen_model": {"sha256": "deadbeef" * 8},
+        "shipped_meta_claimed_cv_metrics": {
+            "marginal_3sku_acc": 0.80,
+            "marginal_blind_freshness_acc": 0.84,
+            "sku_conditioned_freshness_acc": 0.89,
+            "joint_6class_acc": 0.74,
+            "joint_6class_macro_f1": 0.73,
+            "unseen_2f_metrics": {"joint_6class_acc": 0.69},
+        },
+        "native_4f": {
+            "post_cutoff_4f_unseen": {
+                "n_episodes": 200,
+                "class_support": {"soft_bun|verified_fresh": 200},
+                "bread_identity_acc": 0.37,
+                "blind_freshness_acc": 0.675,
+                "known_sku_freshness_acc": 0.735,
+                "joint_acc": 0.335,
+                "joint_macro_f1": UNKNOWN,
+                "ood_flag_rate_pct": 11.5,
+            },
+            "pre_cutoff_4f_insample": {"joint_acc": 1.0},
+        },
+        "simulated_2f_index_middle": {
+            "post_cutoff_sim2f_index_middle_unseen": {
+                "n_episodes": 200,
+                "bread_identity_acc": 0.425,
+                "blind_freshness_acc": 0.57,
+                "known_sku_freshness_acc": 0.69,
+                "joint_acc": 0.325,
+                "joint_macro_f1": UNKNOWN,
+                "ood_flag_rate_pct": 13.5,
+            },
+            "pre_cutoff_sim2f_index_middle_insample": {"n_episodes": 1905, "joint_acc": 0.8593, "joint_macro_f1": 0.8512},
+        },
+        "simulated_2f_top2_force": {
+            "post_cutoff_sim2f_top2_force_unseen": {
+                "n_episodes": 200,
+                "bread_identity_acc": 0.38,
+                "blind_freshness_acc": 0.665,
+                "known_sku_freshness_acc": 0.695,
+                "joint_acc": 0.335,
+                "joint_macro_f1": UNKNOWN,
+                "ood_flag_rate_pct": 8.0,
+            }
+        },
+        "real_2f_factory_bakery_6class": {
+            "n_episodes": 0,
+            "bread_identity_acc": UNKNOWN,
+            "blind_freshness_acc": UNKNOWN,
+            "known_sku_freshness_acc": UNKNOWN,
+            "joint_acc": UNKNOWN,
+            "joint_macro_f1": UNKNOWN,
+            "ood_flag_rate_pct": UNKNOWN,
+        },
+        "real_2f_auxiliary_legacy_391_probe": {
+            "legacy_bread_fresh_only_probe": {"n_episodes": 130, "joint_acc": 0.2231, "bread_identity_acc": 0.30, "blind_freshness_acc": 0.5154},
+            "legacy_decoy_fake_foam": {"ood_caught_rate_pct": 6.67},
+        },
+    }
+    mat = build_evaluation_protocols_a_to_i(fake_b1, r2, r3, fake_b4, hf_revision="testrev123")
+    pids = [p["protocol"] for p in mat["protocols"]]
+    assert pids == ["A", "B", "C", "D", "E", "F", "G", "H", "I"]
+    by_pid = {p["protocol"]: p for p in mat["protocols"]}
+    assert by_pid["D"]["finger_view"] == "SIMULATED_2F_ONLY"
+    assert by_pid["E"]["finger_view"] == "REAL_2F_HARDWARE_ONLY"
+    for unsup in ("E", "F", "G", "H", "I"):
+        assert by_pid[unsup]["supported_at_rev"] is False
+        assert by_pid[unsup]["frozen_gen5_metrics"]["joint_acc"] == UNKNOWN
+        assert by_pid[unsup]["frozen_gen5_metrics"]["joint_macro_f1"] == UNKNOWN
+    md_mat = render_protocols_a_to_i_markdown(mat)
+    assert "Protocols A–I" in md_mat
+    assert "UNKNOWN" in md_mat
 
 
 def test_ws_b4_slicing_and_unknown_handling():
