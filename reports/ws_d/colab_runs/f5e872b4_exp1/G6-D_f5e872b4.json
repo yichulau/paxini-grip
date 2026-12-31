@@ -1,0 +1,178 @@
+{
+  "candidate": "G6-D",
+  "hypothesis": "Classical mechanical-feature models trained on multi-view (4F + top2F + Index+Middle) may resist overfitting on small specimen counts.",
+  "best_classical": "HistGBDT",
+  "split_protocol": "EXPLORATORY (pre-WS-B provisional StratifiedGroupKFold by physical_specimen_id)",
+  "dataset_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "independent_specimens": 2166,
+  "timestamp_utc": "2026-12-31T08:36:19.738423+00:00",
+  "metrics_4f": {
+    "n": 2239,
+    "joint_6class_acc": 0.5869,
+    "joint_6class_macro_f1": 0.5766,
+    "blind_3sku_acc": 0.6838,
+    "blind_freshness_acc": 0.7423,
+    "known_sku_freshness_acc": 0.816,
+    "nll": 1.1361,
+    "brier": 0.5466,
+    "ece": 0.0876,
+    "coverage_at_conf80": 0.3287,
+    "acc_at_conf80": 0.8573
+  },
+  "metrics_sim2f_strongest": {
+    "n": 2239,
+    "joint_6class_acc": 0.5628,
+    "joint_6class_macro_f1": 0.5546,
+    "blind_3sku_acc": 0.6619,
+    "blind_freshness_acc": 0.7258,
+    "known_sku_freshness_acc": 0.8048,
+    "nll": 1.2566,
+    "brier": 0.5958,
+    "ece": 0.1111,
+    "coverage_at_conf80": 0.3274,
+    "acc_at_conf80": 0.8063
+  },
+  "metrics_sim2f_index_middle": {
+    "n": 2239,
+    "joint_6class_acc": 0.5543,
+    "joint_6class_macro_f1": 0.5482,
+    "blind_3sku_acc": 0.6708,
+    "blind_freshness_acc": 0.7213,
+    "known_sku_freshness_acc": 0.791,
+    "nll": 1.2857,
+    "brier": 0.6037,
+    "ece": 0.139,
+    "coverage_at_conf80": 0.3694,
+    "acc_at_conf80": 0.7751
+  },
+  "metrics_real2f": {
+    "status": "UNKNOWN (0 real 2F episodes in dataset)"
+  },
+  "all_classical": {
+    "ExtraTrees": {
+      "4f": {
+        "n": 2239,
+        "joint_6class_acc": 0.586,
+        "joint_6class_macro_f1": 0.5832,
+        "blind_3sku_acc": 0.6816,
+        "blind_freshness_acc": 0.7432,
+        "known_sku_freshness_acc": 0.8155,
+        "nll": 1.2693,
+        "brier": 0.6175,
+        "ece": 0.2133,
+        "coverage_at_conf80": 0.0004,
+        "acc_at_conf80": 1.0
+      },
+      "sim2f_top": {
+        "n": 2239,
+        "joint_6class_acc": 0.5525,
+        "joint_6class_macro_f1": 0.5403,
+        "blind_3sku_acc": 0.657,
+        "blind_freshness_acc": 0.7209,
+        "known_sku_freshness_acc": 0.791,
+        "nll": 1.3175,
+        "brier": 0.6391,
+        "ece": 0.1865,
+        "coverage_at_conf80": 0.0,
+        "acc_at_conf80": "UNKNOWN"
+      },
+      "sim2f_im": {
+        "n": 2239,
+        "joint_6class_acc": 0.544,
+        "joint_6class_macro_f1": 0.5382,
+        "blind_3sku_acc": 0.6713,
+        "blind_freshness_acc": 0.7003,
+        "known_sku_freshness_acc": 0.7865,
+        "nll": 1.2778,
+        "brier": 0.6229,
+        "ece": 0.1474,
+        "coverage_at_conf80": 0.0004,
+        "acc_at_conf80": 1.0
+      }
+    },
+    "HistGBDT": {
+      "4f": {
+        "n": 2239,
+        "joint_6class_acc": 0.5869,
+        "joint_6class_macro_f1": 0.5766,
+        "blind_3sku_acc": 0.6838,
+        "blind_freshness_acc": 0.7423,
+        "known_sku_freshness_acc": 0.816,
+        "nll": 1.1361,
+        "brier": 0.5466,
+        "ece": 0.0876,
+        "coverage_at_conf80": 0.3287,
+        "acc_at_conf80": 0.8573
+      },
+      "sim2f_top": {
+        "n": 2239,
+        "joint_6class_acc": 0.5628,
+        "joint_6class_macro_f1": 0.5546,
+        "blind_3sku_acc": 0.6619,
+        "blind_freshness_acc": 0.7258,
+        "known_sku_freshness_acc": 0.8048,
+        "nll": 1.2566,
+        "brier": 0.5958,
+        "ece": 0.1111,
+        "coverage_at_conf80": 0.3274,
+        "acc_at_conf80": 0.8063
+      },
+      "sim2f_im": {
+        "n": 2239,
+        "joint_6class_acc": 0.5543,
+        "joint_6class_macro_f1": 0.5482,
+        "blind_3sku_acc": 0.6708,
+        "blind_freshness_acc": 0.7213,
+        "known_sku_freshness_acc": 0.791,
+        "nll": 1.2857,
+        "brier": 0.6037,
+        "ece": 0.139,
+        "coverage_at_conf80": 0.3694,
+        "acc_at_conf80": 0.7751
+      }
+    },
+    "LinearL2": {
+      "4f": {
+        "n": 2239,
+        "joint_6class_acc": 0.4895,
+        "joint_6class_macro_f1": 0.4834,
+        "blind_3sku_acc": 0.6181,
+        "blind_freshness_acc": 0.6985,
+        "known_sku_freshness_acc": 0.753,
+        "nll": 1.331,
+        "brier": 0.6475,
+        "ece": 0.0332,
+        "coverage_at_conf80": 0.042,
+        "acc_at_conf80": 0.883
+      },
+      "sim2f_top": {
+        "n": 2239,
+        "joint_6class_acc": 0.4627,
+        "joint_6class_macro_f1": 0.4373,
+        "blind_3sku_acc": 0.5895,
+        "blind_freshness_acc": 0.6874,
+        "known_sku_freshness_acc": 0.7316,
+        "nll": 1.3792,
+        "brier": 0.6668,
+        "ece": 0.0291,
+        "coverage_at_conf80": 0.0531,
+        "acc_at_conf80": 0.8908
+      },
+      "sim2f_im": {
+        "n": 2239,
+        "joint_6class_acc": 0.473,
+        "joint_6class_macro_f1": 0.4711,
+        "blind_3sku_acc": 0.6101,
+        "blind_freshness_acc": 0.661,
+        "known_sku_freshness_acc": 0.7307,
+        "nll": 1.422,
+        "brier": 0.682,
+        "ece": 0.0313,
+        "coverage_at_conf80": 0.0438,
+        "acc_at_conf80": 0.6735
+      }
+    }
+  },
+  "cpu_latency_ms": "UNKNOWN",
+  "summary": "Best=HistGBDT | 4F=0.5869 | sim2F(I+M)=0.5543"
+}

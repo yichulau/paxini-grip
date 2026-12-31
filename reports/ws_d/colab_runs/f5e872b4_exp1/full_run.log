@@ -1,0 +1,39 @@
+=== HARDWARE CHECK ===
+Python: 3.13.18 | PyTorch: 2.14.1+cu130
+CUDA available: True
+GPU: NVIDIA L4 | VRAM: 23.66 GB
+Durable Drive root: /content/paxini_ces_ws_d
+Using local paxini-grip @ 0e5b31e5c47a9300ce23d20be697bcbf83d7e980 (/content/paxini-grip)
+Imported paxini_grip modules successfully.
+Resolved HF dataset YiChuLau/paxini-paper-bag-tactile-91hz @ f5e872b406ffda029930e7fd7c828658adadd386
+Fetching 151 files:   0%|          | 0/151 [00:00<?, ?it/s]Fetching 151 files:  14%|█▍        | 21/151 [00:00<00:00, 202.22it/s]Fetching 151 files:  30%|███       | 46/151 [00:00<00:00, 228.30it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 151 files:  46%|████▌     | 69/151 [00:00<00:00, 224.30it/s]Fetching 151 files:  61%|██████    | 92/151 [00:00<00:00, 218.67it/s]Fetching 151 files:  75%|███████▌  | 114/151 [00:00<00:00, 149.72it/s]Fetching 151 files:  87%|████████▋ | 132/151 [00:01<00:00, 41.86it/s] Fetching 151 files:  96%|█████████▌| 145/151 [00:02<00:00, 43.80it/s]Fetching 151 files: 100%|██████████| 151/151 [00:02<00:00, 69.78it/s]
+Synced 151 shift zips in 2.5s
+Loaded 3707 physical task samples from 253 manifests.
+Cached features to /content/paxini_ces_ws_d/feature_cache/features_f5e872b4_v1.npz | episodes=2239 | unique_specimens=2166
+Class counts: {'croissant|verified_fresh': 400, 'croissant|verified_stale': 400, 'soft_bun|verified_fresh': 460, 'soft_bun|verified_stale': 255, 'white_sandwich_bread|verified_fresh': 302, 'white_sandwich_bread|verified_stale': 422}
+Finger counts (raw): {'4': 2105, '3': 134}
+Device counts: {'unknown': 2239}
+[PROVISIONAL] /content/paxini_ces_ws_d/splits_latest.json not found -> using EXPLORATORY (pre-WS-B provisional StratifiedGroupKFold by physical_specimen_id)
+Active eval episodes: 2239 | Real-4F: 2105 | Real-2F: 0
+G5 DONE: 4F=0.9406 | sim2F(top)=0.9406 | sim2F(I+M)=0.8021
+G6-D [ExtraTrees]: 4F=0.586 | sim2F(top)=0.5525 | sim2F(I+M)=0.544
+G6-D [HistGBDT]: 4F=0.5869 | sim2F(top)=0.5628 | sim2F(I+M)=0.5543
+G6-D [LinearL2]: 4F=0.4895 | sim2F(top)=0.4627 | sim2F(I+M)=0.473
+G6-D DONE: Best=HistGBDT | 4F=0.5869 | sim2F(I+M)=0.5543
+Traceback (most recent call last):
+  File "/content/run_colab_gen6_pipeline.py", line 750, in <module>
+    RESULTS["G6-A"] = train_tacnet_variant(
+                      ~~~~~~~~~~~~~~~~~~~~^
+        "G6-A",
+        ^^^^^^^
+        "TacNetV2 on cleaned, class-balanced data with early stopping.",
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        include_im_pair=False, cross_device_jitter=False, multitask_aux=False, class_balanced=True,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/run_colab_gen6_pipeline.py", line 721, in train_tacnet_variant
+    assert max_diff < 1e-3, f"Export parity failed: {max_diff}"
+           ^^^^^^^^^^^^^^^
+AssertionError: Export parity failed: 0.0010739564895629883

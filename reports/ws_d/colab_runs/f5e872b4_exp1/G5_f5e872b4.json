@@ -1,0 +1,52 @@
+{
+  "candidate": "G5",
+  "hypothesis": "Reproduce frozen shipped Gen 5 weights exactly on current pinned dataset revision.",
+  "split_protocol": "EXPLORATORY (pre-WS-B provisional StratifiedGroupKFold by physical_specimen_id)",
+  "dataset_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "independent_specimens": 2166,
+  "timestamp_utc": "2026-12-31T08:35:47.225717+00:00",
+  "metrics_4f": {
+    "n": 2239,
+    "joint_6class_acc": 0.9406,
+    "joint_6class_macro_f1": 0.9425,
+    "blind_3sku_acc": 0.9437,
+    "blind_freshness_acc": 0.971,
+    "known_sku_freshness_acc": 0.9763,
+    "nll": 0.2311,
+    "brier": 0.0849,
+    "ece": 0.0726,
+    "coverage_at_conf80": 0.9326,
+    "acc_at_conf80": 0.9885
+  },
+  "metrics_sim2f_strongest": {
+    "n": 2239,
+    "joint_6class_acc": 0.9406,
+    "joint_6class_macro_f1": 0.9432,
+    "blind_3sku_acc": 0.9446,
+    "blind_freshness_acc": 0.9701,
+    "known_sku_freshness_acc": 0.9728,
+    "nll": 0.236,
+    "brier": 0.0867,
+    "ece": 0.0684,
+    "coverage_at_conf80": 0.9343,
+    "acc_at_conf80": 0.9861
+  },
+  "metrics_sim2f_index_middle": {
+    "n": 2239,
+    "joint_6class_acc": 0.8021,
+    "joint_6class_macro_f1": 0.8012,
+    "blind_3sku_acc": 0.8406,
+    "blind_freshness_acc": 0.8799,
+    "known_sku_freshness_acc": 0.9174,
+    "nll": 0.63,
+    "brier": 0.2842,
+    "ece": 0.0428,
+    "coverage_at_conf80": 0.6704,
+    "acc_at_conf80": 0.9394
+  },
+  "metrics_real2f": {
+    "status": "UNKNOWN (0 real 2F episodes in dataset)"
+  },
+  "cpu_latency_ms": 5.2396,
+  "summary": "4F=0.9406 | sim2F(top)=0.9406 | sim2F(I+M)=0.8021"
+}

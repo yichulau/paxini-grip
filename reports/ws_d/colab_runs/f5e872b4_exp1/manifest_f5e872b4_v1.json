@@ -1,0 +1,24 @@
+{
+  "hf_dataset": "YiChuLau/paxini-paper-bag-tactile-91hz",
+  "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "dataset_sha256_fingerprint": "4d410decd6f5ff8c3828c32efae8778ec3147a6d139d21775ba880c514a79f64",
+  "preprocessing_version": "tacnet_v2_extract_v1",
+  "created_utc": "2026-12-31T08:35:07.582914+00:00",
+  "total_episodes": 2239,
+  "unique_specimen_ids": 2166,
+  "class_counts": {
+    "croissant|verified_fresh": 400,
+    "croissant|verified_stale": 400,
+    "soft_bun|verified_fresh": 460,
+    "soft_bun|verified_stale": 255,
+    "white_sandwich_bread|verified_fresh": 302,
+    "white_sandwich_bread|verified_stale": 422
+  },
+  "finger_counts": {
+    "4": 2105,
+    "3": 134
+  },
+  "device_counts": {
+    "unknown": 2239
+  }
+}
