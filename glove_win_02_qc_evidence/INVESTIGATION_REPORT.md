@@ -1,3 +1,23 @@
+# Reconciliation note — 1 January 2027
+
+Three separate records:
+
+1. Historical data investigation: the original report below. It is not a hardware acceptance result.
+2. Implemented software fixes: listed with SHAs in this note after the commits land.
+3. Physical hardware validation: NONE so far. Do not call glove_win_02 healthy until a physical pilot passes.
+
+## 1,215 versus 1,221
+
+These numbers are different scopes, and the older clean-keep rule was too loose.
+
+- GitHub report CLEAN_KEEP total across all gloves: **1,246**.
+- Of that, glove_win_02 CLEAN_KEEP: **1,215**. glove_win_01: 27. glove_win_03: 4. 1,215 + 27 + 4 = 1,246.
+- The rebuilt hold list removed 25 CLEAN_KEEP episodes whose unloaded tail was >= 0.45 N: 22 on glove_win_02 and 3 on glove_win_01.
+- glove_win_02 CLEAN_KEEP after that removal: 1,215 - 22 = **1,193**.
+- All-glove CLEAN_KEEP after that removal: 1,246 - 25 = **1,221**. glove_win_01 24 + glove_win_02 1,193 + glove_win_03 4 = 1,221.
+
+The GitHub figure 1,215 is glove_win_02 only, before removing the 22 high-tail episodes. The later figure 1,221 is all three gloves after removing 25 high-tail episodes. Neither number is a physical validation.
+
 # P0 Investigation & Verification Report — `glove_win_02` `incomplete_release`, Short Pilot Protocol, and PR #25 Windows Build
 
 **Date:** 2026-12-31  
@@ -137,7 +157,7 @@ Full episode-level SHA-256 manifest saved to [`quarantine_episodes_manifest.csv`
 
 ## 3. Short Pilot Protocol & Automated Pass/Fail Checker Dry Run
 
-- **Bilingual DRAFT Pilot Protocol (Bahasa Indonesia + English):** [`PILOT_PROTOCOL_DRAFT_ID_EN.md`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/PILOT_PROTOCOL_DRAFT_ID_EN.md)
+- **Authoritative pilot protocol (Bahasa Indonesia + English):** [`PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md)
 - **Zero-Relaxation Automatic Pass/Fail Checker:** [`pilot_checker.py`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/pilot_checker.py) — uses unmodified `paxini_grip.episode_qc.QCConfig` + `evaluate_episode_qc` + `VERIFIED_FOUR_SENSOR_LAYOUTS` (by sensor NAME), requires zero new commands from workers, and verifies remote ingestion arrival (`--remote-snapshot`, `--remote-manifest`, or `--hf-repo`).
 
 ### Dry-Run Results on Existing Recorded Data (`pilot_checker_dry_run.json`)
@@ -231,5 +251,5 @@ Based strictly on `.github/workflows/build-windows-installer.yml`, `packaging/wi
    ```
    - Ensure each station's provisioned `expected_fingers` matches its physical 4-sensor glove layout (and if any laptop was still on legacy `0.1.0-209ee3b` repo config, re-run `provision-worker` per `ADMIN_PROVISIONING.md` Section 6 with `--dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz`).
 6. **Run the 3-minute Short Pilot + `pilot_checker.py` gate BEFORE starting a full shift:**
-   - Forward the Bahasa Indonesia draft in [`PILOT_PROTOCOL_DRAFT_ID_EN.md`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/PILOT_PROTOCOL_DRAFT_ID_EN.md) to workers.
+   - Forward the Bahasa Indonesia draft in [`PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md`](/Users/yclau/.t3/worktrees/paxini-grip/ws-c-glove-win-02-qc-9c54654aeef453ef/glove_win_02_qc_evidence/PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md) to workers.
    - Run `pilot_checker.py` on the uploaded pilot shift zip; authorize the full shift **only** when `verdict == "PASS"`.

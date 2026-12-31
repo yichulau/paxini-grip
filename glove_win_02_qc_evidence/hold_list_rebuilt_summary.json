@@ -1,0 +1,45 @@
+{
+  "note": "Hold list only. No files deleted. No QC status relabelled.",
+  "episodes": 3707,
+  "moved_from_clean_keep_because_tail_ge_0_45": 25,
+  "moved_by_device": {
+    "glove_win_01": 3,
+    "glove_win_02": 22
+  },
+  "clean_keep_with_tail_ge_0_45_after_rebuild": 0,
+  "totals": {
+    "Q1_BROKEN_SENSOR_LAYOUT": 195,
+    "Q2_EXISTING_QC_QUARANTINE": 1407,
+    "CLEAN_KEEP": 1221,
+    "Q5_DRIFTED_BASELINE_GOLD": 794,
+    "Q7_CLEAN_KEEP_TAIL_GE_0_45": 25,
+    "Q6_SEVERE_DRIFT_EPOCH_REVIEW": 38,
+    "Q3_LAYOUT_SEGREGATION_REQUIRED": 5,
+    "Q4_SILENT_DEAD_CHANNEL_GOLD": 22
+  },
+  "by_device": {
+    "glove_win_01": {
+      "Q1_BROKEN_SENSOR_LAYOUT": 6,
+      "Q2_EXISTING_QC_QUARANTINE": 62,
+      "CLEAN_KEEP": 24,
+      "Q5_DRIFTED_BASELINE_GOLD": 43,
+      "Q7_CLEAN_KEEP_TAIL_GE_0_45": 3,
+      "Q6_SEVERE_DRIFT_EPOCH_REVIEW": 1
+    },
+    "glove_win_02": {
+      "Q2_EXISTING_QC_QUARANTINE": 1228,
+      "Q3_LAYOUT_SEGREGATION_REQUIRED": 5,
+      "Q1_BROKEN_SENSOR_LAYOUT": 189,
+      "Q4_SILENT_DEAD_CHANNEL_GOLD": 22,
+      "Q5_DRIFTED_BASELINE_GOLD": 750,
+      "CLEAN_KEEP": 1193,
+      "Q6_SEVERE_DRIFT_EPOCH_REVIEW": 37,
+      "Q7_CLEAN_KEEP_TAIL_GE_0_45": 22
+    },
+    "glove_win_03": {
+      "Q2_EXISTING_QC_QUARANTINE": 117,
+      "Q5_DRIFTED_BASELINE_GOLD": 1,
+      "CLEAN_KEEP": 4
+    }
+  }
+}
