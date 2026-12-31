@@ -92,7 +92,7 @@ _EN: Dict[str, str] = {
         "A fingertip sensor is missing. Check the glove cables and please try again."
     ),
     "baseline_drift": (
-        "Sensor baseline has drifted. Open your hand with no bread and recalibrate."
+        "Sensor baseline has drifted. Stop immediately and call the supervisor. Do not recalibrate."
     ),
     "reconnecting_glove": "Glove disconnected. Reconnecting — please connect your glove.",
     "sampling_rate_warning": (
@@ -147,7 +147,7 @@ _EN: Dict[str, str] = {
     "alert_missing_finger": "Fingertip missing",
     "alert_baseline_drift": "Baseline drift",
     "alert_dead_taxel": "Weak finger sensor — check glove",
-    "alert_stuck_baseline": "Sensor not at zero — open hand and recalibrate",
+    "alert_stuck_baseline": "Sensor not at zero — stop immediately and call the supervisor. Do not recalibrate",
     "pre_shift_sensor_blocked": "Sensor missing: {sensors}.",
     "pre_shift_sensor_blocked_detail": "Recording blocked until all sensors respond ({sensors}). Check glove cables.",
     "protocol_interleave_prompt": (
@@ -273,7 +273,7 @@ _ZH: Dict[str, str] = {
     "hand_moved_retry": "校准期间手部移动。请张开手并保持不动，然后重试。",
     "sensor_fault_check": "检测到传感器故障。请检查手套线缆，然后重试。",
     "missing_finger": "缺少一个指尖传感器。请检查手套线缆，然后重试。",
-    "baseline_drift": "传感器基线已漂移。请张开手（不要拿面包）并重新校准。",
+    "baseline_drift": "传感器基线已漂移。请立即停止并呼叫主管。不要重新校准。",
     "reconnecting_glove": "手套已断开。正在重新连接——请连接您的手套。",
     "sampling_rate_warning": "手套数据速率超出预期范围。请检查 USB 数据线。",
     "app_title": "Paxini Grip · 工人模式",
@@ -323,7 +323,7 @@ _ZH: Dict[str, str] = {
     "alert_missing_finger": "缺少指尖",
     "alert_baseline_drift": "基线漂移",
     "alert_dead_taxel": "指尖传感器偏弱——请检查手套",
-    "alert_stuck_baseline": "传感器未归零——请张开手重新校准",
+    "alert_stuck_baseline": "传感器未归零——请立即停止并呼叫主管。不要重新校准",
     "pre_shift_sensor_blocked": "缺少传感器：{sensors}。",
     "pre_shift_sensor_blocked_detail": "所有预期传感器响应前已阻止录制（{sensors}）。请检查手套线缆。",
     "protocol_interleave_prompt": "每次校准和每个批次请穿插不同面包种类与新鲜度，不要整批只录同一类别。",
@@ -427,7 +427,7 @@ _MS: Dict[str, str] = {
         "Satu sensor hujung jari tidak dikesan. Periksa kabel sarung tangan dan sila cuba lagi."
     ),
     "baseline_drift": (
-        "Garis dasar sensor telah berubah. Buka tangan anda tanpa roti dan kalibrasi semula."
+        "Garis dasar sensor telah berubah. Berhenti serta-merta dan panggil penyelia. Jangan kalibrasi semula."
     ),
     "reconnecting_glove": (
         "Sarung tangan terputus. Menyambung semula — sila sambungkan sarung tangan anda."
@@ -482,7 +482,7 @@ _MS: Dict[str, str] = {
     "alert_missing_finger": "Hujung jari tiada",
     "alert_baseline_drift": "Anjakan garis dasar",
     "alert_dead_taxel": "Sensor jari lemah — semak sarung tangan",
-    "alert_stuck_baseline": "Sensor tidak sifar — buka tangan dan kalibrasi semula",
+    "alert_stuck_baseline": "Sensor tidak sifar — berhenti serta-merta dan panggil penyelia. Jangan kalibrasi semula",
     "pre_shift_sensor_blocked": "Sensor tiada: {sensors}.",
     "pre_shift_sensor_blocked_detail": "Rakaman disekat sehingga semua sensor bertindak balas ({sensors}). Periksa kabel sarung tangan.",
     "protocol_interleave_prompt": (
@@ -608,7 +608,7 @@ _ID: Dict[str, str] = {
         "Satu sensor ujung jari tidak terbaca. Periksa kabel sarung tangan, lalu coba lagi."
     ),
     "baseline_drift": (
-        "Sensor perlu diatur ulang. Buka tangan tanpa roti, lalu kalibrasi ulang."
+        "Garis dasar sensor bergeser. Berhenti segera dan panggil supervisor. Jangan kalibrasi ulang."
     ),
     "reconnecting_glove": "Sarung tangan terlepas. Silakan hubungkan sarung tangan.",
     "sampling_rate_warning": "Data sarung tangan tidak lancar. Periksa kabel data USB.",
@@ -661,7 +661,7 @@ _ID: Dict[str, str] = {
     "alert_missing_finger": "Ujung jari tidak terbaca",
     "alert_baseline_drift": "Sensor bergeser",
     "alert_dead_taxel": "Sensor jari melemah — periksa sarung tangan",
-    "alert_stuck_baseline": "Sensor tidak nol — buka tangan, kalibrasi ulang",
+    "alert_stuck_baseline": "Sensor tidak nol — berhenti segera dan panggil supervisor. Jangan kalibrasi ulang",
     "pre_shift_sensor_blocked": "Sensor tidak terbaca: {sensors}.",
     "pre_shift_sensor_blocked_detail": "Rekaman diblokir sampai semua sensor merespons ({sensors}). Periksa kabel sarung tangan.",
     "protocol_interleave_prompt": (
