@@ -3,7 +3,10 @@
 Three separate records:
 
 1. Historical data investigation: the original report below. It is not a hardware acceptance result.
-2. Implemented software fixes: listed with SHAs in this note after the commits land.
+2. Implemented software fixes:
+   - Evidence branch ws-c/glove-win-02-qc-evidence at 578e3925925abd3dd95ccd21af815c0611c49b00: deleted PILOT_PROTOCOL_DRAFT_ID_EN.md; authoritative protocol PILOT_PROTOCOL_AUTHORITATIVE_ID_EN.md; checker defaults fixed at 10-15 accepted GOLD, max 3 per specimen or bag, fresh remote revision check.
+   - PR #25 ws-c/parity-health-incomplete-release at a44f38a5f6c6dd7fc8094e02c6cc6cfa2da36032: removed the drift-monitor ceiling abs(fz) < 1.5, so steady unloaded drift is detected when resting force reaches 1.5 N. Regression test: tests/test_worker_hardware.py::test_baseline_drift_detected_when_unloaded_resting_force_reaches_1_5_n.
+   - Earlier PR #25 integrity fixes remain at ed69418d409a6d4ecdf474a090a7ed37d058863b. These are software changes, not physical validation.
 3. Physical hardware validation: NONE so far. Do not call glove_win_02 healthy until a physical pilot passes.
 
 ## 1,215 versus 1,221
@@ -127,7 +130,7 @@ Across all three gloves, the dominant physical/algorithmic mechanism behind `inc
 | `glove_win_03` | 2026-12-28 | `20261228_glove_win_03` | `Thumb\|Index\|Middle\|Ring` | 122 | 5 | 115 | 2 | 37 | 30.3% | 106 | 9 | 3 |
 
 ### 1.5 What Remains Unknown
-1. **Physical origin of the `z == 2 LSB` plateau (strap tension vs elastomer thermal/viscoelastic creep vs GEN4 firmware zero-point shift):** Because no ambient/glove temperature, strap tension, or open-hand inter-episode idle stream is logged between pinches, we cannot separate how much of the `z = 2 LSB` drift comes from velcro strap tightening/flexion vs elastomer creep vs internal GEN4 firmware baseline quantization. Running Step 1 + Step 6 of the Short Pilot (explicit open-hand check + periodic recalibration) will separate strap tension from hardware drift immediately.
+1. **Physical origin of the `z == 2 LSB` plateau (strap tension vs elastomer thermal/viscoelastic creep vs GEN4 firmware zero-point shift):** Because no ambient/glove temperature, strap tension, or open-hand inter-episode idle stream is logged between pinches, we cannot separate how much of the `z = 2 LSB` drift comes from velcro strap tightening/flexion vs elastomer creep vs internal GEN4 firmware baseline quantization. Historical note, superseded: the old short pilot mentioned periodic recalibration. The authoritative pilot forbids recalibration. On any warning, stop immediately and call the supervisor.
 2. **Exact firmware version on each board:** `calibration_and_sensor_health.firmware_version` was recorded as `"unknown"` on all 3,707 episodes (only `driver_version = "0.1.0"` was logged), so we cannot confirm whether all 3 gloves run identical `ADAPTER_FW02.40` firmware.
 3. **Why `glove_win_01` and `glove_win_03` stopped uploading after 2026-12-28:** Their latest uploads are both on 2026-12-28 (`11:07Z` and `10:37Z`); we have no 2026-12-29..31 telemetry from them.
 4. **Why `glove_win_02`'s `Index-Tip` was all-zero for 4–13 episode stretches** (`cal_20261228T111907Z_43240286` 4/4, `cal_20261230T105739Z_7cb562f7` 13/21): could be loose FPC connector / intermittent `Index-Tip` hardware OR operator pinching only with Middle/Ring/Little. Step 3 (individual finger contact) in the Short Pilot will settle this definitively.
@@ -151,7 +154,7 @@ Full episode-level SHA-256 manifest saved to [`quarantine_episodes_manifest.csv`
 ### Can Collection Continue on Healthy Devices?
 - **Conditional YES — ONLY after upgrading to PR #25 AND passing the 3-minute Short Pilot (`pilot_checker.py` == `PASS`).**
 - None of the three gloves (`glove_win_01`, `glove_win_02`, `glove_win_03`) should run a full shift on the currently deployed pre-PR #25 builds: `glove_win_01` and `glove_win_03` are still on **2026-12-28 pre-`fbc738f` builds** (causing `86.9%` movement-artefact rejections on `glove_win_03` and `38.9%` IR on `glove_win_01`), and `glove_win_02` has the **49.1% IR spike on 2026-12-31** plus intermittent `Index-Tip` / `Ring-Tip` cable drops.
-- Once PR #25 is merged, rebuilt, and installed on healthy stations (bringing the 4-sensor named pre-shift gate, `SensorHealthMonitor` unbounded drift/stuck-baseline alerts, calibrated-wrench QC, and localized `quality_incomplete_release` guidance), **any glove that passes the 3-minute Short Pilot (`pilot_checker.py` == `PASS`, verifying all 4 named sensors, loose-strap zero baseline, individual finger response, and 5–8 clean consecutive pinches without drift) can resume collection immediately.** Inspect `glove_win_02`'s `Ring-Tip` and `Index-Tip` FPC connectors and strap tightness before its pilot.
+- Once PR #25 is merged, rebuilt, and installed on healthy stations (bringing the 4-sensor named pre-shift gate, `SensorHealthMonitor` unbounded drift/stuck-baseline alerts, calibrated-wrench QC, and localized `quality_incomplete_release` guidance), **a glove may resume collection only after it passes the authoritative pilot: 10-15 accepted pinches and stop at 15, at most 3 per specimen, all four named sensors functioning, zero QC failures, complete release on every pinch, and a fresh remote upload check. Stop immediately on any warning and call the supervisor. Never recalibrate. Physical hardware validation is NONE so far, and glove_win_02 is not healthy until a physical pilot passes.** Inspect `glove_win_02`'s `Ring-Tip` and `Index-Tip` FPC connectors and strap tightness before its pilot.
 
 ---
 
