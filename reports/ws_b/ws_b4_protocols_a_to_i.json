@@ -1,6 +1,6 @@
 {
   "schema": "paxini_ws_b4_protocols_a_to_i_v1",
-  "generated_at_utc": "2026-12-31T08:48:07+00:00",
+  "generated_at_utc": "2026-12-31T09:02:15+00:00",
   "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
   "frozen_model_sha256": "01bee60782b910157c72c6b8d0809f7f90a32afadc36d2b5132051939f44cdc7",
   "strict_rules_enforced": [
@@ -42,12 +42,12 @@
       "supported_at_rev": true,
       "n_episodes": 440,
       "split_counts": {
-        "train": 892,
+        "train": 890,
         "independent_val": 475,
         "untouched_final_holdout": 440,
         "embargo_buffer": 70,
         "quarantined_dec28": 228,
-        "quarantined_3f": 134
+        "quarantined_3f": 136
       },
       "frozen_gen5_metrics": {
         "status": "UNKNOWN",
@@ -61,17 +61,17 @@
       "fresh_baseline_train_to_holdout": {
         "physics_36_masked_rf": {
           "n": 440,
-          "joint_acc": 0.2659,
-          "joint_macro_f1": 0.2216,
-          "sku_acc": 0.5205,
-          "blind_freshness_acc": 0.5432
+          "joint_acc": 0.2568,
+          "joint_macro_f1": 0.2219,
+          "sku_acc": 0.4932,
+          "blind_freshness_acc": 0.5386
         },
         "resting_baseline_taxel_fz_340": {
           "n": 440,
           "joint_acc": 0.1159,
-          "joint_macro_f1": 0.1473,
-          "sku_acc": 0.325,
-          "blind_freshness_acc": 0.4591
+          "joint_macro_f1": 0.1492,
+          "sku_acc": 0.3182,
+          "blind_freshness_acc": 0.4636
         }
       },
       "verdict": "Cleanest 6-class split possible at rev f5e872b4 (quarantines Dec 28 & 3F); valid for training fresh models from scratch, with single-batch caveat on soft_bun|verified_stale and white_sandwich_bread|verified_fresh."
@@ -101,17 +101,17 @@
       "fresh_baseline_r1_to_r2_4class": {
         "physics_36_masked_rf": {
           "n": 771,
-          "joint_acc": 0.2438,
-          "joint_macro_f1": 0.2017,
-          "sku_acc": 0.4137,
-          "blind_freshness_acc": 0.3619
+          "joint_acc": 0.2335,
+          "joint_macro_f1": 0.1912,
+          "sku_acc": 0.3995,
+          "blind_freshness_acc": 0.3554
         },
         "resting_baseline_taxel_fz_340": {
           "n": 771,
-          "joint_acc": 0.1427,
-          "joint_macro_f1": 0.134,
-          "sku_acc": 0.3152,
-          "blind_freshness_acc": 0.3424
+          "joint_acc": 0.1375,
+          "joint_macro_f1": 0.1321,
+          "sku_acc": 0.3126,
+          "blind_freshness_acc": 0.3515
         },
         "metadata_calibration_id_only": {
           "n": 771,

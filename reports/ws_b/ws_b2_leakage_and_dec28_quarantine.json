@@ -1,6 +1,6 @@
 {
   "schema": "paxini_ws_b2_leakage_report_v1",
-  "generated_at_utc": "2026-12-31T08:33:51+00:00",
+  "generated_at_utc": "2026-12-31T09:00:57+00:00",
   "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
   "total_gold_episodes": 2239,
   "specimen_id_audit": {
@@ -483,7 +483,7 @@
     {
       "channel_id": "L4_3f_missing_ring_tip_single_class_confound",
       "severity": "P0_HIGH",
-      "summary": "100% of GOLD 3-finger recordings (134/134) belong to ONE class (white_sandwich_bread|verified_stale, batch B20261229-LAPTOPV2-WHITE-STALE-R1, missing Ring-Tip)."
+      "summary": "100% of GOLD 3-finger recordings (134/134) belong to ONE class (white_sandwich_bread|verified_stale, batch B20261229-LAPTOPV2-WHITE-STALE-R1, missing Ring-Tip); 2 additional 4F recordings sharing physical_specimen_ids with 3F episodes are atomically co-quarantined (136 total quarantined)."
     },
     {
       "channel_id": "L5_gen5_full_pool_training_contamination",
@@ -541,13 +541,13 @@
         "finger_set": "Index-Tip,Middle-Tip,Ring-Tip,Little-Tip",
         "n_gold": 45,
         "labeled_class": "soft_bun|verified_fresh",
-        "ref_rf_joint_agreement": 0.5333,
-        "ref_rf_sku_agreement": 0.5778,
-        "ref_rf_freshness_agreement": 0.7111,
+        "ref_rf_joint_agreement": 0.5111,
+        "ref_rf_sku_agreement": 0.5556,
+        "ref_rf_freshness_agreement": 0.7333,
         "ref_lr_freshness_agreement": 0.5778,
         "ref_rf_top_predictions": {
-          "soft_bun|verified_fresh": 24,
-          "white_sandwich_bread|verified_fresh": 7,
+          "soft_bun|verified_fresh": 23,
+          "white_sandwich_bread|verified_fresh": 9,
           "croissant|verified_stale": 7
         },
         "median_compliance_mm2_per_n": 39.49,
@@ -587,14 +587,14 @@
         "finger_set": "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip",
         "n_gold": 5,
         "labeled_class": "soft_bun|verified_fresh",
-        "ref_rf_joint_agreement": 0.6,
-        "ref_rf_sku_agreement": 0.6,
-        "ref_rf_freshness_agreement": 0.8,
+        "ref_rf_joint_agreement": 0.4,
+        "ref_rf_sku_agreement": 0.4,
+        "ref_rf_freshness_agreement": 0.6,
         "ref_lr_freshness_agreement": 0.4,
         "ref_rf_top_predictions": {
-          "soft_bun|verified_fresh": 3,
-          "croissant|verified_stale": 1,
-          "croissant|verified_fresh": 1
+          "soft_bun|verified_fresh": 2,
+          "white_sandwich_bread|verified_stale": 1,
+          "croissant|verified_stale": 1
         },
         "median_compliance_mm2_per_n": 24.33,
         "median_peak_fz_n": 3.1,
@@ -614,12 +614,12 @@
         "labeled_class": "soft_bun|verified_stale",
         "ref_rf_joint_agreement": 0.2,
         "ref_rf_sku_agreement": 0.2,
-        "ref_rf_freshness_agreement": 1.0,
+        "ref_rf_freshness_agreement": 0.8,
         "ref_lr_freshness_agreement": 0.6,
         "ref_rf_top_predictions": {
           "croissant|verified_stale": 3,
           "soft_bun|verified_stale": 1,
-          "white_sandwich_bread|verified_stale": 1
+          "white_sandwich_bread|verified_fresh": 1
         },
         "median_compliance_mm2_per_n": 23.29,
         "median_peak_fz_n": 5.0,
@@ -639,12 +639,12 @@
         "labeled_class": "soft_bun|verified_stale",
         "ref_rf_joint_agreement": 0.02,
         "ref_rf_sku_agreement": 0.82,
-        "ref_rf_freshness_agreement": 0.2,
+        "ref_rf_freshness_agreement": 0.14,
         "ref_lr_freshness_agreement": 0.18,
         "ref_rf_top_predictions": {
           "soft_bun|verified_fresh": 40,
-          "white_sandwich_bread|verified_stale": 8,
-          "soft_bun|verified_stale": 1
+          "white_sandwich_bread|verified_stale": 6,
+          "white_sandwich_bread|verified_fresh": 2
         },
         "median_compliance_mm2_per_n": 31.17,
         "median_peak_fz_n": 3.45,
@@ -661,14 +661,14 @@
         "finger_set": "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip",
         "n_gold": 50,
         "labeled_class": "white_sandwich_bread|verified_fresh",
-        "ref_rf_joint_agreement": 0.14,
+        "ref_rf_joint_agreement": 0.12,
         "ref_rf_sku_agreement": 0.14,
-        "ref_rf_freshness_agreement": 0.66,
+        "ref_rf_freshness_agreement": 0.6,
         "ref_lr_freshness_agreement": 0.6,
         "ref_rf_top_predictions": {
-          "soft_bun|verified_fresh": 22,
-          "croissant|verified_stale": 14,
-          "white_sandwich_bread|verified_fresh": 7
+          "soft_bun|verified_fresh": 20,
+          "croissant|verified_stale": 15,
+          "white_sandwich_bread|verified_fresh": 6
         },
         "median_compliance_mm2_per_n": 31.21,
         "median_peak_fz_n": 3.25,
@@ -687,12 +687,12 @@
         "finger_set": "Index-Tip,Middle-Tip,Ring-Tip,Little-Tip",
         "n_gold": 7,
         "labeled_class": "white_sandwich_bread|verified_fresh",
-        "ref_rf_joint_agreement": 0.0,
-        "ref_rf_sku_agreement": 0.1429,
+        "ref_rf_joint_agreement": 0.1429,
+        "ref_rf_sku_agreement": 0.2857,
         "ref_rf_freshness_agreement": 0.5714,
         "ref_lr_freshness_agreement": 0.5714,
         "ref_rf_top_predictions": {
-          "soft_bun|verified_fresh": 4,
+          "soft_bun|verified_fresh": 3,
           "croissant|verified_stale": 2,
           "white_sandwich_bread|verified_stale": 1
         },
@@ -711,14 +711,14 @@
         "finger_set": "Index-Tip,Middle-Tip,Ring-Tip,Little-Tip",
         "n_gold": 45,
         "labeled_class": "white_sandwich_bread|verified_fresh",
-        "ref_rf_joint_agreement": 0.2,
-        "ref_rf_sku_agreement": 0.2222,
-        "ref_rf_freshness_agreement": 0.8889,
+        "ref_rf_joint_agreement": 0.1556,
+        "ref_rf_sku_agreement": 0.2667,
+        "ref_rf_freshness_agreement": 0.8222,
         "ref_lr_freshness_agreement": 0.6444,
         "ref_rf_top_predictions": {
           "soft_bun|verified_fresh": 29,
-          "white_sandwich_bread|verified_fresh": 9,
-          "croissant|verified_stale": 3
+          "white_sandwich_bread|verified_fresh": 7,
+          "white_sandwich_bread|verified_stale": 5
         },
         "median_compliance_mm2_per_n": 40.49,
         "median_peak_fz_n": 2.2,
@@ -736,12 +736,13 @@
         "n_gold": 3,
         "labeled_class": "white_sandwich_bread|verified_stale",
         "ref_rf_joint_agreement": 0.0,
-        "ref_rf_sku_agreement": 0.0,
-        "ref_rf_freshness_agreement": 1.0,
+        "ref_rf_sku_agreement": 0.3333,
+        "ref_rf_freshness_agreement": 0.6667,
         "ref_lr_freshness_agreement": 1.0,
         "ref_rf_top_predictions": {
-          "soft_bun|verified_stale": 2,
-          "croissant|verified_stale": 1
+          "croissant|verified_stale": 1,
+          "soft_bun|verified_stale": 1,
+          "white_sandwich_bread|verified_fresh": 1
         },
         "median_compliance_mm2_per_n": 15.51,
         "median_peak_fz_n": 6.3,
@@ -761,12 +762,12 @@
         "labeled_class": "white_sandwich_bread|verified_stale",
         "ref_rf_joint_agreement": 0.0,
         "ref_rf_sku_agreement": 0.125,
-        "ref_rf_freshness_agreement": 0.5,
+        "ref_rf_freshness_agreement": 0.375,
         "ref_lr_freshness_agreement": 0.25,
         "ref_rf_top_predictions": {
-          "soft_bun|verified_stale": 2,
-          "soft_bun|verified_fresh": 2,
-          "croissant|verified_stale": 2
+          "croissant|verified_stale": 3,
+          "soft_bun|verified_fresh": 3,
+          "croissant|verified_fresh": 1
         },
         "median_compliance_mm2_per_n": 28.07,
         "median_peak_fz_n": 3.1,
@@ -780,7 +781,9 @@
       }
     ]
   },
-  "quarantined_3f_count": 134,
+  "quarantined_3f_count": 136,
+  "quarantined_3f_native_count": 134,
+  "quarantined_3f_atomic_colliding_4f_count": 2,
   "burst_cadence_by_batch": {
     "B20261228-SOFT-FRESH": {
       "n_gold": 60,
@@ -925,12 +928,12 @@
   },
   "manifest_6class_summary": {
     "total_gold_accounted": 2239,
-    "train": 892,
+    "train": 890,
     "independent_val": 475,
     "untouched_final_holdout": 440,
     "embargo_buffer_excluded": 70,
     "quarantined_dec28_disputed": 228,
-    "quarantined_3f_hardware_confound": 134
+    "quarantined_3f_hardware_confound": 136
   },
   "manifest_6class_per_class_isolation": {
     "croissant|verified_fresh": {
@@ -1043,7 +1046,7 @@
         "B20261229-LAPTOPV2-WHITE-STALE-R2"
       ],
       "counts": {
-        "train": 76,
+        "train": 74,
         "independent_val": 96,
         "untouched_final_holdout": 95,
         "embargo_buffer": 10
@@ -1051,8 +1054,8 @@
     }
   },
   "manifest_4class_strict_summary": {
-    "total_clean_4f_in_strict_classes": 1477,
-    "train": 676,
+    "total_clean_4f_in_strict_classes": 1475,
+    "train": 674,
     "independent_val": 403,
     "untouched_final_holdout": 368,
     "embargo_buffer_excluded": 30

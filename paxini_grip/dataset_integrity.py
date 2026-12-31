@@ -320,9 +320,18 @@ def _verify_partition_disjointness(
     *,
     strict_batch_classes: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """Assert zero leakage across train / independent_val / untouched_final_holdout."""
-    names = ["train", "independent_val", "untouched_final_holdout"]
-    present = [n for n in names if n in splits]
+    """Assert zero leakage across ALL partition buckets (train / val / holdout / embargo / quarantines)."""
+    ordered_buckets = [
+        "train",
+        "independent_val",
+        "untouched_final_holdout",
+        "embargo_buffer",
+        "quarantined_dec28_disputed",
+        "quarantined_3f_hardware_confound",
+    ]
+    present = [n for n in ordered_buckets if n in splits] + [
+        n for n in sorted(splits.keys()) if n not in ordered_buckets
+    ]
     dims = ("raw_tactile_sha256", "active_contact_tactile_sha256", "physical_specimen_id")
     overlaps: Dict[str, int] = {}
 
@@ -332,12 +341,18 @@ def _verify_partition_disjointness(
             for sp in present
         }
         ov = 0
+        pairs: List[str] = []
         for i in range(len(present)):
             for j in range(i + 1, len(present)):
-                ov += len(sets[present[i]] & sets[present[j]])
+                inter = sets[present[i]] & sets[present[j]]
+                if inter:
+                    ov += len(inter)
+                    pairs.append(f"{present[i]}<->{present[j]}({len(inter)})")
         overlaps[dim] = ov
         if ov != 0:
-            raise AssertionError(f"Partition leakage detected on {dim}: {ov} overlapping keys")
+            raise AssertionError(
+                f"Partition leakage detected on {dim}: {ov} overlapping keys across {', '.join(pairs)}"
+            )
 
     # Verify batch_id and calibration_id disjointness between train and (val + holdout) for strict_batch_classes
     batch_ov = 0
@@ -368,6 +383,7 @@ def _verify_partition_disjointness(
 
     return {
         "zero_leakage_verified": True,
+        "checked_buckets": present,
         "overlaps": overlaps,
         "strict_classes_train_vs_eval_batch_overlap": batch_ov,
         "strict_classes_train_vs_eval_calibration_overlap": cal_ov,
@@ -455,17 +471,41 @@ def run_leakage_and_partition_audit(
         }
 
     # 3. Empirical signal-consistency audit of B20261228-* vs clean B20261229-LAPTOPV2-* 4F reference
-    clean_4f = [
-        r for r in gold_episodes
-        if str(r["batch_id"]).startswith("B20261229") and int(r["n_fingers"]) == 4
-    ]
+    # Keep physical_specimen_id strictly atomic across ALL buckets (including quarantines):
+    # any 4F episode sharing a physical_specimen_id with a quarantined 3F episode (e.g. S0079, S0080)
+    # is atomically co-quarantined into quarantined_3f_hardware_confound.
     quarantined_dec28 = [
         r for r in gold_episodes
         if str(r["batch_id"]).startswith("B20261228") or str(r["first_date_dir"]) == "2026-12-28"
     ]
+    quarantined_dec28_shas = {r["raw_tactile_sha256"] for r in quarantined_dec28}
+    quarantined_3f_native = [
+        r for r in gold_episodes
+        if int(r["n_fingers"]) != 4 and r["raw_tactile_sha256"] not in quarantined_dec28_shas
+    ]
+    quarantined_3f_sids = {
+        str(r.get("physical_specimen_id") or "").strip()
+        for r in quarantined_3f_native
+        if str(r.get("physical_specimen_id") or "").strip()
+    }
     quarantined_3f = [
         r for r in gold_episodes
-        if int(r["n_fingers"]) != 4 and r not in quarantined_dec28
+        if r["raw_tactile_sha256"] not in quarantined_dec28_shas
+        and (
+            int(r["n_fingers"]) != 4
+            or str(r.get("physical_specimen_id") or "").strip() in quarantined_3f_sids
+        )
+    ]
+    quarantined_3f_shas = {r["raw_tactile_sha256"] for r in quarantined_3f}
+    quarantined_3f_colliding_4f = [
+        r for r in quarantined_3f if int(r["n_fingers"]) == 4
+    ]
+    clean_4f = [
+        r for r in gold_episodes
+        if str(r["batch_id"]).startswith("B20261229")
+        and int(r["n_fingers"]) == 4
+        and r["raw_tactile_sha256"] not in quarantined_dec28_shas
+        and r["raw_tactile_sha256"] not in quarantined_3f_shas
     ]
 
     dec28_signal_audit: List[Dict[str, Any]] = []
@@ -609,12 +649,15 @@ def run_leakage_and_partition_audit(
                 "counts": {"train": len(tr_c), "independent_val": len(va_c), "untouched_final_holdout": len(ho_c), "embargo_buffer": len(emb_c)},
             }
 
-    splits_6 = {
+    splits_6_all = {
         "train": train_6,
         "independent_val": val_6,
         "untouched_final_holdout": hold_6,
+        "embargo_buffer": emb_6,
+        "quarantined_dec28_disputed": quarantined_dec28,
+        "quarantined_3f_hardware_confound": quarantined_3f,
     }
-    verify_6 = _verify_partition_disjointness(splits_6, strict_batch_classes=strict_batch_classes)
+    verify_6 = _verify_partition_disjointness(splits_6_all, strict_batch_classes=strict_batch_classes)
 
     # Verify 100% accounting of all GOLD episodes
     accounted_shas = (
@@ -637,10 +680,12 @@ def run_leakage_and_partition_audit(
         "generated_at_utc": _utc_now(),
         "hf_revision": hf_revision,
         "policy": (
-            "Quarantines all B20261228-* disputed recordings (228) and all 3-finger hardware-confounded "
-            "recordings (134). Applies strict batch+date+calibration disjointness on the 4 classes with "
-            ">=2 clean LAPTOPV2 batches and chronological contiguous blocks with embargo buffers on the "
-            "2 single-batch classes."
+            f"Quarantines all B20261228-* disputed recordings ({len(quarantined_dec28)}) and all 3-finger "
+            f"hardware-confounded recordings ({len(quarantined_3f_native)} 3F + {len(quarantined_3f_colliding_4f)} "
+            "colliding 4F sharing the same physical_specimen_id, kept strictly atomic). Applies strict "
+            "batch+date+calibration disjointness on the 4 classes with >=2 clean LAPTOPV2 batches and "
+            "chronological contiguous blocks with embargo buffers on the 2 single-batch classes, with "
+            "verified 0 overlap across ALL 6 buckets."
         ),
         "disjointness_verification": verify_6,
         "summary_counts": {
@@ -663,7 +708,19 @@ def run_leakage_and_partition_audit(
                 for r in quarantined_dec28
             ],
             "quarantined_3f_hardware_confound": [
-                _compact_manifest_row(r, {"quarantine_reasons": ["3f_missing_ring_tip_100pct_single_class_confound"]})
+                _compact_manifest_row(
+                    r,
+                    {
+                        "quarantine_reasons": (
+                            ["3f_missing_ring_tip_100pct_single_class_confound"]
+                            if int(r["n_fingers"]) != 4
+                            else [
+                                "atomic_co_quarantine_shares_physical_specimen_id_with_3f_recording",
+                                "3f_missing_ring_tip_100pct_single_class_confound",
+                            ]
+                        )
+                    },
+                )
                 for r in quarantined_3f
             ],
         },
@@ -676,7 +733,12 @@ def run_leakage_and_partition_audit(
     hold_4 = [r for r in hold_6 if r["joint_class"] in scls_set]
     emb_4 = [r for r in emb_6 if r["joint_class"] in scls_set]
     verify_4 = _verify_partition_disjointness(
-        {"train": train_4, "independent_val": val_4, "untouched_final_holdout": hold_4},
+        {
+            "train": train_4,
+            "independent_val": val_4,
+            "untouched_final_holdout": hold_4,
+            "embargo_buffer": emb_4,
+        },
         strict_batch_classes=strict_batch_classes,
     )
     manifest_4class_strict = {
@@ -763,8 +825,10 @@ def run_leakage_and_partition_audit(
                 "channel_id": "L4_3f_missing_ring_tip_single_class_confound",
                 "severity": "P0_HIGH",
                 "summary": (
-                    f"100% of GOLD 3-finger recordings ({len(quarantined_3f)}/{len(quarantined_3f)}) belong to ONE class "
-                    "(white_sandwich_bread|verified_stale, batch B20261229-LAPTOPV2-WHITE-STALE-R1, missing Ring-Tip)."
+                    f"100% of GOLD 3-finger recordings ({len(quarantined_3f_native)}/{len(quarantined_3f_native)}) belong to ONE class "
+                    "(white_sandwich_bread|verified_stale, batch B20261229-LAPTOPV2-WHITE-STALE-R1, missing Ring-Tip); "
+                    f"{len(quarantined_3f_colliding_4f)} additional 4F recordings sharing physical_specimen_ids with 3F episodes "
+                    f"are atomically co-quarantined ({len(quarantined_3f)} total quarantined)."
                 ),
             },
             {
@@ -785,6 +849,8 @@ def run_leakage_and_partition_audit(
             "subgroup_signal_consistency": dec28_signal_audit,
         },
         "quarantined_3f_count": len(quarantined_3f),
+        "quarantined_3f_native_count": len(quarantined_3f_native),
+        "quarantined_3f_atomic_colliding_4f_count": len(quarantined_3f_colliding_4f),
         "burst_cadence_by_batch": burst_stats,
         "manifest_6class_summary": manifest_6class["summary_counts"],
         "manifest_6class_per_class_isolation": per_class_regime,
@@ -843,14 +909,14 @@ def render_ws_b2_markdown(report: Mapping[str, Any]) -> str:
         "",
         "**Key Smoking Gun:** `B20261228-SOFT-STALE` (`2026-12-29`, `glove_win_02`, `n=50`) exhibits only `2.0%` joint agreement and `20.0%` RF / `18.0%` LR freshness agreement with `B20261229-LAPTOPV2-*` (`40/50` predicted `soft_bun|verified_fresh`, median compliance `31.2 mm²/N` matching fresh soft bun rather than stale `19.9 mm²/N`). `B20261228-WHITE-FRESH` (`n=102`) shows only `14–22%` SKU agreement with `B20261229-LAPTOPV2-WHITE-FRESH-R1`.",
         "",
-        f"Additionally, all **`{report['quarantined_3f_count']}`** GOLD 3-finger recordings (`Index,Middle,Little`, missing `Ring-Tip`) in `B20261229-LAPTOPV2-WHITE-STALE-R1` are isolated in `quarantined_3f_hardware_confound` because 100% map to one class.",
+        f"Additionally, all **`{report.get('quarantined_3f_native_count', report['quarantined_3f_count'])}`** GOLD 3-finger recordings (`Index,Middle,Little`, missing `Ring-Tip`) in `B20261229-LAPTOPV2-WHITE-STALE-R1` plus **`{report.get('quarantined_3f_atomic_colliding_4f_count', 0)}`** colliding 4-finger recordings sharing the same `physical_specimen_id` (`{report['quarantined_3f_count']}` total) are atomically isolated in `quarantined_3f_hardware_confound` so zero specimen IDs cross bucket boundaries.",
         "",
         "## 4. Emitted Conservative Grouped Evaluation Partition Manifests",
         "",
         "### Manifest A: `partition_6class_conservative_f5e872b4.json` (100% of `2,239` GOLD accounted for)",
         "",
         f"- **`train`:** `{m6['train']}` | **`independent_val`:** `{m6['independent_val']}` | **`untouched_final_holdout`:** `{m6['untouched_final_holdout']}` | **`embargo_buffer`:** `{m6['embargo_buffer_excluded']}` | **`quarantined_dec28_disputed`:** `{m6['quarantined_dec28_disputed']}` | **`quarantined_3f_hardware_confound`:** `{m6['quarantined_3f_hardware_confound']}`",
-        "- **Zero-leakage assertions passed:** `0` overlapping `raw_tactile_sha256`, `0` overlapping `active_contact_tactile_sha256`, `0` overlapping `physical_specimen_id`, and `0` train-vs-eval `batch_id`/`calibration_id` overlap on all 4 multi-batch classes.",
+        "- **Zero-leakage assertions passed across ALL 6 buckets:** `0` overlapping `raw_tactile_sha256`, `0` overlapping `active_contact_tactile_sha256`, `0` overlapping `physical_specimen_id` across all 6 buckets, and `0` train-vs-eval `batch_id`/`calibration_id` overlap on all 4 multi-batch classes.",
         "",
         "| Class | Train | Indep Val | Final Holdout | Embargo | Train vs Eval Isolation | Val vs Holdout Isolation |",
         "| :--- | ---: | ---: | ---: | ---: | :--- | :--- |",
@@ -1738,17 +1804,18 @@ PROVENANCE_CATEGORY_DEFINITIONS: Dict[str, Dict[str, str]] = {
         "policy_action": "keep_atomic_group_and_annotate_duplicate_id",
         "description": (
             "Clean 4-finger B20261229-LAPTOPV2-* GOLD recordings whose physical_specimen_id appears "
-            "> 1 time in GOLD (same-device counter collision or 3F->4F resume overlap, plus legacy-schema "
-            "ep_0799). Never deleted; forced atomic inside one split with non-destructive schema/ID overlay."
+            "> 1 time in clean 4F GOLD (same-device counter collision, plus legacy-schema ep_0799). "
+            "Never deleted; forced atomic inside one split with non-destructive schema/ID overlay."
         ),
     },
     "D": {
-        "name": "Hardware-Confounded 3F Missing Ring-Tip (Quarantined)",
+        "name": "Hardware-Confounded 3F Missing Ring-Tip & Atomic Colliding IDs (Quarantined)",
         "policy_action": "quarantine_hardware_confound_3f",
         "description": (
             "GOLD 3-finger recordings (Index-Tip, Middle-Tip, Little-Tip; Ring-Tip absent) in "
-            "B20261229-LAPTOPV2-WHITE-STALE-R1. 100% map to one class (white_sandwich_bread|verified_stale), "
-            "creating a deterministic hardware-failure shortcut; quarantined non-destructively."
+            "B20261229-LAPTOPV2-WHITE-STALE-R1 plus any 4-finger recordings sharing a colliding "
+            "physical_specimen_id (S0079, S0080) so every specimen ID stays strictly atomic in one bucket "
+            "with one atomic_group_id; quarantined non-destructively."
         ),
     },
     "E": {
@@ -1786,14 +1853,26 @@ def build_provenance_and_correction_manifest(
         for row in rows:
             sha_to_split[str(row["raw_tactile_sha256"])] = str(split_name)
 
-    # Identify multi-batch vs single-batch clean 4F classes
+    # Identify multi-batch vs single-batch clean 4F classes and 3F-quarantined specimen IDs
     clean_4f_batches_by_cls: Dict[str, Set[str]] = defaultdict(set)
     sid_counts: Counter[str] = Counter()
+    quarantined_3f_sids: Set[str] = set()
     for r in gold_episodes:
-        sid = str(r.get("physical_specimen_id") or "")
+        sid = str(r.get("physical_specimen_id") or "").strip()
+        bid_r = str(r.get("batch_id") or "")
+        day_r = str(r.get("first_date_dir") or "")
+        nf_r = int(r.get("n_fingers") or len(r.get("finger_names") or []))
         if sid:
             sid_counts[sid] += 1
-        if str(r.get("batch_id") or "").startswith("B20261229") and int(r.get("n_fingers") or 0) == 4:
+        if not (bid_r.startswith("B20261228") or day_r == "2026-12-28") and nf_r != 4 and sid:
+            quarantined_3f_sids.add(sid)
+    for r in gold_episodes:
+        sid = str(r.get("physical_specimen_id") or "").strip()
+        if (
+            str(r.get("batch_id") or "").startswith("B20261229")
+            and int(r.get("n_fingers") or 0) == 4
+            and sid not in quarantined_3f_sids
+        ):
             clean_4f_batches_by_cls[str(r["joint_class"])].add(str(r["batch_id"]))
 
     multi_batch_classes = {cls for cls, bs in clean_4f_batches_by_cls.items() if len(bs) >= 2}
@@ -1803,14 +1882,20 @@ def build_provenance_and_correction_manifest(
     category_by_class: Dict[str, Counter[str]] = defaultdict(Counter)
     category_by_split: Dict[str, Counter[str]] = defaultdict(Counter)
     records_overlay: List[Dict[str, Any]] = []
+    sid_to_atomic_groups: Dict[str, Set[str]] = defaultdict(set)
+    sid_to_splits: Dict[str, Set[str]] = defaultdict(set)
 
     for r in sorted(gold_episodes, key=lambda x: (str(x.get("recorded_at_utc") or ""), str(x["raw_tactile_sha256"]))):
         sha = str(r["raw_tactile_sha256"])
         bid = str(r.get("batch_id") or "")
         day = str(r.get("first_date_dir") or "")
-        sid = str(r.get("physical_specimen_id") or "")
+        sid = str(r.get("physical_specimen_id") or "").strip()
         n_f = int(r.get("n_fingers") or len(r.get("finger_names") or []))
         jcls = str(r["joint_class"])
+        raw_freshness_was_null = bool(
+            ("raw_top_freshness" in r and r.get("raw_top_freshness") is None)
+            or (sha in legacy_sha_set)
+        )
 
         flags: List[str] = []
         if bid.startswith("B20261228") or day == "2026-12-28":
@@ -1818,17 +1903,19 @@ def build_provenance_and_correction_manifest(
             flags.extend(_classify_dec28_dispute_reasons(r))
             if sid and sid_counts[sid] > 1:
                 flags.append("cross_device_or_duplicate_specimen_id")
-            atomic_group = f"quarantine_dec28::{bid}::{r.get('device_id', '')}::{sid}"
-        elif n_f != 4:
+            atomic_group = f"quarantine_dec28::{bid}::{sid}"
+        elif n_f != 4 or (sid and sid in quarantined_3f_sids):
             cat = "D"
             flags.append("3f_missing_ring_tip_100pct_single_class_confound")
+            if n_f == 4:
+                flags.append("atomic_co_quarantine_shares_physical_specimen_id_with_3f_recording")
             if sid and sid_counts[sid] > 1:
                 flags.append("duplicate_specimen_id_across_3f_and_4f")
             atomic_group = f"quarantine_3f::{bid}::{sid}"
         elif sid and sid_counts[sid] > 1:
             cat = "C"
             flags.append("same_device_duplicate_physical_specimen_id")
-            if sha in legacy_sha_set:
+            if raw_freshness_was_null:
                 flags.append("legacy_missing_worker_collection_record_upgraded_nondestructively")
             atomic_group = f"atomic_dup_sid::{bid}::{sid}"
         elif jcls not in multi_batch_classes:
@@ -1839,36 +1926,48 @@ def build_provenance_and_correction_manifest(
             cat = "A"
             atomic_group = f"clean_4f_sid::{bid}::{sid}"
 
-        if sha in legacy_sha_set and "legacy_missing_worker_collection_record_upgraded_nondestructively" not in flags:
+        if raw_freshness_was_null and "legacy_missing_worker_collection_record_upgraded_nondestructively" not in flags:
             flags.append("legacy_missing_worker_collection_record_upgraded_nondestructively")
 
         part_split = sha_to_split.get(sha, "UNASSIGNED")
         category_counts[cat] += 1
         category_by_class[cat][jcls] += 1
         category_by_split[cat][part_split] += 1
+        if sid:
+            sid_to_atomic_groups[sid].add(atomic_group)
+            sid_to_splits[sid].add(part_split)
 
-        records_overlay.append(
-            {
-                "raw_tactile_sha256": sha,
-                "episode_id": str(r.get("episode_id") or ""),
-                "physical_specimen_id": sid,
-                "provenance_category": cat,
-                "provenance_category_name": PROVENANCE_CATEGORY_DEFINITIONS[cat]["name"],
-                "non_destructive_action": PROVENANCE_CATEGORY_DEFINITIONS[cat]["policy_action"],
-                "original_label_preserved": jcls,
-                "raw_label_overwritten": False,
-                "partition_6class_split": part_split,
-                "atomic_group_id": atomic_group,
-                "batch_id": bid,
-                "device_id": str(r.get("device_id") or ""),
-                "first_date_dir": day,
-                "n_fingers": n_f,
-                "audit_flags": flags,
-            }
-        )
+        rec_entry: Dict[str, Any] = {
+            "raw_tactile_sha256": sha,
+            "episode_id": str(r.get("episode_id") or ""),
+            "physical_specimen_id": sid,
+            "provenance_category": cat,
+            "provenance_category_name": PROVENANCE_CATEGORY_DEFINITIONS[cat]["name"],
+            "non_destructive_action": PROVENANCE_CATEGORY_DEFINITIONS[cat]["policy_action"],
+            "original_label_preserved": jcls,
+            "raw_label_overwritten": False,
+            "raw_freshness_was_null": raw_freshness_was_null,
+            "partition_6class_split": part_split,
+            "atomic_group_id": atomic_group,
+            "batch_id": bid,
+            "device_id": str(r.get("device_id") or ""),
+            "first_date_dir": day,
+            "n_fingers": n_f,
+            "audit_flags": flags,
+        }
+        if raw_freshness_was_null:
+            rec_entry["freshness_derived_from"] = "ground_truth_label_and_verified_condition_via_upgrade_legacy_record"
+        records_overlay.append(rec_entry)
 
     if sum(category_counts.values()) != len(gold_episodes):
         raise AssertionError("Provenance Categories A-E must partition 100% of GOLD episodes")
+    # Assert every physical_specimen_id has strictly ONE partition split and ONE atomic_group_id
+    multi_split_sids = {k: sorted(v) for k, v in sid_to_splits.items() if len(v) > 1}
+    multi_group_sids = {k: sorted(v) for k, v in sid_to_atomic_groups.items() if len(v) > 1}
+    if multi_split_sids:
+        raise AssertionError(f"Specimen ID split across multiple buckets: {multi_split_sids}")
+    if multi_group_sids:
+        raise AssertionError(f"Specimen ID assigned multiple atomic_group_ids: {multi_group_sids}")
 
     imm_ref: Dict[str, Any] = {"path": None, "sha256": None}
     if immutable_manifest_path is not None and immutable_manifest_path.exists():

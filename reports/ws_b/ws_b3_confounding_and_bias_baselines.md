@@ -1,6 +1,6 @@
 # PaXini-Grip WS-B3 — Confounding & Dataset Bias Baselines
 
-- **Generated (UTC):** `2026-12-31T08:34:22+00:00`
+- **Generated (UTC):** `2026-12-31T09:01:27+00:00`
 - **HF Dataset Revision:** `f5e872b406ffda029930e7fd7c828658adadd386`
 - **Dec 29–31 Device Concentration:** **`97 / 97` shifts (`100.0%`)** and **`2,106 / 2,106` GOLD episodes (`100.0%`)** came from a single device (`glove_win_02`). Overall `glove_win_02` accounts for `96.61%` of all GOLD recordings.
 
@@ -30,17 +30,17 @@
 
 | Baseline Feature Set (Zero or Minimal Tactile Physics) | Spec-ID 5F CV (All 6-Cls) | Spec-ID 5F CV (Clean 4-Cls) | Strict Batch-Disjoint (4-Cls R1→R2) | Delta (Batch − Spec-ID) | Manifest A 6-Cls (Train→Holdout) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `majority_class` | `20.5%` | `27.6%` | **`24.6%`** | `-3.0 pp` | `21.6%` |
+| `majority_class` | `20.5%` | `27.7%` | **`24.6%`** | `-3.0 pp` | `21.6%` |
 | `metadata_calibration_id_only` | `98.1%` | `97.4%` | **`24.6%`** | `-72.7 pp` | `38.0%` |
 | `metadata_timestamp_1nn` | `100.0%` | `99.9%` | **`25.9%`** | `-74.0 pp` | `9.8%` |
-| `metadata_date_device_fingerset` | `32.1%` | `32.8%` | **`24.6%`** | `-8.1 pp` | `8.2%` |
-| `resting_baseline_wrench_12` | `66.1%` | `71.7%` | **`23.0%`** | `-48.8 pp` | `23.4%` |
-| `resting_baseline_taxel_stats_36` | `68.4%` | `73.1%` | **`23.0%`** | `-50.2 pp` | `22.5%` |
-| `resting_baseline_taxel_fz_340` | `73.6%` | `82.0%` | **`14.3%`** | `-67.7 pp` | `11.6%` |
+| `metadata_date_device_fingerset` | `32.1%` | `32.8%` | **`24.6%`** | `-8.2 pp` | `8.2%` |
+| `resting_baseline_wrench_12` | `66.1%` | `71.8%` | **`23.2%`** | `-48.6 pp` | `23.2%` |
+| `resting_baseline_taxel_stats_36` | `68.4%` | `73.0%` | **`23.0%`** | `-50.0 pp` | `21.1%` |
+| `resting_baseline_taxel_fz_340` | `73.6%` | `82.8%` | **`13.8%`** | `-69.0 pp` | `11.6%` |
 | `scalar_peak_fz_only` | `25.5%` | `34.5%` | **`15.4%`** | `-19.1 pp` | `10.2%` |
-| `protocol_timing_only` | `22.2%` | `32.5%` | **`21.3%`** | `-11.2 pp` | `17.3%` |
-| `load_cell_fz_curve_64` | `37.6%` | `48.9%` | **`22.2%`** | `-26.8 pp` | `16.6%` |
-| `physics_28_unmasked_rf` | `57.3%` | `65.5%` | **`23.0%`** | `-42.5 pp` | `24.8%` |
-| `physics_24_collector_masked_rf` | `54.3%` | `62.7%` | **`22.1%`** | `-40.7 pp` | `23.2%` |
-| `physics_36_with_spatial_masked_rf` | `57.4%` | `66.5%` | **`24.4%`** | `-42.2 pp` | `26.6%` |
+| `protocol_timing_only` | `22.2%` | `31.6%` | **`21.4%`** | `-10.2 pp` | `16.8%` |
+| `load_cell_fz_curve_64` | `37.6%` | `48.5%` | **`21.8%`** | `-26.7 pp` | `16.1%` |
+| `physics_28_unmasked_rf` | `57.3%` | `65.2%` | **`23.4%`** | `-41.8 pp` | `23.9%` |
+| `physics_24_collector_masked_rf` | `54.3%` | `64.3%` | **`22.4%`** | `-41.9 pp` | `23.6%` |
+| `physics_36_with_spatial_masked_rf` | `57.4%` | `65.7%` | **`23.4%`** | `-42.3 pp` | `25.7%` |
 

@@ -1,7 +1,7 @@
 {
   "schema": "paxini_ws_b2_partition_manifest_v1",
   "manifest_name": "strict_batch_disjoint_4class_partition_f5e872b4",
-  "generated_at_utc": "2026-12-31T08:33:51+00:00",
+  "generated_at_utc": "2026-12-31T09:00:57+00:00",
   "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
   "policy": "Zero-compromise batch-, date-, and calibration-disjoint partition covering the 4 classes that have >=2 clean 4F LAPTOPV2 batches (train = Dec 29 R1 batches; independent_val + untouched_final_holdout = Dec 30-31 R2 batches). Excludes the 2 single-batch classes (soft_bun|verified_stale, white_sandwich_bread|verified_fresh), Dec 28 disputed batches, and 3F hardware-confounded episodes.",
   "included_classes": [
@@ -16,6 +16,12 @@
   ],
   "disjointness_verification": {
     "zero_leakage_verified": true,
+    "checked_buckets": [
+      "train",
+      "independent_val",
+      "untouched_final_holdout",
+      "embargo_buffer"
+    ],
     "overlaps": {
       "raw_tactile_sha256": 0,
       "active_contact_tactile_sha256": 0,
@@ -25,8 +31,8 @@
     "strict_classes_train_vs_eval_calibration_overlap": 0
   },
   "summary_counts": {
-    "total_clean_4f_in_strict_classes": 1477,
-    "train": 676,
+    "total_clean_4f_in_strict_classes": 1475,
+    "train": 674,
     "independent_val": 403,
     "untouched_final_holdout": 368,
     "embargo_buffer_excluded": 30
@@ -13224,50 +13230,6 @@
         "device_id": "glove_win_02",
         "first_date_dir": "2026-12-29",
         "recorded_at_utc": "2026-12-29T08:37:43.896+00:00",
-        "n_fingers": 4,
-        "finger_names": [
-          "Index-Tip",
-          "Middle-Tip",
-          "Ring-Tip",
-          "Little-Tip"
-        ],
-        "is_post_gen5_cutoff": false
-      },
-      {
-        "raw_tactile_sha256": "d00081e862d12ee62223ae73fec665f09d35a6329488020c13e7ed9ad9e7baa4",
-        "active_contact_tactile_sha256": "c7184ff08653e29403bb3ad5cb3ca781dd6a5496c1e88b67db6ccbb38ab0f76e",
-        "episode_id": "ep_0190",
-        "physical_specimen_id": "B20261229-LAPTOPV2-WHITE-STALE-R1-S0079",
-        "joint_class": "white_sandwich_bread|verified_stale",
-        "product_identity": "white_sandwich_bread",
-        "freshness": "verified_stale",
-        "batch_id": "B20261229-LAPTOPV2-WHITE-STALE-R1",
-        "calibration_id": "cal_20261229T053040Z_87a90d99",
-        "device_id": "glove_win_02",
-        "first_date_dir": "2026-12-29",
-        "recorded_at_utc": "2026-12-29T05:31:19.153+00:00",
-        "n_fingers": 4,
-        "finger_names": [
-          "Index-Tip",
-          "Middle-Tip",
-          "Ring-Tip",
-          "Little-Tip"
-        ],
-        "is_post_gen5_cutoff": false
-      },
-      {
-        "raw_tactile_sha256": "39e806637cce34d1aebdeb77e6e9f22b68a920591fc4ce38ba07175d60183dcf",
-        "active_contact_tactile_sha256": "f9c8141b4edec5b1fa00aca596a89b41a53ac83766a2074e82e12100e868435f",
-        "episode_id": "ep_0192",
-        "physical_specimen_id": "B20261229-LAPTOPV2-WHITE-STALE-R1-S0080",
-        "joint_class": "white_sandwich_bread|verified_stale",
-        "product_identity": "white_sandwich_bread",
-        "freshness": "verified_stale",
-        "batch_id": "B20261229-LAPTOPV2-WHITE-STALE-R1",
-        "calibration_id": "cal_20261229T053040Z_87a90d99",
-        "device_id": "glove_win_02",
-        "first_date_dir": "2026-12-29",
-        "recorded_at_utc": "2026-12-29T05:31:56.025+00:00",
         "n_fingers": 4,
         "finger_names": [
           "Index-Tip",

@@ -1,6 +1,6 @@
 {
   "schema": "paxini_ws_b4_gen5_benchmark_v1",
-  "generated_at_utc": "2026-12-31T08:35:14+00:00",
+  "generated_at_utc": "2026-12-31T09:02:15+00:00",
   "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
   "frozen_model": {
     "path": "models/bakery_tacnet_v2.npz",
@@ -87,7 +87,7 @@
       "joint_acc": 0.9368,
       "joint_macro_f1": 0.9393,
       "ood_flag_rate_pct": 1.09,
-      "median_latency_ms": 1.08
+      "median_latency_ms": 1.06
     },
     "pre_cutoff_4f_insample": {
       "n_episodes": 1905,
@@ -123,7 +123,7 @@
       "joint_acc": 1.0,
       "joint_macro_f1": 1.0,
       "ood_flag_rate_pct": 0.0,
-      "median_latency_ms": 1.08
+      "median_latency_ms": 1.06
     },
     "post_cutoff_4f_unseen": {
       "n_episodes": 200,
@@ -154,7 +154,7 @@
       "joint_acc": 0.335,
       "joint_macro_f1": "UNKNOWN",
       "ood_flag_rate_pct": 11.5,
-      "median_latency_ms": 1.11
+      "median_latency_ms": 1.09
     },
     "manifest_a_holdout_4f_mixed": {
       "n_episodes": 440,
@@ -190,7 +190,7 @@
       "joint_acc": 0.9023,
       "joint_macro_f1": 0.881,
       "ood_flag_rate_pct": 2.5,
-      "median_latency_ms": 1.1
+      "median_latency_ms": 1.08
     },
     "quarantined_dec28_4f_insample": {
       "n_episodes": 228,
@@ -222,7 +222,7 @@
       "joint_acc": 1.0,
       "joint_macro_f1": 1.0,
       "ood_flag_rate_pct": 0.0,
-      "median_latency_ms": 1.1
+      "median_latency_ms": 1.08
     }
   },
   "native_3f": {
@@ -250,7 +250,7 @@
       "joint_acc": 1.0,
       "joint_macro_f1": "UNKNOWN",
       "ood_flag_rate_pct": 0.0,
-      "median_latency_ms": 1.1
+      "median_latency_ms": 1.07
     }
   },
   "simulated_2f_index_middle": {
@@ -288,7 +288,7 @@
       "joint_acc": 0.8086,
       "joint_macro_f1": 0.8059,
       "ood_flag_rate_pct": 3.8,
-      "median_latency_ms": 1.1
+      "median_latency_ms": 1.07
     },
     "pre_cutoff_sim2f_index_middle_insample": {
       "n_episodes": 1905,
@@ -324,7 +324,7 @@
       "joint_acc": 0.8593,
       "joint_macro_f1": 0.8512,
       "ood_flag_rate_pct": 2.78,
-      "median_latency_ms": 1.09
+      "median_latency_ms": 1.07
     },
     "post_cutoff_sim2f_index_middle_unseen": {
       "n_episodes": 200,
@@ -355,7 +355,7 @@
       "joint_acc": 0.325,
       "joint_macro_f1": "UNKNOWN",
       "ood_flag_rate_pct": 13.5,
-      "median_latency_ms": 1.12
+      "median_latency_ms": 1.09
     }
   },
   "simulated_2f_top2_force": {
@@ -393,7 +393,7 @@
       "joint_acc": 1.0,
       "joint_macro_f1": 1.0,
       "ood_flag_rate_pct": 0.0,
-      "median_latency_ms": 1.08
+      "median_latency_ms": 1.07
     },
     "post_cutoff_sim2f_top2_force_unseen": {
       "n_episodes": 200,
@@ -424,7 +424,7 @@
       "joint_acc": 0.335,
       "joint_macro_f1": "UNKNOWN",
       "ood_flag_rate_pct": 8.0,
-      "median_latency_ms": 1.11
+      "median_latency_ms": 1.09
     }
   },
   "real_2f_factory_bakery_6class": {
@@ -484,7 +484,7 @@
       "joint_acc": 0.2231,
       "joint_macro_f1": 0.2594,
       "ood_flag_rate_pct": 8.46,
-      "median_latency_ms": 1.08
+      "median_latency_ms": 1.07
     },
     "legacy_decoy_fake_foam": {
       "n_episodes": 15,

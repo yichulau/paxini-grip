@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
+import pytest
+
 from paxini_grip.blind_classifier import extract_episode_tensors
 from paxini_grip.dataset_integrity import (
     UNKNOWN,
@@ -13,6 +15,7 @@ from paxini_grip.dataset_integrity import (
     _extract_resting_baseline_features,
     _slice_index_middle,
     _slice_top2_peak_fz,
+    _verify_partition_disjointness,
     build_evaluation_protocols_a_to_i,
     build_provenance_and_correction_manifest,
     evaluate_frozen_tacnet_v2_on_tensors,
@@ -197,7 +200,7 @@ def test_ws_b2_quarantine_and_zero_leakage_partitions_and_ws_b3():
             )
             idx += 1
 
-    # Quarantined 3F white_stale episodes (4 eps)
+    # Quarantined 3F white_stale episodes (4 eps) + 1 colliding 4F episode sharing S0001 with 3F!
     for i in range(4):
         eps.append(
             _make_gold_episode(
@@ -216,19 +219,62 @@ def test_ws_b2_quarantine_and_zero_leakage_partitions_and_ws_b3():
             )
         )
         idx += 1
+    # Colliding 4F episode sharing physical_specimen_id S0001 with the 3F recording above (mimics S0079/S0080)
+    eps.append(
+        _make_gold_episode(
+            idx=idx,
+            product="white_sandwich_bread",
+            freshness="verified_stale",
+            batch_id="B20261229-LAPTOPV2-WHITE-STALE-R1",
+            cal_id="cal_4f_after_3f",
+            device_id="glove_win_02",
+            date_dir="2026-12-29",
+            recorded_at_utc="2026-12-29T05:31:00+00:00",
+            specimen_id="B20261229-LAPTOPV2-WHITE-STALE-R1-S0001",
+            finger_names=f4,
+            base_offset=0.4,
+            peak_fz=3.5,
+        )
+    )
+    idx += 1
+
+    # Mark one clean 4F episode as legacy null raw_top_freshness (mimics ep_0799)
+    eps[0]["raw_top_freshness"] = None
 
     r2 = run_leakage_and_partition_audit(eps, hf_revision="testrev123", embargo_count=2)
     assert r2["specimen_id_audit"]["cross_device_colliding_specimen_ids"] == 3
-    assert r2["specimen_id_audit"]["same_device_duplicate_specimen_ids"] == 2
+    assert r2["specimen_id_audit"]["same_device_duplicate_specimen_ids"] == 3
     m6 = r2["manifests"]["conservative_6class"]
     m4 = r2["manifests"]["strict_batch_disjoint_4class"]
     assert m6["summary_counts"]["quarantined_dec28_disputed"] == 6
-    assert m6["summary_counts"]["quarantined_3f_hardware_confound"] == 4
+    # 4 native 3F + 1 colliding 4F sharing S0001 = 5 atomically co-quarantined!
+    assert m6["summary_counts"]["quarantined_3f_hardware_confound"] == 5
     assert m6["disjointness_verification"]["zero_leakage_verified"] is True
+    assert set(m6["disjointness_verification"]["checked_buckets"]) == {
+        "train",
+        "independent_val",
+        "untouched_final_holdout",
+        "embargo_buffer",
+        "quarantined_dec28_disputed",
+        "quarantined_3f_hardware_confound",
+    }
+    assert m6["disjointness_verification"]["overlaps"]["physical_specimen_id"] == 0
     assert m6["disjointness_verification"]["strict_classes_train_vs_eval_batch_overlap"] == 0
     assert m6["disjointness_verification"]["strict_classes_train_vs_eval_calibration_overlap"] == 0
     assert m4["disjointness_verification"]["zero_leakage_verified"] is True
     assert "quarantined" in render_ws_b2_markdown(r2).lower()
+
+    # Verify _verify_partition_disjointness catches leakage between train and quarantined_3f_hardware_confound!
+    bad_splits = {k: list(v) for k, v in m6["splits"].items()}
+    bad_splits["train"] = bad_splits["train"] + [
+        {
+            **bad_splits["quarantined_3f_hardware_confound"][0],
+            "raw_tactile_sha256": "ff" * 32,
+            "active_contact_tactile_sha256": "ee" * 32,
+        }
+    ]
+    with pytest.raises(AssertionError, match="physical_specimen_id"):
+        _verify_partition_disjointness(bad_splits)
 
     # Run WS-B3 confounding baselines on the synthetic pool
     zips_meta = {
@@ -243,18 +289,30 @@ def test_ws_b2_quarantine_and_zero_leakage_partitions_and_ws_b3():
     assert "Confounding" in render_ws_b3_markdown(r3)
 
     # Provenance Categories A-E & Non-Destructive Correction Manifest
-    corr = build_provenance_and_correction_manifest(eps, m6, hf_revision="testrev123")
+    corr = build_provenance_and_correction_manifest(
+        eps, m6, hf_revision="testrev123", legacy_format_gold_shas=[eps[0]["raw_tactile_sha256"]]
+    )
     assert corr["non_destructive_guarantees"]["non_destructive"] is True
     assert corr["non_destructive_guarantees"]["raw_files_deleted"] == 0
     assert corr["non_destructive_guarantees"]["raw_labels_overwritten"] == 0
     csum = corr["category_summary"]
     assert sum(csum[k]["count"] for k in ("A", "B", "C", "D", "E")) == len(eps)
     assert csum["E"]["count"] == 6
-    assert csum["D"]["count"] == 4
-    assert csum["C"]["count"] == 4  # 2 duplicate specimen_ids x 2 episodes each
+    assert csum["D"]["count"] == 5  # 4 native 3F + 1 colliding 4F sharing S0001
+    assert csum["C"]["count"] == 4  # 2 clean-4F duplicate specimen_ids x 2 episodes each
     assert csum["B"]["count"] == 16  # single-batch white_sandwich_bread|verified_fresh
     assert csum["A"]["count"] == 56  # remaining multi-batch clean 4F
     assert all(rec["raw_label_overwritten"] is False for rec in corr["records"])
+    # Colliding 3F+4F S0001 entries share ONE single atomic_group_id and ONE bucket
+    s0001_recs = [rec for rec in corr["records"] if rec["physical_specimen_id"] == "B20261229-LAPTOPV2-WHITE-STALE-R1-S0001"]
+    assert len(s0001_recs) == 2
+    assert len({rec["atomic_group_id"] for rec in s0001_recs}) == 1
+    assert len({rec["partition_6class_split"] for rec in s0001_recs}) == 1
+    assert {rec["provenance_category"] for rec in s0001_recs} == {"D"}
+    # Legacy null raw_top_freshness flag is recorded transparently
+    ep0_rec = next(rec for rec in corr["records"] if rec["raw_tactile_sha256"] == eps[0]["raw_tactile_sha256"])
+    assert ep0_rec["raw_freshness_was_null"] is True
+    assert "freshness_derived_from" in ep0_rec
 
     # Evaluation Protocols A-I Matrix (Sim-2F vs Real-2F strictly separated; unsupported = UNKNOWN)
     fake_b1 = {"entities": {"all_shift_recordings": {"operator_id_equals_device_id_count": 100, "recording_count": 100}}}
