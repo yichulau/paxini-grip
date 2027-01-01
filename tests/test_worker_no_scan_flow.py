@@ -153,19 +153,18 @@ def _squeeze(ctrl: WorkerModeController, t: float, peak: float = 2.4) -> float:
     return t + 0.25
 
 
-def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(tmp_path: Path):
-    """Full end-to-end flow:
-    open app -> assigned product+condition auto-displayed -> 3 pinches -> 'Ganti ke roti berikutnya.'
-    (4th pinch before confirmation blocked, no silent piece minting) -> [Sudah ganti roti] ->
-    continue -> reach target -> 'Tugas selesai!' -> Tugas berikutnya -> next bread+condition
-    (missing age stays 'unknown', never fabricated) -> complete all -> 'Semua tugas selesai!'.
+def test_end_to_end_preassigned_flow_continuous_without_3_of_3_block_and_unknown_age(tmp_path: Path):
+    """Full continuous zero-scan flow (no 3/3 bread-change wall):
+    open app -> assigned product+condition auto-displayed -> squeeze continuously 1..4 straight
+    through to target -> 'Tugas selesai!' -> Tugas berikutnya -> next bread+condition
+    (missing age stays 'unknown', never fabricated) -> squeeze 1..4 -> 'Semua tugas selesai!'.
     """
     sched_path = _write_schedule(tmp_path / "batch_tasks.json", target_1=4, target_2=4)
     ctrl, session, hierarchy, sink, t = _make_controller(
         tmp_path / "batch", tmp_path / "hier", tmp_path / "shift", sched_path
     )
 
-    # 1. Open app: Task 1 auto-displayed with product + condition (no scan!)
+    # 1. Open app: Task 1 auto-displayed with product + condition (no scan, no 3/3!)
     assert session.active_task is not None
     assert session.active_task.batch_id == "B20270101-FRESH"
     assert ctrl.phase == WorkerPhase.READY
@@ -173,45 +172,21 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
     assert hierarchy.active_identity().slice_id == "P0001"
     snap_open = ctrl.hud_snapshot()
     assert snap_open.awaiting_bread_change is False
+    assert snap_open.touches_per_piece == 0
     status_open = format_worker_status_markdown(snap_open)
     assert "White sandwich bread" in status_open
+    assert "/3" not in status_open
 
-    # 2. 3 pinches on P0001 -> after 3rd pinch, prompt 'Ganti ke roti berikutnya.' + [Sudah ganti roti]
-    for idx, peak in enumerate((2.2, 2.35, 2.5), start=1):
+    # 2. Continuous 4 pinches straight through (NO 3/3 stop!) completes Task 1
+    for idx, peak in enumerate((2.2, 2.35, 2.5, 2.65), start=1):
         t = _squeeze(ctrl, t, peak=peak)
         assert sink.last_saved_meta is not None
         assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_FRESH-L01-P0001"
         assert sink.last_saved_meta["pinch_index"] == idx
         assert sink.last_saved_meta["storage_duration_hours"] == 0.0
         assert sink.last_saved_meta["storage_age_status"] == "known"
+        assert ctrl.hud_snapshot().awaiting_bread_change is False
 
-    assert session.progress().accepted == 3
-    snap_change = ctrl.hud_snapshot()
-    assert snap_change.awaiting_bread_change is True
-    assert ctrl.instruction_key == "change_bread_prompt"
-    assert "Ganti ke roti berikutnya." in format_worker_instruction_markdown(snap_change)
-    assert hierarchy.active_identity().slice_id == "P0001"  # NOT silently incremented!
-
-    # 3. 4th pinch BEFORE confirming [Sudah ganti roti] MUST be refused (specimen integrity!)
-    prev_saved_meta = sink.last_saved_meta
-    t = _squeeze(ctrl, t, peak=2.6)
-    assert session.progress().accepted == 3
-    assert hierarchy.active_identity().slice_id == "P0001"
-    assert sink.last_saved_meta is prev_saved_meta
-    assert ctrl.instruction_key == "change_bread_prompt"
-
-    # 4. Worker confirms [Sudah ganti roti] -> advances to P0002 on SAME product/condition/task
-    ctrl.handle_action("confirm", now=t)
-    ctrl.tick(t + 0.2)
-    t += 0.25
-    assert ctrl.hud_snapshot().awaiting_bread_change is False
-    assert session.active_task.batch_id == "B20270101-FRESH"
-    assert hierarchy.active_identity().slice_id == "P0002"
-
-    # 5. 4th pinch now records on P0002 and completes Task 1 -> 'Tugas selesai! ... Tekan Tugas berikutnya.'
-    t = _squeeze(ctrl, t, peak=2.65)
-    assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_FRESH-L01-P0002"
-    assert sink.last_saved_meta["pinch_index"] == 1
     assert session.progress().accepted == 4
     assert session.progress().complete is True
     assert ctrl.phase == WorkerPhase.BATCH_COMPLETE
@@ -220,7 +195,7 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
     assert "Tugas berikutnya" in done_md
     assert "pindai" not in done_md.lower()
 
-    # 6. Worker presses 'Tugas berikutnya' -> Task 2 (Brioche bun, verified_stale, NO assigned age)
+    # 3. Worker presses 'Tugas berikutnya' -> Task 2 (Brioche bun, verified_stale, NO assigned age)
     ctrl.handle_action("next_task", now=t)
     ctrl.tick(t + 0.2)
     t += 0.25
@@ -231,18 +206,15 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
     assert snap_t2.age_hours is None  # NEVER fabricated as 24h or 0h!
     status_t2 = format_worker_status_markdown(snap_t2)
     assert "Brioche bun" in status_t2
-    assert "belum diketahui" in status_t2
 
-    # 7. Complete Task 2: 3 pinches -> change-bread prompt -> confirm -> 4th pinch -> 'Semua tugas selesai!'
-    # Verify unknown age stays None / HUNK (NEVER 0.0 / H000) in SpecimenIdentity, hierarchy state,
-    # saved episode metadata, AND prospective admission extraction!
+    # 4. Complete Task 2 continuously (4 pinches, zero 3/3 pauses!) -> 'Semua tugas selesai!'
     ident_t2 = hierarchy.active_identity()
     assert ident_t2 is not None
     assert ident_t2.age_hours is None
     assert ident_t2.storage_duration_hours is None
     assert ident_t2.age_tag == "HUNK"
     assert "/H000" not in ident_t2.checkpoint_uid
-    for idx, peak in enumerate((2.1, 2.25, 2.4), start=1):
+    for idx, peak in enumerate((2.1, 2.25, 2.4, 2.55), start=1):
         t = _squeeze(ctrl, t, peak=peak)
         assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_STALE-L01-P0001"
         assert sink.last_saved_meta["pinch_index"] == idx
@@ -256,23 +228,12 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
         )
         assert parsed_adm.age_hours is None
 
-    # All 3 touches sit under the single HUNK checkpoint (never H000) on P0001
     hist_t2_p1 = hierarchy.piece_history("toko_jkt-B20270101_STALE-L01-P0001")
     assert "HUNK" in hist_t2_p1["checkpoints"]
     assert "H000" not in hist_t2_p1["checkpoints"]
-    assert hist_t2_p1["checkpoints"]["HUNK"]["accepted_touches"] == 3
+    assert hist_t2_p1["checkpoints"]["HUNK"]["accepted_touches"] == 4
     assert hist_t2_p1["checkpoints"]["HUNK"]["age_hours"] is None
     assert hist_t2_p1["last_age_hours"] is None
-
-    assert ctrl.hud_snapshot().awaiting_bread_change is True
-    ctrl.handle_action("changed_bread", now=t)
-    ctrl.tick(t + 0.2)
-    t += 0.25
-    assert hierarchy.active_identity().slice_id == "P0002"
-    t = _squeeze(ctrl, t, peak=2.55)
-    assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_STALE-L01-P0002"
-    assert sink.last_saved_meta["storage_age_status"] == "unknown"
-    assert sink.last_saved_meta["storage_duration_hours"] is None
 
     assert ctrl.shift_complete() is True
     assert ctrl.phase == WorkerPhase.BATCH_COMPLETE
@@ -280,12 +241,12 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
     assert "Semua tugas selesai!" in all_done_md
 
 
-def test_restart_mid_batch_resumes_piece_and_change_bread_state(tmp_path: Path):
+def test_restart_mid_batch_resumes_continuous_collection_without_3_of_3_block(tmp_path: Path):
     sched_path = _write_schedule(tmp_path / "batch_tasks.json", target_1=5, target_2=4)
     batch_dir = tmp_path / "batch"
     hier_dir = tmp_path / "hier"
 
-    # Launch 1: record 2/3 pinches on P0001 (Task 1 incomplete: 2/5)
+    # Launch 1: record 2 pinches on Task 1 (2/5)
     ctrl1, session1, _h1, _s1, t1 = _make_controller(
         batch_dir, hier_dir, tmp_path / "shift_1", sched_path, session_id="launch_1"
     )
@@ -293,7 +254,7 @@ def test_restart_mid_batch_resumes_piece_and_change_bread_state(tmp_path: Path):
     t1 = _squeeze(ctrl1, t1, peak=2.4)
     assert session1.progress().accepted == 2
 
-    # Launch 2 (restart mid-piece): pressing N resumes Task 1 on P0001 at 2/3 (does NOT skip to Task 2!)
+    # Launch 2: pressing N resumes Task 1 and pinches 3 and 4 succeed continuously (no 3/3 block!)
     ctrl2, session2, hier2, sink2, t2 = _make_controller(
         batch_dir, hier_dir, tmp_path / "shift_2", sched_path, session_id="launch_2"
     )
@@ -301,29 +262,27 @@ def test_restart_mid_batch_resumes_piece_and_change_bread_state(tmp_path: Path):
     ctrl2.tick(t2 + 0.2)
     t2 += 0.25
     assert session2.active_task.batch_id == "B20270101-FRESH"
-    assert hier2.active_identity().slice_id == "P0001"
     t2 = _squeeze(ctrl2, t2, peak=2.55)
-    assert sink2.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_FRESH-L01-P0001"
-    assert sink2.last_saved_meta["pinch_index"] == 3
-    assert ctrl2.hud_snapshot().awaiting_bread_change is True
+    t2 = _squeeze(ctrl2, t2, peak=2.7)
+    assert session2.progress().accepted == 4
+    assert ctrl2.hud_snapshot().awaiting_bread_change is False
 
-    # Launch 3 (restart while awaiting bread change at 3/3): STILL prompts 'Ganti ke roti berikutnya.'
-    ctrl3, session3, hier3, sink3, t3 = _make_controller(
-        batch_dir, hier_dir, tmp_path / "shift_3", sched_path, session_id="launch_3"
+
+def test_flat_drifted_baseline_escapes_stuck_release_bread_pinch(tmp_path: Path):
+    """When sensors drift flat at ~2.5 N after release, PINCHING must auto-finalize instead of deadlocking."""
+    sched_path = _write_schedule(tmp_path / "batch_tasks.json", target_1=5, target_2=4)
+    ctrl, _session, _hier, _sink, t = _make_controller(
+        tmp_path / "batch", tmp_path / "hier", tmp_path / "shift", sched_path
     )
-    assert session3.active_task.batch_id == "B20270101-FRESH"
-    assert hier3.active_identity().slice_id == "P0001"
-    assert ctrl3.hud_snapshot().awaiting_bread_change is True
-    assert ctrl3.instruction_key == "change_bread_prompt"
-
-    # Confirm bread changed -> advances to P0002 and records pinch 4
-    ctrl3.handle_action("confirm", now=t3)
-    ctrl3.tick(t3 + 0.2)
-    t3 += 0.25
-    t3 = _squeeze(ctrl3, t3, peak=2.7)
-    assert sink3.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_FRESH-L01-P0002"
-    assert sink3.last_saved_meta["pinch_index"] == 1
-    assert session3.progress().accepted == 4
+    # Start a real pinch, then hold flat at 2.55 N for 6s (simulating drifted glove after release)
+    for _ in range(15):
+        ctrl.process_frame(_mk_frame(t, 4.5, hot_lsb=12, n_hot=10), now=t)
+        t += DT
+    assert ctrl.phase == WorkerPhase.PINCHING
+    for _ in range(int(6.0 / DT)):
+        ctrl.process_frame(_mk_frame(t, 2.55, hot_lsb=5, n_hot=6), now=t)
+        t += DT
+    assert ctrl.phase != WorkerPhase.PINCHING, "Flat drifted baseline must escape PINCHING instead of sticking forever"
 
 
 def test_missing_or_empty_schedule_shows_supervisor_block_and_blocks_collection(tmp_path: Path):

@@ -1202,6 +1202,8 @@ class WorkerModeController:
         self._pinch: Optional[CapturedPinch] = None
         self._pinch_start_t = 0.0
         self._release_t: Optional[float] = None
+        self._pinch_flat_since: Optional[float] = None
+        self._pinch_flat_last_fz: Dict[str, float] = {}
         self._pre_contact_ring: Deque[
             Tuple[
                 float,
@@ -1374,21 +1376,17 @@ class WorkerModeController:
         """Return True iff a non-empty preassigned task schedule is loaded."""
         return bool(self.schedule is not None and len(self.schedule.tasks) > 0)
 
+    def _enforce_piece_touch_limit(self) -> bool:
+        """Enforce the 3/3 piece touch limit ONLY for explicitly scanned bag IDs (never in zero-scan task mode)."""
+        if self.hierarchy is None:
+            return False
+        if self._explicit_bag_selected:
+            return True
+        return not self._has_valid_schedule()
+
     def _is_awaiting_bread_change(self) -> bool:
-        """True when the current auto-assigned piece reached its 3-touch limit and awaits
-        explicit worker confirmation ([Sudah ganti roti]) before minting a new specimen ID."""
-        if (
-            self.hierarchy is None
-            or self._explicit_bag_selected
-            or self._pending_age_required_bag_id is not None
-        ):
-            return False
-        if self.session.active_task is None or self.session.progress().complete:
-            return False
-        hsum = self.hierarchy.summary()
-        t_lim = int(hsum.get("touches_per_piece") or 0)
-        t_done = int(hsum.get("accepted_touches_on_checkpoint") or 0)
-        return bool(hsum.get("physical_specimen_id") and t_lim > 0 and t_done >= t_lim)
+        """Disabled in continuous zero-scan worker mode (no 3/3 bread-change wall)."""
+        return False
 
     def shift_complete(self) -> bool:
         """True when every task of today's preassigned schedule has its full specimen count."""
@@ -1434,21 +1432,14 @@ class WorkerModeController:
                 self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
                 self._set_feedback("info", None)
             else:
-                if self.hierarchy is not None:
+                if self._enforce_piece_touch_limit():
                     hier_sum = self.hierarchy.summary()
                     t_lim = int(hier_sum.get("touches_per_piece") or 0)
                     t_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
                     phys_id = hier_sum.get("physical_specimen_id")
                     if t_lim > 0 and t_done >= t_lim and phys_id:
-                        if self._explicit_bag_selected:
-                            self._set_instruction("piece_touch_limit_reached", "warning", limit=t_lim)
-                            self._set_guidance("piece_touch_limit_detail", piece=str(phys_id), limit=t_lim)
-                            self._set_feedback("info", None)
-                            return
-                        # Specimen integrity: NEVER silently mint a new physical specimen ID!
-                        # Prompt the worker to physically change bread and press [Sudah ganti roti].
-                        self._set_instruction("change_bread_prompt", "warning")
-                        self._set_guidance("change_bread_detail", limit=t_lim)
+                        self._set_instruction("piece_touch_limit_reached", "warning", limit=t_lim)
+                        self._set_guidance("piece_touch_limit_detail", piece=str(phys_id), limit=t_lim)
                         self._set_feedback("info", None)
                         return
                 self._set_instruction("pinch_bread", "action")
@@ -1937,6 +1928,8 @@ class WorkerModeController:
                 )
                 self._pinch_start_t = t_now
                 self._release_t = None
+                self._pinch_flat_since = None
+                self._pinch_flat_last_fz.clear()
                 self.phase = WorkerPhase.PINCHING
                 self._set_feedback("", None)
                 if self.cfg.guided_hold_s > 0:
@@ -2002,7 +1995,32 @@ class WorkerModeController:
                 if t_now - self._pinch_start_t >= hold_s and self.instruction_key != "release_bread":
                     self.calibration.prompt_release_bread()
                     self._set_instruction("release_bread", "action")
+                # Escape hatch for drifted sensors staying flat above contact_threshold_n after release:
+                # once past max_pinch_s, if all fingers stay flat (<=0.12 N delta) for >=0.8 s, finalize
+                # cleanly instead of deadlocking permanently on "Release the bread.".
+                if (t_now - self._pinch_start_t) >= float(self.cfg.max_pinch_s):
+                    cur_pinch_fzs = {
+                        fn: float(reading.calibrated_forces_n.get(fn, (0.0, 0.0, 0.0))[2])
+                        for fn in self.fingers
+                    }
+                    flat_now = bool(self._pinch_flat_last_fz) and all(
+                        abs(cur_pinch_fzs[fn] - self._pinch_flat_last_fz.get(fn, cur_pinch_fzs[fn])) <= 0.12
+                        for fn in self.fingers
+                    )
+                    self._pinch_flat_last_fz = cur_pinch_fzs
+                    if flat_now:
+                        if self._pinch_flat_since is None:
+                            self._pinch_flat_since = t_now
+                        elif (t_now - self._pinch_flat_since) >= 0.8:
+                            self._pinch_flat_since = None
+                            self._pinch_flat_last_fz.clear()
+                            self._event("pinch auto-finalized after flat drifted baseline past max_pinch_s")
+                            self._finalize_pinch(t_now)
+                    else:
+                        self._pinch_flat_since = t_now
             else:
+                self._pinch_flat_since = None
+                self._pinch_flat_last_fz.clear()
                 if self._release_t is None:
                     self._release_t = t_now
                 elif t_now - self._release_t >= self.cfg.release_debounce_s:
@@ -2318,12 +2336,12 @@ class WorkerModeController:
                 self._show_feedback("warning", "batch_not_ready_no_record", t_now)
                 self._event("pinch ignored (no active physical_specimen_id selected)")
                 return
-            hier_sum = self.hierarchy.summary()
-            touches_limit = int(hier_sum.get("touches_per_piece") or 0)
-            touches_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
-            if touches_limit > 0 and touches_done >= touches_limit:
-                self.audio.play("error")
-                if self._explicit_bag_selected:
+            if self._enforce_piece_touch_limit():
+                hier_sum = self.hierarchy.summary()
+                touches_limit = int(hier_sum.get("touches_per_piece") or 0)
+                touches_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
+                if touches_limit > 0 and touches_done >= touches_limit:
+                    self.audio.play("error")
                     self._set_guidance(
                         "piece_touch_limit_detail",
                         piece=active_ident.physical_specimen_id,
@@ -2334,16 +2352,7 @@ class WorkerModeController:
                         f"pinch refused (piece {active_ident.physical_specimen_id} @ {active_ident.age_tag} "
                         f"reached {touches_done}/{touches_limit} persistent touch limit; awaiting operator piece switch)"
                     )
-                else:
-                    # Specimen integrity: NEVER silently mint a new physical_specimen_id!
-                    # Refuse further pinches until the worker explicitly confirms [Sudah ganti roti].
-                    self._set_guidance("change_bread_detail", limit=touches_limit)
-                    self._show_feedback("warning", "change_bread_prompt", t_now)
-                    self._event(
-                        f"pinch refused (piece {active_ident.physical_specimen_id} reached "
-                        f"{touches_done}/{touches_limit}; awaiting explicit bread-change confirmation)"
-                    )
-                return
+                    return
 
         accepted, reason, summary = assess_pinch_quality(pinch, self.cfg)
         blocking_fault = bool(summary.get("blocking_fault", False))
@@ -2638,22 +2647,17 @@ class WorkerModeController:
                     self._session_last_class = cls_key
                     self._session_class_streak = 1
             hit_piece_limit = False
-            awaiting_change_bread = False
-            if self.hierarchy is not None and active_ident is not None:
+            if self._enforce_piece_touch_limit() and active_ident is not None:
                 post_sum = self.hierarchy.summary()
                 t_lim = int(post_sum.get("touches_per_piece") or 0)
                 t_done = int(post_sum.get("accepted_touches_on_checkpoint") or 0)
                 if t_lim > 0 and t_done >= t_lim:
                     hit_piece_limit = True
-                    if self._explicit_bag_selected:
-                        self._set_guidance(
-                            "piece_touch_limit_detail",
-                            piece=active_ident.physical_specimen_id,
-                            limit=t_lim,
-                        )
-                    elif self.session.active_task is not None and not self.session.progress().complete:
-                        awaiting_change_bread = True
-                        self._set_guidance("change_bread_detail", limit=t_lim)
+                    self._set_guidance(
+                        "piece_touch_limit_detail",
+                        piece=active_ident.physical_specimen_id,
+                        limit=t_lim,
+                    )
             if not hit_piece_limit:
                 if self._session_class_streak >= 3:
                     self._set_guidance("single_class_interleave_warning", count=self._session_class_streak)
@@ -2673,9 +2677,6 @@ class WorkerModeController:
                         self.on_batch_complete(prog.batch_id or "")
                     except Exception as exc:
                         self._event(f"batch-complete hook failed: {exc}")
-            elif awaiting_change_bread:
-                self._show_feedback("warning", "change_bread_prompt", t_now)
-                self._say("next_bread")
             else:
                 if training_eligible:
                     self._show_feedback("success", "sample_recorded", t_now)
@@ -3242,7 +3243,7 @@ class WorkerModeController:
         self,
         frame: HardwareFrameSample,
         *,
-        max_drift_n: float = 2.5,
+        max_drift_n: float = 4.0,
         max_ptp_n: float = 0.25,
     ) -> bool:
         """Return True when resting force looks like stationary elastomer/clip drift (not an active squeeze)."""
@@ -3473,7 +3474,7 @@ class WorkerModeController:
             if self.hierarchy is not None
             else prog.next_specimen_id
         )
-        hud_touches_limit = int(hier_summary.get("touches_per_piece") or 0)
+        hud_touches_limit = int(hier_summary.get("touches_per_piece") or 0) if self._enforce_piece_touch_limit() else 0
         hud_accepted_touches = int(hier_summary.get("accepted_touches_on_checkpoint") or 0)
         hud_touch_count: Optional[int] = None
         if hier_summary.get("physical_piece_id"):
@@ -4816,7 +4817,10 @@ def run_worker_mode(
 
     rr, _ = _import_rerun()
     low_ram_win = detect_low_ram_windows()
-    lite_2d = os.environ.get("PAXINI_LITE_UI", "").strip().lower() in ("1", "true", "yes", "on")
+    # On <= 9 GiB Windows laptops (e.g. 8 GB Intel UHD 620), strip 3D GPU dome viewports
+    # automatically and run 100% Rerun-native Force-Only mode (Fz line graph + banner + status
+    # + controls) so integrated GPUs never OOM-leak; macOS & >=16 GB hosts keep full 3D domes.
+    lite_2d = low_ram_win
     if low_ram_win:
         viz_hz = 6.0
     elif sys.platform == "win32" or lite_2d:
@@ -4905,7 +4909,8 @@ def run_worker_mode(
     controller.announce()  # first spoken prompt (language selector or "connect your glove")
     if lite_2d:
         print(
-            f"[worker] 2D-lite Rerun UI active (PAXINI_LITE_UI=1; viz={viz_hz:.0f} Hz, 91 Hz recording unaffected)",
+            f"[worker] Force-only Rerun UI active (<=9 GiB Windows / PAXINI_LITE_UI=1; "
+            f"Fz curve only, zero 3D GPU domes, viz={viz_hz:.0f} Hz, 91 Hz recording unaffected)",
             flush=True,
         )
 
