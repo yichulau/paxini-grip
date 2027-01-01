@@ -2644,3 +2644,323 @@ def test_p0b_bare_repo_git_e2e_hf_historical_train_repack(tmp_path: Path, monkey
     assert tick2["dashboard"]["training"]["total_completed_runs"] == 1
     assert tick2["dashboard"]["performance"]["champion_promoted"] is False
 
+
+# ---------------------------------------------------------------------------
+# Regression: train_tacnet_v2_on_device 40-dim physics (28 x_phys + 12 x_extra_phys)
+# ---------------------------------------------------------------------------
+
+
+def _build_small_train_dev_val_manifest(root: Path) -> tuple[Path, Path, list[str], list[str]]:
+    """Build a minimal 12-TRAIN / 6-DEV_VAL manifest with real 28+12=40 dim EpisodeTensors."""
+    shifts_dir = root / "shifts"
+    ep_dir = shifts_dir / "ep_npz"
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    episodes = []
+    train_sids: list[str] = []
+    dev_val_sids: list[str] = []
+    ep_i = 0
+
+    for cls_idx, cls_key in enumerate(CANONICAL_6_CLASSES):
+        for role, count in (("TRAIN", 2), ("DEVELOPMENT_VALIDATION", 1)):
+            for k in range(count):
+                ep_i += 1
+                sid = f"SPEC_{role[:2]}_{cls_idx}_{k}"
+                if role == "TRAIN":
+                    train_sids.append(sid)
+                else:
+                    dev_val_sids.append(sid)
+                ep_id = f"ep_{ep_i:03d}"
+                ts, tax, wr, met = synthesize_tactile_episode(class_key=cls_key, seed=7100 + ep_i)
+                npz_p = ep_dir / f"{ep_id}.npz"
+                np.savez_compressed(
+                    npz_p,
+                    timestamps_s=ts,
+                    tactile_taxels=tax,
+                    resultant_wrench=wr,
+                    contact_metrics=met,
+                )
+                episodes.append(
+                    {
+                        "episode_id": ep_id,
+                        "physical_specimen_id": sid,
+                        "partition": role,
+                        "split_role": role,
+                        "recording_domain": "bread",
+                        "canonical_label": cls_key,
+                        "label": cls_key,
+                        "raw_tactile_sha256": compute_raw_tactile_sha256(tax, wr).lower(),
+                        "finger_names": list(FOUR_SENSOR_FINGERS),
+                        "npz_path": str(npz_p),
+                    }
+                )
+
+    manifest_path = root / "work_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema": "paxini_studio_local_work_manifest_v1",
+                "dataset_fingerprint": "fp_40dim_regression",
+                "admitted_episodes": episodes,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return manifest_path, shifts_dir, train_sids, dev_val_sids
+
+
+def test_train_tacnet_v2_on_device_40dim_phys_regression(tmp_path: Path, monkeypatch):
+    """Regression test: train_tacnet_v2_on_device must concatenate 28-dim x_phys + 12-dim
+    x_extra_phys into 40-dim vectors in BOTH TRAIN and DEV_VAL loops so broadcasting against
+    40-dim TacNetV2 checkpoint stats (models/bakery_tacnet_v2.npz) never raises ValueError.
+    Runs with real PyTorch when installed, and with a lightweight NumPy shim otherwise so
+    verify_repo.py always guards both loops.
+    """
+    import importlib.util
+    import sys
+    import types
+
+    from paxini_grip.blind_classifier import PHYS_FEATURE_DIM, extract_episode_tensors
+    from paxini_grip.tacnet_v2 import EXTRA_PHYS_DIM, V2_PHYS_DIM, TacNetV2
+    from scripts.clp_studio_worker import (
+        _extract_tacnet_v2_episode_arrays,
+        train_tacnet_v2_on_device,
+    )
+
+    # 1. Unit check: 28 + 12 -> 40 matches TacNetV2._compose_full_phys exactly
+    ts, tax, wr, met = synthesize_tactile_episode(class_key=CANONICAL_6_CLASSES[0], seed=4242)
+    ep = extract_episode_tensors(ts, tax, wr, met, finger_names=list(FOUR_SENSOR_FINGERS))
+    assert ep.x_phys.shape == (PHYS_FEATURE_DIM,)
+    assert ep.x_extra_phys is not None and ep.x_extra_phys.shape == (EXTRA_PHYS_DIM,)
+    xp_40, xs, xsp = _extract_tacnet_v2_episode_arrays(ep)
+    assert xp_40.shape == (V2_PHYS_DIM,)
+    assert np.allclose(xp_40[:PHYS_FEATURE_DIM], ep.x_phys)
+    assert np.allclose(xp_40[PHYS_FEATURE_DIM:], ep.x_extra_phys)
+    assert xs.shape == ep.x_seq.shape
+    assert xsp.shape == ep.x_spatial.shape
+
+    gen5_npz = REPO_ROOT / GEN5_DEFAULT_MODEL_PATH
+    base_np = TacNetV2.load(gen5_npz)
+    assert base_np.phys_mean.shape == (V2_PHYS_DIM,)
+    assert base_np.phys_std.shape == (V2_PHYS_DIM,)
+    assert np.allclose(xp_40, base_np._compose_full_phys(ep.x_phys, ep.x_extra_phys))
+
+    # 2. End-to-end 1-epoch train_tacnet_v2_on_device check across TRAIN + DEV_VAL loops
+    manifest_path, shifts_dir, train_sids, dev_val_sids = _build_small_train_dev_val_manifest(tmp_path)
+    out_npz = tmp_path / "candidate.npz"
+    ckpt_path = tmp_path / "checkpoint.pt"
+
+    if importlib.util.find_spec("torch") is not None:
+        res = train_tacnet_v2_on_device(
+            manifest_path=manifest_path,
+            shifts_dir=shifts_dir,
+            out_npz=out_npz,
+            checkpoint_path=ckpt_path,
+            run_id="reg_40dim_torch",
+            dataset_fingerprint="fp_40dim_regression",
+            compute_target=ComputeTarget.MAC_STUDIO_CPU.value,
+            init_model_npz=gen5_npz,
+            epochs=1,
+            batch_size=6,
+            max_threads=2,
+            train_specimen_ids=train_sids,
+            dev_val_specimen_ids=dev_val_sids,
+        )
+        assert res["n_train_episodes"] == 12
+        assert res["n_dev_val_episodes"] == 6
+        assert res["dev_val_episode_acc"] is not None
+        assert 0.0 <= float(res["dev_val_episode_acc"]) <= 1.0
+        reloaded = TacNetV2.load(out_npz)
+        assert reloaded.phys_mean.shape == (V2_PHYS_DIM,)
+        assert reloaded.phys_std.shape == (V2_PHYS_DIM,)
+        assert reloaded.phys_l1_w.shape == (96, V2_PHYS_DIM)
+        return
+
+    # Minimal NumPy-backed torch shim so CI/venv without torch still exercises the real
+    # 40-dim broadcast in both TRAIN (Xp - pm) and DEV_VAL (dv_xp - pm) loops.
+    seen_xp_shapes: list[tuple[int, ...]] = []
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray):
+            self._arr = np.asarray(arr)
+            self.requires_grad = True
+
+        @property
+        def shape(self):
+            return self._arr.shape
+
+        def __len__(self):
+            return len(self._arr)
+
+        def __getitem__(self, idx):
+            raw_idx = idx._arr if isinstance(idx, _FakeTensor) else idx
+            return _FakeTensor(self._arr[raw_idx])
+
+        def to(self, _dev):
+            return self
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self._arr)
+
+        def item(self):
+            return float(np.asarray(self._arr).reshape(-1)[0])
+
+        def backward(self):
+            return None
+
+        def argmax(self, dim=1):
+            return _FakeTensor(np.argmax(self._arr, axis=dim))
+
+    class _FakeBatchNorm1d:
+        def eval(self):
+            return self
+
+    class _FakeModel:
+        def to(self, _dev):
+            return self
+
+        def cpu(self):
+            return self
+
+        def train(self):
+            return self
+
+        def eval(self):
+            return self
+
+        def modules(self):
+            return []
+
+        def parameters(self):
+            return [_FakeTensor(np.zeros((1,), dtype=np.float32))]
+
+        def state_dict(self):
+            return {}
+
+        def load_state_dict(self, _sd):
+            return None
+
+        def __call__(self, xp_t, xs_t, xsp_t):
+            seen_xp_shapes.append(tuple(xp_t.shape))
+            assert xp_t.shape[1] == V2_PHYS_DIM, f"Expected 40-dim xp_t, got {xp_t.shape}"
+            n = xp_t.shape[0]
+            logits = np.zeros((n, len(CANONICAL_6_CLASSES)), dtype=np.float32)
+            emb = np.linspace(0.0, 1.0, n * 32, dtype=np.float32).reshape(n, 32)
+            return _FakeTensor(logits), _FakeTensor(emb)
+
+    class _NoGrad:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *_a):
+            return False
+
+    class _FakeOptim:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def zero_grad(self):
+            pass
+
+        def step(self):
+            pass
+
+        def state_dict(self):
+            return {}
+
+    class _FakeSched:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def step(self):
+            pass
+
+        def state_dict(self):
+            return {}
+
+    fake_torch = types.ModuleType("torch")
+    fake_nn = types.ModuleType("torch.nn")
+    fake_f = types.ModuleType("torch.nn.functional")
+    fake_optim = types.ModuleType("torch.optim")
+    fake_lr_sched = types.ModuleType("torch.optim.lr_scheduler")
+    fake_utils = types.ModuleType("torch.nn.utils")
+    fake_backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
+
+    fake_nn.BatchNorm1d = _FakeBatchNorm1d
+    fake_nn.utils = fake_utils
+    fake_utils.clip_grad_norm_ = lambda *_a, **_kw: 0.0
+    fake_f.cross_entropy = lambda *_a, **_kw: _FakeTensor(np.array(0.5, dtype=np.float32))
+    fake_optim.AdamW = _FakeOptim
+    fake_lr_sched.CosineAnnealingLR = _FakeSched
+    fake_optim.lr_scheduler = fake_lr_sched
+
+    fake_torch.backends = fake_backends
+    fake_torch.device = lambda d: d
+    fake_torch.manual_seed = lambda _s: None
+    fake_torch.from_numpy = lambda a: _FakeTensor(np.asarray(a))
+    fake_torch.randperm = lambda n, device=None: _FakeTensor(np.arange(n, dtype=np.int64))
+    fake_torch.no_grad = _NoGrad
+    fake_torch.save = lambda _obj, p: Path(p).write_bytes(b"fake_ckpt")
+    fake_torch.load = lambda *_a, **_kw: {}
+    fake_torch.nn = fake_nn
+    fake_torch.optim = fake_optim
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", fake_nn)
+    monkeypatch.setitem(sys.modules, "torch.nn.functional", fake_f)
+    monkeypatch.setitem(sys.modules, "torch.optim", fake_optim)
+    monkeypatch.setitem(sys.modules, "torch.optim.lr_scheduler", fake_lr_sched)
+
+    import scripts.clp_colab_train as _colab_train
+
+    def _fake_load_folded(np_model: TacNetV2):
+        stats = (
+            np.asarray(np_model.phys_mean, dtype=np.float32).copy(),
+            np.asarray(np_model.phys_std, dtype=np.float32).copy(),
+            np.asarray(np_model.seq_mean, dtype=np.float32).copy(),
+            np.asarray(np_model.seq_std, dtype=np.float32).copy(),
+            np.asarray(np_model.sp_mean, dtype=np.float32).copy(),
+            np.asarray(np_model.sp_std, dtype=np.float32).copy(),
+        )
+        return _FakeModel(), stats
+
+    def _fake_export(_model, stats, **kw):
+        assert stats[0].shape == (V2_PHYS_DIM,)
+        assert stats[1].shape == (V2_PHYS_DIM,)
+        target = Path(kw["out_npz"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"fake_exported_40dim_npz")
+        return base_np, {"npz_path": str(target)}
+
+    monkeypatch.setattr(_colab_train, "load_folded_tacnet_into_torch", _fake_load_folded)
+    monkeypatch.setattr(_colab_train, "_export_tacnet_v2_artifact", _fake_export)
+
+    res = train_tacnet_v2_on_device(
+        manifest_path=manifest_path,
+        shifts_dir=shifts_dir,
+        out_npz=out_npz,
+        checkpoint_path=ckpt_path,
+        run_id="reg_40dim_shim",
+        dataset_fingerprint="fp_40dim_regression",
+        compute_target=ComputeTarget.MAC_STUDIO_CPU.value,
+        init_model_npz=gen5_npz,
+        epochs=1,
+        batch_size=6,
+        max_threads=2,
+        train_specimen_ids=train_sids,
+        dev_val_specimen_ids=dev_val_sids,
+    )
+    assert res["n_train_episodes"] == 12
+    assert res["n_dev_val_episodes"] == 6
+    assert res["dev_val_episode_acc"] is not None
+    # Verify both TRAIN (12, 40) and DEV_VAL (6, 40) tensors reached the model
+    assert (12, V2_PHYS_DIM) in seen_xp_shapes
+    assert (6, V2_PHYS_DIM) in seen_xp_shapes
+
+

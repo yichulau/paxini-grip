@@ -1174,6 +1174,58 @@ def _verify_manifest_and_specimens_fail_closed(
     }
 
 
+def _extract_tacnet_v2_episode_arrays(ep: Any) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compose the 40-dim TacNetV2 physics vector (28-dim ``x_phys`` + 12-dim ``x_extra_phys``),
+    temporal sequence tensor, and 85-taxel spatial tensor matching ``TacNetV2._compose_full_phys``
+    and ``scripts/clp_colab_train.py``.
+    """
+    from paxini_grip.blind_classifier import PHYS_FEATURE_DIM
+    from paxini_grip.tacnet_v2 import EXTRA_PHYS_DIM, SPATIAL_CHANNELS, SPATIAL_TAXELS, V2_PHYS_DIM
+
+    xp = np.nan_to_num(
+        np.asarray(ep.x_phys, dtype=np.float32).reshape(-1),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    if xp.size == V2_PHYS_DIM:
+        xp_full = xp
+    elif xp.size == PHYS_FEATURE_DIM:
+        x_extra = getattr(ep, "x_extra_phys", None)
+        if x_extra is None:
+            xex = np.zeros((EXTRA_PHYS_DIM,), dtype=np.float32)
+        else:
+            xex = np.nan_to_num(
+                np.asarray(x_extra, dtype=np.float32).reshape(EXTRA_PHYS_DIM),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+        xp_full = np.concatenate([xp, xex], axis=0).astype(np.float32)
+    else:
+        raise ValueError(
+            f"Expected x_phys size {PHYS_FEATURE_DIM} or {V2_PHYS_DIM}, got {xp.size}"
+        )
+
+    xs = np.nan_to_num(
+        np.asarray(ep.x_seq, dtype=np.float32),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    x_sp_raw = getattr(ep, "x_spatial", None)
+    if x_sp_raw is None:
+        xsp = np.zeros((SPATIAL_CHANNELS, SPATIAL_TAXELS), dtype=np.float32)
+    else:
+        xsp = np.nan_to_num(
+            np.asarray(x_sp_raw, dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+    return xp_full, xs, xsp
+
+
 def train_tacnet_v2_on_device(
     *,
     manifest_path: Path,
@@ -1239,10 +1291,16 @@ def train_tacnet_v2_on_device(
         if lbl not in cls_to_idx:
             continue
         ep = rec["tensors"]
-        Xp_list.append(np.asarray(ep.x_phys, dtype=np.float32))
-        Xs_list.append(np.asarray(ep.x_seq, dtype=np.float32))
-        Xsp_list.append(np.asarray(ep.x_spatial, dtype=np.float32))
+        xp_i, xs_i, xsp_i = _extract_tacnet_v2_episode_arrays(ep)
+        Xp_list.append(xp_i)
+        Xs_list.append(xs_i)
+        Xsp_list.append(xsp_i)
         y_list.append(cls_to_idx[lbl])
+
+    if len(y_list) < 2:
+        raise ValueError(
+            f"Insufficient canonical-class TRAIN bread episodes ({len(y_list)}) in {manifest_path}"
+        )
 
     Xp = np.stack(Xp_list, axis=0)
     Xs = np.stack(Xs_list, axis=0)
@@ -1286,7 +1344,8 @@ def train_tacnet_v2_on_device(
     cnts = np.bincount(y_train, minlength=len(CANONICAL_6_CLASSES)).astype(np.float32)
     cw = torch.from_numpy(cnts.sum() / np.maximum(cnts * len(CANONICAL_6_CLASSES), 1.0)).to(device)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1.5e-2)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=1.5e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.1)
 
     start_epoch = 0
@@ -1326,7 +1385,7 @@ def train_tacnet_v2_on_device(
             lg, _ = model(xp_t[idx], xs_t[idx], xsp_t[idx])
             loss = F.cross_entropy(lg, y_t[idx], weight=cw, label_smoothing=0.04)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            torch.nn.utils.clip_grad_norm_(trainable, 2.0)
             opt.step()
             loss_sum += float(loss.item())
             steps += 1
@@ -1363,9 +1422,10 @@ def train_tacnet_v2_on_device(
             if lbl not in cls_to_idx:
                 continue
             ep_t = rec["tensors"]
-            dv_xp.append(np.asarray(ep_t.x_phys, dtype=np.float32))
-            dv_xs.append(np.asarray(ep_t.x_seq, dtype=np.float32))
-            dv_xsp.append(np.asarray(ep_t.x_spatial, dtype=np.float32))
+            xp_i, xs_i, xsp_i = _extract_tacnet_v2_episode_arrays(ep_t)
+            dv_xp.append(xp_i)
+            dv_xs.append(xs_i)
+            dv_xsp.append(xsp_i)
             dv_y.append(cls_to_idx[lbl])
         if dv_y:
             dv_xp_t = torch.from_numpy(np.clip((np.stack(dv_xp) - pm) / np.maximum(ps, 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
