@@ -1721,6 +1721,10 @@ class WorkerHudSnapshot:
     rejected: int = 0
     today_accepted: int = 0
     today_rejected: int = 0
+    saved: Optional[int] = None
+    training_eligible: Optional[int] = None
+    today_saved: Optional[int] = None
+    today_training_eligible: Optional[int] = None
     sync_status: str = "disabled"
     sync_pending: int = 0
     paused: bool = False
@@ -1875,10 +1879,20 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
                 ),
             )
         )
+    saved_cnt = s.accepted if s.saved is None else int(s.saved)
+    elig_cnt = s.accepted if s.training_eligible is None else int(s.training_eligible)
+    today_saved_cnt = s.today_accepted if s.today_saved is None else int(s.today_saved)
+    today_elig_cnt = s.today_accepted if s.today_training_eligible is None else int(s.today_training_eligible)
     rows += [
-        ("✅", t("hud_accepted", lang), f"**{s.accepted}**"),
+        ("💾", t("hud_saved", lang), f"**{saved_cnt}**"),
+        ("🎓", t("hud_training_eligible", lang), f"**{elig_cnt}**"),
         ("❌", t("hud_rejected", lang), f"**{s.rejected}**"),
-        ("📅", t("hud_today", lang), t("today_progress", lang, accepted=s.today_accepted, rejected=s.today_rejected)),
+        (
+            "📅",
+            t("hud_today", lang),
+            f"{t('today_progress', lang, accepted=today_saved_cnt, rejected=s.today_rejected)} · "
+            f"{t('hud_training_eligible', lang)}: **{today_elig_cnt}**",
+        ),
         ("☁️", t("hud_sync", lang), sync),
     ]
     feedback = format_worker_model_feedback(s)

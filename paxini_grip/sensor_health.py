@@ -34,6 +34,14 @@ import zipfile
 import numpy as np
 
 from .voxel_map import is_fingertip_contact
+from .worker_hardware import (
+    DEFAULT_DRIFT_MINOR_THRESHOLD_N,
+    DEFAULT_DRIFT_MODERATE_THRESHOLD_N,
+    DEFAULT_DRIFT_SEVERE_THRESHOLD_N,
+    DRIFT_SEVERITY_NONE,
+    DRIFT_SEVERITY_SEVERE,
+    classify_drift_severity,
+)
 
 # Canonical four-sensor Indonesian bakery glove expected fingertip layouts (checked by NAME, never index).
 DEFAULT_FOUR_SENSOR_GLOVE_FINGERS: Tuple[str, ...] = (
@@ -69,6 +77,35 @@ def is_verified_glove_layout(fingers: Sequence[str]) -> bool:
     if len(fset) != len(fingers):
         return False
     return any(fset == set(layout) for layout in VERIFIED_GLOVE_LAYOUTS)
+
+
+def classify_finger_layout(
+    fingers: Sequence[str],
+) -> Tuple[int, Tuple[str, ...], str, bool]:
+    """Classify a connected fingertip set into ``(finger_count, active_fingers, grade, degraded)``.
+
+    Explicitly supports 2-, 3-, and 4-finger recordings with deterministic quality classification:
+      - Verified 4-finger layout -> ``("full_4_finger", False)``
+      - Verified 2-finger pinch layout -> ``("pinch_2_finger", False)``
+      - Non-standard 4-finger layout -> ``("degraded_4_finger", True)``
+      - Any 3-finger layout -> ``("degraded_3_finger", True)``
+      - Non-standard 2-finger layout -> ``("degraded_2_finger", True)``
+      - <2 unique fingers -> ``("insufficient_fingers", True)``
+    """
+    present = tuple(dict.fromkeys(str(f).strip() for f in fingers if str(f).strip()))
+    n = len(present)
+    fset = set(present)
+    if n < 2:
+        return n, present, "insufficient_fingers", True
+    if n == 4 and any(fset == set(layout) for layout in VERIFIED_FOUR_SENSOR_LAYOUTS):
+        return n, present, "full_4_finger", False
+    if n == 2 and fset == set(TWO_FINGER_PINCH_GLOVE_FINGERS):
+        return n, present, "pinch_2_finger", False
+    if n >= 4:
+        return n, present, "degraded_4_finger", True
+    if n == 3:
+        return n, present, "degraded_3_finger", True
+    return n, present, "degraded_2_finger", True
 
 
 def resolve_expected_fingers_for_glove(
@@ -121,6 +158,10 @@ class PreShiftSensorGateResult:
     message_en: str
     message_id: str
     detail: str
+    finger_count: int = 0
+    active_fingers: Tuple[str, ...] = ()
+    finger_layout_grade: str = ""
+    degraded_layout: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -130,6 +171,10 @@ class PreShiftSensorGateResult:
             "missing_fingers": list(self.missing_fingers),
             "silent_or_zero_fingers": list(self.silent_or_zero_fingers),
             "unresponsive_fingers": list(self.unresponsive_fingers),
+            "finger_count": int(self.finger_count),
+            "active_fingers": list(self.active_fingers),
+            "finger_layout_grade": self.finger_layout_grade,
+            "degraded_layout": bool(self.degraded_layout),
             "message_en": self.message_en,
             "message_id": self.message_id,
             "detail": self.detail,
@@ -144,25 +189,30 @@ def evaluate_pre_shift_sensor_gate(
     saturation_fz_n: float = 24.5,
     require_nonzero_response: bool = False,
     require_probe_frames: bool = False,
+    allow_degraded_finger_counts: Optional[bool] = None,
 ) -> PreShiftSensorGateResult:
-    """Refuse to start recording unless EVERY expected named fingertip sensor is present and responding.
+    """Validate pre-shift named fingertip sensor health before recording.
 
-    Checks strictly by sensor NAME (never array index or finger count):
-      - Any explicit ``expected_fingers`` (CLI ``--expected-fingers``, ``PAXINI_EXPECTED_FINGERS``,
-        or provisioned per-glove set) MUST itself be an exact match to a verified layout:
-        ``(Index-Tip, Middle-Tip, Ring-Tip, Little-Tip)``,
-        ``(Thumb-Tip, Index-Tip, Middle-Tip, Ring-Tip)``, or 2-finger ``(Thumb-Tip, Index-Tip)``.
-        Unverified configured sets (e.g. ``Index/Middle/Little`` or ``Thumb/Middle``) are REFUSED.
-      - The live ``discovered_fingers`` must match the verified expected set exactly (no missing
-        sensors, no broken 3-finger glove masquerading under a 2-finger config, no duplicates).
-      - Missing ``Index-Tip`` in ``(Thumb-Tip, Middle-Tip, Ring-Tip, Little-Tip)`` -> REFUSED.
-      - Missing ``Ring-Tip`` in 3-sensor ``(Index-Tip, Middle-Tip, Little-Tip)`` -> REFUSED.
-      - Silent, 0-taxel, faulted, NaN/Inf, saturated, or zero-stuck expected sensor -> REFUSED.
-      - When ``require_probe_frames=True``, zero live probe frames (e.g. board never delivered
-        ``frame_seq > 0``) also refuses until real frames arrive and pass re-evaluation.
+    - Supports 2-, 3-, and 4-finger recordings with explicit quality classification
+      (``finger_count``, ``active_fingers``, ``finger_layout_grade``, ``degraded_layout``)
+      when ``allow_degraded_finger_counts`` is enabled (default ``True`` when
+      ``expected_fingers is None``; ``False`` when an explicit ``expected_fingers``
+      contract is pinned).
+    - Hardware-fault protections ALWAYS remain blocking: <2 responding sensors,
+      duplicate sensor names, silent/zero-stuck sensors, 0-taxel, NaN/Inf, saturated,
+      or board-faulted sensors are strictly REFUSED.
+    - When ``expected_fingers`` is explicitly supplied (CLI ``--expected-fingers``,
+      ``PAXINI_EXPECTED_FINGERS``, or provisioned per-glove set) with default strict mode,
+      enforces exact membership in a verified layout.
     """
     present = tuple(str(f).strip() for f in discovered_fingers if str(f).strip())
     present_set = set(present)
+    f_count, active_f, layout_grade, degraded_layout = classify_finger_layout(present)
+    eff_allow_degraded = (
+        bool(allow_degraded_finger_counts)
+        if allow_degraded_finger_counts is not None
+        else (expected_fingers is None)
+    )
 
     # B1: An explicit expected-finger set must ITSELF be an exact verified layout.
     if expected_fingers is not None:
@@ -202,6 +252,10 @@ def evaluate_pre_shift_sensor_gate(
                     f"Pre-shift gate REFUSED: unverified expected_fingers={list(cfg_exp)}; "
                     f"missing={list(missing_t)}; present={list(present)}."
                 ),
+                finger_count=f_count,
+                active_fingers=active_f,
+                finger_layout_grade=layout_grade,
+                degraded_layout=degraded_layout,
             )
         exp = cfg_exp
     else:
@@ -211,37 +265,45 @@ def evaluate_pre_shift_sensor_gate(
         )
 
     missing: List[str] = [name for name in exp if name not in present_set]
-    # Live discovered sensors must match a verified layout exactly (prevents a broken 3-finger glove
-    # with a dead Ring-Tip from recording under a 2-finger Thumb/Index expected set).
-    if len(present) != len(present_set) or present_set != set(exp) or not is_verified_glove_layout(present):
-        fallback_exp = resolve_expected_fingers_for_glove(present, configured_expected=None)
-        for name in fallback_exp:
-            if name not in present_set and name not in missing:
-                missing.append(name)
-        if not missing:
-            for extra_name in present:
-                if extra_name not in set(exp) and extra_name not in missing:
-                    missing.append(extra_name)
-    # For any 3+ sensor layout, Index-Tip and Middle-Tip are ALWAYS required
-    if len(exp) >= 3 or len(present_set) >= 3:
-        for req_name in ("Index-Tip", "Middle-Tip"):
-            if req_name not in present_set and req_name not in missing:
-                missing.append(req_name)
-                if req_name not in exp:
-                    exp = exp + (req_name,)
+    has_duplicates = len(present) != len(present_set)
+    # In strict mode, live discovered sensors must match a verified layout exactly.
+    if not eff_allow_degraded:
+        if has_duplicates or present_set != set(exp) or not is_verified_glove_layout(present):
+            fallback_exp = resolve_expected_fingers_for_glove(present, configured_expected=None)
+            for name in fallback_exp:
+                if name not in present_set and name not in missing:
+                    missing.append(name)
+            if not missing:
+                for extra_name in present:
+                    if extra_name not in set(exp) and extra_name not in missing:
+                        missing.append(extra_name)
+        # For any 3+ sensor layout in strict mode, Index-Tip and Middle-Tip are ALWAYS required
+        if len(exp) >= 3 or len(present_set) >= 3:
+            for req_name in ("Index-Tip", "Middle-Tip"):
+                if req_name not in present_set and req_name not in missing:
+                    missing.append(req_name)
+                    if req_name not in exp:
+                        exp = exp + (req_name,)
     silent_or_zero: List[str] = []
 
+    # Probe frames check every responding sensor that must be healthy:
+    # - In strict mode: check all `exp` sensors not in `missing`.
+    # - In 2/3/4-finger degraded-allowed mode: check all `present` sensors (must be >=2 and healthy).
+    sensors_to_probe = (
+        tuple(dict.fromkeys(present))
+        if (eff_allow_degraded and f_count >= 2 and not has_duplicates)
+        else tuple(name for name in exp if name not in missing)
+    )
+
     if require_probe_frames and not probe_frames:
-        for name in exp:
-            if name not in missing:
+        for name in sensors_to_probe:
+            if name not in silent_or_zero:
                 silent_or_zero.append(name)
     elif probe_frames:
-        # Inspect probe frames per expected sensor by name
+        # Inspect probe frames per sensor by name
         any_peer_nonzero = False
         per_finger_all_zero: Dict[str, bool] = {}
-        for name in exp:
-            if name in missing:
-                continue
+        for name in sensors_to_probe:
             seen_in_any_frame = False
             any_bad_health = False
             any_nonzero = False
@@ -280,7 +342,7 @@ def evaluate_pre_shift_sensor_gate(
                 ):
                     any_nonzero = True
             if not seen_in_any_frame:
-                missing.append(name)
+                silent_or_zero.append(name)
             elif any_bad_health:
                 silent_or_zero.append(name)
             else:
@@ -290,19 +352,39 @@ def evaluate_pre_shift_sensor_gate(
 
         # Detect sensors stuck at exact zero while peers respond (or when live response required)
         if len(probe_frames) >= 2 and (any_peer_nonzero or require_nonzero_response):
-            for name in exp:
-                if name not in missing and name not in silent_or_zero and per_finger_all_zero.get(name, False):
+            for name in sensors_to_probe:
+                if name not in silent_or_zero and per_finger_all_zero.get(name, False):
                     silent_or_zero.append(name)
 
     missing_t = tuple(dict.fromkeys(missing))
     silent_t = tuple(dict.fromkeys(silent_or_zero))
-    unresponsive_t = tuple(dict.fromkeys([*missing_t, *silent_t]))
-    passed = len(unresponsive_t) == 0
+
+    if eff_allow_degraded and f_count in (2, 3, 4) and not has_duplicates:
+        # 2/3/4-finger layouts are allowed for raw collection as long as all present sensors respond cleanly.
+        unresponsive_t = silent_t
+        passed = len(unresponsive_t) == 0
+    else:
+        unresponsive_t = tuple(dict.fromkeys([*missing_t, *silent_t]))
+        passed = len(unresponsive_t) == 0 and f_count >= 2 and not has_duplicates
 
     if passed:
-        msg_en = f"All {len(exp)} expected sensors ready ({', '.join(exp)})."
-        msg_id = f"Semua {len(exp)} sensor siap ({', '.join(exp)})."
-        detail = "Pre-shift named-sensor gate passed."
+        if degraded_layout:
+            msg_en = (
+                f"{f_count} sensors ready ({', '.join(active_f)}) — degraded layout ({layout_grade}); "
+                "raw collection allowed, excluded from auto-training."
+            )
+            msg_id = (
+                f"{f_count} sensor aktif ({', '.join(active_f)}) — susunan terbatas ({layout_grade}); "
+                "rekaman mentah tetap disimpan, tidak otomatis masuk pelatihan."
+            )
+            detail = (
+                f"Pre-shift gate PASSED (degraded {f_count}-finger layout={layout_grade}; "
+                f"missing={list(missing_t)}; active={list(active_f)})."
+            )
+        else:
+            msg_en = f"All {len(active_f)} expected sensors ready ({', '.join(active_f)})."
+            msg_id = f"Semua {len(active_f)} sensor siap ({', '.join(active_f)})."
+            detail = "Pre-shift named-sensor gate passed."
     else:
         names_str = ", ".join(unresponsive_t)
         msg_en = (
@@ -330,6 +412,10 @@ def evaluate_pre_shift_sensor_gate(
         message_en=msg_en,
         message_id=msg_id,
         detail=detail,
+        finger_count=f_count,
+        active_fingers=active_f,
+        finger_layout_grade=layout_grade,
+        degraded_layout=degraded_layout,
     )
 
 
@@ -355,7 +441,9 @@ class SensorHealthConfig:
     saturation_fz_n: float = 24.5
     saturation_taxel_lsb: int = 240
     # Baseline drift & stuck-baseline detection
-    drift_threshold_n: float = 0.25
+    drift_threshold_n: float = DEFAULT_DRIFT_MINOR_THRESHOLD_N
+    moderate_drift_threshold_n: float = DEFAULT_DRIFT_MODERATE_THRESHOLD_N
+    severe_drift_threshold_n: float = DEFAULT_DRIFT_SEVERE_THRESHOLD_N
     stuck_baseline_fz_n: float = 0.35
     steady_delta_n: float = 0.06
     steady_window_frames: int = 15
@@ -396,6 +484,7 @@ class FingerHealthReport:
     ever_active_taxels: int = 0
     active_pinches_observed: int = 0
     issues: Tuple[str, ...] = ()
+    drift_severity: str = DRIFT_SEVERITY_NONE
 
     @property
     def dead_taxel_count(self) -> int:
@@ -419,6 +508,7 @@ class FingerHealthReport:
             "baseline_fz_n": round(float(self.baseline_fz_n), 4),
             "drift_n": round(float(self.drift_n), 4),
             "drift_detected": bool(self.drift_detected),
+            "drift_severity": self.drift_severity,
             "stuck_baseline": bool(self.stuck_baseline),
             "stuck_baseline_fz_n": round(float(self.stuck_baseline_fz_n), 4),
             "zero_stuck": bool(self.zero_stuck),
@@ -455,6 +545,23 @@ class GloveSensorHealthReport:
         return any(f.drift_detected for f in self.per_finger.values())
 
     @property
+    def max_drift_n(self) -> float:
+        return max((abs(float(f.drift_n)) for f in self.per_finger.values() if f.drift_detected), default=0.0)
+
+    @property
+    def drift_severity(self) -> str:
+        order = {DRIFT_SEVERITY_NONE: 0, "minor": 1, "moderate": 2, DRIFT_SEVERITY_SEVERE: 3}
+        worst = DRIFT_SEVERITY_NONE
+        for f in self.per_finger.values():
+            if order.get(f.drift_severity, 0) > order.get(worst, 0):
+                worst = f.drift_severity
+        return worst
+
+    @property
+    def has_severe_drift(self) -> bool:
+        return self.drift_severity == DRIFT_SEVERITY_SEVERE
+
+    @property
     def has_stuck_baseline(self) -> bool:
         return any(f.stuck_baseline for f in self.per_finger.values())
 
@@ -467,6 +574,9 @@ class GloveSensorHealthReport:
             "status": self.status.value,
             "healthy": self.healthy,
             "has_drift": self.has_drift,
+            "drift_severity": self.drift_severity,
+            "max_drift_n": round(float(self.max_drift_n), 4),
+            "has_severe_drift": self.has_severe_drift,
             "has_stuck_baseline": self.has_stuck_baseline,
             "has_dead_taxels": self.has_dead_taxels,
             "alert_keys": list(self.alert_keys),
@@ -784,9 +894,19 @@ class SensorHealthMonitor:
                 f_issues.append("stuck_baseline")
                 if level == SensorHealthLevel.HEALTHY:
                     level = SensorHealthLevel.DEGRADED
+            f_drift_severity = DRIFT_SEVERITY_NONE
             if acc.drift_detected:
+                f_drift_severity = classify_drift_severity(
+                    abs(acc.drift_n),
+                    minor_threshold_n=self.cfg.drift_threshold_n,
+                    moderate_threshold_n=self.cfg.moderate_drift_threshold_n,
+                    severe_threshold_n=self.cfg.severe_drift_threshold_n,
+                )
                 f_issues.append("baseline_drift")
-                if level == SensorHealthLevel.HEALTHY:
+                if f_drift_severity == DRIFT_SEVERITY_SEVERE:
+                    f_issues.append("severe_baseline_drift")
+                    level = SensorHealthLevel.FAULT
+                elif level == SensorHealthLevel.HEALTHY:
                     level = SensorHealthLevel.DEGRADED
 
             rep = FingerHealthReport(
@@ -809,6 +929,7 @@ class SensorHealthMonitor:
                 ever_active_taxels=ever_active_cnt,
                 active_pinches_observed=acc.active_pinches_observed,
                 issues=tuple(f_issues),
+                drift_severity=f_drift_severity,
             )
             per_finger[name] = rep
             for iss in f_issues:
@@ -1526,6 +1647,7 @@ __all__ = [
     "analyze_incomplete_release_trace",
     "audit_shifts_incomplete_release",
     "build_pipeline_parity_audit",
+    "classify_finger_layout",
     "evaluate_pre_shift_sensor_gate",
     "is_verified_glove_layout",
     "resolve_expected_fingers_for_glove",

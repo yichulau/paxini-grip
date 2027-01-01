@@ -69,6 +69,20 @@ from .task_schema import (
 
 WORKER_COLLECTION_SCHEMA_ID = "paxini_worker_collection_v2"
 WORKER_COLLECTION_SCHEMA_VERSION = "2.0.0"
+COLLECTION_QUALITY_SCHEMA_VERSION = "2.1.0"
+
+ADDITIVE_COLLECTION_QUALITY_FIELDS: Tuple[str, ...] = (
+    "collection_quality_schema_version",
+    "recording_saved",
+    "training_eligible",
+    "training_eligibility_reasons",
+    "quality_grade",
+    "qc_flags",
+    "finger_count",
+    "active_fingers",
+    "finger_layout_grade",
+    "drift_severity",
+)
 
 # All 13 canonical required field groups in v2.0.0 records
 REQUIRED_WORKER_COLLECTION_FIELDS: Tuple[str, ...] = (
@@ -326,6 +340,16 @@ def evaluate_training_eligibility_by_task(
         qc_status = str(qc or "").strip().upper()
     if qc_status and qc_status not in (QC_STATUS_GOLD, QC_STATUS_SILVER):
         common_blockers.append(f"qc_status:{qc_status}")
+    if record.get("training_eligible") is False:
+        if "collection_training_eligible_false" not in common_blockers:
+            common_blockers.append("collection_training_eligible_false")
+        for r in (record.get("training_eligibility_reasons") or ()):
+            rs = str(r).strip()
+            if rs and rs not in common_blockers:
+                common_blockers.append(rs)
+    if bool(record.get("blocking_fault", False)) or str(record.get("drift_severity") or "").strip().lower() == "severe":
+        if "blocking_fault" not in common_blockers:
+            common_blockers.append("blocking_fault")
 
     # 3. Calibration validity check
     cal_health = record.get("calibration_and_sensor_health")
@@ -1216,6 +1240,11 @@ def upgrade_legacy_record(
         record["data_quality_status"] = dict(m["data_quality_status"])
     if m.get("ground_truth_status") is not None:
         record["ground_truth_status"] = str(m["ground_truth_status"])
+    # Preserve additive v2.1 collection quality / training-eligibility metadata when present
+    for opt_key in ADDITIVE_COLLECTION_QUALITY_FIELDS:
+        if opt_key in m and m[opt_key] is not None:
+            val = m[opt_key]
+            record[opt_key] = list(val) if isinstance(val, (list, tuple)) else val
 
     record["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
         record,

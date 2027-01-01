@@ -549,6 +549,14 @@ class EpisodeRecord:
     model_prediction_before_update: Optional[Dict[str, Any]] = None
     data_ref: Optional[str] = None
     worker_id: str = ""
+    # Additive v2.1 hotfix fields separating raw recording save from training eligibility
+    recording_saved: bool = False
+    training_eligible: bool = False
+    training_eligibility_reasons: Tuple[str, ...] = ()
+    quality_grade: str = ""
+    qc_flags: Tuple[str, ...] = ()
+    finger_count: int = 0
+    active_fingers: Tuple[str, ...] = ()
 
     @property
     def accepted(self) -> bool:
@@ -556,11 +564,14 @@ class EpisodeRecord:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "EpisodeRecord":
+        status = str(raw.get("status", "accepted"))
+        default_saved = bool(raw.get("data_ref")) or status == "accepted"
+        default_elig = status == "accepted"
         return cls(
             episode_id=str(raw["episode_id"]),
             seq=int(raw.get("seq", 0)),
             recorded_at_utc=str(raw.get("recorded_at_utc", "")),
-            status=str(raw.get("status", "accepted")),
+            status=status,
             batch_id=str(raw.get("batch_id", "")),
             task_id=str(raw.get("task_id", "")),
             product_identity=str(raw.get("product_identity", "")),
@@ -579,6 +590,13 @@ class EpisodeRecord:
             ),
             data_ref=raw.get("data_ref"),
             worker_id=str(raw.get("worker_id", "")),
+            recording_saved=bool(raw.get("recording_saved", default_saved)),
+            training_eligible=bool(raw.get("training_eligible", default_elig)),
+            training_eligibility_reasons=tuple(str(r) for r in (raw.get("training_eligibility_reasons") or ())),
+            quality_grade=str(raw.get("quality_grade", "")),
+            qc_flags=tuple(str(f) for f in (raw.get("qc_flags") or ())),
+            finger_count=int(raw.get("finger_count", 0)),
+            active_fingers=tuple(str(f) for f in (raw.get("active_fingers") or ())),
         )
 
 
@@ -649,6 +667,10 @@ class BatchProgress:
     today_accepted: int
     today_rejected: int
     today_undone: int
+    saved: int = 0
+    training_eligible: int = 0
+    today_saved: int = 0
+    today_training_eligible: int = 0
 
     @property
     def has_batch(self) -> bool:
@@ -825,12 +847,16 @@ class BatchCollectionSession:
         day = str(event.get("day", ""))
         at = str(event.get("at_utc", ""))
         daily = st.setdefault("daily", {}).setdefault(day, {"accepted": 0, "rejected": 0, "undone": 0})
+        daily.setdefault("saved", int(daily.get("accepted", 0)))
+        daily.setdefault("training_eligible", int(daily.get("accepted", 0)))
 
         if etype == "batch_selected":
             task = BatchTask.from_dict(p["task"])  # re-validates provenance on replay
             batches = st.setdefault("batches", {})
             if task.batch_id in batches:
                 b = batches[task.batch_id]
+                b.setdefault("saved", int(b.get("accepted", 0)))
+                b.setdefault("training_eligible", int(b.get("accepted", 0)))
                 b["task"]["target_specimens"] = task.target_specimens
                 b["complete"] = b["accepted"] >= task.target_specimens
                 b["resumed_count"] = int(b.get("resumed_count", 0)) + 1
@@ -839,6 +865,8 @@ class BatchCollectionSession:
                     "task": task.to_dict(),
                     "accepted": 0,
                     "rejected": 0,
+                    "saved": 0,
+                    "training_eligible": 0,
                     "next_index": 1,
                     "complete": False,
                     "started_at_utc": at,
@@ -852,6 +880,16 @@ class BatchCollectionSession:
             ep = dict(p["episode"])
             validate_ground_truth_provenance(ep["label_provenance"])
             batch = st["batches"][ep["batch_id"]]
+            batch.setdefault("saved", int(batch.get("accepted", 0)))
+            batch.setdefault("training_eligible", int(batch.get("accepted", 0)))
+            is_saved = bool(ep.get("recording_saved", bool(ep.get("data_ref")) or ep["status"] == "accepted"))
+            is_elig = bool(ep.get("training_eligible", ep["status"] == "accepted"))
+            if is_saved:
+                batch["saved"] += 1
+                daily["saved"] += 1
+            if is_elig:
+                batch["training_eligible"] += 1
+                daily["training_eligible"] += 1
             if ep["status"] == "accepted":
                 idx = int(ep["specimen_index"])
                 batch["accepted"] += 1
@@ -895,8 +933,20 @@ class BatchCollectionSession:
             ep["undone_at_utc"] = at
             ep["undo_reason"] = str(p.get("reason", ""))
             batch = st["batches"][ep["batch_id"]]
+            batch.setdefault("saved", int(batch.get("accepted", 0)))
+            batch.setdefault("training_eligible", int(batch.get("accepted", 0)))
             orig_day = str(ep.get("day") or day)
             odaily = st["daily"].setdefault(orig_day, {"accepted": 0, "rejected": 0, "undone": 0})
+            odaily.setdefault("saved", int(odaily.get("accepted", 0)))
+            odaily.setdefault("training_eligible", int(odaily.get("accepted", 0)))
+            was_saved = bool(ep.get("recording_saved", bool(ep.get("data_ref")) or prior == "accepted"))
+            was_elig = bool(ep.get("training_eligible", prior == "accepted"))
+            if was_saved:
+                batch["saved"] = max(0, int(batch["saved"]) - 1)
+                odaily["saved"] = max(0, int(odaily["saved"]) - 1)
+            if was_elig:
+                batch["training_eligible"] = max(0, int(batch["training_eligible"]) - 1)
+                odaily["training_eligible"] = max(0, int(odaily["training_eligible"]) - 1)
             if prior == "accepted":
                 batch["accepted"] = max(0, batch["accepted"] - 1)
                 idx = int(ep["specimen_index"])
@@ -1008,6 +1058,8 @@ class BatchCollectionSession:
     def progress(self) -> BatchProgress:
         today = self.today_key()
         d = self._state.get("daily", {}).get(today, {"accepted": 0, "rejected": 0, "undone": 0})
+        today_saved = int(d.get("saved", d["accepted"]))
+        today_elig = int(d.get("training_eligible", d["accepted"]))
         b = self._active_batch()
         if b is None:
             return BatchProgress(
@@ -1016,6 +1068,8 @@ class BatchCollectionSession:
                 target=0, next_specimen_index=None, next_specimen_id=None, complete=False,
                 today=today, today_accepted=int(d["accepted"]), today_rejected=int(d["rejected"]),
                 today_undone=int(d["undone"]),
+                saved=0, training_eligible=0,
+                today_saved=today_saved, today_training_eligible=today_elig,
             )
         task = b["task"]
         cond = VerifiedCondition.parse(task["verified_condition"])
@@ -1037,6 +1091,10 @@ class BatchCollectionSession:
             today_accepted=int(d["accepted"]),
             today_rejected=int(d["rejected"]),
             today_undone=int(d["undone"]),
+            saved=int(b.get("saved", b["accepted"])),
+            training_eligible=int(b.get("training_eligible", b["accepted"])),
+            today_saved=today_saved,
+            today_training_eligible=today_elig,
         )
 
     def episodes(self, *, include_undone: bool = True) -> List[EpisodeRecord]:
@@ -1109,11 +1167,20 @@ class BatchCollectionSession:
         model_prediction: Optional[Mapping[str, Any]] = None,
         data_ref: Optional[str] = None,
         episode_id: Optional[str] = None,
+        recording_saved: Optional[bool] = None,
+        training_eligible: Optional[bool] = None,
+        training_eligibility_reasons: Sequence[str] = (),
+        quality_grade: str = "",
+        qc_flags: Sequence[str] = (),
+        finger_count: Optional[int] = None,
+        active_fingers: Sequence[str] = (),
     ) -> EpisodeRecord:
         """Record one tactile episode under the active batch with inherited verified metadata.
 
         ``model_prediction`` is stored ONLY as ``model_prediction_before_update``;
         ``ground_truth_label`` always comes from the batch's independently verified condition.
+        Recording acceptance (``accepted`` / ``recording_saved``) is stored separately from
+        ``training_eligible`` + ``training_eligibility_reasons``.
         """
         b = self._active_batch()
         if b is None:
@@ -1124,6 +1191,16 @@ class BatchCollectionSession:
         prov = validate_ground_truth_provenance(task["label_provenance"])
         idx = int(b["next_index"]) if accepted else None
         now = self._clock()
+        eff_saved = bool(recording_saved) if recording_saved is not None else bool(data_ref or accepted)
+        eff_elig = bool(training_eligible) if training_eligible is not None else bool(accepted)
+        eff_reasons = [str(r) for r in training_eligibility_reasons if str(r).strip()]
+        if not eff_elig and not eff_reasons and reject_reason:
+            eff_reasons = [str(reject_reason)]
+        q_dict = dict(quality or {})
+        eff_grade = str(quality_grade or q_dict.get("quality_grade") or ("GOLD" if eff_elig else ""))
+        eff_flags = [str(f) for f in (qc_flags or q_dict.get("qc_flags") or ()) if str(f).strip()]
+        eff_active = [str(f) for f in (active_fingers or q_dict.get("active_fingers") or ()) if str(f).strip()]
+        eff_fcount = int(finger_count) if finger_count is not None else int(q_dict.get("finger_count", 0) or len(eff_active))
         ep = {
             "episode_id": episode_id or f"wep_{now.strftime('%Y%m%dT%H%M%S')}_{uuid4().hex[:8]}",
             "seq": int(self._state.get("seq", 0)) + 1,
@@ -1140,10 +1217,17 @@ class BatchCollectionSession:
             "specimen_id": specimen_id_for(task["batch_id"], idx) if idx is not None else None,
             "specimen_index": idx,
             "reject_reason": "" if accepted else str(reject_reason or "rejected"),
-            "quality": dict(quality or {}),
+            "quality": q_dict,
             "model_prediction_before_update": dict(model_prediction) if model_prediction else None,
             "data_ref": data_ref,
             "worker_id": self.worker_id,
+            "recording_saved": eff_saved,
+            "training_eligible": eff_elig,
+            "training_eligibility_reasons": eff_reasons,
+            "quality_grade": eff_grade,
+            "qc_flags": eff_flags,
+            "finger_count": eff_fcount,
+            "active_fingers": eff_active,
         }
         self._commit("episode_recorded", {"episode": ep})
         return EpisodeRecord.from_dict(ep)
