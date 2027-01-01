@@ -3,7 +3,10 @@
  *
  * A tiny Mach-O stub so the app's main executable can be signed with the
  * hardened runtime and notarised. It resolves its own bundle location, builds
- * an isolated environment and exec()s the bundled relocatable CPython runtime:
+ * an isolated environment, enforces Collection-Only Pilot locks unconditionally
+ * (PAXINI_PILOT_COLLECTION_ONLY=1, PAXINI_DISABLE_ONLINE_LEARNING=1,
+ * PAXINI_ALLOW_AUTO_PROMOTE=0), and exec()s the bundled relocatable CPython
+ * runtime:
  *
  *   Contents/Resources/runtime/bin/python3.12 -I -B \
  *       Contents/Resources/launcher/paxini_app_launcher.py [args...]
@@ -50,6 +53,7 @@ int main(int argc, char *argv[]) {
     /* Isolated runtime environment: nothing from the host Python world leaks in. */
     const char *scrub[] = {"PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONEXECUTABLE",
                            "PYTHONUSERBASE", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
+                           "CONDA_PYTHON_EXE", "CONDA_SHLVL", "CONDA_EXE", "PYENV", "PYENV_ROOT",
                            "PYENV_VERSION", "PIP_PREFIX", "PIP_TARGET", "__PYVENV_LAUNCHER__",
                            "PAXINI_REPO_ROOT", NULL};
     for (int i = 0; scrub[i]; ++i) unsetenv(scrub[i]);
@@ -58,6 +62,10 @@ int main(int argc, char *argv[]) {
     setenv("PYTHONUTF8", "1", 1);
     setenv("PATH", path_env, 1);
     setenv("PAXINI_APP_CONTENTS", contents, 1);
+    /* Enforce Collection-Only Pilot locks unconditionally before Python starts. */
+    setenv("PAXINI_PILOT_COLLECTION_ONLY", "1", 1);
+    setenv("PAXINI_DISABLE_ONLINE_LEARNING", "1", 1);
+    setenv("PAXINI_ALLOW_AUTO_PROMOTE", "0", 1);
 
     char **args = calloc((size_t)argc + 4, sizeof(char *));
     if (!args) die("out of memory");

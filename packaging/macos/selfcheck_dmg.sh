@@ -16,11 +16,20 @@ hdiutil verify -quiet "$DMG" && echo "checksum: VALID"
 hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG"
 ls -la "$MNT" "$MNT/Extras"
 [[ -L "$MNT/Applications" && "$(readlink "$MNT/Applications")" == "/Applications" ]] && echo "Applications symlink: OK"
+[[ -f "$MNT/Extras/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf" ]] || { echo "ERROR: missing Indonesian quick-start PDF in DMG Extras"; exit 1; }
+[[ -f "$MNT/Extras/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html" ]] || { echo "ERROR: missing Indonesian quick-start HTML in DMG Extras"; exit 1; }
 ditto "$MNT/Paxini Grip.app" "$T/apps/Paxini Grip.app"
 hdiutil detach -quiet "$MNT"
 APP="$T/apps/Paxini Grip.app"
 EXE="$APP/Contents/MacOS/PaxiniGrip"
 PY="$APP/Contents/Resources/runtime/bin/python3.12"
+for req in \
+  "$APP/Contents/Resources/pilot_config.env" \
+  "$APP/Contents/Resources/pilot_config.id-ID.env" \
+  "$APP/Contents/Resources/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf" \
+  "$APP/Contents/Resources/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html"; do
+  [[ -f "$req" ]] || { echo "ERROR: missing required bundle asset: $req"; exit 1; }
+done
 
 echo; echo "== bundle metadata"
 /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' -c 'Print :PXGitCommit' "$APP/Contents/Info.plist"
@@ -43,7 +52,7 @@ while IFS= read -r -d '' p; do LC_ALL=C grep -IEn "/Users/|worktrees|homebrew|co
 cd /
 echo; echo "== PaxiniGrip --dry-run (Finder-style -psn_ arg is ignored)"
 start=$(date +%s)
-"${CLEAN[@]}" "$EXE" -psn_0_424242 --dry-run >"$T/dry.json"; rc=$?
+"${CLEAN[@]}" PAXINI_WORKER_HOME="$T/worker_home" "$EXE" -psn_0_424242 --dry-run >"$T/dry.json"; rc=$?
 echo "rc=$rc  elapsed=$(( $(date +%s) - start ))s"
 "$PY" -I -B -c "
 import json,sys; d=json.load(open('$T/dry.json'))
@@ -53,7 +62,24 @@ print('sys.path outside bundle:', d['sys_path_outside_bundle'])
 print('imports:', ', '.join(f'{k}={v}' for k,v in d['imports'].items()))
 print('rerun viewer:', d['rerun_viewer'].get('version_output'), '| on PATH inside bundle:', bool(d['rerun_viewer'].get('rerun_on_path')))
 m=d['bundled_model']; print('bundled model sha256:', m['sha256'], 'verified:', m['verified'], 'tacnet_load:', m.get('tacnet_load'))
+print('pilot policy:', d.get('collection_only_enforced'), '| pilot_config_exists:', d.get('pilot_config_exists'))
 print('hardware detection:', d['hardware_detection'])
+assert d['ok'] is True and d['collection_only_enforced'] is True
+"
+
+echo; echo "== PaxiniGrip --print-effective-config (hostile env overrides rejected)"
+"${CLEAN[@]}" PAXINI_WORKER_HOME="$T/worker_home" \
+  PAXINI_PILOT_COLLECTION_ONLY=0 PAXINI_DISABLE_ONLINE_LEARNING=0 PAXINI_ALLOW_AUTO_PROMOTE=1 \
+  "$EXE" --print-effective-config >"$T/eff.json"; rc=$?
+echo "rc=$rc"
+"$PY" -I -B -c "
+import json; d=json.load(open('$T/eff.json'))
+print('collection_only_enforced:', d['collection_only_enforced'], '| effective_env:', d['effective_env'])
+assert d['collection_only_enforced'] is True
+assert d['pilot_collection'] is True and d['disable_online_learning'] is True and d['allow_auto_promote'] is False
+assert d['effective_env']['PAXINI_PILOT_COLLECTION_ONLY'] == '1'
+assert d['effective_env']['PAXINI_DISABLE_ONLINE_LEARNING'] == '1'
+assert d['effective_env']['PAXINI_ALLOW_AUTO_PROMOTE'] == '0'
 "
 
 echo; echo "== PaxiniGrip worker-status --no-sync (temp worker home)"

@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Build the genuinely self-contained macOS arm64 `Paxini Grip.app` + versioned UDZO `.dmg`.
 #
-#   bash packaging/macos/build_standalone_dmg.sh [--out DIR] [--quick-start-pdf PDF]
+#   bash packaging/macos/build_standalone_dmg.sh [--out DIR] [--quick-start-dir DIR] \
+#        [--quick-start-pdf PDF] [--quick-start-html HTML] \
+#        [--quick-start-id-pdf PDF] [--quick-start-id-html HTML]
 #
 # Result: <out>/Paxini-Grip-<ver>-<sha7>-macos-arm64-standalone.dmg containing
-#   Paxini Grip.app            (bundled relocatable CPython 3.12 + all deps, non-editable)
+#   Paxini Grip.app            (bundled relocatable CPython 3.12 + all deps, non-editable,
+#                               pilot_config.env, pilot_config.id-ID.env, quick_start sheets)
 #   Applications -> /Applications   (drag-and-drop install)
-#   Extras/Uninstall Paxini Grip.command, Extras/Paxini-Grip-Worker-Quick-Start.pdf
+#   Extras/Uninstall Paxini Grip.command,
+#   Extras/Paxini-Grip-Worker-Quick-Start.{pdf,html},
+#   Extras/Paxini-Grip-Panduan-Cepat-Pekerja-ID.{pdf,html}
 #
 # Inputs (env):
 #   PBS_PYTHON_DIR  python-build-standalone CPython 3.12 aarch64-apple-darwin install dir
@@ -24,14 +29,28 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR="$REPO_ROOT/dist/macos-standalone"
+QS_DIR=""
 QS_PDF=""
+QS_HTML=""
+QS_ID_PDF=""
+QS_ID_HTML=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) OUT_DIR="$2"; shift 2 ;;
+    --quick-start-dir) QS_DIR="$2"; shift 2 ;;
     --quick-start-pdf) QS_PDF="$2"; shift 2 ;;
+    --quick-start-html) QS_HTML="$2"; shift 2 ;;
+    --quick-start-id-pdf) QS_ID_PDF="$2"; shift 2 ;;
+    --quick-start-id-html) QS_ID_HTML="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+if [[ -n "$QS_DIR" ]]; then
+  [[ -z "$QS_PDF" && -f "$QS_DIR/Paxini-Grip-Worker-Quick-Start.pdf" ]] && QS_PDF="$QS_DIR/Paxini-Grip-Worker-Quick-Start.pdf"
+  [[ -z "$QS_HTML" && -f "$QS_DIR/Paxini-Grip-Worker-Quick-Start.html" ]] && QS_HTML="$QS_DIR/Paxini-Grip-Worker-Quick-Start.html"
+  [[ -z "$QS_ID_PDF" && -f "$QS_DIR/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf" ]] && QS_ID_PDF="$QS_DIR/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf"
+  [[ -z "$QS_ID_HTML" && -f "$QS_DIR/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html" ]] && QS_ID_HTML="$QS_DIR/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html"
+fi
 
 [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]] || { echo "Build on Apple Silicon macOS." >&2; exit 1; }
 
@@ -84,7 +103,7 @@ fi
 
 # ---------------------------------------------------------------------------
 log "2/9 Assemble .app skeleton + copy runtime"
-mkdir -p "$CONTENTS/MacOS" "$RES/launcher" "$RES/models"
+mkdir -p "$CONTENTS/MacOS" "$RES/launcher" "$RES/models" "$RES/quick_start"
 # -R with -P keeps the runtime's internal relative symlinks (python3 -> python3.12).
 cp -RP "$PBS" "$RT"
 # Our private copy is no longer managed by uv/the source installer (PEP 668 marker).
@@ -176,13 +195,38 @@ for f in "$RT"/bin/*; do
 done
 
 # ---------------------------------------------------------------------------
-log "7/9 Launcher, model, icon, Info.plist, BUILD_INFO.json"
+log "7/9 Launcher, model, pilot config, quick-start sheets, icon, Info.plist, BUILD_INFO.json"
 clang -O2 -arch arm64 -mmacosx-version-min=12.0 -Wall -Werror \
   -o "$CONTENTS/MacOS/PaxiniGrip" "$SCRIPT_DIR/launcher/PaxiniGrip.c"
 strip -x "$CONTENTS/MacOS/PaxiniGrip"
 cp "$SCRIPT_DIR/launcher/paxini_app_launcher.py" "$RES/launcher/"
+cp "$SCRIPT_DIR/pilot_config.env" "$SCRIPT_DIR/pilot_config.id-ID.env" "$RES/"
 cp "$WORK/src/models/paper_bag_tacnet.npz" "$WORK/src/models/paper_bag_tacnet_meta.json" "$RES/models/"
 cp "$WORK/src/LICENSE" "$RES/LICENSE.txt"
+
+# Fallback to committed Indonesian quick-start sheets when not overridden by render_quick_start.sh.
+if [[ -z "$QS_ID_PDF" && -f "$WORK/src/docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf" ]]; then
+  QS_ID_PDF="$WORK/src/docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf"
+fi
+if [[ -z "$QS_ID_HTML" && -f "$WORK/src/docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html" ]]; then
+  QS_ID_HTML="$WORK/src/docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html"
+fi
+if [[ -n "$QS_PDF" && -f "$QS_PDF" ]]; then
+  cp "$QS_PDF" "$RES/quick_start/Paxini-Grip-Worker-Quick-Start.pdf"
+fi
+if [[ -n "$QS_HTML" && -f "$QS_HTML" ]]; then
+  cp "$QS_HTML" "$RES/quick_start/Paxini-Grip-Worker-Quick-Start.html"
+fi
+if [[ -n "$QS_ID_PDF" && -f "$QS_ID_PDF" ]]; then
+  cp "$QS_ID_PDF" "$RES/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf"
+else
+  echo "ERROR: missing Bahasa Indonesia quick-start PDF (Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf)" >&2; exit 1
+fi
+if [[ -n "$QS_ID_HTML" && -f "$QS_ID_HTML" ]]; then
+  cp "$QS_ID_HTML" "$RES/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html"
+else
+  echo "ERROR: missing Bahasa Indonesia quick-start HTML (Paxini-Grip-Panduan-Cepat-Pekerja-ID.html)" >&2; exit 1
+fi
 MODEL_SHA="$(shasum -a 256 "$RES/models/paper_bag_tacnet.npz" | awk '{print $1}')"
 [[ "$MODEL_SHA" == "$EXPECTED_MODEL_PREFIX"* ]] || { echo "ERROR: bundled model SHA $MODEL_SHA != $EXPECTED_MODEL_PREFIX*" >&2; exit 1; }
 echo "bundled model sha256=$MODEL_SHA"
@@ -246,6 +290,16 @@ info = {
     "bundled_model": "Contents/Resources/models/paper_bag_tacnet.npz",
     "bundled_model_generation": "Gen-3",
     "bundled_model_sha256": "$MODEL_SHA",
+    "pilot_collection_only": True,
+    "pilot_config_templates": [
+        "Contents/Resources/pilot_config.env",
+        "Contents/Resources/pilot_config.id-ID.env",
+    ],
+    "quick_start_sheets": sorted(
+        f"Contents/Resources/quick_start/{p.name}"
+        for p in (contents / "Resources" / "quick_start").iterdir()
+        if p.is_file()
+    ),
     "worker_data_dir": "~/Library/Application Support/PaxiniGrip",
     "signing": "ad-hoc (no Developer ID); see sign_and_notarize_macos.sh",
     "packages": pkgs,
@@ -309,14 +363,19 @@ ln -s /Applications "$DMG_STAGE/Applications"
 cp "$SCRIPT_DIR/Uninstall Paxini Grip.command" "$DMG_STAGE/Extras/"
 chmod 755 "$DMG_STAGE/Extras/Uninstall Paxini Grip.command"
 if [[ -n "$QS_PDF" && -f "$QS_PDF" ]]; then cp "$QS_PDF" "$DMG_STAGE/Extras/Paxini-Grip-Worker-Quick-Start.pdf"; fi
+if [[ -n "$QS_HTML" && -f "$QS_HTML" ]]; then cp "$QS_HTML" "$DMG_STAGE/Extras/Paxini-Grip-Worker-Quick-Start.html"; fi
+cp "$QS_ID_PDF" "$DMG_STAGE/Extras/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf"
+cp "$QS_ID_HTML" "$DMG_STAGE/Extras/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html"
 cat >"$DMG_STAGE/Extras/README.txt" <<TXT
 Paxini Grip $VERSION ($SHA7) - macOS Apple Silicon, standalone
 Install : drag "Paxini Grip.app" onto the Applications folder.
 Upgrade : drag the newer app onto Applications and choose Replace.
           Recordings stay in ~/Library/Application Support/PaxiniGrip.
+Sheets  : print Extras/Paxini-Grip-Worker-Quick-Start.pdf (EN/中文/BM) or
+          Extras/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf (Bahasa Indonesia).
 Remove  : double-click "Uninstall Paxini Grip.command" (keeps recordings unless you type DELETE).
-Pilot   : model predictions are experimental feedback only - do not use them for
-          autonomous production quality decisions.
+Pilot   : Collection-Only Pilot mode is enforced; model predictions are experimental
+          feedback only - do not use them for autonomous production quality decisions.
 TXT
 du -sh "$DMG_STAGE/$APP_NAME.app"
 rm -f "$OUT_DIR/$DMG_NAME"
