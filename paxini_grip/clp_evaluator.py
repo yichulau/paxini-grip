@@ -46,6 +46,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import math
 import os
@@ -54,6 +55,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import uuid
+import zipfile
 
 import numpy as np
 from scipy.optimize import minimize, minimize_scalar
@@ -430,9 +432,11 @@ def _extract_split_tokens(record: Mapping[str, Any]) -> List[str]:
 
 HOLDOUT_PATH_KEYS: Tuple[str, ...] = (
     "npz_path",
+    "npz_file",
     "path",
     "file",
     "source_path",
+    "source_archive",
     "dataset_dir",
     "manifest_source",
     "data_ref",
@@ -666,7 +670,15 @@ def _collect_holdout_hashes_from_records(
 def _is_negative_record(rec: Mapping[str, Any]) -> bool:
     if bool(rec.get("is_negative_control", False)) or rec.get("is_bread") is False:
         return True
-    lbl = str(rec.get("label") or rec.get("negative_label") or rec.get("object_label") or "")
+    if str(rec.get("recording_domain") or "").strip().lower() == "negative_object":
+        return True
+    lbl = str(
+        rec.get("label")
+        or rec.get("canonical_label")
+        or rec.get("negative_label")
+        or rec.get("object_label")
+        or ""
+    )
     if is_negative_label(lbl):
         return True
     rid = str(rec.get("negative_recording_id") or rec.get("physical_specimen_id") or rec.get("episode_id") or "")
@@ -1834,6 +1846,112 @@ def _load_npz_into_record(
     return out
 
 
+def _load_npz_from_zip_into_record(
+    rec: Dict[str, Any],
+    zip_path: Path,
+    member_name: str,
+    *,
+    forbidden_sha256s: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """Load an episode's `.npz` member from a shift `.zip` with fail-closed holdout guards."""
+    resolved_zip = Path(zip_path).resolve()
+    norm_member = str(member_name or "").replace("\\", "/").lstrip("/")
+    p_viol = (
+        _check_path_holdout_violation(zip_path, key="source_archive")
+        or _check_path_holdout_violation(resolved_zip, key="resolved_source_archive")
+        or _check_path_holdout_violation(norm_member, key="npz_file")
+    )
+    if p_viol is not None:
+        raise HoldoutLeakageError(
+            f"Refused to load zip episode {rec.get('episode_id') or norm_member}: {p_viol}"
+        )
+
+    with zipfile.ZipFile(resolved_zip, "r") as zf:
+        raw_bytes = zf.read(norm_member)
+    member_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+    if forbidden_sha256s and member_sha in forbidden_sha256s:
+        raise HoldoutLeakageError(
+            f"Refused to load zip episode {rec.get('episode_id') or norm_member}: "
+            f"member SHA-256 {member_sha!r} matches a locked/untouched holdout episode"
+        )
+
+    rec_check = dict(rec)
+    rec_check["resolved_npz_path"] = f"{resolved_zip}::{norm_member}"
+    if not rec_check.get("raw_tactile_sha256"):
+        rec_check["raw_tactile_sha256"] = member_sha
+    rec_viol = _check_record_holdout_violation(rec_check, forbidden_sha256s=forbidden_sha256s)
+    if rec_viol is not None:
+        raise HoldoutLeakageError(
+            f"Refused to load zip episode {rec.get('episode_id') or norm_member}: {rec_viol}"
+        )
+
+    with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as data:
+        ts = np.array(data["timestamps_s"])
+        tax = np.array(data["tactile_taxels"])
+        wr = np.array(data["resultant_wrench"])
+        met = np.array(data["contact_metrics"]) if "contact_metrics" in data.files else None
+
+    fnames = rec.get("finger_names")
+    if isinstance(fnames, str):
+        fnames = [x.strip() for x in fnames.split(",") if x.strip()]
+    ep = extract_episode_tensors(ts, tax, wr, met, finger_names=fnames)
+    mech = extract_mechanical_features_from_tensors(ep)
+    out = dict(rec)
+    out["tensors"] = ep
+    out["mechanical_features"] = mech
+    out["finger_count"] = int(wr.shape[1]) if wr.ndim == 3 else len(ep.finger_names)
+    if not out.get("raw_tactile_sha256"):
+        out["raw_tactile_sha256"] = member_sha
+    out["resolved_npz_path"] = f"{resolved_zip}::{norm_member}"
+    return out
+
+
+def _resolve_zip_episode_source(
+    rec: Mapping[str, Any],
+    *,
+    manifest_dir: Optional[Path] = None,
+    shifts_dirs: Sequence[Path] = (),
+) -> Optional[Tuple[Path, str]]:
+    """Resolve ``(zip_path, member_name)`` when a manifest record references a shift `.zip` archive."""
+    src_arch = str(rec.get("source_archive") or "").strip()
+    npz_member = str(rec.get("npz_file") or rec.get("npz_path") or "").replace("\\", "/").lstrip("/")
+    if not src_arch or not npz_member or not src_arch.lower().endswith(".zip"):
+        return None
+
+    cand_paths: List[Path] = []
+    raw_p = Path(src_arch)
+    if raw_p.is_absolute():
+        cand_paths.append(raw_p)
+    else:
+        if manifest_dir is not None:
+            cand_paths.append((manifest_dir / raw_p).resolve())
+        for sd in shifts_dirs:
+            cand_paths.append((Path(sd) / raw_p).resolve())
+            cand_paths.append((Path(sd) / raw_p.name).resolve())
+
+    # Fallback: search by archive basename inside shifts_dirs (for portable bundles moved across hosts)
+    if not any(cp.exists() and cp.is_file() for cp in cand_paths):
+        for sd in shifts_dirs:
+            sd_p = Path(sd)
+            if sd_p.is_file() and sd_p.name == raw_p.name:
+                cand_paths.append(sd_p)
+            elif sd_p.is_dir():
+                for hit in sorted(sd_p.rglob(raw_p.name)):
+                    if hit.is_file():
+                        cand_paths.append(hit)
+                        break
+
+    for zp in cand_paths:
+        if zp.exists() and zp.is_file():
+            try:
+                with zipfile.ZipFile(zp, "r") as zf:
+                    if npz_member in zf.namelist():
+                        return zp, npz_member
+            except Exception:
+                continue
+    return None
+
+
 def _resolve_episode_npz_path(
     rec: Mapping[str, Any],
     *,
@@ -1842,6 +1960,7 @@ def _resolve_episode_npz_path(
 ) -> Optional[Path]:
     raw_candidates = [
         rec.get("npz_path"),
+        rec.get("npz_file"),
         rec.get("file"),
         rec.get("path"),
         rec.get("source_path"),
@@ -1854,40 +1973,53 @@ def _resolve_episode_npz_path(
         raw_candidates.append(raw_meas.get("file"))
         raw_candidates.append(raw_meas.get("npz_path"))
 
+    extra_dirs: List[Path] = list(shifts_dirs)
+    src_arch = str(rec.get("source_archive") or "").strip()
+    if src_arch and not src_arch.lower().endswith(".zip"):
+        sa_p = Path(src_arch)
+        if sa_p.exists() and sa_p.is_dir():
+            extra_dirs.insert(0, sa_p)
+
     ep_id = str(rec.get("episode_id") or "")
     for cand in raw_candidates:
         if not cand:
             continue
         p = Path(str(cand))
-        if p.is_absolute() and p.exists():
+        if p.is_absolute() and p.exists() and p.is_file():
             return p
         if manifest_dir is not None:
             p2 = (manifest_dir / p).resolve()
-            if p2.exists():
+            if p2.exists() and p2.is_file():
                 return p2
-        for sd in shifts_dirs:
-            p3 = (Path(sd) / p).resolve()
-            if p3.exists():
+        for sd in extra_dirs:
+            sd_p = Path(sd)
+            if not sd_p.is_dir():
+                continue
+            p3 = (sd_p / p).resolve()
+            if p3.exists() and p3.is_file():
                 return p3
-            p4 = (Path(sd) / "episodes" / p.name).resolve()
-            if p4.exists():
+            p4 = (sd_p / "episodes" / p.name).resolve()
+            if p4.exists() and p4.is_file():
                 return p4
 
     if ep_id:
-        for sd in shifts_dirs:
-            for hit in sorted(Path(sd).rglob(f"{ep_id}.npz")):
+        for sd in extra_dirs:
+            sd_p = Path(sd)
+            if not sd_p.is_dir():
+                continue
+            for hit in sorted(sd_p.rglob(f"{ep_id}.npz")):
                 return hit
     return None
 
 
 def _normalize_episode_label(rec: Mapping[str, Any]) -> str:
     if _is_negative_record(rec):
-        for k in ("negative_label", "label", "object_label", "ground_truth_label"):
+        for k in ("negative_label", "canonical_label", "label", "object_label", "ground_truth_label"):
             v = str(rec.get(k) or "").strip()
             if v:
                 return v.lower()
         return "negative|unknown"
-    for k in ("joint_label", "label", "ground_truth_label", "object_label"):
+    for k in ("canonical_label", "joint_label", "label", "ground_truth_label", "object_label"):
         v = str(rec.get(k) or "").strip()
         if v and "|" in v:
             return v
@@ -1895,7 +2027,7 @@ def _normalize_episode_label(rec: Mapping[str, Any]) -> str:
     fresh = str(rec.get("freshness") or rec.get("verified_condition") or "").strip()
     if prod and fresh:
         return f"{prod}|{fresh}"
-    for k in ("label", "ground_truth_label", "object_label"):
+    for k in ("canonical_label", "label", "ground_truth_label", "object_label"):
         v = str(rec.get(k) or "").strip()
         if v:
             return v
@@ -1963,8 +2095,16 @@ def load_prospective_manifest(
         raw_eps = raw
         manifest_meta: Dict[str, Any] = {}
     elif isinstance(raw, dict):
-        raw_eps = raw.get("episodes") or raw.get("records") or raw.get("items") or []
-        manifest_meta = {k: v for k, v in raw.items() if k not in ("episodes", "records", "items")}
+        raw_eps = (
+            raw.get("episodes")
+            or raw.get("admitted_episodes")
+            or raw.get("records")
+            or raw.get("items")
+            or []
+        )
+        manifest_meta = {
+            k: v for k, v in raw.items() if k not in ("episodes", "admitted_episodes", "records", "items")
+        }
     else:
         raise ValueError(f"Unsupported manifest structure in {m_path}")
 
@@ -2033,7 +2173,16 @@ def load_prospective_manifest(
                     continue
                 item = _load_npz_into_record(item, resolved_p, forbidden_sha256s=forb_hashes or None)
             else:
-                missing_files.append(str(item.get("episode_id") or item.get("npz_path") or "<unknown>"))
+                zip_src = _resolve_zip_episode_source(item, manifest_dir=m_path.parent, shifts_dirs=s_dirs)
+                if zip_src is not None:
+                    zp, member_name = zip_src
+                    item = _load_npz_from_zip_into_record(
+                        item, zp, member_name, forbidden_sha256s=forb_hashes or None
+                    )
+                else:
+                    missing_files.append(
+                        str(item.get("episode_id") or item.get("npz_path") or item.get("npz_file") or "<unknown>")
+                    )
         loaded.append(item)
 
     return {

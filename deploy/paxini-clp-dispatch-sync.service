@@ -1,0 +1,41 @@
+[Unit]
+Description=Paxini CLP Git Control-Plane Dispatch Sync ($0 Lightsail ubuntu -> clp-dispatch)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/paxini-grip
+Restart=no
+
+# Bounded host resources ($0 incremental spend)
+MemoryHigh=256M
+MemoryMax=512M
+CPUQuota=50%
+TimeoutStartSec=180
+
+# Public-repo safety: syncs ONLY small control metadata JSON (job.json, result.json, studio_worker.json)
+# on dedicated branch clp-dispatch (NEVER master/main, NEVER .zip/.npz/.pt/manifests/locked-eval).
+# Runs as ubuntu with passwordless sudo to read/write paxini:paxini 0750 dispatch directories
+# and ubuntu's authenticated gh/git credential helper to push to origin clp-dispatch.
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/paxini-grip
+Environment=PAXINI_ALLOW_AUTO_PROMOTE=0
+Environment=PAXINI_CLP_CANDIDATE_ONLY=1
+EnvironmentFile=-/etc/paxini/clp-dispatch-sync.env
+
+ExecStart=/usr/bin/flock -n /tmp/paxini-clp-dispatch-sync.lock \
+  /opt/paxini-grip/.venv/bin/python /opt/paxini-grip/scripts/clp_dispatch_git_sync.py \
+  --repo-url https://github.com/yichulau/paxini-grip.git \
+  --clone-dir /home/ubuntu/.paxini/clp-dispatch-git \
+  --branch clp-dispatch \
+  --instance production=/var/lib/paxini/clp \
+  --instance staging=/var/lib/paxini/clp-staging \
+  --use-sudo \
+  --owner-user paxini \
+  --owner-group paxini
+
+StandardOutput=journal
+StandardError=journal

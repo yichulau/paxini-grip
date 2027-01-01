@@ -26,6 +26,12 @@ These rules apply unconditionally to every code edit, script, skill, and review 
   - Actionable 4-class factory verdicts (`PASS`, `REJECT`, `ALERT`, `WARN`) + live Batch Yield %.
 
 ## 4. Mandatory Verification Gate & Enforced Invariants
+This repository (`yichulau/paxini-grip`) uses **only its native gates**:
+- `scripts/verify_repo.py` plus the native `pytest` suite (policy lint, syntax/AST compilation, dynamic CLI `--help` validation, and unit/integration tests).
+- The Windows x64 standalone installer build and clean-environment verification (`.github/workflows/build-windows-installer.yml`).
+
+**Aevo verification, `aevo-verify`, `aevo-pr-readiness`, and readiness verdict comments do NOT apply to this repository.**
+
 Before finishing any code change or commit, run:
 ```bash
 .venv/bin/python scripts/verify_repo.py

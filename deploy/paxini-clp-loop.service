@@ -25,11 +25,18 @@ Environment=PAXINI_CLP_CANDIDATE_ONLY=1
 EnvironmentFile=-/etc/paxini/clp-loop.env
 
 # Single-flight flock prevents overlapping 30-minute timer ticks (distinct lock file from internal clp_loop.lock)
+# Full production chain: legacy inbox scoping (HISTORICAL_NOT_PROSPECTIVE) -> prospective admission (clp_admit)
+# -> trigger -> dispatch outbox -> Studio/Colab result ingestion -> clp_eval -> atomic dashboard.json.
+# Local Studio fallback stays enabled (escalates to WAITING_FOR_GPU only if both Colab and Studio unavailable).
 ExecStart=/usr/bin/flock -n /var/lib/paxini/state/clp_service.lock \
   /opt/paxini-grip/.venv/bin/python /opt/paxini-grip/scripts/clp_loop.py \
+  --production-chain \
   --state-dir /var/lib/paxini/clp \
   --shifts-dir /var/lib/paxini/data/inbox \
   --sync-state /var/lib/paxini/state/sync_state.json \
+  --historical-splits /opt/paxini-grip/reports/ws_b/manifests/partition_6class_conservative_f5e872b4.json \
+  --prospective-cutoff 2027-01-01T00:00:00Z \
+  --dispatch-mode outbox \
   --dashboard-out /var/lib/paxini/clp/dashboard.json \
   --trigger-min-specimens 30
 

@@ -45,6 +45,3 @@ uv.lock
 # Local secrets
 .env
 data/sniff/
-
-# Aevo verification receipts and ephemeral artifacts (never commit)
-.aevo-verify/

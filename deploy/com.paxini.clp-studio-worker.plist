@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.paxini.clp-studio-worker</string>
+
+  <!--
+    IMPORTANT INTERPRETER NOTE:
+    /Users/yclau/Desktop/paxini-grip/.venv does NOT have PyTorch (torch) installed.
+    Point ProgramArguments[0] below to a Python venv that has PyTorch (e.g. torch 2.x with MPS)
+    plus this repository's dependencies (e.g. /Users/yclau/Desktop/paxini-grip/.venv-mps/bin/python).
+    If torch is missing in the selected interpreter, clp_studio_worker.py reports the exact
+    interpreter path in stderr and studio_worker.json heartbeat instead of failing silently.
+  -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/yclau/Desktop/paxini-grip/.venv-mps/bin/python</string>
+    <string>/Users/yclau/Desktop/paxini-grip/scripts/clp_studio_worker.py</string>
+    <string>--bridge-mode</string>
+    <string>git</string>
+    <string>--git-repo-url</string>
+    <string>https://github.com/yichulau/paxini-grip.git</string>
+    <string>--git-branch</string>
+    <string>clp-dispatch</string>
+    <string>--instance</string>
+    <string>production</string>
+    <string>--instance</string>
+    <string>staging</string>
+    <string>--max-threads</string>
+    <string>4</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/yclau/Desktop/paxini-grip</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>OMP_NUM_THREADS</key>
+    <string>4</string>
+    <key>MKL_NUM_THREADS</key>
+    <string>4</string>
+    <key>OPENBLAS_NUM_THREADS</key>
+    <string>4</string>
+    <key>PAXINI_ALLOW_AUTO_PROMOTE</key>
+    <string>0</string>
+    <key>PAXINI_CLP_CANDIDATE_ONLY</key>
+    <string>1</string>
+  </dict>
+
+  <!-- Poll clp-dispatch branch every 5 minutes (300s) and publish fresh heartbeat -->
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/yclau/Library/Logs/paxini-clp-studio-worker.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/yclau/Library/Logs/paxini-clp-studio-worker.err.log</string>
+</dict>
+</plist>

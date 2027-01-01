@@ -360,7 +360,19 @@ def _coerce_specimen_record(
     raise TypeError(f"Unsupported specimen record type: {type(item)!r}")
 
 
-def _record_is_production_eligible_provenance(rec: EligibleSpecimenRecord) -> bool:
+def _record_is_production_eligible_provenance(
+    rec: EligibleSpecimenRecord,
+    *,
+    allow_staging_synthetic: bool = False,
+) -> bool:
+    if allow_staging_synthetic:
+        norm = normalize_source_provenance(rec.provenance)
+        orig = normalize_source_provenance(rec.original_source_provenance)
+        if norm == SourceProvenance.SYNTHETIC_FIXTURE.value and orig in (
+            None,
+            SourceProvenance.SYNTHETIC_FIXTURE.value,
+        ):
+            return True
     meta: Dict[str, Any] = {"source_provenance": rec.provenance or None}
     if rec.original_source_provenance is not None:
         meta["original_source_provenance"] = rec.original_source_provenance
@@ -494,6 +506,7 @@ def evaluate_training_trigger(
     dev_val_specimens: Optional[int] = None,
     config: Optional[TriggerConfig] = None,
     dataset_fingerprint: Optional[str] = None,
+    allow_staging_synthetic: bool = False,
 ) -> TriggerEvaluation:
     """Deterministically decide whether a new CLP training job should be enqueued.
 
@@ -540,7 +553,9 @@ def evaluate_training_trigger(
 
         if is_tombstoned:
             continue
-        if not _record_is_production_eligible_provenance(rec):
+        if not _record_is_production_eligible_provenance(
+            rec, allow_staging_synthetic=bool(allow_staging_synthetic)
+        ):
             continue
         grouped.setdefault(rec.specimen_id, []).append(rec)
 
@@ -956,6 +971,13 @@ class CLPJob:
     heartbeat_at: Optional[str] = None
     worker_pid: Optional[int] = None
     trigger_summary: Dict[str, Any] = field(default_factory=dict)
+    # Frozen job-to-manifest binding (set at enqueue, never rebound to a later manifest)
+    manifest_path: Optional[str] = None
+    manifest_sha256: Optional[str] = None
+    train_dev_val_fingerprint: Optional[str] = None
+    prospective_archives: List[str] = field(default_factory=list)
+    archive_sha256s: Dict[str, str] = field(default_factory=dict)
+    archive_hf_paths: Dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.state not in VALID_JOB_STATES:
@@ -999,6 +1021,14 @@ class CLPJob:
             heartbeat_at=str(data["heartbeat_at"]) if data.get("heartbeat_at") else None,
             worker_pid=int(data["worker_pid"]) if data.get("worker_pid") is not None else None,
             trigger_summary=dict(data.get("trigger_summary") or {}),
+            manifest_path=str(data["manifest_path"]) if data.get("manifest_path") else None,
+            manifest_sha256=str(data["manifest_sha256"]) if data.get("manifest_sha256") else None,
+            train_dev_val_fingerprint=(
+                str(data["train_dev_val_fingerprint"]) if data.get("train_dev_val_fingerprint") else None
+            ),
+            prospective_archives=[str(a) for a in (data.get("prospective_archives") or [])],
+            archive_sha256s={str(k): str(v) for k, v in (data.get("archive_sha256s") or {}).items()},
+            archive_hf_paths={str(k): str(v) for k, v in (data.get("archive_hf_paths") or {}).items()},
         )
 
 
@@ -1160,6 +1190,12 @@ class CLPQueue:
         max_retries: int = 3,
         escalation_required: bool = False,
         run_id: Optional[str] = None,
+        manifest_path: Optional[str] = None,
+        manifest_sha256: Optional[str] = None,
+        train_dev_val_fingerprint: Optional[str] = None,
+        prospective_archives: Sequence[str] = (),
+        archive_sha256s: Optional[Mapping[str, str]] = None,
+        archive_hf_paths: Optional[Mapping[str, str]] = None,
     ) -> Tuple[CLPJob, bool]:
         """Atomically enqueue a new job unless an active/completed job already owns `dataset_fingerprint`.
 
@@ -1221,6 +1257,22 @@ class CLPQueue:
                 train_specimen_ids=norm_train_sids,
                 dev_val_specimen_ids=norm_dev_val_sids,
                 trigger_summary=dict(trigger_summary or {}),
+                manifest_path=str(manifest_path) if manifest_path else None,
+                manifest_sha256=str(manifest_sha256).strip().lower() if manifest_sha256 else None,
+                train_dev_val_fingerprint=(
+                    str(train_dev_val_fingerprint).strip().lower() if train_dev_val_fingerprint else None
+                ),
+                prospective_archives=sorted({str(a) for a in prospective_archives if str(a).strip()}),
+                archive_sha256s={
+                    str(k): str(v).strip().lower()
+                    for k, v in (archive_sha256s or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
+                archive_hf_paths={
+                    str(k): str(v).strip().replace("\\", "/")
+                    for k, v in (archive_hf_paths or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
             )
 
             # Prevent unbounded queue growth: if a newer superset fingerprint arrives while
@@ -1273,6 +1325,7 @@ class CLPQueue:
         worker_pid: Optional[int] = None,
         clear_worker_pid: bool = False,
         heartbeat: bool = False,
+        heartbeat_at_override: Optional[str] = None,
         mark_trained_specimens: bool = False,
     ) -> CLPJob:
         """Atomically update an existing job by `run_id`."""
@@ -1317,7 +1370,9 @@ class CLPQueue:
                     job.worker_pid = None
                 elif worker_pid is not None:
                     job.worker_pid = int(worker_pid)
-                if heartbeat or job.state == JobState.RUNNING.value:
+                if heartbeat_at_override is not None:
+                    job.heartbeat_at = str(heartbeat_at_override)
+                elif heartbeat or job.state == JobState.RUNNING.value:
                     job.heartbeat_at = now
                 job.updated_at = now
 
@@ -1536,6 +1591,10 @@ def build_dashboard_payload(
     worker_protection_active: bool = True,
     last_error: Optional[str] = None,
     now_iso: Optional[str] = None,
+    extra_data: Optional[Mapping[str, Any]] = None,
+    extra_training: Optional[Mapping[str, Any]] = None,
+    extra_performance: Optional[Mapping[str, Any]] = None,
+    extra_health: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble the YC §11-12 dashboard document with `data`, `training`, `performance`, and `health`."""
     ts = now_iso or utc_now_iso()
@@ -1694,6 +1753,18 @@ def build_dashboard_payload(
         "last_error": last_error or (active_job.last_error if active_job else None),
     }
 
+    if extra_data:
+        data_section.update(dict(extra_data))
+    if extra_training:
+        training_section.update(dict(extra_training))
+    if extra_performance:
+        # Never allow extra_performance to claim automatic champion promotion
+        perf_update = dict(extra_performance)
+        perf_update["champion_promoted"] = False
+        performance_section.update(perf_update)
+    if extra_health:
+        health_section.update(dict(extra_health))
+
     return {
         "schema": CLP_DASHBOARD_SCHEMA,
         "updated_at": ts,
@@ -1716,6 +1787,10 @@ def write_dashboard_atomic(
     worker_protection_active: bool = True,
     last_error: Optional[str] = None,
     now_iso: Optional[str] = None,
+    extra_data: Optional[Mapping[str, Any]] = None,
+    extra_training: Optional[Mapping[str, Any]] = None,
+    extra_performance: Optional[Mapping[str, Any]] = None,
+    extra_health: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build and atomically write ``dashboard.json`` (temp + fsync + os.replace)."""
     payload = build_dashboard_payload(
@@ -1726,6 +1801,10 @@ def write_dashboard_atomic(
         worker_protection_active=worker_protection_active,
         last_error=last_error,
         now_iso=now_iso,
+        extra_data=extra_data,
+        extra_training=extra_training,
+        extra_performance=extra_performance,
+        extra_health=extra_health,
     )
     atomic_write_json(dashboard_path, payload)
     return payload

@@ -1,0 +1,87 @@
+{
+  "schema": "paxini_tacnet_v2",
+  "architecture": "tacnet_v2_spatial",
+  "model_generation": 6,
+  "class_names": [
+    "croissant|verified_fresh",
+    "croissant|verified_stale",
+    "soft_bun|verified_fresh",
+    "soft_bun|verified_stale",
+    "white_sandwich_bread|verified_fresh",
+    "white_sandwich_bread|verified_stale"
+  ],
+  "display_names": {
+    "croissant|verified_fresh": "Fresh Croissant",
+    "croissant|verified_stale": "Stale Croissant",
+    "soft_bun|verified_fresh": "Fresh Soft Bun",
+    "soft_bun|verified_stale": "Stale Soft Bun",
+    "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread",
+    "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread"
+  },
+  "qa_status_map": {
+    "croissant|verified_fresh": "PASS",
+    "croissant|verified_stale": "REJECT",
+    "soft_bun|verified_fresh": "PASS",
+    "soft_bun|verified_stale": "REJECT",
+    "white_sandwich_bread|verified_fresh": "PASS",
+    "white_sandwich_bread|verified_stale": "REJECT"
+  },
+  "spoken_templates": {
+    "croissant|verified_fresh": "Fresh Croissant! {confidence_pct:.0f} percent sure \u2014 crisp flaky crust, pass.",
+    "croissant|verified_stale": "Stale Croissant! {confidence_pct:.0f} percent sure \u2014 reject.",
+    "soft_bun|verified_fresh": "Fresh Soft Bun! {confidence_pct:.0f} percent sure \u2014 springy crumb, pass.",
+    "soft_bun|verified_stale": "Stale Soft Bun! {confidence_pct:.0f} percent sure \u2014 hardened crumb, reject.",
+    "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 soft rebound, pass.",
+    "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 firm stale crumb, reject."
+  },
+  "total_episodes": 890,
+  "holdout_accuracy": 0.4884,
+  "accuracy_history": [],
+  "ablation": {},
+  "metrics": {
+    "primary_6class_4f": {
+      "n": 475,
+      "joint_acc": 0.6,
+      "macro_f1": 0.5994,
+      "nll": 1.5347,
+      "brier": 0.6161,
+      "ece": 0.2384,
+      "blind_3sku_acc": 0.6316,
+      "blind_freshness_acc": 0.7453,
+      "known_sku_freshness_acc": 0.8442
+    },
+    "primary_6class_sim2f_im": {
+      "n": 475,
+      "joint_acc": 0.4884,
+      "macro_f1": 0.4769,
+      "nll": 1.9992,
+      "brier": 0.8,
+      "ece": 0.3168,
+      "blind_3sku_acc": 0.5495,
+      "blind_freshness_acc": 0.6611,
+      "known_sku_freshness_acc": 0.7389
+    },
+    "primary_6class_sim2f_top2": {
+      "n": 475,
+      "joint_acc": 0.6274,
+      "macro_f1": 0.6278,
+      "nll": 1.5152,
+      "brier": 0.5881,
+      "ece": 0.217,
+      "blind_3sku_acc": 0.6484,
+      "blind_freshness_acc": 0.7705,
+      "known_sku_freshness_acc": 0.8337
+    },
+    "temperature": 0.7756,
+    "ood_threshold": 10.5222
+  },
+  "candidate_id": "E_prime_finetune",
+  "protocol": "WS-B_VERIFIED_6CLASS_CONSERVATIVE",
+  "dataset_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "split_sha256": "2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282",
+  "shortcut_defences": true,
+  "model_banner": "PAXINI TacNetV2 | candidate=E_prime_finetune | protocol=WS-B_VERIFIED_6CLASS_CONSERVATIVE | rev=f5e872b4 | split_sha256=2570726190c5 | shortcut_defences=True | indep_val_4F=0.6000 | indep_val_sim2F_IM=0.4884 | model_sha256=5e5d03adeb7a0a7b",
+  "model_sha256": "5e5d03adeb7a0a7b382df5acbfb9f99839868e7e3e18e84d8480767418554971",
+  "file_sha256": "03812a6724547310ede07c4d9a41604801a49a8e7a072334cab73a2c110fca2f",
+  "backbone_fingerprint": "70fdd298d5b7a8392681f744cdad80e90892d1807b1f7e66e0d2ecbde6d377af"
+}
