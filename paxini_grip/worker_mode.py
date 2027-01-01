@@ -195,6 +195,8 @@ class AudioFeedback:
         """Play ``cue``; returns True when a sound was actually dispatched."""
         path = self.sound_path(cue)
         self.history.append(cue)
+        if len(self.history) > 500:
+            del self.history[:-250]
         backend = self.backend
         if backend == "silent":
             return False
@@ -337,12 +339,17 @@ class SyncStatusTracker:
             if self.enabled and self.status != "syncing":
                 self.status = "queued_offline" if self.pending > 0 else "synced"
 
+    def _append_log(self, entry: str) -> None:
+        self.log.append(entry)
+        if len(self.log) > 200:
+            del self.log[:-100]
+
     def begin(self) -> bool:
         with self._lock:
             if not self.enabled or self.status == "syncing":
                 return False
             self.status = "syncing"
-            self.log.append(f"{self._stamp()} sync started ({self.pending} pending)")
+            self._append_log(f"{self._stamp()} sync started ({self.pending} pending)")
             return True
 
     def succeed(self, uploaded: int) -> None:
@@ -351,19 +358,19 @@ class SyncStatusTracker:
             self.status = "synced" if self.pending == 0 else "queued_offline"
             self.last_ok_utc = self._stamp()
             self.last_error = ""
-            self.log.append(f"{self.last_ok_utc} sync ok (uploaded {uploaded})")
+            self._append_log(f"{self.last_ok_utc} sync ok (uploaded {uploaded})")
 
     def record_upload(self, n: int, *, note: str = "") -> None:
         """One unit of a multi-shift sync finished; status is finalised by :meth:`succeed` / :meth:`fail`."""
         with self._lock:
             self.pending = max(0, self.pending - int(n))
-            self.log.append(f"{self._stamp()} uploaded {n} {note}".rstrip())
+            self._append_log(f"{self._stamp()} uploaded {n} {note}".rstrip())
 
     def fail(self, exc: BaseException) -> None:
         with self._lock:
             self.last_error = f"{type(exc).__name__}: {exc}"
             self.status = "queued_offline" if _is_network_error(exc) else "error"
-            self.log.append(f"{self._stamp()} sync {self.status}: {self.last_error}")
+            self._append_log(f"{self._stamp()} sync {self.status}: {self.last_error}")
 
 
 class PendingSyncQueue:
@@ -1294,6 +1301,8 @@ class WorkerModeController:
     # ---- small helpers -------------------------------------------------------
     def _event(self, text: str) -> None:
         self.events.append(f"{self._last_t:8.2f}s {text}")
+        if len(self.events) > 500:
+            del self.events[:-250]
 
     def _set_instruction(self, key: str, kind: str = "action", **kwargs: Any) -> None:
         changed = (key, dict(kwargs)) != (self.instruction_key, self.instruction_kwargs)
@@ -4206,12 +4215,15 @@ def run_worker_mode(
     from .challenge_runner import _TerminalKeyReader
     from .rerun_ui import (
         WORKER_RERUN_APP_ID,
+        WindowsRerunViewerSupervisor,
         WorkerRerunHud,
         _connect_or_spawn_rerun,
         _import_rerun,
+        _require_rerun_executable,
         compute_contact_metrics,
         compute_dome_normals,
         detect_low_ram_windows,
+        ensure_rerun_on_path,
         log_finger_frame,
         resolve_surface_coords,
     )
@@ -4544,19 +4556,64 @@ def run_worker_mode(
         sync_thread = threading.Thread(target=_sync_loop, daemon=True)
         sync_thread.start()
 
+    import gc
+
     rr, _ = _import_rerun()
     low_ram_win = detect_low_ram_windows()
     lite_2d = os.environ.get("PAXINI_LITE_UI", "").strip().lower() in ("1", "true", "yes", "on")
-    viz_hz = 12.0 if (sys.platform == "win32" or low_ram_win or lite_2d) else 45.0
-    _connect_or_spawn_rerun(rr, WORKER_RERUN_APP_ID, spawn=spawn, no_viewer=False)
+    if low_ram_win:
+        viz_hz = 6.0
+    elif sys.platform == "win32" or lite_2d:
+        viz_hz = 12.0
+    else:
+        viz_hz = 45.0
+    min_arrow_lsb = 2.0 if low_ram_win else 0.0
+
+    viewer_supervisor: Optional[WindowsRerunViewerSupervisor] = None
+    viewer_listen_url = "rerun+http://127.0.0.1:9876/proxy"
+    viewer_restarted_event = threading.Event()
+    use_windows_supervisor = (
+        sys.platform == "win32"
+        and os.environ.get("PAXINI_DISABLE_VIEWER_SUPERVISOR", "").strip().lower() not in ("1", "true", "yes")
+    )
+    if use_windows_supervisor:
+        try:
+            ensure_rerun_on_path()
+            rerun_exe = _require_rerun_executable()
+            viewer_supervisor = WindowsRerunViewerSupervisor(
+                rerun_exe,
+                renderer="dx12",
+                is_busy=lambda: controller.phase == WorkerPhase.RECORDING,
+                on_viewer_restarted=lambda _url: viewer_restarted_event.set(),
+            )
+            if viewer_supervisor.start(rr, WORKER_RERUN_APP_ID):
+                viewer_listen_url = viewer_supervisor.viewer_url
+                print(
+                    f"[worker] Self-healing Windows Rerun supervisor active "
+                    f"(relay=:{viewer_supervisor.relay_port}, viewer=:{viewer_supervisor.viewer_port}, "
+                    f"dx12, viz={viz_hz:.0f} Hz, 91 Hz recording unaffected)",
+                    flush=True,
+                )
+            else:
+                viewer_supervisor = None
+        except Exception as exc:
+            print(f"[worker] Rerun supervisor fallback to standard spawn ({type(exc).__name__}: {exc})", flush=True)
+            if viewer_supervisor is not None:
+                viewer_supervisor.close()
+                viewer_supervisor = None
+    if viewer_supervisor is None:
+        _connect_or_spawn_rerun(rr, WORKER_RERUN_APP_ID, spawn=spawn, no_viewer=False)
+
     hud = WorkerRerunHud(
         rr,
         lang=controller.lang,
         admin_diagnostics=admin_diagnostics,
         controls=controls,
         lite_2d=lite_2d,
+        low_ram=low_ram_win,
+        supervised=(viewer_supervisor is not None),
     )
-    hud.listen()
+    hud.listen(url=viewer_listen_url)
     hud.set_fingers([])
     keybuf = ScannerKeyBuffer()
     controller.announce()  # first spoken prompt (language selector or "connect your glove")
@@ -4574,6 +4631,8 @@ def run_worker_mode(
     next_connect_t = 0.0
     last_hud_t = -1.0
     last_viz_t = -1.0
+    last_frame_t = 0.0
+    last_gc_t = 0.0
     frames_seen = 0
     rate_t0 = 0.0
     reprobe_frames: List[HardwareFrameSample] = []
@@ -4696,6 +4755,7 @@ def run_worker_mode(
                         controller.diagnostics["firmware"] = [w.firmware for w in workers]
                         had_connection = True
                         frames_seen, rate_t0 = 0, now
+                        last_frame_t = now
                     elif controller.phase != WorkerPhase.DISCONNECTED:
                         controller.on_glove_disconnected(reconnecting=had_connection, now=now)
 
@@ -4715,6 +4775,7 @@ def run_worker_mode(
                         if seqs != last_seqs and all(seq > 0 for seq in seqs):
                             last_seqs = seqs
                             new_data = True
+                            last_frame_t = now
                             frames_seen += 1
                             frame = _frame_from_workers(snaps, finger_binding, now, faults_by_worker=faults_by_worker)
                             # Allow live pre-shift gate re-evaluation without requiring a USB replug,
@@ -4754,10 +4815,23 @@ def run_worker_mode(
                                             m,
                                             pts,
                                             show_arrows=True,
+                                            log_extra_signals=admin_diagnostics,
+                                            min_arrow_lsb=min_arrow_lsb,
+                                            use_static_positions=True,
+                                            state_cache=hud._dome_state_cache,
                                         )
                             if now - rate_t0 >= 2.0:
                                 controller.diagnostics["frame_rate_hz"] = round(frames_seen / (now - rate_t0), 1)
                                 frames_seen, rate_t0 = 0, now
+                        elif (not controller.pre_shift_blocked) and last_frame_t > 0.0 and (now - last_frame_t) >= 8.0:
+                            # Silent USB CDC-ACM stall watchdog: reconnect cleanly without closing the app.
+                            controller._event("board stream stalled >8.0s; reconnecting")
+                            print("[worker] Board stream stalled >8.0s; reconnecting glove ...", flush=True)
+                            _close_workers()
+                            hud.set_fingers([])
+                            controller.on_glove_disconnected(reconnecting=True, now=now)
+                            next_connect_t = now + 1.0
+                            last_frame_t = 0.0
 
                 # --- keyboard / scanner / Rerun control tiles ---------------------
                 events: List[Tuple[str, str]] = []
@@ -4784,10 +4858,22 @@ def run_worker_mode(
                     else:
                         controller.handle_action(value, now)
 
+                if viewer_supervisor is not None:
+                    if viewer_supervisor.user_closed:
+                        controller.quit_requested = True
+                        break
+                    if viewer_restarted_event.is_set():
+                        viewer_restarted_event.clear()
+                        hud.on_viewer_restarted(viewer_supervisor.viewer_url)
+                        hud.render(controller.hud_snapshot())
+
                 controller.tick(now)
                 if now - last_hud_t >= 0.1:
                     last_hud_t = now
                     hud.render(controller.hud_snapshot())
+                if (now - last_gc_t) >= 60.0 and controller.phase != WorkerPhase.RECORDING:
+                    last_gc_t = now
+                    gc.collect()
                 if not new_data:
                     time.sleep(0.004)
     except KeyboardInterrupt:
@@ -4810,6 +4896,8 @@ def run_worker_mode(
             sync_request.set()
             sync_thread.join(timeout=8.0)
         hud.close()
+        if viewer_supervisor is not None:
+            viewer_supervisor.close()
         spoken.close()
     prog = session.progress()
     print(
