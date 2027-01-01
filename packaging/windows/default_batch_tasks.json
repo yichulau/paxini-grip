@@ -1,0 +1,38 @@
+{
+  "schema": "paxini_batch_tasks_v1",
+  "schedule_version": 1,
+  "date": "2027-01-01",
+  "site_id": "bakery_default",
+  "tasks": [
+    {
+      "task_id": "T001",
+      "product": "white_sandwich_bread",
+      "batch_id": "B20270101-__DEV__-WSB-FRESH",
+      "verified_condition": "verified_fresh",
+      "storage_duration_hours": 0,
+      "target": 30
+    },
+    {
+      "task_id": "T002",
+      "product": "white_sandwich_bread",
+      "batch_id": "B20270101-__DEV__-WSB-STALE",
+      "verified_condition": "verified_stale",
+      "target": 30
+    },
+    {
+      "task_id": "T003",
+      "product": "brioche_bun",
+      "batch_id": "B20270101-__DEV__-BRI-FRESH",
+      "verified_condition": "verified_fresh",
+      "storage_duration_hours": 0,
+      "target": 30
+    },
+    {
+      "task_id": "T004",
+      "product": "brioche_bun",
+      "batch_id": "B20270101-__DEV__-BRI-STALE",
+      "verified_condition": "verified_stale",
+      "target": 30
+    }
+  ]
+}

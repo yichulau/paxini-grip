@@ -1,24 +1,33 @@
-"""Regression tests for the zero-scan worker flow: press 'Tugas berikutnya' (N) -> squeeze.
+"""End-to-end tests for the zero-scan preassigned-task worker flow & specimen integrity.
 
-Covers:
-1. Fresh start with schedule + specimen hierarchy -> press N -> squeeze records immediately.
-2. Restart mid-batch -> press N -> resumes the same incomplete batch (never skips) and records.
-3. 4th squeeze on a piece auto-advances silently to the next auto-generated piece in the same
-   batch (preserving 3-touch limit semantics per piece and storage age without blocking on AGE_H).
-4. Completing task 1 -> pressing N advances to task 2 (including verified_stale) -> squeezes record.
-5. Optional explicit bag-ID scan still works when scanned.
-6. No-batch message tells the worker to press 'Tugas berikutnya' (ID/EN/ZH/MS) and product name
-   is shown prominently in the instruction panel.
+Covers YC's exact specification:
+1. Open app -> assigned product + condition auto-displayed -> 3 pinches -> 'Ganti ke roti berikutnya.'
+   with [Sudah ganti roti] -> 4th pinch before confirmation REFUSED (no silent specimen ID minting) ->
+   confirm -> continues on same product/condition/task -> reaches target -> 'Tugas selesai!' ->
+   press 'Tugas berikutnya' -> next assigned bread + condition (unknown storage age NEVER fabricated) ->
+   all tasks done -> 'Semua tugas selesai!'.
+2. Mid-batch restart (both mid-piece 2/3 and awaiting-bread-change 3/3) resumes cleanly.
+3. Windows installer schedule provisioning: fresh install provisions approved schedule; upgrade of an
+   existing install preserves valid schedule and existing progress, and restores missing/empty schedule
+   without clobbering progress.
+4. Schedule missing / empty -> clear Indonesian supervisor block, collection blocked, pressing
+   'Tugas berikutnya' never tells worker to press 'Tugas berikutnya' again.
+5. Zero scanning instructions ('pindai'/'scan'/'imbas'/'扫描') in any ordinary Worker Mode prompt
+   across ID/EN/ZH/MS.
+6. Optional explicit bag-ID scan still works if scanned.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
-from paxini_grip.batch_collection import BatchCollectionSession, load_task_schedule
-from paxini_grip.i18n import t
-from paxini_grip.rerun_ui import format_worker_instruction_markdown
+import pytest
+
+from paxini_grip.batch_collection import BatchCollectionSession, TaskSchedule, load_task_schedule
+from paxini_grip.i18n import SUPPORTED_LANGUAGES, t
+from paxini_grip.rerun_ui import format_worker_instruction_markdown, format_worker_status_markdown
 from paxini_grip.sensor_health import (
     SensorHealthConfig,
     SensorHealthMonitor,
@@ -33,6 +42,7 @@ from paxini_grip.worker_mode import (
     WorkerQualityConfig,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 DT = 1.0 / 91.0
 FINGERS = THUMB_FOUR_SENSOR_GLOVE_FINGERS
 
@@ -49,7 +59,7 @@ def _mk_frame(t: float, fz: float, *, hot_lsb: int = 0, n_hot: int = 0) -> Hardw
     )
 
 
-def _write_schedule(path: Path, *, target_1: int = 5, target_2: int = 4) -> Path:
+def _write_schedule(path: Path, *, target_1: int = 4, target_2: int = 4) -> Path:
     path.write_text(
         json.dumps(
             {
@@ -60,6 +70,7 @@ def _write_schedule(path: Path, *, target_1: int = 5, target_2: int = 4) -> Path
                         "product": "white_sandwich_bread",
                         "batch_id": "B20270101-FRESH",
                         "verified_condition": "verified_fresh",
+                        "storage_duration_hours": 0,
                         "target": target_1,
                     },
                     {
@@ -67,6 +78,7 @@ def _write_schedule(path: Path, *, target_1: int = 5, target_2: int = 4) -> Path
                         "product": "brioche_bun",
                         "batch_id": "B20270101-STALE",
                         "verified_condition": "verified_stale",
+                        # Deliberately omit storage_duration_hours: must stay unknown, NEVER fabricated!
                         "target": target_2,
                     },
                 ],
@@ -81,9 +93,10 @@ def _make_controller(
     batch_dir: Path,
     hier_dir: Path,
     shift_dir: Path,
-    sched_path: Path,
+    sched_path: Path | None,
     *,
     session_id: str = "sess_1",
+    auto_load_first_task: bool = True,
 ):
     session = BatchCollectionSession(batch_dir, worker_id="op_worker")
     hierarchy = HierarchicalCollectionStateMachine(
@@ -92,6 +105,7 @@ def _make_controller(
     sink = WorkerDatasetSink(shift_dir, device_id="glove_win_01", site_id="toko_jkt", run_qc=True)
     cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05, drift_window_samples=8)
     mon = SensorHealthMonitor(FINGERS, config=SensorHealthConfig(steady_window_frames=8))
+    schedule = load_task_schedule(sched_path) if sched_path is not None else None
     ctrl = WorkerModeController(
         session,
         lang="id",
@@ -103,12 +117,14 @@ def _make_controller(
             feedback_hold_s=0.05,
             pre_contact_buffer_frames=10,
         ),
-        schedule=load_task_schedule(sched_path),
+        schedule=schedule,
         episode_sink=sink,
         hierarchy=hierarchy,
         expected_fingers=FINGERS,
         enforce_pre_shift_gate=True,
     )
+    if auto_load_first_task and ctrl._has_valid_schedule() and ctrl.session.active_task is None:
+        ctrl.select_next_task(now=0.0)
     probe = [_mk_frame(0.01 * i, 0.02, hot_lsb=1, n_hot=2) for i in range(3)]
     ctrl.on_glove_connected(FINGERS, now=0.03, probe_frames=probe, require_probe_frames=True)
     t = 0.05
@@ -135,129 +151,270 @@ def _squeeze(ctrl: WorkerModeController, t: float, peak: float = 2.4) -> float:
     return t + 0.25
 
 
-def test_fresh_start_press_n_squeeze_records_and_4th_auto_advances_piece(tmp_path: Path):
-    sched_path = _write_schedule(tmp_path / "batch_tasks.json", target_1=5, target_2=4)
+def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(tmp_path: Path):
+    """Full end-to-end flow:
+    open app -> assigned product+condition auto-displayed -> 3 pinches -> 'Ganti ke roti berikutnya.'
+    (4th pinch before confirmation blocked, no silent piece minting) -> [Sudah ganti roti] ->
+    continue -> reach target -> 'Tugas selesai!' -> Tugas berikutnya -> next bread+condition
+    (missing age stays 'unknown', never fabricated) -> complete all -> 'Semua tugas selesai!'.
+    """
+    sched_path = _write_schedule(tmp_path / "batch_tasks.json", target_1=4, target_2=4)
     ctrl, session, hierarchy, sink, t = _make_controller(
         tmp_path / "batch", tmp_path / "hier", tmp_path / "shift", sched_path
     )
 
-    # Fresh start -> press N ("Tugas berikutnya") -> auto-starts P01 and shows product prominently
-    ctrl.handle_action("next_task", now=t)
-    ctrl.tick(t + 0.2)
-    t += 0.25
+    # 1. Open app: Task 1 auto-displayed with product + condition (no scan!)
     assert session.active_task is not None
     assert session.active_task.batch_id == "B20270101-FRESH"
+    assert ctrl.phase == WorkerPhase.READY
     assert hierarchy.active_identity() is not None
     assert hierarchy.active_identity().slice_id == "P0001"
-    instr_md = format_worker_instruction_markdown(ctrl.hud_snapshot())
-    assert "White sandwich bread" in instr_md
+    snap_open = ctrl.hud_snapshot()
+    assert snap_open.awaiting_bread_change is False
+    instr_open = format_worker_instruction_markdown(snap_open)
+    assert "White sandwich bread" in instr_open
 
-    # Squeezes 1..3 record on P01 (pinch_index 1, 2, 3); 4th squeeze auto-advances to P02 (pinch_index 1)!
-    recorded = []
-    for peak in (2.2, 2.35, 2.5, 2.65, 2.8):
+    # 2. 3 pinches on P0001 -> after 3rd pinch, prompt 'Ganti ke roti berikutnya.' + [Sudah ganti roti]
+    for idx, peak in enumerate((2.2, 2.35, 2.5), start=1):
         t = _squeeze(ctrl, t, peak=peak)
         assert sink.last_saved_meta is not None
-        recorded.append(
-            (
-                sink.last_saved_meta["physical_specimen_id"],
-                sink.last_saved_meta["pinch_index"],
-                sink.last_saved_meta["storage_duration_hours"],
-            )
-        )
+        assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_FRESH-L01-P0001"
+        assert sink.last_saved_meta["pinch_index"] == idx
+        assert sink.last_saved_meta["storage_duration_hours"] == 0.0
+        assert sink.last_saved_meta["storage_age_status"] == "known"
 
-    assert session.progress().accepted == 5
+    assert session.progress().accepted == 3
+    snap_change = ctrl.hud_snapshot()
+    assert snap_change.awaiting_bread_change is True
+    assert ctrl.instruction_key == "change_bread_prompt"
+    assert "Ganti ke roti berikutnya." in format_worker_instruction_markdown(snap_change)
+    assert hierarchy.active_identity().slice_id == "P0001"  # NOT silently incremented!
+
+    # 3. 4th pinch BEFORE confirming [Sudah ganti roti] MUST be refused (specimen integrity!)
+    prev_saved_meta = sink.last_saved_meta
+    t = _squeeze(ctrl, t, peak=2.6)
+    assert session.progress().accepted == 3
+    assert hierarchy.active_identity().slice_id == "P0001"
+    assert sink.last_saved_meta is prev_saved_meta
+    assert ctrl.instruction_key == "change_bread_prompt"
+
+    # 4. Worker confirms [Sudah ganti roti] -> advances to P0002 on SAME product/condition/task
+    ctrl.handle_action("confirm", now=t)
+    ctrl.tick(t + 0.2)
+    t += 0.25
+    assert ctrl.hud_snapshot().awaiting_bread_change is False
+    assert session.active_task.batch_id == "B20270101-FRESH"
+    assert hierarchy.active_identity().slice_id == "P0002"
+
+    # 5. 4th pinch now records on P0002 and completes Task 1 -> 'Tugas selesai! ... Tekan Tugas berikutnya.'
+    t = _squeeze(ctrl, t, peak=2.65)
+    assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_FRESH-L01-P0002"
+    assert sink.last_saved_meta["pinch_index"] == 1
+    assert session.progress().accepted == 4
     assert session.progress().complete is True
     assert ctrl.phase == WorkerPhase.BATCH_COMPLETE
-    assert recorded[:3] == [
-        ("toko_jkt-BKG01-L01-P0001", 1, 0.0),
-        ("toko_jkt-BKG01-L01-P0001", 2, 0.0),
-        ("toko_jkt-BKG01-L01-P0001", 3, 0.0),
-    ]
-    assert recorded[3] == ("toko_jkt-BKG01-L01-P0002", 1, 0.0)
-    assert recorded[4] == ("toko_jkt-BKG01-L01-P0002", 2, 0.0)
+    done_md = format_worker_instruction_markdown(ctrl.hud_snapshot())
+    assert "Tugas selesai!" in done_md
+    assert "Tugas berikutnya" in done_md
+    assert "pindai" not in done_md.lower()
 
-    # Task 1 complete -> press N advances to Task 2 (verified_stale) without asking for scan or AGE_H!
+    # 6. Worker presses 'Tugas berikutnya' -> Task 2 (Brioche bun, verified_stale, NO assigned age)
     ctrl.handle_action("next_task", now=t)
     ctrl.tick(t + 0.2)
     t += 0.25
     assert session.active_task.batch_id == "B20270101-STALE"
     assert hierarchy.active_identity() is not None
-    assert hierarchy.active_identity().storage_duration_hours == 24.0
-    assert "Brioche bun" in format_worker_instruction_markdown(ctrl.hud_snapshot())
+    assert hierarchy.active_identity().slice_id == "P0001"
+    snap_t2 = ctrl.hud_snapshot()
+    assert snap_t2.age_hours is None  # NEVER fabricated as 24h or 0h!
+    assert "Brioche bun" in format_worker_instruction_markdown(snap_t2)
+    assert "belum diketahui" in format_worker_status_markdown(snap_t2)
 
-    # 4 squeezes on verified_stale task: 3 on P01 + auto-advance to P02 at 24h (never blocks on AGE_H!)
-    stale_rec = []
-    for peak in (2.1, 2.25, 2.4, 2.55):
+    # 7. Complete Task 2: 3 pinches -> change-bread prompt -> confirm -> 4th pinch -> 'Semua tugas selesai!'
+    for idx, peak in enumerate((2.1, 2.25, 2.4), start=1):
         t = _squeeze(ctrl, t, peak=peak)
-        assert sink.last_saved_meta is not None
-        stale_rec.append(
-            (
-                sink.last_saved_meta["physical_specimen_id"],
-                sink.last_saved_meta["pinch_index"],
-                sink.last_saved_meta["storage_duration_hours"],
-            )
-        )
-    assert session.progress().accepted == 4
-    assert session.progress().complete is True
-    assert stale_rec[0] == ("toko_jkt-BKG01-L01-P0001", 1, 24.0)
-    assert stale_rec[2] == ("toko_jkt-BKG01-L01-P0001", 3, 24.0)
-    assert stale_rec[3] == ("toko_jkt-BKG01-L01-P0002", 1, 24.0)
+        assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_STALE-L01-P0001"
+        assert sink.last_saved_meta["pinch_index"] == idx
+        assert sink.last_saved_meta["storage_age_status"] == "unknown"
+        assert sink.last_saved_meta["storage_duration_hours"] is None  # NEVER fabricated!
+
+    assert ctrl.hud_snapshot().awaiting_bread_change is True
+    ctrl.handle_action("changed_bread", now=t)
+    ctrl.tick(t + 0.2)
+    t += 0.25
+    assert hierarchy.active_identity().slice_id == "P0002"
+    t = _squeeze(ctrl, t, peak=2.55)
+    assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_STALE-L01-P0002"
+    assert sink.last_saved_meta["storage_age_status"] == "unknown"
+    assert sink.last_saved_meta["storage_duration_hours"] is None
+
+    assert ctrl.shift_complete() is True
+    assert ctrl.phase == WorkerPhase.BATCH_COMPLETE
+    all_done_md = format_worker_instruction_markdown(ctrl.hud_snapshot())
+    assert "Semua tugas selesai!" in all_done_md
 
 
-def test_restart_mid_batch_press_n_resumes_same_batch_and_records(tmp_path: Path):
+def test_restart_mid_batch_resumes_piece_and_change_bread_state(tmp_path: Path):
     sched_path = _write_schedule(tmp_path / "batch_tasks.json", target_1=5, target_2=4)
     batch_dir = tmp_path / "batch"
     hier_dir = tmp_path / "hier"
 
-    # Launch 1: press N, record 2 squeezes on Task 1 (incomplete: 2/5)
-    ctrl1, session1, _hier1, _sink1, t1 = _make_controller(
+    # Launch 1: record 2/3 pinches on P0001 (Task 1 incomplete: 2/5)
+    ctrl1, session1, _h1, _s1, t1 = _make_controller(
         batch_dir, hier_dir, tmp_path / "shift_1", sched_path, session_id="launch_1"
     )
-    ctrl1.handle_action("next_task", now=t1)
-    ctrl1.tick(t1 + 0.2)
-    t1 += 0.25
     t1 = _squeeze(ctrl1, t1, peak=2.2)
     t1 = _squeeze(ctrl1, t1, peak=2.4)
     assert session1.progress().accepted == 2
-    assert session1.active_task.batch_id == "B20270101-FRESH"
 
-    # Launch 2 (app restart mid-batch): pressing N MUST resume B20270101-FRESH (NOT jump to T2) and record!
+    # Launch 2 (restart mid-piece): pressing N resumes Task 1 on P0001 at 2/3 (does NOT skip to Task 2!)
     ctrl2, session2, hier2, sink2, t2 = _make_controller(
         batch_dir, hier_dir, tmp_path / "shift_2", sched_path, session_id="launch_2"
     )
     ctrl2.handle_action("next_task", now=t2)
     ctrl2.tick(t2 + 0.2)
     t2 += 0.25
-    assert session2.active_task is not None
     assert session2.active_task.batch_id == "B20270101-FRESH"
-    assert hier2.active_identity() is not None
-
-    # Squeeze 3 finishes P01 (3/3); Squeeze 4 auto-advances to P02 and records!
+    assert hier2.active_identity().slice_id == "P0001"
     t2 = _squeeze(ctrl2, t2, peak=2.55)
-    assert sink2.last_saved_meta["physical_specimen_id"] == "toko_jkt-BKG01-L01-P0001"
+    assert sink2.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_FRESH-L01-P0001"
     assert sink2.last_saved_meta["pinch_index"] == 3
-    t2 = _squeeze(ctrl2, t2, peak=2.7)
-    assert sink2.last_saved_meta["physical_specimen_id"] == "toko_jkt-BKG01-L01-P0002"
-    assert sink2.last_saved_meta["pinch_index"] == 1
-    assert session2.progress().accepted == 4
+    assert ctrl2.hud_snapshot().awaiting_bread_change is True
+
+    # Launch 3 (restart while awaiting bread change at 3/3): STILL prompts 'Ganti ke roti berikutnya.'
+    ctrl3, session3, hier3, sink3, t3 = _make_controller(
+        batch_dir, hier_dir, tmp_path / "shift_3", sched_path, session_id="launch_3"
+    )
+    assert session3.active_task.batch_id == "B20270101-FRESH"
+    assert hier3.active_identity().slice_id == "P0001"
+    assert ctrl3.hud_snapshot().awaiting_bread_change is True
+    assert ctrl3.instruction_key == "change_bread_prompt"
+
+    # Confirm bread changed -> advances to P0002 and records pinch 4
+    ctrl3.handle_action("confirm", now=t3)
+    ctrl3.tick(t3 + 0.2)
+    t3 += 0.25
+    t3 = _squeeze(ctrl3, t3, peak=2.7)
+    assert sink3.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_FRESH-L01-P0002"
+    assert sink3.last_saved_meta["pinch_index"] == 1
+    assert session3.progress().accepted == 4
 
 
-def test_optional_bag_scan_still_works_and_no_batch_message_mentions_next_task(tmp_path: Path):
-    # i18n check across all 4 languages: no 'pindai'/'scan' in batch_not_ready_no_record
-    assert "Tugas berikutnya" in t("batch_not_ready_no_record", "id")
-    assert "pindai" not in t("batch_not_ready_no_record", "id").lower()
-    assert "Next task" in t("batch_not_ready_no_record", "en")
-    assert "下一个任务" in t("batch_not_ready_no_record", "zh")
-    assert "Tugasan seterusnya" in t("batch_not_ready_no_record", "ms")
+def test_missing_or_empty_schedule_shows_supervisor_block_and_blocks_collection(tmp_path: Path):
+    # No schedule at all (schedule=None) -> clear Indonesian supervisor message, collection blocked!
+    ctrl, session, _hier, sink, t_now = _make_controller(
+        tmp_path / "batch", tmp_path / "hier", tmp_path / "shift", None, auto_load_first_task=False
+    )
+    assert ctrl.phase == WorkerPhase.NEEDS_BATCH
+    instr_md = format_worker_instruction_markdown(ctrl.hud_snapshot())
+    assert "supervisor" in instr_md.lower()
+    assert "pindai" not in instr_md.lower()
 
-    # Optional explicit bag scan still binds the scanned bag ID when the worker scans one
+    # Pressing Tugas berikutnya when schedule is None must NOT loop to "tekan 'Tugas berikutnya'"
+    ctrl.handle_action("next_task", now=t_now)
+    assert ctrl.feedback_key == "schedule_missing_supervisor"
+    assert ctrl.guidance_key == "schedule_missing_supervisor_detail"
+    msg = t(ctrl.feedback_key, "id")
+    assert "supervisor" in msg.lower()
+    assert "tugas berikutnya" not in msg.lower()
+
+    # Squeezing without an assigned schedule is strictly blocked (0 recordings)
+    t_now = _squeeze(ctrl, t_now, peak=2.4)
+    assert session.episodes() == []
+    assert sink.last_saved_meta is None
+    assert ctrl.feedback_key == "schedule_missing_supervisor"
+
+    # Empty schedule (tasks=[]) also triggers supervisor block
+    ctrl.schedule = TaskSchedule(tasks=())
+    ctrl.handle_action("next_task", now=t_now)
+    assert ctrl.feedback_key == "schedule_missing_supervisor"
+
+
+def test_windows_installer_provisions_and_upgrades_schedule_without_clobbering_progress(tmp_path: Path, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "win_launcher_sched_test",
+        REPO_ROOT / "packaging" / "windows" / "launcher" / "paxini_app_launcher.py",
+    )
+    assert spec and spec.loader
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+
+    app_root = tmp_path / "app"
+    (app_root / "resources").mkdir(parents=True)
+    default_src = REPO_ROOT / "packaging" / "windows" / "default_batch_tasks.json"
+    assert default_src.is_file()
+    (app_root / "resources" / "default_batch_tasks.json").write_text(
+        default_src.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    worker_home = tmp_path / "worker_home"
+    monkeypatch.setenv("COMPUTERNAME", "STATION-01")
+
+    # 1. Fresh install provisions approved schedule automatically
+    launcher._ensure_worker_dirs(worker_home)
+    launcher._seed_bundled_config(app_root, worker_home)
+    dst_tasks = worker_home / "config" / "batch_tasks.json"
+    assert dst_tasks.is_file()
+    sched = load_task_schedule(dst_tasks)
+    assert len(sched.tasks) >= 2
+    assert all("__DEV__" not in task.batch_id for task in sched.tasks)
+
+    # 2. Simulate existing worker progress + existing custom schedule of same version
+    progress_file = worker_home / "state" / "batch_collection" / "batch_session_state.json"
+    progress_file.parent.mkdir(parents=True, exist_ok=True)
+    progress_file.write_text('{"accepted": 7}', encoding="utf-8")
+    custom_sched = json.loads(dst_tasks.read_text(encoding="utf-8"))
+    custom_sched["tasks"][0]["notes"] = "keep_me_on_upgrade"
+    dst_tasks.write_text(json.dumps(custom_sched), encoding="utf-8")
+
+    # Upgrade run: preserves existing valid schedule AND existing progress!
+    launcher._seed_bundled_config(app_root, worker_home)
+    assert json.loads(dst_tasks.read_text(encoding="utf-8"))["tasks"][0]["notes"] == "keep_me_on_upgrade"
+    assert json.loads(progress_file.read_text(encoding="utf-8"))["accepted"] == 7
+
+    # 3. Existing install with empty/corrupt schedule -> restored cleanly WITHOUT touching progress!
+    dst_tasks.write_text(json.dumps({"tasks": []}), encoding="utf-8")
+    launcher._seed_bundled_config(app_root, worker_home)
+    restored = load_task_schedule(dst_tasks)
+    assert len(restored.tasks) >= 2
+    assert json.loads(progress_file.read_text(encoding="utf-8"))["accepted"] == 7
+
+
+@pytest.mark.parametrize("lang", SUPPORTED_LANGUAGES)
+def test_zero_scanning_instructions_in_ordinary_worker_mode_across_all_languages(lang: str):
+    ordinary_keys = (
+        "batch_scan_prompt",
+        "batch_select_prompt",
+        "batch_selected",
+        "batch_resumed",
+        "batch_complete",
+        "batch_invalid_code",
+        "batch_conflict",
+        "batch_not_ready_no_record",
+        "no_assigned_tasks",
+        "change_bread_prompt",
+        "change_bread_detail",
+        "bread_changed_ready",
+        "piece_touch_limit_reached",
+        "piece_touch_limit_detail",
+        "schedule_missing_supervisor",
+        "schedule_missing_supervisor_detail",
+        "all_tasks_complete",
+        "shift_complete",
+        "shortcuts_help",
+    )
+    banned_tokens = ("pindai", "scan", "imbas", "扫描")
+    for key in ordinary_keys:
+        txt = t(key, lang, target=30, batch_id="B1", product="White sandwich bread", index=1, limit=3, piece="P0001")
+        low = txt.lower()
+        for tok in banned_tokens:
+            assert tok not in low, f"{lang}.{key} still mentions scanning ({tok!r}): {txt!r}"
+
+
+def test_optional_bag_scan_still_works_when_explicitly_scanned(tmp_path: Path):
     sched_path = _write_schedule(tmp_path / "batch_tasks.json", target_1=5, target_2=4)
     ctrl, session, hierarchy, sink, t_now = _make_controller(
         tmp_path / "batch", tmp_path / "hier", tmp_path / "shift", sched_path
     )
-    ctrl.handle_action("next_task", now=t_now)
-    ctrl.tick(t_now + 0.2)
-    t_now += 0.25
     ctrl.handle_scan("toko_jkt-BKG09-L02-P07", now=t_now)
     ctrl.tick(t_now + 0.2)
     t_now += 0.25

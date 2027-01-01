@@ -140,7 +140,7 @@ def test_hands_free_calibrate_scan_pinch_release_flow(tmp_path: Path):
 def test_pinch_without_batch_is_not_recorded(tmp_path: Path):
     rig = Rig(tmp_path, scan=False)
     rig.pinch(settle_s=0.3)
-    assert rig.c.feedback_key == "batch_not_ready_no_record"
+    assert rig.c.feedback_key == "schedule_missing_supervisor"
     assert rig.session.episodes() == [] and rig.saved == []
     assert "error" in rig.audio.history
 

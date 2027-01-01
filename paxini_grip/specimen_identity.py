@@ -1159,6 +1159,9 @@ class HierarchicalCollectionStateMachine:
             st["active_slice_id"] = slice_id
             st["active_piece_id"] = piece["physical_specimen_id"]
             st["active_age_hours"] = age_h
+            age_known = bool(p.get("age_known", True))
+            piece["storage_age_known"] = age_known
+            st["active_age_known"] = age_known
             st["pending_age_required_bag_id"] = None
             if p.get("explicit_age"):
                 unresolved = st.setdefault("unresolved_age_required_bags", [])
@@ -1400,6 +1403,12 @@ class HierarchicalCollectionStateMachine:
             accepted_in_session = self.accepted_touches_for_piece_in_session(
                 ident.physical_specimen_id, ident.age_hours
             )
+        piece_obj = self._state.get("pieces", {}).get(ident.physical_specimen_id) if ident else None
+        age_known = bool(
+            piece_obj.get("storage_age_known", self._state.get("active_age_known", True))
+            if isinstance(piece_obj, Mapping)
+            else self._state.get("active_age_known", True)
+        )
         return {
             "state": self.state.value,
             "session_id": self.session_id,
@@ -1413,9 +1422,11 @@ class HierarchicalCollectionStateMachine:
             "slice_id": self._state.get("active_slice_id"),
             "physical_specimen_id": self._state.get("active_piece_id"),
             "physical_piece_id": self._state.get("active_piece_id"),
-            "storage_duration_hours": age_h,
-            "age_hours": age_h,
-            "age_tag": age_tag,
+            "storage_duration_hours": (age_h if age_known else None),
+            "age_hours": (age_h if age_known else None),
+            "storage_age_known": age_known,
+            "storage_age_status": ("known" if age_known else "unknown"),
+            "age_tag": (age_tag if age_known else "HUNK"),
             "next_pinch_index": ident.pinch_index if ident else None,
             "next_touch_index": ident.touch_index if ident else None,
             "accepted_touches_on_checkpoint": accepted_on_ckpt,
@@ -1564,6 +1575,7 @@ class HierarchicalCollectionStateMachine:
         slice_id: Optional[str] = None,
         age_hours: Optional[float] = None,
         storage_duration_hours: Optional[float] = None,
+        allow_unknown_age: bool = False,
     ) -> SpecimenIdentity:
         """Explicitly select a physical specimen (new, different slice/loaf/pack, or paired-ageing revisit).
 
@@ -1602,6 +1614,7 @@ class HierarchicalCollectionStateMachine:
 
         target_phys_id = format_physical_bag_id(b["bakery_id"], eff_pk, eff_lf, eff_sl)
         explicit_age_given = raw_age is not None
+        age_known = True
         if explicit_age_given:
             eff_age = normalize_age_hours(raw_age)
         else:
@@ -1625,6 +1638,7 @@ class HierarchicalCollectionStateMachine:
             existing_piece = self._state.get("pieces", {}).get(target_phys_id)
             if isinstance(existing_piece, Mapping):
                 # Re-selecting the SAME physical specimen keeps THAT specimen's own recorded age.
+                age_known = bool(existing_piece.get("storage_age_known", True))
                 if existing_piece.get("last_age_hours") is not None:
                     eff_age = normalize_age_hours(existing_piece["last_age_hours"])
                 else:
@@ -1638,15 +1652,18 @@ class HierarchicalCollectionStateMachine:
             else:
                 # New specimen with no explicit AGE_H:
                 # 1. If the active batch itself carries an explicit paired-ageing age (> 0h), use it.
-                # 2. If the active batch is verified_stale OR the active checkpoint in this batch is
-                #    at an aged checkpoint (> 0h) without a batch-level age, REFUSE and require AGE_H
-                #    (never silently label a stale/aged specimen as 0h/fresh!).
-                # 3. Otherwise (no active aged/stale batch), default cleanly to 0.0 (0h).
+                # 2. If allow_unknown_age is True (preassigned task without an assigned age), NEVER
+                #    fabricate a storage age — mark storage_age_known=False (unknown).
+                # 3. Otherwise, if verified_stale or active checkpoint > 0h, REFUSE and require AGE_H.
+                # 4. Otherwise (fresh batch), default cleanly to 0.0 (0h).
                 batch_explicit_age = b.get("batch_age_hours")
                 batch_cond = str(b.get("verified_condition") or "").strip().lower()
                 active_age_h = float(self._state.get("active_age_hours", 0.0) or 0.0)
                 if batch_explicit_age is not None and float(batch_explicit_age) > 0.0:
                     eff_age = normalize_age_hours(batch_explicit_age)
+                elif allow_unknown_age:
+                    eff_age = 0.0
+                    age_known = False
                 elif batch_cond == "verified_stale" or active_age_h > 0.0:
                     # Durably deactivate the previous active piece and persist the missing-age block
                     # BEFORE raising so restarts, batch rescans, undo, etc. cannot fall back to the old piece.
@@ -1676,6 +1693,7 @@ class HierarchicalCollectionStateMachine:
                 "piece_index": piece_index,
                 "age_hours": eff_age,
                 "explicit_age": explicit_age_given,
+                "age_known": age_known,
             },
         )
         ident = self.active_identity()
@@ -1698,10 +1716,16 @@ class HierarchicalCollectionStateMachine:
         loaf_id: Optional[str] = None,
         slice_id: Optional[str] = None,
         age_hours: Optional[float] = None,
+        allow_unknown_age: bool = False,
     ) -> SpecimenIdentity:
         """Explicitly advance to a new physical slice/loaf/pack (NEVER called automatically on accept)."""
         return self.select_piece(
-            None, pack_id=pack_id, loaf_id=loaf_id, slice_id=slice_id, age_hours=age_hours
+            None,
+            pack_id=pack_id,
+            loaf_id=loaf_id,
+            slice_id=slice_id,
+            age_hours=age_hours,
+            allow_unknown_age=allow_unknown_age,
         )
 
     def begin_touch(self) -> SpecimenIdentity:

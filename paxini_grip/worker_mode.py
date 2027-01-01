@@ -36,6 +36,7 @@ from enum import Enum
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1370,9 +1371,29 @@ class WorkerModeController:
         if self.guidance_key:
             self._say(self.guidance_key, force=True, interrupt=False, **self.guidance_kwargs)
 
+    def _has_valid_schedule(self) -> bool:
+        """Return True iff a non-empty preassigned task schedule is loaded."""
+        return bool(self.schedule is not None and len(self.schedule.tasks) > 0)
+
+    def _is_awaiting_bread_change(self) -> bool:
+        """True when the current auto-assigned piece reached its 3-touch limit and awaits
+        explicit worker confirmation ([Sudah ganti roti]) before minting a new specimen ID."""
+        if (
+            self.hierarchy is None
+            or self._explicit_bag_selected
+            or self._pending_age_required_bag_id is not None
+        ):
+            return False
+        if self.session.active_task is None or self.session.progress().complete:
+            return False
+        hsum = self.hierarchy.summary()
+        t_lim = int(hsum.get("touches_per_piece") or 0)
+        t_done = int(hsum.get("accepted_touches_on_checkpoint") or 0)
+        return bool(hsum.get("physical_specimen_id") and t_lim > 0 and t_done >= t_lim)
+
     def shift_complete(self) -> bool:
         """True when every task of today's preassigned schedule has its full specimen count."""
-        if self.schedule is None or not self.schedule.tasks:
+        if not self._has_valid_schedule():
             return False
         done = set(self._completed_batch_ids())
         return all(task.batch_id in done for task in self.schedule.tasks)
@@ -1425,16 +1446,27 @@ class WorkerModeController:
                             self._set_guidance("piece_touch_limit_detail", piece=str(phys_id), limit=t_lim)
                             self._set_feedback("info", None)
                             return
-                        if self.session.active_task is not None and not self.session.progress().complete:
-                            self._advance_to_next_auto_piece(self.session.active_task)
+                        # Specimen integrity: NEVER silently mint a new physical specimen ID!
+                        # Prompt the worker to physically change bread and press [Sudah ganti roti].
+                        self._set_instruction("change_bread_prompt", "warning")
+                        self._set_guidance("change_bread_detail", limit=t_lim)
+                        self._set_feedback("info", None)
+                        return
                 self._set_instruction("pinch_bread", "action")
                 prog = self.session.progress()
                 self._set_feedback("info", "next_specimen", index=prog.next_specimen_index, target=prog.target)
         elif phase == WorkerPhase.NEEDS_BATCH:
-            self._set_instruction("batch_select_prompt" if self.schedule else "batch_scan_prompt", "warning")
+            if self._has_valid_schedule():
+                self._set_instruction("batch_select_prompt", "warning")
+                self._set_guidance(None)
+            else:
+                self._set_instruction("batch_scan_prompt", "error")
+                if self.guidance_key != "protocol_interleave_prompt":
+                    self._set_guidance("schedule_missing_supervisor_detail")
         elif phase == WorkerPhase.BATCH_COMPLETE:
             if self.shift_complete():
                 self._set_instruction("shift_complete", "success")
+                self._set_feedback("success", "all_tasks_complete")
             else:
                 self._set_instruction("batch_complete", "success", target=self.session.progress().target)
         elif phase == WorkerPhase.CALIBRATING:
@@ -2241,10 +2273,19 @@ class WorkerModeController:
             return
 
         if not self.session.can_record:
-            key = "batch_complete" if self.session.active_task is not None else "batch_not_ready_no_record"
-            kwargs = {"target": self.session.progress().target} if key == "batch_complete" else {}
+            if self.session.active_task is not None:
+                key = "batch_complete"
+                kwargs: Dict[str, Any] = {"target": self.session.progress().target}
+                self._set_guidance(None)
+            elif self._has_valid_schedule():
+                key = "batch_not_ready_no_record"
+                kwargs = {}
+                self._set_guidance(None)
+            else:
+                key = "schedule_missing_supervisor"
+                kwargs = {}
+                self._set_guidance("schedule_missing_supervisor_detail")
             self.audio.play("error")
-            self._set_guidance(None)
             self._show_feedback("warning", key, t_now, **kwargs)
             self._event(f"pinch ignored ({key})")
             return
@@ -2266,7 +2307,11 @@ class WorkerModeController:
                 return
             active_ident = self.hierarchy.active_identity()
             if active_ident is None:
-                if (not self._explicit_bag_selected) and self.session.active_task is not None:
+                if (
+                    (not self._explicit_bag_selected)
+                    and self.session.active_task is not None
+                    and self._has_valid_schedule()
+                ):
                     active_ident = self._ensure_auto_piece_for_task(self.session.active_task)
             if active_ident is None:
                 self.audio.play("error")
@@ -2278,8 +2323,8 @@ class WorkerModeController:
             touches_limit = int(hier_sum.get("touches_per_piece") or 0)
             touches_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
             if touches_limit > 0 and touches_done >= touches_limit:
+                self.audio.play("error")
                 if self._explicit_bag_selected:
-                    self.audio.play("error")
                     self._set_guidance(
                         "piece_touch_limit_detail",
                         piece=active_ident.physical_specimen_id,
@@ -2290,12 +2335,16 @@ class WorkerModeController:
                         f"pinch refused (piece {active_ident.physical_specimen_id} @ {active_ident.age_tag} "
                         f"reached {touches_done}/{touches_limit} persistent touch limit; awaiting operator piece switch)"
                     )
-                    return
-                # No-scan auto-piece flow: preserve 3-touch limit per piece by silently advancing
-                # to the next auto-generated piece in the same batch instead of blocking the worker.
-                next_ident = self._advance_to_next_auto_piece(self.session.active_task)
-                if next_ident is not None:
-                    active_ident = next_ident
+                else:
+                    # Specimen integrity: NEVER silently mint a new physical_specimen_id!
+                    # Refuse further pinches until the worker explicitly confirms [Sudah ganti roti].
+                    self._set_guidance("change_bread_detail", limit=touches_limit)
+                    self._show_feedback("warning", "change_bread_prompt", t_now)
+                    self._event(
+                        f"pinch refused (piece {active_ident.physical_specimen_id} reached "
+                        f"{touches_done}/{touches_limit}; awaiting explicit bread-change confirmation)"
+                    )
+                return
 
         accepted, reason, summary = assess_pinch_quality(pinch, self.cfg)
         blocking_fault = bool(summary.get("blocking_fault", False))
@@ -2339,6 +2388,7 @@ class WorkerModeController:
             assert task is not None
             hier_meta: Dict[str, Any] = {}
             if self.hierarchy is not None and active_ident is not None:
+                h_sum_now = self.hierarchy.summary()
                 hier_meta = active_ident.to_episode_metadata(
                     session_id=self.hierarchy.session_id,
                     operator_id=self.session.worker_id or self.hierarchy.worker_id,
@@ -2348,8 +2398,12 @@ class WorkerModeController:
                     label_source=task.label_provenance.value,
                     calibration_id=str(pinch.calibration_id or self.hierarchy.calibration_id),
                     exploration_action=eff_action,
-                    split_tag=str(self.hierarchy.summary().get("split_tag") or "train"),
+                    split_tag=str(h_sum_now.get("split_tag") or "train"),
                 )
+                age_known = bool(h_sum_now.get("storage_age_known", True))
+                hier_meta["storage_age_status"] = "known" if age_known else "unknown"
+                if not age_known:
+                    hier_meta["storage_duration_hours"] = None
             base_spec_id = (
                 active_ident.physical_specimen_id
                 if active_ident is not None
@@ -2585,20 +2639,22 @@ class WorkerModeController:
                     self._session_last_class = cls_key
                     self._session_class_streak = 1
             hit_piece_limit = False
+            awaiting_change_bread = False
             if self.hierarchy is not None and active_ident is not None:
                 post_sum = self.hierarchy.summary()
                 t_lim = int(post_sum.get("touches_per_piece") or 0)
                 t_done = int(post_sum.get("accepted_touches_on_checkpoint") or 0)
                 if t_lim > 0 and t_done >= t_lim:
+                    hit_piece_limit = True
                     if self._explicit_bag_selected:
-                        hit_piece_limit = True
                         self._set_guidance(
                             "piece_touch_limit_detail",
                             piece=active_ident.physical_specimen_id,
                             limit=t_lim,
                         )
                     elif self.session.active_task is not None and not self.session.progress().complete:
-                        self._advance_to_next_auto_piece(self.session.active_task)
+                        awaiting_change_bread = True
+                        self._set_guidance("change_bread_detail", limit=t_lim)
             if not hit_piece_limit:
                 if self._session_class_streak >= 3:
                     self._set_guidance("single_class_interleave_warning", count=self._session_class_streak)
@@ -2611,12 +2667,16 @@ class WorkerModeController:
                 self._show_feedback("success", "batch_complete", t_now, target=prog.target)
                 if self.shift_complete():
                     self._set_instruction("shift_complete", "success")
+                    self._set_feedback("success", "all_tasks_complete")
                     self._event("shift complete: every scheduled batch recorded")
                 if self.on_batch_complete is not None:
                     try:
                         self.on_batch_complete(prog.batch_id or "")
                     except Exception as exc:
                         self._event(f"batch-complete hook failed: {exc}")
+            elif awaiting_change_bread:
+                self._show_feedback("warning", "change_bread_prompt", t_now)
+                self._say("next_bread")
             else:
                 if training_eligible:
                     self._show_feedback("success", "sample_recorded", t_now)
@@ -2871,7 +2931,7 @@ class WorkerModeController:
             sel,
             t_now,
             batch_age_hours=(age_in_batch_qr if not bag_in_batch_qr else None),
-            auto_start_piece=(not bool(bag_in_batch_qr)),
+            auto_start_piece=(not bool(bag_in_batch_qr)) and self._has_valid_schedule(),
         )
         if bag_in_batch_qr:
             self.select_physical_bag(
@@ -2891,21 +2951,28 @@ class WorkerModeController:
         batch_age_hours: Optional[float] = None,
         active_batch: Optional[Mapping[str, Any]] = None,
         current_ident: Optional[SpecimenIdentity] = None,
-    ) -> float:
-        """Resolve storage duration (hours) for an auto-generated piece without blocking on AGE_H."""
+        current_age_known: bool = True,
+    ) -> Optional[float]:
+        """Return assigned storage duration (hours), or ``None`` (unknown) — NEVER fabricate age."""
         if batch_age_hours is not None:
             return float(batch_age_hours)
         if active_batch is not None and active_batch.get("batch_age_hours") is not None:
             return float(active_batch["batch_age_hours"])
-        if current_ident is not None:
-            return float(current_ident.storage_duration_hours)
         if task is not None:
             task_age = getattr(task, "storage_duration_hours", None)
             if task_age is not None:
                 return float(task_age)
-            if task.verified_condition.value == "verified_stale":
-                return 24.0
-        return 0.0
+        if current_ident is not None and current_age_known:
+            return float(current_ident.storage_duration_hours)
+        return None
+
+    @staticmethod
+    def _auto_pack_id_for_batch(batch_id: str) -> str:
+        """Derive a hyphen-free per-batch pack_id so different tasks never collide on P0001."""
+        cleaned = re.sub(r"[^A-Za-z0-9._]+", "_", str(batch_id or "")).strip("._")
+        if cleaned and cleaned[0].isalnum():
+            return cleaned[:48]
+        return "BKG01"
 
     def _ensure_auto_piece_for_task(
         self,
@@ -2913,15 +2980,22 @@ class WorkerModeController:
         *,
         batch_age_hours: Optional[float] = None,
     ) -> Optional[SpecimenIdentity]:
-        """Ensure ``self.hierarchy`` has an active, non-full auto-generated piece for ``task``."""
+        """Ensure ``self.hierarchy`` has an active piece for ``task`` (resuming any active piece
+        verbatim without silently advancing a piece that already hit its 3-touch limit)."""
         if self.hierarchy is None or self._pending_age_required_bag_id is not None:
             return None
         try:
             active_b = self.hierarchy.active_batch()
             same_batch = active_b is not None and active_b.get("batch_id") == task.batch_id
+            eff_batch_age = (
+                batch_age_hours
+                if batch_age_hours is not None
+                else getattr(task, "storage_duration_hours", None)
+            )
+            auto_pack = self._auto_pack_id_for_batch(task.batch_id)
             if (
                 not same_batch
-                or (batch_age_hours is not None and active_b.get("batch_age_hours") != batch_age_hours)
+                or (eff_batch_age is not None and active_b.get("batch_age_hours") != eff_batch_age)
             ):
                 self.hierarchy.select_batch(
                     bakery_id=(
@@ -2930,35 +3004,30 @@ class WorkerModeController:
                         else (task.site_id or "toko_default")
                     ),
                     batch_id=task.batch_id,
+                    pack_id=auto_pack,
                     product_identity=task.product.product_id,
                     verified_condition=task.verified_condition.value,
                     target_pieces=task.target_specimens,
                     label_provenance=task.label_provenance.value,
-                    storage_duration_hours=batch_age_hours,
+                    storage_duration_hours=eff_batch_age,
                     start_first_piece=False,
                 )
                 active_b = self.hierarchy.active_batch()
             cur_ident = self.hierarchy.active_identity()
             if cur_ident is not None and cur_ident.batch_id == task.batch_id:
-                hsum = self.hierarchy.summary()
-                t_lim = int(hsum.get("touches_per_piece") or 0)
-                t_done = int(hsum.get("accepted_touches_on_checkpoint") or 0)
-                if t_lim <= 0 or t_done < t_lim:
-                    return cur_ident
-                return self._advance_to_next_auto_piece(task, batch_age_hours=batch_age_hours)
+                # Preserve the exact active piece (including 3/3 awaiting [Sudah ganti roti]!).
+                return cur_ident
             eff_age = self._resolve_auto_piece_age_hours(
                 task,
-                batch_age_hours=batch_age_hours,
+                batch_age_hours=eff_batch_age,
                 active_batch=active_b,
             )
-            # Pick the next auto-generated piece index (P01 on fresh batch; next free piece on resume)
-            ident = self.hierarchy.select_piece(None, age_hours=eff_age)
-            hsum = self.hierarchy.summary()
-            t_lim = int(hsum.get("touches_per_piece") or 0)
-            t_done = int(hsum.get("accepted_touches_on_checkpoint") or 0)
-            if t_lim > 0 and t_done >= t_lim:
-                ident = self.hierarchy.next_piece(age_hours=eff_age)
-            return ident
+            return self.hierarchy.select_piece(
+                None,
+                pack_id=auto_pack,
+                age_hours=eff_age,
+                allow_unknown_age=(eff_age is None),
+            )
         except Exception as exc:
             self._event(f"hierarchy auto-piece sync skipped: {exc}")
             return None
@@ -2969,24 +3038,44 @@ class WorkerModeController:
         *,
         batch_age_hours: Optional[float] = None,
     ) -> Optional[SpecimenIdentity]:
-        """Advance cleanly to the next auto-generated piece in the current batch preserving storage age."""
+        """Advance to the next physical piece ONLY after explicit worker bread-change confirmation."""
         if self.hierarchy is None:
             return None
         try:
             active_b = self.hierarchy.active_batch()
             cur_ident = self.hierarchy.active_identity()
+            cur_known = bool(self.hierarchy.summary().get("storage_age_known", True))
             eff_age = self._resolve_auto_piece_age_hours(
                 task,
                 batch_age_hours=batch_age_hours,
                 active_batch=active_b,
                 current_ident=cur_ident,
+                current_age_known=cur_known,
             )
-            ident = self.hierarchy.next_piece(age_hours=eff_age)
-            self._event(f"auto-advanced to next piece {ident.physical_specimen_id} ({ident.age_tag})")
+            ident = self.hierarchy.next_piece(
+                age_hours=eff_age,
+                allow_unknown_age=(eff_age is None),
+            )
+            age_label = f"{eff_age:g}h" if eff_age is not None else "unknown"
+            self._event(f"worker confirmed bread change -> {ident.physical_specimen_id} (age={age_label})")
             return ident
         except Exception as exc:
-            self._event(f"hierarchy auto-advance skipped: {exc}")
+            self._event(f"hierarchy bread-change advance skipped: {exc}")
             return None
+
+    def confirm_bread_changed(self, now: Optional[float] = None) -> Optional[SpecimenIdentity]:
+        """Worker clicked [Sudah ganti roti] after 3 pinches on the current piece."""
+        t_now = self._last_t if now is None else float(now)
+        if not self._is_awaiting_bread_change():
+            return self.hierarchy.active_identity() if self.hierarchy is not None else None
+        ident = self._advance_to_next_auto_piece(self.session.active_task)
+        if ident is None:
+            return None
+        self._explicit_bag_selected = False
+        self._set_guidance(None)
+        self.audio.play("scan")
+        self._show_feedback("success", "bread_changed_ready", t_now)
+        return ident
 
     def _after_selection(
         self,
@@ -3052,14 +3141,17 @@ class WorkerModeController:
                 self._show_feedback("error", "batch_conflict", t_now)
                 return None
             return self._after_selection(sel, t_now, auto_start_piece=True)
-        if self.schedule is None:
-            self._show_feedback("warning", "batch_not_ready_no_record", t_now)
+        if not self._has_valid_schedule():
+            self.audio.play("error")
+            self._set_guidance("schedule_missing_supervisor_detail")
+            self._show_feedback("error", "schedule_missing_supervisor", t_now)
             return None
         done = {b for b in self._completed_batch_ids()}
         task = self.schedule.next_after(current.task_id if current else None, skip=done)
         if task is None:
             if self.shift_complete():
-                self._show_feedback("success", "shift_complete", t_now)
+                self._set_instruction("shift_complete", "success")
+                self._show_feedback("success", "all_tasks_complete", t_now)
             else:
                 self._show_feedback("warning", "no_assigned_tasks", t_now)
             return None
@@ -3138,6 +3230,9 @@ class WorkerModeController:
 
     def confirm(self, now: Optional[float] = None) -> None:
         t_now = self._last_t if now is None else float(now)
+        if self._is_awaiting_bread_change():
+            self.confirm_bread_changed(t_now)
+            return
         spec = self.session.confirm_last(confirmed_by=self.session.worker_id or "worker")
         if spec is None:
             self._show_feedback("info", "undo_nothing", t_now)
@@ -3329,6 +3424,8 @@ class WorkerModeController:
             self.switch_language()
         elif action == "confirm":
             self.confirm(now)
+        elif action == "changed_bread":
+            self.confirm_bread_changed(now)
         elif action == "next_task":
             self.select_next_task(now)
         elif action == "quit":
@@ -3424,6 +3521,7 @@ class WorkerModeController:
             sync_last_error=self.sync.last_error,
             paused=self.phase == WorkerPhase.PAUSED,
             batch_complete=prog.complete,
+            awaiting_bread_change=self._is_awaiting_bread_change(),
             alerts=tuple(sorted(self.alerts)),
             diagnostics=diag,
             pilot_collection=self.decision_policy.pilot_collection,
@@ -4650,9 +4748,13 @@ def run_worker_mode(
         negative_session=negative_session,
         on_negative_recorded=_on_negative_recorded,
     )
-    # Zero-scan live flow: auto-load the first incomplete scheduled task on launch so the
-    # worker immediately sees the bread product + condition and can squeeze right away.
-    if schedule is not None and controller.session.active_task is None:
+    # Zero-scan live flow: auto-load the first incomplete scheduled task on launch (or advance
+    # past a completed prior task) so the worker immediately sees the bread product + condition.
+    # If no valid assigned schedule exists, stay blocked with a clear supervisor message.
+    if controller._has_valid_schedule() and (
+        controller.session.active_task is None
+        or (controller.session.progress().complete and not controller.shift_complete())
+    ):
         controller.select_next_task(now=time.monotonic())
     controller.diagnostics.update(
         {
