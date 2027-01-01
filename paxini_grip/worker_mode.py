@@ -4434,6 +4434,10 @@ def _frame_from_workers(
     )
 
 
+def _is_windows_platform() -> bool:
+    return sys.platform == "win32"
+
+
 def run_worker_mode(
     *,
     lang: Optional[str] = None,
@@ -4483,6 +4487,7 @@ def run_worker_mode(
         _connect_or_spawn_rerun,
         _import_rerun,
         _require_rerun_executable,
+        _safe_detach_rerun,
         compute_contact_metrics,
         compute_dome_normals,
         detect_low_ram_windows,
@@ -4847,7 +4852,7 @@ def run_worker_mode(
     viewer_listen_url = "rerun+http://127.0.0.1:9876/proxy"
     viewer_restarted_event = threading.Event()
     use_windows_supervisor = (
-        sys.platform == "win32"
+        _is_windows_platform()
         and bool(spawn)
         and not os.environ.get("PYTEST_CURRENT_TEST")
         and os.environ.get("PAXINI_DISABLE_VIEWER_SUPERVISOR", "").strip().lower() not in ("1", "true", "yes")
@@ -4864,6 +4869,7 @@ def run_worker_mode(
                 min_uptime_before_soft_recycle_s=45.0 if low_ram_win else 90.0,
                 is_busy=lambda: controller.phase == WorkerPhase.PINCHING,
                 on_viewer_restarted=lambda _url: viewer_restarted_event.set(),
+                log_path=paths.logs_dir / "rerun_supervisor.log",
             )
             if viewer_supervisor.start(rr, WORKER_RERUN_APP_ID):
                 viewer_listen_url = viewer_supervisor.viewer_url
@@ -4874,14 +4880,38 @@ def run_worker_mode(
                     flush=True,
                 )
             else:
+                viewer_supervisor.close()
                 viewer_supervisor = None
+                _safe_detach_rerun(rr)
         except Exception as exc:
             print(f"[worker] Rerun supervisor fallback to standard spawn ({type(exc).__name__}: {exc})", flush=True)
             if viewer_supervisor is not None:
                 viewer_supervisor.close()
                 viewer_supervisor = None
+            _safe_detach_rerun(rr)
+    viz_enabled = True
     if viewer_supervisor is None:
-        _connect_or_spawn_rerun(rr, WORKER_RERUN_APP_ID, spawn=spawn, no_viewer=False)
+        try:
+            _connect_or_spawn_rerun(rr, WORKER_RERUN_APP_ID, spawn=spawn, no_viewer=False)
+        except Exception as exc:
+            viz_enabled = False
+            msg = (
+                f"[worker] Rerun viewer connection failed ({type(exc).__name__}: {exc}); "
+                "continuing with logging disabled so tactile collection is unaffected."
+            )
+            print(msg, flush=True)
+            try:
+                paths.logs_dir.mkdir(parents=True, exist_ok=True)
+                ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                with (paths.logs_dir / "rerun_supervisor.log").open("a", encoding="utf-8") as fh:
+                    fh.write(f"{ts} {msg}\n")
+            except Exception:
+                pass
+            _safe_detach_rerun(rr)
+            try:
+                rr.init(WORKER_RERUN_APP_ID, spawn=False, default_enabled=False)
+            except Exception:
+                pass
 
     hud = WorkerRerunHud(
         rr,
@@ -5070,7 +5100,7 @@ def run_worker_mode(
                                 reading = None
                             else:
                                 reading = controller.process_frame(frame, now)
-                            if now - last_viz_t >= 1.0 / viz_hz:
+                            if viz_enabled and (now - last_viz_t >= 1.0 / viz_hz):
                                 last_viz_t = now
                                 viz_forces = reading.calibrated_forces_n if reading is not None else frame.forces_n
                                 viz_taxels = (
