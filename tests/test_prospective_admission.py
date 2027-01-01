@@ -3,6 +3,7 @@ Deterministic Partition Policy, Per-Recording Ingestion QC & Isolated Staging Fi
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -40,18 +41,38 @@ from paxini_grip.prospective_admission import (
     ProspectivePartition,
     RevisionValidationError,
     StagingIsolationError,
-    admit_prospective_cohort,
+    admit_prospective_cohort as _admit_prospective_cohort,
     discover_shift_episodes,
     extract_specimen_identity,
     load_historical_split_index,
     load_registry_state,
     validate_manifest_revision,
 )
-from paxini_grip.task_training import load_task_samples_from_dataset_dirs
+from paxini_grip.task_training import (
+    load_task_samples_from_dataset_dirs as _load_task_samples_from_dataset_dirs,
+)
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from scripts.clp_staging_fixture import (
     FOUR_SENSOR_FINGERS,
     generate_staging_fixture,
     synthesize_tactile_episode,
+)
+
+# Existing prospective admission tests exercise post-confirmation admission, split locking,
+# QC, lineage, and anti-leakage invariants; fail-closed default quarantine is verified in
+# tests/test_pr42_pipeline_integration_fixes.py.
+_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
+    confirmed=True,
+    confirmed_by="unit_test_reviewer",
+    confirmed_at_utc="2027-01-01T00:00:00+00:00",
+    verification_evidence="unit_test_prospective_admission",
+    allow_all_in_scope=True,
+)
+admit_prospective_cohort = functools.partial(
+    _admit_prospective_cohort, worker_compatibility=_TEST_WORKER_COMPAT
+)
+load_task_samples_from_dataset_dirs = functools.partial(
+    _load_task_samples_from_dataset_dirs, worker_compatibility=_TEST_WORKER_COMPAT
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

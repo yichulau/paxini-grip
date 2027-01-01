@@ -23,6 +23,7 @@ Covers:
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import json
@@ -45,6 +46,10 @@ from paxini_grip.hf_sync import (
     push_shift_dataset,
 )
 from paxini_grip.task_classifiers import TaskScopedClassifier
+from paxini_grip.worker_compatibility import (
+    WORKER_COMPATIBILITY_CONFIRMATION_SCHEMA,
+    WorkerCompatibilityConfirmation,
+)
 from paxini_grip.worker_lifecycle import WorkerPaths, provision_worker
 from paxini_grip.worker_mode import (
     CapturedPinch,
@@ -52,7 +57,35 @@ from paxini_grip.worker_mode import (
     WorkerDatasetSink,
     sync_worker_pending_shifts,
 )
-from scripts.continuous_train import run_continuous_training
+from scripts.continuous_train import run_continuous_training as _run_continuous_training
+
+_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
+    confirmed=True,
+    confirmed_by="unit_test_reviewer",
+    confirmed_at_utc="2027-01-01T00:00:00+00:00",
+    verification_evidence="unit_test_worker_e2e_public_dataset_training",
+    allow_all_in_scope=True,
+)
+run_continuous_training = functools.partial(
+    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
+)
+
+
+def _write_test_compat_confirmation(path: Path) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "schema": WORKER_COMPATIBILITY_CONFIRMATION_SCHEMA,
+                "confirmed": True,
+                "confirmed_by": "unit_test_reviewer",
+                "confirmed_at_utc": "2027-01-01T00:00:00+00:00",
+                "verification_evidence": "unit_test_worker_e2e_public_dataset_training",
+                "allow_all_in_scope": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_GEN3_MODEL = REPO_ROOT / "models" / "paper_bag_tacnet.npz"
@@ -466,6 +499,7 @@ def test_e2e_worker_sink_public_dataset_lightsail_sync_and_scheduled_task_traini
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
+        worker_compatibility=_TEST_WORKER_COMPAT,
     )
     assert sync_state["sync_mode"] == "public_hf_synced"
     assert sync_state["hf_status"] == "ok"
@@ -489,6 +523,7 @@ def test_e2e_worker_sink_public_dataset_lightsail_sync_and_scheduled_task_traini
     # 6. Run scheduled trainer (deploy/paxini_trainer.py) -> trains freshness candidate in collection-only mode!
     import sys
 
+    compat_json = _write_test_compat_confirmation(tmp_path / "test_worker_compat.json")
     rc = trainer_mod.run_scheduled_trainer(
         repo_dir=REPO_ROOT,
         venv_python=Path(sys.executable),
@@ -497,6 +532,7 @@ def test_e2e_worker_sink_public_dataset_lightsail_sync_and_scheduled_task_traini
         specimen_trigger=100,
         pilot_collection_only=True,
         hf_push_enabled=False,
+        worker_compatibility_confirmation_path=compat_json,
     )
     assert rc == 0
 
@@ -764,6 +800,7 @@ def test_first_deployment_lightsail_sync_triggers_tasks_when_legacy_hash_unchang
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
+        worker_compatibility=_TEST_WORKER_COMPAT,
     )
 
     # Pre-populate trainer_state.json as if legacy trainer already saw this exact dataset_hash
@@ -786,6 +823,7 @@ def test_first_deployment_lightsail_sync_triggers_tasks_when_legacy_hash_unchang
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
+        worker_compatibility=_TEST_WORKER_COMPAT,
     )
     assert second_sync["dataset_changed"] is False
     assert second_sync["retrain_trigger_ready"] is False
@@ -877,6 +915,7 @@ def test_cross_archive_undo_tombstone_and_out_of_order_hash_correction_in_data_s
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
+        worker_compatibility=_TEST_WORKER_COMPAT,
     )
     assert sync1["task_data_gates"]["freshness"]["passed"] is True
     assert sync1["task_data_gates"]["freshness"]["unique_specimens_by_class"] == {
@@ -940,6 +979,7 @@ def test_cross_archive_undo_tombstone_and_out_of_order_hash_correction_in_data_s
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
+        worker_compatibility=_TEST_WORKER_COMPAT,
     )
     # Undo tombstoned CA-F-05 across archives & out-of-order correction flipped CA-F-04 to stale!
     assert "CA-F-05" not in sync2["all_specimens"]
@@ -972,6 +1012,7 @@ def test_cross_archive_undo_tombstone_and_out_of_order_hash_correction_in_data_s
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
+        worker_compatibility=_TEST_WORKER_COMPAT,
     )
     assert sync3["task_data_gates"]["freshness"]["unique_specimens_by_class"] == {
         "verified_fresh": 4,

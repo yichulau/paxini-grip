@@ -14,6 +14,7 @@ from paxini_grip.dataset_audit import (
     render_audit_markdown,
     run_incremental_audit,
 )
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 
 
 def _make_npz_bytes(n_frames: int = 30, n_fingers: int = 4, peak_fz: float = 3.0) -> bytes:
@@ -261,12 +262,20 @@ def test_incremental_audit_caches_and_computes_deltas(tmp_path: Path):
         ],
     )
 
-    # Run 1: scans 1 zip
+    # Run 1: scans 1 zip (with explicit compatibility confirmation for test batches B1/B2)
+    test_compat = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_reviewer_test",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="unit_test_dataset_audit",
+        allowed_batch_ids=frozenset({"b1", "b2"}),
+    )
     r1 = run_incremental_audit(
         snapshot_dir=snap,
         revision="rev_aaa",
         state_file=state_file,
         training_cutoff_packed_at="2026-12-30T07:05:07.558+00:00",
+        worker_compatibility=test_compat,
     )
     assert r1["sync_stats"]["newly_scanned_zips"] == 1
     assert r1["sync_stats"]["reused_cached_zips"] == 0
@@ -322,6 +331,7 @@ def test_incremental_audit_caches_and_computes_deltas(tmp_path: Path):
         revision="rev_bbb",
         state_file=state_file,
         training_cutoff_packed_at="2026-12-30T07:05:07.558+00:00",
+        worker_compatibility=test_compat,
     )
     assert r2["sync_stats"]["newly_scanned_zips"] == 1
     assert r2["sync_stats"]["reused_cached_zips"] == 1

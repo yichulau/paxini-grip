@@ -88,7 +88,10 @@ def staging_bundle(tmp_path_factory: pytest.TempPathFactory):
     manifest_path = build_staging_prospective_manifest(root, seed=1337)
     loaded = load_prospective_manifest(manifest_path)
     all_eps = loaded["episodes"]
-    train_bread, train_neg, train_audit = select_eligible_train_episodes(all_eps)
+    train_bread, train_neg, train_audit = select_eligible_train_episodes(
+        all_eps,
+        allow_staging_synthetic_fixture=True,
+    )
     dev_bread, dev_neg, dev_audit = select_eligible_dev_val_episodes(all_eps)
     return {
         "root": root,

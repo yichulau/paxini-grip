@@ -40,6 +40,7 @@ from paxini_grip.tacnet_v2 import (
     extract_spatial_from_taxels,
 )
 from paxini_grip.task_training import load_task_samples_from_dataset_dirs
+from paxini_grip.worker_compatibility import load_worker_compatibility_confirmation
 
 
 def _fit_temperature(logits: np.ndarray, y: np.ndarray) -> float:
@@ -251,6 +252,12 @@ def main() -> int:
     parser.add_argument("--swa-start", type=int, default=110)
     parser.add_argument("--generation", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--worker-compatibility-confirmation",
+        type=Path,
+        default=None,
+        help="Optional external paxini_worker_compatibility_confirmation_v1 JSON file for prospective worker recordings.",
+    )
     args = parser.parse_args()
 
     import torch
@@ -282,7 +289,16 @@ def main() -> int:
             for mp in sorted(out_d.rglob("manifest.json")):
                 ds_dirs.append(mp.parent)
 
-        samples, _ = load_task_samples_from_dataset_dirs(ds_dirs, allow_non_physical_provenance=False)
+        compat_conf = (
+            load_worker_compatibility_confirmation(args.worker_compatibility_confirmation)
+            if args.worker_compatibility_confirmation is not None
+            else None
+        )
+        samples, _ = load_task_samples_from_dataset_dirs(
+            ds_dirs,
+            allow_non_physical_provenance=False,
+            worker_compatibility=compat_conf,
+        )
         ds_dirs_sorted = sorted(
             ds_dirs,
             key=lambda d: (d / "manifest.json").stat().st_size if (d / "manifest.json").exists() else 0,

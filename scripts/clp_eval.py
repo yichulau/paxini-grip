@@ -70,6 +70,10 @@ from paxini_grip.clp_evaluator import (
     select_eligible_train_episodes,
     verify_collection_only_isolation,
 )
+from paxini_grip.worker_compatibility import (
+    WorkerCompatibilityConfirmation,
+    load_worker_compatibility_confirmation,
+)
 
 DEFAULT_REGISTRY_PATH = Path("clp_model_registry.json")
 _STAGING_FILENAME_TOKENS: Tuple[str, ...] = ("staging", "self_test", "selftest")
@@ -261,7 +265,7 @@ def build_staging_prospective_manifest(
         finger_names: Sequence[str],
         is_negative: bool = False,
         derived_view: str = "",
-        source_provenance: str = "original_physical",
+        source_provenance: str = "synthetic_fixture",
     ) -> None:
         nonlocal ep_counter
         ep_counter += 1
@@ -403,6 +407,7 @@ def build_staging_prospective_manifest(
         manifest_path,
         {
             "schema": "paxini_prospective_manifest_v1",
+            "is_staging": True,
             "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "notes": "Staging self-test manifest with TRAINING, DEVELOPMENT_VALIDATION, and LOCKED_FINAL_EVALUATION.",
             "episodes": records,
@@ -546,7 +551,9 @@ def run_self_test_staging(
         forb_hashes = loaded.get("forbidden_holdout_sha256s")
 
         train_bread, train_neg, train_audit = select_eligible_train_episodes(
-            all_eps, forbidden_sha256s=forb_hashes
+            all_eps,
+            forbidden_sha256s=forb_hashes,
+            allow_staging_synthetic_fixture=True,
         )
         dev_bread, dev_neg, dev_audit = select_eligible_dev_val_episodes(
             all_eps, forbidden_sha256s=forb_hashes
@@ -766,10 +773,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run end-to-end staging self-test (valid + shuffled inferior candidate, verifies rejection and outputs Bahasa Indonesia tasks).",
     )
+    ap.add_argument(
+        "--worker-compatibility-confirmation",
+        type=Path,
+        default=None,
+        help="Optional external paxini_worker_compatibility_confirmation_v1 JSON file for prospective worker training data.",
+    )
     return ap
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
+) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -808,8 +825,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     loaded = load_prospective_manifest(args.manifest, shifts_dirs=args.shifts_dir)
     all_eps = loaded["episodes"]
     forb_hashes = loaded.get("forbidden_holdout_sha256s")
+    compat_conf = (
+        worker_compatibility
+        if worker_compatibility is not None
+        else (
+            load_worker_compatibility_confirmation(args.worker_compatibility_confirmation)
+            if args.worker_compatibility_confirmation is not None
+            else None
+        )
+    )
+    is_staging_manifest = bool((loaded.get("manifest_meta") or {}).get("is_staging", False))
     train_bread, train_neg, train_audit = select_eligible_train_episodes(
-        all_eps, forbidden_sha256s=forb_hashes
+        all_eps,
+        forbidden_sha256s=forb_hashes,
+        worker_compatibility=compat_conf,
+        allow_staging_synthetic_fixture=is_staging_manifest,
     )
     dev_bread, dev_neg, dev_audit = select_eligible_dev_val_episodes(
         all_eps, forbidden_sha256s=forb_hashes

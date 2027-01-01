@@ -40,6 +40,7 @@ from .worker_collection_schema import (
     evaluate_training_eligibility_by_task,
     upgrade_legacy_record,
 )
+from .worker_compatibility import WorkerCompatibilityConfirmation
 
 AUDIT_STATE_SCHEMA = "paxini_dataset_audit_state_v2"
 AUDIT_REPORT_SCHEMA = "paxini_dataset_audit_report_v1"
@@ -593,6 +594,7 @@ def run_incremental_audit(
     verify_npz: bool = True,
     training_cutoff_packed_at: Optional[str] = "2026-12-30T07:05:07.558+00:00",
     handoff_claims: Optional[Mapping[str, Any]] = None,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Run an incremental sync + full integrity audit and return the structured report dict."""
     resolved_revision = revision or ""
@@ -846,10 +848,21 @@ def run_incremental_audit(
                 "training_eligible": winner["qc_status"] in ("GOLD", "SILVER"),
             },
             "recorded_at_utc": winner["recorded_at_utc"],
+            "session_id": winner["session_id"],
+            "source_archive": winner["rel_zip"],
         }
         try:
-            up = upgrade_legacy_record(synthetic_meta, trust_legacy_provenance=False)
-            em = evaluate_training_eligibility_by_task(up, trust_legacy_missing=False, allow_non_physical=False)
+            up = upgrade_legacy_record(
+                synthetic_meta,
+                trust_legacy_provenance=False,
+                worker_compatibility=worker_compatibility,
+            )
+            em = evaluate_training_eligibility_by_task(
+                up,
+                trust_legacy_missing=False,
+                allow_non_physical=False,
+                worker_compatibility=worker_compatibility,
+            )
             elig_prod = bool(em["product_identity"]["eligible"])
             elig_fresh = bool(em["freshness"]["eligible"])
             joint_key = f"{up.get('product_identity')}|{up.get('freshness')}"

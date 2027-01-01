@@ -93,6 +93,10 @@ from .tacnet_v2 import (
     is_tacnet_v2_checkpoint,
     load_tactile_model,
 )
+from .worker_compatibility import (
+    WorkerCompatibilityConfirmation,
+    evaluate_prospective_worker_compatibility,
+)
 from .worker_mode import (
     DECISION_MODE_EXPERIMENTAL,
     PredictionDecisionPolicy,
@@ -751,6 +755,8 @@ def select_eligible_train_episodes(
     all_episodes: Sequence[Mapping[str, Any]],
     *,
     forbidden_sha256s: Optional[Iterable[str]] = None,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
+    allow_staging_synthetic_fixture: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Filter a manifest strictly to eligible TRAINING episodes (never DEV_VAL or LOCKED_FINAL_EVAL)."""
     forb_set = _collect_holdout_hashes_from_records(all_episodes, extra_hashes=forbidden_sha256s)
@@ -758,6 +764,7 @@ def select_eligible_train_episodes(
     tr_neg: List[Dict[str, Any]] = []
     excluded_locked = 0
     excluded_dev_val = 0
+    excluded_unconfirmed_compat = 0
     excluded_other = 0
 
     for rec in all_episodes:
@@ -772,6 +779,15 @@ def select_eligible_train_episodes(
             excluded_dev_val += 1
             continue
         if any(tok in ELIGIBLE_TRAIN_SPLIT_TOKENS for tok in tokens):
+            compat_ok, _ = evaluate_prospective_worker_compatibility(
+                rec,
+                trust_legacy_historical=False,
+                allow_staging_synthetic_fixture=bool(allow_staging_synthetic_fixture),
+                confirmation=worker_compatibility,
+            )
+            if not compat_ok:
+                excluded_unconfirmed_compat += 1
+                continue
             item = dict(rec)
             if _is_negative_record(item):
                 tr_neg.append(item)
@@ -786,6 +802,7 @@ def select_eligible_train_episodes(
         "eligible_train_negatives": len(tr_neg),
         "excluded_locked_holdout": excluded_locked,
         "excluded_dev_val": excluded_dev_val,
+        "excluded_unconfirmed_worker_compatibility": excluded_unconfirmed_compat,
         "excluded_other": excluded_other,
     }
     return tr_bread, tr_neg, audit

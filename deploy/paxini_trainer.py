@@ -111,6 +111,7 @@ def run_scheduled_trainer(
     pilot_collection_only: Optional[bool] = None,
     hf_push_enabled: Optional[bool] = None,
     private_model_repo: Optional[str] = None,
+    worker_compatibility_confirmation_path: Optional[Path] = None,
 ) -> int:
     """Run one scheduled trainer check & invocation cycle against ``sync_state.json``."""
     rdir = Path(repo_dir) if repo_dir is not None else Path(os.environ.get("PAXINI_REPO_DIR", "/opt/paxini-grip"))
@@ -288,6 +289,8 @@ def run_scheduled_trainer(
         cmd.append("--pilot-collection-only")
     if tasks_only:
         cmd.append("--tasks-only")
+    if worker_compatibility_confirmation_path is not None:
+        cmd.extend(["--worker-compatibility-confirmation", str(worker_compatibility_confirmation_path)])
 
     # Hard guardrail: NEVER push in collection-only pilot mode, NEVER push to public repos
     can_push_hf = (

@@ -99,6 +99,10 @@ from paxini_grip.task_training import (
     load_task_samples_from_dataset_dirs,
     run_task_scoped_training_suite,
 )
+from paxini_grip.worker_compatibility import (
+    WorkerCompatibilityConfirmation,
+    load_worker_compatibility_confirmation,
+)
 from paxini_grip.validation import (
     BENCHMARK_ROLE_HISTORICAL_REFERENCE,
     BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
@@ -1233,6 +1237,7 @@ def run_continuous_training(
     task_models_root: Optional[Path] = None,
     task_report_md_path: Optional[Path] = None,
     task_summary_json_path: Optional[Path] = None,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Execute one full nightly factory continuous-training & hardened No-Regression Gate cycle."""
     if benchmark_role not in VALID_BENCHMARK_ROLES:
@@ -1331,6 +1336,7 @@ def run_continuous_training(
                 dataset_dirs,
                 trusted_legacy_base_dirs=trusted_legacy_base_dirs,
                 allow_non_physical_provenance=bool(allow_non_physical_provenance),
+                worker_compatibility=worker_compatibility,
             )
             task_fp = str(ingestion_summary.get("task_dataset_fingerprint") or "")
             task_list = tuple(str(t).strip() for t in tasks if str(t).strip()) or CANONICAL_TASK_NAMES
@@ -1384,6 +1390,7 @@ def run_continuous_training(
                 manual_override_nonprod=manual_override_nonprod,
                 override_reason=override_reason,
                 code_commit=get_git_commit_sha(Path(__file__).resolve().parents[1]),
+                worker_compatibility=worker_compatibility,
             )
             task_dicts: Dict[str, Dict[str, Any]] = {}
             for tname, tobj in task_objs.items():
@@ -1540,6 +1547,7 @@ def run_continuous_training(
             allowed_labels=effective_allowed_labels,
             reject_mixed_condition_labels=True,
             reject_condition_labels=prod_is_product_classifier,
+            worker_compatibility=worker_compatibility,
         )
         items, merged_manifest = _load_tensors_from_bundle(
             merged_zip,
@@ -2258,6 +2266,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--task-models-root", type=Path, default=None, help="root directory for tasks/<task>/ candidate artifacts and registries")
     p.add_argument("--task-report-md", type=Path, default=None, help="Markdown report path for task-scoped candidates")
     p.add_argument("--task-summary-json", type=Path, default=None, help="JSON summary path for task-scoped candidates")
+    p.add_argument(
+        "--worker-compatibility-confirmation",
+        type=Path,
+        default=None,
+        help="Optional external paxini_worker_compatibility_confirmation_v1 JSON file confirming compatibility for scoped prospective worker recordings",
+    )
     return p
 
 
@@ -2326,6 +2340,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else tuple(d.strip() for d in raw_dims.split(",") if d.strip())
     )
     requested_tasks = tuple(t.strip() for t in str(args.tasks or "").split(",") if t.strip()) or CANONICAL_TASK_NAMES
+    compat_conf = (
+        load_worker_compatibility_confirmation(args.worker_compatibility_confirmation)
+        if args.worker_compatibility_confirmation is not None
+        else None
+    )
     res = run_continuous_training(
         prod_model_path=args.prod_model,
         state_dir=args.state_dir,
@@ -2359,6 +2378,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         task_models_root=args.task_models_root,
         task_report_md_path=args.task_report_md,
         task_summary_json_path=args.task_summary_json,
+        worker_compatibility=compat_conf,
     )
     if res.get("skipped_duplicate"):
         print("\n=== Continuous Training Skipped (Duplicate Dataset) ===")

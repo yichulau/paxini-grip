@@ -66,6 +66,11 @@ from .task_schema import (
     validate_label_source,
     validate_physical_properties,
 )
+from .worker_compatibility import (
+    PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED,
+    WorkerCompatibilityConfirmation,
+    evaluate_prospective_worker_compatibility,
+)
 
 WORKER_COLLECTION_SCHEMA_ID = "paxini_worker_collection_v2"
 WORKER_COLLECTION_SCHEMA_VERSION = "2.0.0"
@@ -261,6 +266,7 @@ def evaluate_training_eligibility_by_task(
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
     trust_legacy_missing: bool = False,
     allow_non_physical: bool = False,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Compute structured per-task training eligibility for every registered task.
 
@@ -324,9 +330,12 @@ def evaluate_training_eligibility_by_task(
             if blocker not in common_blockers:
                 common_blockers.append(blocker)
 
-    # 2. Exclusion / undo / invalidation / QC checks (fail-closed)
+    # 2. Exclusion / undo / invalidation / trust_tier / QC checks (fail-closed)
     if bool(record.get("excluded_from_training", False)):
         common_blockers.append("excluded_from_training")
+    raw_trust_tier = str(record.get("trust_tier") or "").strip().upper()
+    if raw_trust_tier in ("UNVERIFIED", "BRONZE", "REJECTED", "INVALID", "REVIEW"):
+        common_blockers.append(f"trust_tier:{raw_trust_tier}")
     gt_status = str(record.get("ground_truth_status") or "").strip().lower()
     if gt_status in ("undone", "invalidated"):
         common_blockers.append(f"ground_truth_status:{gt_status}")
@@ -383,6 +392,18 @@ def evaluate_training_eligibility_by_task(
     # 6. Physical specimen ID presence check
     if not str(record.get("physical_specimen_id") or "").strip():
         common_blockers.append("missing_physical_specimen_id")
+
+    # 7. Prospective worker compatibility quarantine guard (fail-closed by default;
+    #    previously authorised historical TRAIN and legacy v1 archives pass automatically;
+    #    new prospective worker recordings require explicit out-of-band confirmation).
+    compat_ok, compat_reason = evaluate_prospective_worker_compatibility(
+        record,
+        trust_legacy_historical=bool(trust_legacy_missing),
+        allow_staging_synthetic_fixture=bool(allow_non_physical),
+        confirmation=worker_compatibility,
+    )
+    if not compat_ok:
+        common_blockers.append(compat_reason or PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED)
 
     # Per-task label validation
     out: Dict[str, Dict[str, Any]] = {}
@@ -468,6 +489,7 @@ def build_worker_collection_record(
     extra_task_labels: Optional[Mapping[str, Optional[str]]] = None,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
     allow_non_physical: bool = False,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Build and validate a canonical v2.0.0 13-field worker collection record."""
     spec_id = str(physical_specimen_id or "").strip()
@@ -600,6 +622,7 @@ def build_worker_collection_record(
         record,
         registry=registry,
         allow_non_physical=allow_non_physical,
+        worker_compatibility=worker_compatibility,
     )
     return record
 
@@ -614,6 +637,7 @@ def apply_label_correction(
     label_source: str = "qa_supervisor",
     timestamp_utc: Optional[str] = None,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Return a new record with an append-only label correction applied safely.
 
@@ -714,6 +738,7 @@ def apply_label_correction(
     updated["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
         updated,
         registry=registry,
+        worker_compatibility=worker_compatibility,
     )
     return updated
 
@@ -723,6 +748,7 @@ def validate_worker_collection_record(
     *,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
     allow_non_physical: bool = False,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> List[str]:
     """Validate a canonical v2.0.0 worker collection record; return list of errors (empty == valid)."""
     errors: List[str] = []
@@ -872,6 +898,7 @@ def validate_worker_collection_record(
             record,
             registry=registry,
             allow_non_physical=allow_non_physical,
+            worker_compatibility=worker_compatibility,
         )
         for tname in registry.list_tasks():
             if tname not in elig or not isinstance(elig[tname], Mapping):
@@ -902,6 +929,7 @@ def upgrade_legacy_record(
     default_operator_pseudonym: str = "op_legacy_unknown",
     default_device_pseudonym: str = "dev_legacy_unknown",
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Deterministically upgrade a legacy v1 recording (or pass through v2.0.0) into v2.0.0.
 
@@ -927,6 +955,7 @@ def upgrade_legacy_record(
             out,
             registry=registry,
             trust_legacy_missing=trust_legacy_provenance,
+            worker_compatibility=worker_compatibility,
         )
         return out
 
@@ -940,6 +969,8 @@ def upgrade_legacy_record(
         out = copy.deepcopy(dict(embedded))
         if "excluded_from_training" in m:
             out["excluded_from_training"] = bool(m["excluded_from_training"])
+        if m.get("trust_tier") is not None and str(m.get("trust_tier")).strip():
+            out["trust_tier"] = str(m["trust_tier"]).strip().upper()
         if m.get("ground_truth_status") is not None:
             out["ground_truth_status"] = str(m["ground_truth_status"])
         if isinstance(m.get("data_quality_status"), Mapping):
@@ -1014,6 +1045,7 @@ def upgrade_legacy_record(
             out,
             registry=registry,
             trust_legacy_missing=trust_legacy_provenance,
+            worker_compatibility=worker_compatibility,
         )
         return out
 
@@ -1040,7 +1072,8 @@ def upgrade_legacy_record(
     # 10. Label source (enforce anti-inference guard even on legacy imports!)
     raw_tier = str(m.get("trust_tier") or "").strip().upper()
     raw_src = m.get("label_source") or m.get("ground_truth_source") or m.get("label_provenance")
-    is_unverified = raw_tier == "UNVERIFIED" or bool(m.get("excluded_from_training", False))
+    is_explicit_excluded = bool(m.get("excluded_from_training", False))
+    is_unverified = raw_tier == "UNVERIFIED" or is_explicit_excluded
 
     if raw_src is not None and str(raw_src).strip():
         # Strictly reject model_prediction / inferred even in legacy payloads
@@ -1049,8 +1082,11 @@ def upgrade_legacy_record(
         label_source = "unlabelled" if is_unverified else "legacy_import"
 
     # 3-4. Strict validation of explicit orthogonal fields + deterministic routing of flat legacy fields
-    # Preserve verified product_identity & freshness metadata even on QC-degraded recordings
-    # (excluded_from_training=True keeps training_eligibility_by_task[*]["eligible"] == False!).
+    # Preserve verified product_identity & freshness metadata on explicitly excluded QC-degraded
+    # recordings (where excluded_from_training=True guarantees training_eligibility_by_task[*].eligible=False).
+    # For UNVERIFIED-only records (trust_tier="UNVERIFIED" without excluded_from_training=True),
+    # strip labels matching master AND carry trust_tier onto the canonical record so all tasks
+    # remain strictly training-ineligible.
     product_identity: Optional[str] = None
     freshness: Optional[str] = None
     proofing_condition: Optional[str] = None
@@ -1058,7 +1094,8 @@ def upgrade_legacy_record(
     physical_properties = validate_physical_properties(m.get("physical_properties"))
 
     has_verified_source = label_source != "unlabelled" and (
-        not is_unverified or (raw_src is not None and str(raw_src).strip() != "")
+        not is_unverified
+        or (is_explicit_excluded and raw_src is not None and str(raw_src).strip() != "")
     )
     if has_verified_source:
         # (a) Explicit orthogonal fields MUST validate strictly against their own task vocabulary
@@ -1245,6 +1282,8 @@ def upgrade_legacy_record(
         record["data_quality_status"] = dict(m["data_quality_status"])
     if m.get("ground_truth_status") is not None:
         record["ground_truth_status"] = str(m["ground_truth_status"])
+    if raw_tier:
+        record["trust_tier"] = raw_tier
     # Preserve additive v2.1 collection quality / training-eligibility metadata when present
     for opt_key in ADDITIVE_COLLECTION_QUALITY_FIELDS:
         if opt_key in m and m[opt_key] is not None:
@@ -1255,6 +1294,7 @@ def upgrade_legacy_record(
         record,
         registry=registry,
         trust_legacy_missing=trust_legacy_provenance,
+        worker_compatibility=worker_compatibility,
     )
     return record
 
@@ -1264,6 +1304,7 @@ def load_worker_collection_record(
     *,
     trust_legacy_provenance: bool = False,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Load an episode ``_meta.json`` (legacy v1 or canonical v2.0.0) as a canonical v2.0.0 record."""
     p = Path(meta_path)
@@ -1274,4 +1315,5 @@ def load_worker_collection_record(
         raw,
         trust_legacy_provenance=trust_legacy_provenance,
         registry=registry,
+        worker_compatibility=worker_compatibility,
     )

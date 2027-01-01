@@ -92,6 +92,11 @@ from .task_schema import (
     normalize_slug,
     validate_label_source,
 )
+from .worker_compatibility import (
+    PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED,
+    WorkerCompatibilityConfirmation,
+    evaluate_prospective_worker_compatibility,
+)
 from .worker_hardware import DEFAULT_UNLOADED_FORCE_THRESHOLD_N
 
 # ---------------------------------------------------------------------------
@@ -2716,6 +2721,8 @@ def _evaluate_single_episode_qc(
     is_staging: bool,
     historical_index: HistoricalSplitIndex,
     qc_config: QCConfig,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
+    verified_historical_train_shas: Optional[Iterable[str]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[ParsedSpecimenIdentity], List[str], List[str], Dict[str, Any]]:
     """Run all non-duplicate per-recording ingestion QC checks.
 
@@ -2775,6 +2782,39 @@ def _evaluate_single_episode_qc(
         )
     if not prov_ok:
         reasons.append(f"ineligible_provenance:{prov_reason}")
+
+    # 2b. Fail-closed prospective worker compatibility quarantine guard:
+    #     New prospective worker recordings stay quarantined unless compatibility is
+    #     explicitly confirmed out-of-band (never self-attested via QC/GOLD/schedule).
+    ep_shift_for_compat = str(
+        ep.shift_meta.get("shift_id")
+        or ep.manifest_meta.get("shift_id")
+        or meta.get("shift_id")
+        or ""
+    ).strip()
+    staging_repack_train_shas: Optional[Iterable[str]] = verified_historical_train_shas
+    if (
+        staging_repack_train_shas is None
+        and is_staging
+        and _is_staging_payload(ep)
+        and _extract_staging_source_mode(ep) == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK
+    ):
+        staging_repack_train_shas = [
+            sha for sha, bkt in historical_index.hash_to_bucket.items() if bkt == "train"
+        ]
+    compat_ok, compat_reason = evaluate_prospective_worker_compatibility(
+        meta,
+        raw_tactile_sha256=ep.raw_tactile_sha256,
+        active_contact_tactile_sha256=ep.active_contact_tactile_sha256,
+        source_archive=ep.source_archive,
+        shift_id=ep_shift_for_compat or None,
+        trust_legacy_historical=False,
+        allow_staging_synthetic_fixture=bool(is_staging),
+        extra_authorised_historical_train_raw_shas=staging_repack_train_shas,
+        confirmation=worker_compatibility,
+    )
+    if not compat_ok:
+        reasons.append(compat_reason or PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED)
 
     # 3. Domain & ground-truth label validation (rejects predictions-as-ground-truth)
     domain, canon_label, lbl_errors = _resolve_domain_and_label(meta)
@@ -2941,6 +2981,7 @@ def admit_prospective_cohort(
     is_staging: bool = False,
     grouping_level: Optional[str] = None,
     qc_config: Optional[QCConfig] = None,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> AdmissionRunResult:
     """Run idempotent, fail-closed prospective cohort admission and emit a frozen manifest.
 
@@ -3377,6 +3418,7 @@ def admit_prospective_cohort(
             is_staging=bool(is_staging),
             historical_index=historical_index,
             qc_config=cfg,
+            worker_compatibility=worker_compatibility,
         )
         all_reasons = list(dict.fromkeys([*deriv_reasons, *qc_reasons]))
 
@@ -3998,6 +4040,9 @@ def admit_prospective_cohort(
         "dataset_fingerprint": dataset_fp,
         "dataset_fingerprint_12": fp12,
         "canonical_manifest_filename": canonical_manifest_name,
+        "worker_compatibility_confirmation": (
+            worker_compatibility.to_audit_dict() if worker_compatibility is not None else None
+        ),
         "registry_path": str(state.registry_path),
         "historical_guard": {
             "historical_guard_active": hist_guard_active,

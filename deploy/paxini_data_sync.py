@@ -563,6 +563,8 @@ def _inspect_zip_cached(
 
 def _reconcile_across_archives(
     archive_infos: Iterable[Dict[str, Any]],
+    *,
+    worker_compatibility: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Stream-reconcile occurrences and corrections across ALL archives with tombstone & mutation-recency ranking.
 
@@ -830,11 +832,16 @@ def _reconcile_across_archives(
         if not raw_sha:
             ep_meta_for_v2["raw_tactile_sha256"] = hashlib.sha256(fp.encode("utf-8")).hexdigest()
         try:
-            canon = upgrade_legacy_record(ep_meta_for_v2, trust_legacy_provenance=is_baseline_winner)
+            canon = upgrade_legacy_record(
+                ep_meta_for_v2,
+                trust_legacy_provenance=is_baseline_winner,
+                worker_compatibility=worker_compatibility,
+            )
             canon["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
                 canon,
                 trust_legacy_missing=is_baseline_winner,
                 allow_non_physical=False,
+                worker_compatibility=worker_compatibility,
             )
             canon["_is_baseline"] = bool(is_baseline_winner and not has_worker_occ)
             all_canonical.append(canon)
@@ -866,6 +873,7 @@ def run_data_sync(
     specimen_trigger: Optional[int] = None,
     api_client: Optional[Any] = None,
     token: Optional[str] = None,
+    worker_compatibility: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Execute one sync + inspection + cross-archive reconciliation + trigger evaluation pass."""
     vdir = Path(var_dir) if var_dir is not None else Path(os.environ.get("PAXINI_VAR_DIR", "/var/lib/paxini"))
@@ -1082,7 +1090,7 @@ def run_data_sync(
             valid_archive_meta.append((zp, is_baseline, zsha, int(info.get("size_bytes", size_b))))
             yield info
 
-    rec_res = _reconcile_across_archives(_iter_valid_archives())
+    rec_res = _reconcile_across_archives(_iter_valid_archives(), worker_compatibility=worker_compatibility)
     all_specimens: Set[str] = rec_res["all_specimens"]
     baseline_specimens: Set[str] = rec_res["baseline_specimens"]
     all_ep_fps: Set[str] = rec_res["all_ep_fps"]
