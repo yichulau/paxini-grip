@@ -5,6 +5,7 @@ on:
     paths:
       - "paxini_grip/**"
       - "packaging/windows/**"
+      - "scripts/verify_repo.py"
       - "tests/**"
       - "pyproject.toml"
       - ".github/workflows/build-windows-installer.yml"
@@ -21,6 +22,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tests:
+    name: Windows Policy Lint, Syntax & Pytest (xdist)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository (shallow for fast test runs)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12 (with pip cache keyed on pyproject.toml)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install project + test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,game,factory,parquet]" pypdf requests scipy
+
+      - name: Run full Windows verification gate (policy lint + syntax + CLI + xdist pytest)
+        shell: pwsh
+        run: |
+          python scripts/verify_repo.py --pytest-args "-n auto --dist loadfile"
+
   build-and-verify-windows:
     name: Windows x64 Standalone .exe Build & Clean-Env Verification
     runs-on: windows-latest
@@ -31,17 +60,16 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Python 3.12 (for test suite & build orchestration)
+      - name: Set up Python 3.12 (stdlib-only installer build & clean-env verifier)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
 
-      - name: Install project + test dependencies
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,game,factory,parquet]" pypdf requests scipy
+      - name: Cache pinned python-build-standalone runtime archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/paxini-pbs-cache
+          key: pbs-win64-20261215-b5bd28026fac
 
       - name: Ensure Inno Setup 6 (ISCC.exe) is installed
         shell: pwsh
@@ -60,15 +88,10 @@ jobs:
           }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /? | Select-Object -First 3
 
-      - name: Run full Windows verification gate (policy lint + syntax + CLI + pytest)
-        shell: pwsh
-        run: |
-          python scripts/verify_repo.py
-
       - name: Build standalone Windows x64 installer (.exe)
         shell: pwsh
         run: |
-          python packaging/windows/build_standalone_windows.py --out dist/windows-standalone
+          python packaging/windows/build_standalone_windows.py --out dist/windows-standalone --cache-dir "$env:RUNNER_TEMP\paxini-pbs-cache"
 
       - name: Clean-environment silent install, verification & silent uninstall
         shell: pwsh
@@ -107,7 +130,8 @@ jobs:
             '| **PrivilegesRequired** | `lowest` (zero UAC admin prompt) |'
             '| **Install Dir** | `%LOCALAPPDATA%\Programs\Paxini Grip` |'
             '| **Collection-Only Locks** | `PAXINI_PILOT_COLLECTION_ONLY=1`, `PAXINI_DISABLE_ONLINE_LEARNING=1`, `PAXINI_ALLOW_AUTO_PROMOTE=0` |'
-            '| **Clean-Env Verification** | Silent install, PE GUI subsystem, `--version`, `--dry-run`, override/tamper resistance, 0 `.py` diffs, full `pytest`, silent uninstall — **PASSED** |'
+            '| **Clean-Env Verification** | Silent install, PE GUI subsystem, `--version`, `--dry-run`, override/tamper resistance, 0 `.py` diffs, silent uninstall — **PASSED** |'
+            '| **Release Gate** | Artifacts are releasable only when `release-gate` (both `tests` and `build-and-verify-windows`) succeeds. |'
           )
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
@@ -129,3 +153,24 @@ jobs:
           path: dist/windows-standalone/work/stage
           if-no-files-found: error
           retention-days: 7
+
+  release-gate:
+    name: Release Gate (Tests + Installer Verified)
+    needs: [tests, build-and-verify-windows]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Confirm both test suite and installer build succeeded
+        shell: bash
+        run: |
+          if [[ "${{ needs.tests.result }}" != "success" || "${{ needs.build-and-verify-windows.result }}" != "success" ]]; then
+            echo "Release gate FAILED: tests=${{ needs.tests.result }}, build-and-verify-windows=${{ needs.build-and-verify-windows.result }}" >&2
+            exit 1
+          fi
+          {
+            echo "## Windows Release Gate: PASSED"
+            echo ""
+            echo "- \`tests\`: **${{ needs.tests.result }}**"
+            echo "- \`build-and-verify-windows\`: **${{ needs.build-and-verify-windows.result }}**"
+            echo "- Installer artifacts (\`paxini-grip-windows-x64-installer\`, \`paxini-grip-windows-x64-stage\`) are verified and releasable."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -663,3 +663,48 @@ def test_windows_installer_auto_uninstall_and_seed_config(tmp_path: Path, monkey
     assert upgraded["schedule_version"] == 2 and upgraded["tasks"][0]["task_id"] == "T201"
     assert upgraded["tasks"][0]["batch_id"] == "B20261229-OPSLAPTO-CROIS-1"
 
+
+def test_windows_ci_workflow_parallel_jobs_and_release_gate():
+    """Windows CI splits tests (xdist) and installer build in parallel, gated by release-gate."""
+    wf_path = REPO_ROOT / ".github" / "workflows" / "build-windows-installer.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        doc = yaml.safe_load(wf_text)
+        jobs = doc["jobs"]
+        assert {"tests", "build-and-verify-windows", "release-gate"} <= set(jobs.keys())
+        # Parallel execution: neither tests nor build-and-verify-windows waits on the other
+        assert "needs" not in jobs["tests"]
+        assert "needs" not in jobs["build-and-verify-windows"]
+        # Preserve build job display name for existing references
+        assert jobs["build-and-verify-windows"]["name"] == "Windows x64 Standalone .exe Build & Clean-Env Verification"
+        # Release gate requires both parallel jobs
+        assert set(jobs["release-gate"]["needs"]) == {"tests", "build-and-verify-windows"}
+        # Shallow checkout + pip cache keyed on pyproject.toml in tests job
+        test_steps = jobs["tests"]["steps"]
+        checkout_step = next(s for s in test_steps if str(s.get("uses", "")).startswith("actions/checkout"))
+        assert checkout_step["with"]["fetch-depth"] == 1
+        setup_py = next(s for s in test_steps if str(s.get("uses", "")).startswith("actions/setup-python"))
+        assert setup_py["with"]["cache"] == "pip"
+        assert setup_py["with"]["cache-dependency-path"] == "pyproject.toml"
+        # Full history preserved in build job for git archive + build number
+        build_steps = jobs["build-and-verify-windows"]["steps"]
+        build_checkout = next(s for s in build_steps if str(s.get("uses", "")).startswith("actions/checkout"))
+        assert build_checkout["with"]["fetch-depth"] == 0
+
+    for needle in (
+        "-n auto --dist loadfile",
+        "cache-dependency-path: pyproject.toml",
+        "fetch-depth: 1",
+        "release-gate:",
+        "needs: [tests, build-and-verify-windows]",
+        "paxini-grip-windows-x64-installer",
+        "paxini-grip-windows-x64-stage",
+    ):
+        assert needle in wf_text, needle
+
