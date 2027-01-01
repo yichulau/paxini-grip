@@ -738,12 +738,31 @@ def detect_low_ram_windows(*, threshold_gib: float = 9.0) -> bool:
     return False
 
 
+def _safe_detach_rerun(rr) -> None:
+    if rr is None:
+        return
+    disconnect = getattr(rr, "disconnect", None)
+    if callable(disconnect):
+        try:
+            disconnect()
+        except Exception:
+            pass
+
+
+def _safe_rr_init(rr, app_id: str, **kwargs) -> None:
+    try:
+        rr.init(app_id, **kwargs)
+    except Exception:
+        _safe_detach_rerun(rr)
+        rr.init(app_id, **kwargs)
+
+
 def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) -> None:
     """Attach to an already-running Rerun viewer on 127.0.0.1:9876, else spawn one."""
     import socket
 
     if no_viewer:
-        rr.init(app_id, spawn=False)
+        _safe_rr_init(rr, app_id, spawn=False)
         return
 
     viewer_listening = False
@@ -755,12 +774,12 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
             viewer_listening = False
 
     if viewer_listening:
-        rr.init(app_id, spawn=False)
+        _safe_rr_init(rr, app_id, spawn=False)
         rr.connect_grpc()
     else:
         ensure_rerun_on_path()
         rerun_exe = _require_rerun_executable()
-        rr.init(app_id, spawn=False)
+        _safe_rr_init(rr, app_id, spawn=False)
         mem_limit = "256MiB" if sys.platform == "win32" else "512MiB"
         srv_limit = "64MiB" if sys.platform == "win32" else "128MiB"
         try:
@@ -941,6 +960,7 @@ class WindowsRerunViewerSupervisor:
 
         self.relay_proc: Any = None
         self.viewer_proc: Any = None
+        self._rr: Any = None
         self.viewer_started_at: float = 0.0
         self.restart_count: int = 0
         self.recycle_count: int = 0
@@ -1007,18 +1027,23 @@ class WindowsRerunViewerSupervisor:
         """Start headless relay, connect SDK, launch DX12 viewer, and start watchdog."""
         import threading
 
-        self.relay_proc = self._spawn_proc(self.relay_cmd(), hidden=True)
-        if not self._wait_ready_fn(self.relay_port, 10.0):
+        self._rr = rr
+        try:
+            self.relay_proc = self._spawn_proc(self.relay_cmd(), hidden=True)
+            if not self._wait_ready_fn(self.relay_port, 10.0):
+                self.close()
+                return False
+            _safe_rr_init(rr, app_id, spawn=False)
+            rr.connect_grpc(self.relay_url)
+            self._launch_viewer()
+            self._thread = threading.Thread(
+                target=self._watch_loop, name="paxini-rerun-supervisor", daemon=True
+            )
+            self._thread.start()
+            return True
+        except Exception:
             self.close()
             return False
-        rr.init(app_id, spawn=False)
-        rr.connect_grpc(self.relay_url)
-        self._launch_viewer()
-        self._thread = threading.Thread(
-            target=self._watch_loop, name="paxini-rerun-supervisor", daemon=True
-        )
-        self._thread.start()
-        return True
 
     def _launch_viewer(self) -> None:
         self.viewer_proc = self._spawn_proc(self.viewer_cmd(), hidden=False)
@@ -1051,7 +1076,19 @@ class WindowsRerunViewerSupervisor:
                 return None
             proc = self.viewer_proc
             if proc is None:
-                return None
+                if self.user_closed or self.restart_count <= 0:
+                    return None
+                try:
+                    self._launch_viewer()
+                except Exception as exc:
+                    self.viewer_proc = None
+                    return f"restart_failed({type(exc).__name__})"
+                if self._on_viewer_restarted is not None:
+                    try:
+                        self._on_viewer_restarted(self.viewer_url)
+                    except Exception:
+                        pass
+                return "restarted_after_crash(retry)"
             rc = proc.poll()
             if rc is not None:
                 if int(rc) == 0:
@@ -1059,7 +1096,11 @@ class WindowsRerunViewerSupervisor:
                     return "user_closed"
                 # Unexpected viewer crash (e.g. DX12 OOM code 102) -> self-heal viewer only!
                 self.restart_count += 1
-                self._launch_viewer()
+                try:
+                    self._launch_viewer()
+                except Exception as exc:
+                    self.viewer_proc = None
+                    return f"restart_failed({type(exc).__name__})"
                 if self._on_viewer_restarted is not None:
                     try:
                         self._on_viewer_restarted(self.viewer_url)
@@ -1079,7 +1120,11 @@ class WindowsRerunViewerSupervisor:
                 self._terminate_proc(proc, timeout_s=3.0)
                 self.recycle_count += 1
                 self.restart_count += 1
-                self._launch_viewer()
+                try:
+                    self._launch_viewer()
+                except Exception as exc:
+                    self.viewer_proc = None
+                    return f"recycle_failed({type(exc).__name__})"
                 if self._on_viewer_restarted is not None:
                     try:
                         self._on_viewer_restarted(self.viewer_url)
@@ -1090,7 +1135,10 @@ class WindowsRerunViewerSupervisor:
 
     def _watch_loop(self) -> None:
         while not self._closing.wait(self.poll_interval_s):
-            event = self.step_once()
+            try:
+                event = self.step_once()
+            except Exception:
+                continue
             if event == "user_closed":
                 return
             if event and (event.startswith("restarted_after_crash") or event.startswith("recycled:")):
@@ -1103,6 +1151,8 @@ class WindowsRerunViewerSupervisor:
     def close(self) -> None:
         self._closing.set()
         with self._lock:
+            _safe_detach_rerun(self._rr)
+            self._rr = None
             self._terminate_proc(self.viewer_proc, timeout_s=2.0)
             self._terminate_proc(self.relay_proc, timeout_s=2.0)
             self.viewer_proc = None
