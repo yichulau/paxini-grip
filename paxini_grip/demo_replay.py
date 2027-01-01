@@ -6,14 +6,16 @@ so ``challenge_runner.run_paper_bag_challenge`` runs its unmodified per-frame co
 detection, tare, episode capture, inference, abstention, audio and Rerun logging on them.
 
 Between episodes the source emits zero-force rest frames (a tared glove at rest) so the
-runner sees a press and a release. Time is virtual: ``clock()`` returns the recorded
-timestamp of the frame the next ``snapshot()`` delivers, so a replay runs faster than real
-time yet the runner sees the recorded 91 Hz timing exactly.
+runner sees a press and a release. By default time is virtual: ``clock()`` returns the
+recorded timestamp of the frame the next ``snapshot()`` delivers, so a replay runs faster
+than real time yet the runner sees the recorded 91 Hz timing exactly. ``realtime=True``
+instead releases each frame at its recorded wall-clock time (for watching it in Rerun).
 """
 from __future__ import annotations
 
 import io
 import json
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,7 +91,9 @@ def select_fingers(ep: ReplayEpisode, names: Sequence[str]) -> ReplayEpisode:
 class RecordedReplayBoard:
     """``_BoardWorker``-compatible source that steps one recorded frame per ``snapshot()``."""
 
-    def __init__(self, episodes: Sequence[ReplayEpisode], *, rest_s: float = 1.0, board_idx: int = 0):
+    def __init__(
+        self, episodes: Sequence[ReplayEpisode], *, rest_s: float = 1.0, board_idx: int = 0, realtime: bool = False
+    ):
         if not episodes:
             raise ValueError("no episodes to replay")
         names = episodes[0].finger_names
@@ -126,7 +130,10 @@ class RecordedReplayBoard:
         self._episodes = list(episodes)
         self._zero_dist = {n: [(0, 0, 0)] * n_pts for n in names}
         self._zero_forces = {n: (0.0, 0.0, 0.0) for n in names}
+        self._last = (dict(self._zero_forces), dict(self._zero_dist))
         self._cursor = 0
+        self.realtime = bool(realtime)
+        self._wall_start: Optional[float] = None
 
     def open(self) -> "RecordedReplayBoard":
         return self
@@ -139,15 +146,23 @@ class RecordedReplayBoard:
         if self._cursor >= len(self._frames):
             self.replay_exhausted = True
             return len(self._frames), dict(self._zero_forces), dict(self._zero_dist)
-        ei, fi, _ = self._frames[self._cursor]
+        ei, fi, t_frame = self._frames[self._cursor]
+        if self.realtime:
+            now = time.monotonic()
+            if self._wall_start is None:
+                self._wall_start = now - t_frame
+            if now - self._wall_start < t_frame:
+                return self._cursor, *self._last
         self._cursor += 1
         if self._cursor >= len(self._frames):
             self.replay_exhausted = True
         if ei < 0:
-            return self._cursor, dict(self._zero_forces), dict(self._zero_dist)
+            self._last = (dict(self._zero_forces), dict(self._zero_dist))
+            return self._cursor, *self._last
         ep = self._episodes[ei]
         forces = {n: tuple(float(v) for v in ep.wrench[fi, k]) for k, n in enumerate(self.modules)}
         dist = {n: [tuple(int(v) for v in p) for p in ep.taxels[fi, k]] for k, n in enumerate(self.modules)}
+        self._last = (forces, dist)
         return self._cursor, forces, dist
 
     def snapshot_faults(self) -> Tuple[str, ...]:

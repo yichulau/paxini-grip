@@ -226,3 +226,11 @@ def test_glove_demo_cli_replay_falls_back_to_gen5(tmp_path, monkeypatch, capsys)
     rows = [json.loads(line) for line in telem.read_text().splitlines()]
     assert len(rows) == 4 and all("compare" in r for r in rows)
     assert np.isfinite([r["confidence_pct"] for r in rows]).all()
+
+
+def test_realtime_replay_waits_for_recorded_frame_times():
+    eps = [select_fingers(e, TWO_FINGER_NAMES) for e in load_fixture_episodes(FIXTURES)[:1]]
+    board = RecordedReplayBoard(eps, rest_s=0.5, realtime=True)
+    seq1, _, _ = board.snapshot()
+    seq2, _, _ = board.snapshot()
+    assert seq1 == seq2 == 1  # next frame is ~11 ms away

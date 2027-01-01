@@ -518,7 +518,7 @@ def cmd_glove_demo(a):
             eps.extend(load_fixture_episodes(item) if item.is_dir() else [load_episode_npz(item)])
         if a.replay_fingers == "2f":
             eps = [select_fingers(e, TWO_FINGER_NAMES) for e in eps]
-        board = RecordedReplayBoard(eps)
+        board = RecordedReplayBoard(eps, realtime=a.replay_realtime)
         frame_sources, clock = replay_frame_sources(board), (None if a.replay_realtime else board.clock)
         print(f"[DEMO] RECORDED REPLAY of {len(eps)} episode(s), fingers={board.modules} (no hardware)")
 
