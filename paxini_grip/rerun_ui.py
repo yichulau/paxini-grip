@@ -1721,8 +1721,14 @@ class WorkerHudSnapshot:
     rejected: int = 0
     today_accepted: int = 0
     today_rejected: int = 0
+    saved: Optional[int] = None
+    training_eligible: Optional[int] = None
+    today_saved: Optional[int] = None
+    today_training_eligible: Optional[int] = None
     sync_status: str = "disabled"
     sync_pending: int = 0
+    sync_last_ok_utc: str = ""
+    sync_last_error: str = ""
     paused: bool = False
     batch_complete: bool = False
     alerts: Tuple[str, ...] = ()
@@ -1840,8 +1846,24 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
     health_badges = {"healthy": "🟢", "degraded": "🟡", "fault": "🔴"}
     health_key = s.sensor_health_status if s.sensor_health_status in health_badges else "healthy"
     health = f"{health_badges[health_key]} {t('status_health_' + health_key, lang)}"
-    sync_txt = t("status_sync_" + s.sync_status, lang, count=s.sync_pending)
-    sync = f"{WORKER_SYNC_BADGES.get(s.sync_status, '⚪')} {sync_txt}"
+    if s.sync_status == "disabled" and s.sync_pending > 0:
+        sync_txt = t("status_sync_disabled_pending", lang, count=s.sync_pending)
+        sync_badge = "🟠"
+    elif s.sync_status == "error" and s.sync_pending > 0:
+        sync_txt = t("status_sync_error_pending", lang, count=s.sync_pending)
+        sync_badge = WORKER_SYNC_BADGES.get("error", "🔴")
+    else:
+        sync_txt = t("status_sync_" + s.sync_status, lang, count=s.sync_pending)
+        sync_badge = WORKER_SYNC_BADGES.get(s.sync_status, "⚪")
+    sync_parts = [f"{sync_badge} {sync_txt}"]
+    if s.sync_last_ok_utc:
+        raw_ts = str(s.sync_last_ok_utc).strip()
+        short_ts = raw_ts.replace("T", " ").replace("+00:00", " UTC")
+        sync_parts.append(f"{t('hud_sync_last_ok', lang)}: {short_ts}")
+    if s.sync_last_error and s.sync_status == "error":
+        clean_err = " ".join(str(s.sync_last_error).split())[:90]
+        sync_parts.append(f"{t('hud_sync_error_detail', lang)}: {clean_err}")
+    sync = " · ".join(sync_parts)
     cond = t("condition_" + s.verified_condition, lang) if s.verified_condition else none
     if s.batch_id:
         task = t("task_progress", lang, done=s.task_done, target=s.task_target)
@@ -1875,10 +1897,20 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
                 ),
             )
         )
+    saved_cnt = s.accepted if s.saved is None else int(s.saved)
+    elig_cnt = s.accepted if s.training_eligible is None else int(s.training_eligible)
+    today_saved_cnt = s.today_accepted if s.today_saved is None else int(s.today_saved)
+    today_elig_cnt = s.today_accepted if s.today_training_eligible is None else int(s.today_training_eligible)
     rows += [
-        ("✅", t("hud_accepted", lang), f"**{s.accepted}**"),
+        ("💾", t("hud_saved", lang), f"**{saved_cnt}**"),
+        ("🎓", t("hud_training_eligible", lang), f"**{elig_cnt}**"),
         ("❌", t("hud_rejected", lang), f"**{s.rejected}**"),
-        ("📅", t("hud_today", lang), t("today_progress", lang, accepted=s.today_accepted, rejected=s.today_rejected)),
+        (
+            "📅",
+            t("hud_today", lang),
+            f"{t('today_progress', lang, accepted=today_saved_cnt, rejected=s.today_rejected)} · "
+            f"{t('hud_training_eligible', lang)}: **{today_elig_cnt}**",
+        ),
         ("☁️", t("hud_sync", lang), sync),
     ]
     feedback = format_worker_model_feedback(s)

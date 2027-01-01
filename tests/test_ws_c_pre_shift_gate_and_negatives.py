@@ -299,16 +299,26 @@ def test_run_worker_mode_pre_shift_gate_refuses_3_sensors_and_allows_all_4_uncha
         npzs = sorted(shifts.rglob("*.npz"))
         return ctrls[0], npzs
 
-    # Case A: 3 sensors (missing Ring-Tip) -> BLOCKED, 0 recordings!
-    ctrl_bad, npzs_bad = _run_case("missing_ring", ("Index-Tip", "Middle-Tip", "Little-Tip"))
-    assert ctrl_bad.pre_shift_blocked is True
-    assert ctrl_bad.pre_shift_gate.missing_fingers == ("Ring-Tip",)
-    assert len(npzs_bad) == 0
+    # Case A: 3 sensors (missing Ring-Tip, no explicit expected_fingers) -> ALLOWED for raw collection
+    # with explicit degraded_3_finger classification and training_eligible=False (Hotfix Req 3 & 4).
+    ctrl_3f, npzs_3f = _run_case("missing_ring", ("Index-Tip", "Middle-Tip", "Little-Tip"))
+    assert ctrl_3f.pre_shift_blocked is False
+    assert ctrl_3f.pre_shift_gate.degraded_layout is True
+    assert ctrl_3f.pre_shift_gate.finger_count == 3
+    assert ctrl_3f.pre_shift_gate.finger_layout_grade == "degraded_3_finger"
+    assert ctrl_3f.pre_shift_gate.missing_fingers == ("Ring-Tip",)
+    assert len(npzs_3f) == 1
+    meta_3f = json.loads(npzs_3f[0].with_name(f"{npzs_3f[0].stem}_meta.json").read_text(encoding="utf-8"))
+    assert meta_3f["finger_count"] == 3
+    assert meta_3f["finger_layout_grade"] == "degraded_3_finger"
+    assert meta_3f["training_eligible"] is False
+    assert meta_3f["data_quality_status"]["training_eligible"] is False
 
     # Case B: All 4 expected named sensors present -> ALLOWED, raw 4-finger NPZ saved unchanged!
     ctrl_ok, npzs_ok = _run_case("all_four", DEFAULT_FOUR_SENSOR_GLOVE_FINGERS)
     assert ctrl_ok.pre_shift_blocked is False
     assert ctrl_ok.pre_shift_gate.passed is True
+    assert ctrl_ok.pre_shift_gate.degraded_layout is False
     assert len(npzs_ok) == 1
     with np.load(npzs_ok[0]) as d:
         assert d["tactile_taxels"].shape[1:] == (4, 85, 3)
@@ -637,29 +647,39 @@ def test_d1_run_worker_mode_verified_layouts_and_provisioned_precedence(tmp_path
     with np.load(npzs_thumb4[0]) as d:
         assert d["tactile_taxels"].shape[1:] == (4, 85, 3)
 
-    # 2. Broken Thumb/Middle/Ring/Little (missing Index-Tip) FAILS
+    # 2. Non-canonical 4-finger Thumb/Middle/Ring/Little (missing Index-Tip) ALLOWED as degraded raw collection,
+    #    explicitly classified as degraded_4_finger and NOT training-eligible (Hotfix Req 3 & 4).
     ctrl_no_idx, npzs_no_idx, _ = _run_live_worker_fixture(
         tmp_path,
         monkeypatch,
         case_name="d1_no_index",
         finger_names=("Thumb-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"),
     )
-    assert ctrl_no_idx.pre_shift_blocked is True
+    assert ctrl_no_idx.pre_shift_blocked is False
     assert ctrl_no_idx.pre_shift_gate is not None
+    assert ctrl_no_idx.pre_shift_gate.degraded_layout is True
+    assert ctrl_no_idx.pre_shift_gate.finger_layout_grade == "degraded_4_finger"
     assert "Index-Tip" in ctrl_no_idx.pre_shift_gate.missing_fingers
-    assert len(npzs_no_idx) == 0
+    assert len(npzs_no_idx) == 1
+    m_no_idx = json.loads(npzs_no_idx[0].with_name(f"{npzs_no_idx[0].stem}_meta.json").read_text(encoding="utf-8"))
+    assert m_no_idx["training_eligible"] is False
 
-    # 3. Broken Index/Middle/Little (missing Ring-Tip) FAILS
+    # 3. 3-finger Index/Middle/Little (missing Ring-Tip) ALLOWED as degraded_3_finger raw collection,
+    #    and NOT training-eligible (Hotfix Req 3 & 4).
     ctrl_no_ring, npzs_no_ring, _ = _run_live_worker_fixture(
         tmp_path,
         monkeypatch,
         case_name="d1_no_ring",
         finger_names=("Index-Tip", "Middle-Tip", "Little-Tip"),
     )
-    assert ctrl_no_ring.pre_shift_blocked is True
+    assert ctrl_no_ring.pre_shift_blocked is False
     assert ctrl_no_ring.pre_shift_gate is not None
+    assert ctrl_no_ring.pre_shift_gate.degraded_layout is True
+    assert ctrl_no_ring.pre_shift_gate.finger_layout_grade == "degraded_3_finger"
     assert "Ring-Tip" in ctrl_no_ring.pre_shift_gate.missing_fingers
-    assert len(npzs_no_ring) == 0
+    assert len(npzs_no_ring) == 1
+    m_no_ring = json.loads(npzs_no_ring[0].with_name(f"{npzs_no_ring[0].stem}_meta.json").read_text(encoding="utf-8"))
+    assert m_no_ring["training_eligible"] is False
 
     # 4. Two-finger Thumb/Index glove PASSES when no 4-finger saved set exists
     ctrl_2f, npzs_2f, _ = _run_live_worker_fixture(
@@ -976,7 +996,9 @@ def test_b3_stale_hardware_state_layout_ignored_across_rotated_gloves(tmp_path: 
             encoding="utf-8",
         )
 
-    # 1. Stale Thumb/Index in hardware_state.json + rotated glove with dead Ring-Tip -> REFUSED!
+    # 1. Stale Thumb/Index in hardware_state.json + rotated 3-finger glove missing Ring-Tip:
+    #    stale hardware_state is ignored (expected_fingers stays None), and 3-finger glove records
+    #    with explicit degraded_3_finger classification & training_eligible=False (never treated as 2-finger).
     _seed_stale_hw_state(tmp_path / "b3_stale_2f_dead_ring", ["Thumb-Tip", "Index-Tip"])
     ctrl1, npzs1, _ = _run_live_worker_fixture(
         tmp_path,
@@ -984,10 +1006,16 @@ def test_b3_stale_hardware_state_layout_ignored_across_rotated_gloves(tmp_path: 
         case_name="b3_stale_2f_dead_ring",
         finger_names=("Thumb-Tip", "Index-Tip", "Middle-Tip"),
     )
-    assert ctrl1.pre_shift_blocked is True
+    assert ctrl1.pre_shift_blocked is False
     assert ctrl1.expected_fingers is None
+    assert ctrl1.pre_shift_gate is not None
+    assert ctrl1.pre_shift_gate.degraded_layout is True
+    assert ctrl1.pre_shift_gate.finger_layout_grade == "degraded_3_finger"
     assert "Ring-Tip" in ctrl1.pre_shift_gate.missing_fingers
-    assert len(npzs1) == 0
+    assert len(npzs1) == 1
+    m1 = json.loads(npzs1[0].with_name(f"{npzs1[0].stem}_meta.json").read_text(encoding="utf-8"))
+    assert m1["training_eligible"] is False
+    assert m1["finger_count"] == 3
 
     # 2. Stale Index/Middle/Ring/Little in hardware_state.json + healthy rotated Thumb/Index/Middle/Ring -> PASSES!
     _seed_stale_hw_state(

@@ -72,6 +72,7 @@ from .sensor_health import (
     PreShiftSensorGateResult,
     SensorHealthLevel,
     SensorHealthMonitor,
+    classify_finger_layout,
     evaluate_pre_shift_sensor_gate,
 )
 from .specimen_identity import (
@@ -85,11 +86,18 @@ from .specimen_identity import (
 from .voice_guidance import VOICE_CUE_KEYS, SpokenGuidance
 from .voxel_map import is_fingertip_contact
 from .worker_hardware import (
+    DEFAULT_DRIFT_MINOR_THRESHOLD_N,
+    DEFAULT_DRIFT_SEVERE_THRESHOLD_N,
+    DRIFT_SEVERITY_MINOR,
+    DRIFT_SEVERITY_MODERATE,
+    DRIFT_SEVERITY_NONE,
+    DRIFT_SEVERITY_SEVERE,
     CalibrationMetadata,
     CalibrationState,
     CalibratedReading,
     HardwareFrameSample,
     SafeCalibrationManager,
+    classify_drift_severity,
 )
 
 # ---------------------------------------------------------------------------
@@ -655,10 +663,40 @@ class WorkerQualityConfig:
     # Unloaded pre-contact ring buffer prepended before contact onset (~130 ms @ 91 Hz)
     # so downstream QC has genuine unloaded baseline frames before frame-of-first-contact.
     pre_contact_buffer_frames: int = 12
+    # Stationary post-release creep timeout: if no finger is in canonical contact and all
+    # fingers sit steady below stationary_release_max_fz_n (up to severe drift threshold 2.5 N)
+    # for this long, clear _awaiting_full_release (and record elevated creep as drift) so
+    # subsequent real pinches are never deadlocked on drifting gloves.
+    stationary_release_timeout_s: float = 0.60
+    stationary_release_max_fz_n: float = DEFAULT_DRIFT_SEVERE_THRESHOLD_N
+    stationary_release_delta_n: float = 0.05
 
 
 LIVE_GUIDED_HOLD_S = 1.5
 _VOICE_CUES = frozenset(VOICE_CUE_KEYS)
+
+QUALITY_GRADE_GOLD = "GOLD"
+QUALITY_GRADE_DEGRADED_MINOR = "DEGRADED_MINOR"
+QUALITY_GRADE_DEGRADED_MODERATE = "DEGRADED_MODERATE"
+QUALITY_GRADE_BLOCKED = "BLOCKED"
+COLLECTION_QUALITY_SCHEMA_VERSION = "2.1.0"
+
+_DRIFT_SEVERITY_RANK: Dict[str, int] = {
+    DRIFT_SEVERITY_NONE: 0,
+    DRIFT_SEVERITY_MINOR: 1,
+    DRIFT_SEVERITY_MODERATE: 2,
+    DRIFT_SEVERITY_SEVERE: 3,
+}
+
+# QC reason codes from evaluate_episode_qc that represent blocking hardware/saturation faults
+_BLOCKING_QC_REASONS: frozenset[str] = frozenset(
+    {
+        "excessive_sensor_saturation",
+        "failed_sensor_communication",
+        "missing_sensor_frames",
+        "duplicate_recordings",
+    }
+)
 
 
 @dataclass
@@ -683,6 +721,12 @@ class CapturedPinch:
     is_replay: bool = False
     source_provenance: Optional[str] = None
     source_specimen_id: Optional[str] = None
+    drift_severity: str = DRIFT_SEVERITY_NONE
+    drift_max_n: float = 0.0
+    drift_fingers: Tuple[str, ...] = ()
+    finger_layout_grade: str = ""
+    degraded_layout: bool = False
+    session_responded_fingers: Optional[Set[str]] = None
 
     @property
     def duration_s(self) -> float:
@@ -708,7 +752,12 @@ class CapturedPinch:
 def assess_pinch_quality(pinch: CapturedPinch, cfg: WorkerQualityConfig) -> Tuple[bool, str, Dict[str, Any]]:
     """Return ``(accepted, reason_i18n_key, summary)`` for one pinch.
 
-    Crust crackle drops are counted strictly on the loading phase ``0..argmax(fz)``.
+    - Crust crackle drops are counted strictly on the loading phase ``0..argmax(fz)``.
+    - Minor and moderate drift are NON-blocking for raw collection (recorded with QC flags,
+      quality grade, and ``training_eligible=False``).
+    - Severe drift, saturation, and hardware faults remain BLOCKING protections.
+    - 2/3/4-finger layouts are explicitly classified (``finger_count``, ``active_fingers``,
+      ``finger_layout_grade``) with degraded layouts excluded from auto-training.
     """
     fz = pinch.fz_matrix()
     n_frames = int(fz.shape[0])
@@ -728,31 +777,154 @@ def assess_pinch_quality(pinch: CapturedPinch, cfg: WorkerQualityConfig) -> Tupl
         top = float(np.max(row))
         if top >= 0.1:
             imbalance = round(100.0 * float(np.max(row) - np.min(row)) / top, 1)
+
+    finger_count, connected_fingers, inferred_layout_grade, inferred_degraded = classify_finger_layout(
+        pinch.finger_names
+    )
+    layout_grade = pinch.finger_layout_grade or inferred_layout_grade
+    degraded_layout = bool(pinch.degraded_layout or inferred_degraded)
+    active_fingers = sorted(pinch.contact_fingers)
+    drift_sev = str(pinch.drift_severity or DRIFT_SEVERITY_NONE).strip().lower()
+    if drift_sev not in _DRIFT_SEVERITY_RANK:
+        drift_sev = DRIFT_SEVERITY_NONE
+
+    qc_flags: List[str] = []
+    eligibility_reasons: List[str] = []
+    blocking_fault = False
+    blocking_reason = ""
+    soft_reason = ""
+
+    # Blocking hardware/saturation/severe-drift protections (Requirement 1)
+    # Detect per-pinch zero-stuck dead channel on 3/4-finger gloves when >=2 peer fingers load >=0.80 N.
+    # Only treat an exact-zero channel as a zero-stuck fault if it has NEVER responded in the session
+    # or probe frames; an idle working finger (e.g. after hardware zero-tare) is flagged, not blocked.
+    zero_stuck_fingers: List[str] = []
+    idle_working_fingers: List[str] = []
+    if len(pinch.finger_names) >= 3 and len(pinch.contact_fingers) >= 2 and len(pinch.raw_forces) >= 10:
+        any_peer_loaded = any(v >= 0.80 for v in per_peak.values())
+        if any_peer_loaded:
+            responded_known = pinch.session_responded_fingers
+            for fname in pinch.finger_names:
+                all_zero = True
+                for ti in range(len(pinch.raw_forces)):
+                    fx, fy, fz_r = pinch.raw_forces[ti].get(fname, (0.0, 0.0, 0.0))
+                    if abs(float(fx)) > 1e-6 or abs(float(fy)) > 1e-6 or abs(float(fz_r)) > 1e-6:
+                        all_zero = False
+                        break
+                    if ti < len(pinch.raw_taxels):
+                        pts_r = pinch.raw_taxels[ti].get(fname, ())
+                        if any(int(p[0]) != 0 or int(p[1]) != 0 or int(p[2]) != 0 for p in pts_r):
+                            all_zero = False
+                            break
+                if all_zero:
+                    if responded_known is not None and fname in responded_known:
+                        idle_working_fingers.append(fname)
+                    else:
+                        zero_stuck_fingers.append(fname)
+
+    if idle_working_fingers:
+        qc_flags.append("idle_finger")
+
+    if pinch.sensor_faults or zero_stuck_fingers:
+        blocking_fault = True
+        blocking_reason = "quality_sensor_fault"
+        qc_flags.append("hardware_fault")
+        eligibility_reasons.append("hardware_fault")
+        if zero_stuck_fingers:
+            qc_flags.append("zero_stuck")
+            eligibility_reasons.append("zero_stuck")
+    if peak_fz > cfg.max_peak_n:
+        blocking_fault = True
+        if not blocking_reason:
+            blocking_reason = "quality_too_hard"
+        qc_flags.append("saturation")
+        eligibility_reasons.append("saturation")
+    if drift_sev == DRIFT_SEVERITY_SEVERE:
+        blocking_fault = True
+        if not blocking_reason:
+            blocking_reason = "baseline_drift"
+        qc_flags.append("drift_severe")
+        eligibility_reasons.append("drift_severe")
+
+    # Non-blocking drift flags (minor & moderate drift do NOT block raw collection)
+    if drift_sev == DRIFT_SEVERITY_MINOR:
+        qc_flags.append("drift_minor")
+        eligibility_reasons.append("drift_minor")
+    elif drift_sev == DRIFT_SEVERITY_MODERATE:
+        qc_flags.append("drift_moderate")
+        eligibility_reasons.append("drift_moderate")
+
+    # 2/3/4-finger layout classification (Requirement 3)
+    if degraded_layout:
+        flag = f"degraded_finger_layout:{layout_grade}"
+        qc_flags.append(flag)
+        eligibility_reasons.append(flag)
+
+    # Soft pinch technique checks
+    need = min(max(1, int(cfg.min_fingers_in_contact)), max(1, len(pinch.finger_names)))
+    if len(pinch.contact_fingers) < need:
+        soft_reason = soft_reason or "quality_one_finger"
+        qc_flags.append("quality_one_finger")
+        eligibility_reasons.append("quality_one_finger")
+    if pinch.duration_s < cfg.min_pinch_s:
+        soft_reason = soft_reason or "quality_too_short"
+        qc_flags.append("quality_too_short")
+        eligibility_reasons.append("quality_too_short")
+    if pinch.duration_s > cfg.max_pinch_s:
+        soft_reason = soft_reason or "quality_too_long"
+        qc_flags.append("quality_too_long")
+        eligibility_reasons.append("quality_too_long")
+    if peak_fz < cfg.min_peak_n:
+        soft_reason = soft_reason or "quality_too_light"
+        qc_flags.append("quality_too_light")
+        eligibility_reasons.append("quality_too_light")
+
+    qc_flags = list(dict.fromkeys(qc_flags))
+    eligibility_reasons = list(dict.fromkeys(eligibility_reasons))
+
+    if blocking_fault:
+        quality_grade = QUALITY_GRADE_BLOCKED
+    elif soft_reason or drift_sev == DRIFT_SEVERITY_MODERATE:
+        quality_grade = QUALITY_GRADE_DEGRADED_MODERATE
+    elif drift_sev == DRIFT_SEVERITY_MINOR or degraded_layout:
+        quality_grade = QUALITY_GRADE_DEGRADED_MINOR
+    else:
+        quality_grade = QUALITY_GRADE_GOLD
+
+    accepted = (not blocking_fault) and (not soft_reason)
+    reason = blocking_reason or soft_reason
+    training_eligible = bool(accepted and not eligibility_reasons)
+
     summary: Dict[str, Any] = {
         "duration_s": round(pinch.duration_s, 3),
         "n_frames": n_frames,
         "peak_fz_n": round(peak_fz, 3),
         "per_finger_peak_fz_n": {k: round(v, 3) for k, v in per_peak.items()},
-        "fingers_in_contact": sorted(pinch.contact_fingers),
+        "fingers_in_contact": active_fingers,
+        "idle_fingers": list(idle_working_fingers),
+        "finger_count": int(finger_count),
+        "connected_fingers": list(connected_fingers),
+        "active_fingers": active_fingers,
+        "active_finger_count": len(active_fingers),
+        "finger_layout_grade": layout_grade,
+        "degraded_layout": degraded_layout,
+        "drift_severity": drift_sev,
+        "drift_max_n": round(float(pinch.drift_max_n), 4),
+        "drift_fingers": list(pinch.drift_fingers),
+        "qc_flags": qc_flags,
+        "quality_grade": quality_grade,
+        "blocking_fault": blocking_fault,
+        "pre_contact_frames": int(pinch.pre_contact_frames),
+        "recording_saved": False,
+        "training_eligible": training_eligible,
+        "training_eligibility_reasons": eligibility_reasons,
+        "collection_quality_schema_version": COLLECTION_QUALITY_SCHEMA_VERSION,
         "peak_shear_n": round(shear, 3),
         "loading_phase_crackle_drops": int(len(count_drops(loading, cfg.crackle_drop_n))) if loading.size else 0,
         "lr_imbalance_pct": imbalance,
         "calibration_id": pinch.calibration_id,
     }
-    need = min(max(1, int(cfg.min_fingers_in_contact)), max(1, len(pinch.finger_names)))
-    if pinch.sensor_faults:
-        return False, "quality_sensor_fault", summary
-    if len(pinch.contact_fingers) < need:
-        return False, "quality_one_finger", summary
-    if pinch.duration_s < cfg.min_pinch_s:
-        return False, "quality_too_short", summary
-    if pinch.duration_s > cfg.max_pinch_s:
-        return False, "quality_too_long", summary
-    if peak_fz < cfg.min_peak_n:
-        return False, "quality_too_light", summary
-    if peak_fz > cfg.max_peak_n:
-        return False, "quality_too_hard", summary
-    return True, "", summary
+    return accepted, reason, summary
 
 
 EpisodeSink = Callable[[CapturedPinch, Dict[str, Any]], Optional[str]]
@@ -1040,9 +1212,42 @@ class WorkerModeController:
         self._last_t = 0.0
         self._resume_phase = WorkerPhase.READY
         self._drift = False
+        self._drift_severity: str = DRIFT_SEVERITY_NONE
+        self._drift_max_n: float = 0.0
+        self._drift_fingers: Tuple[str, ...] = ()
+        self._awaiting_full_release: bool = False
+        self._full_release_since: Optional[float] = None
+        self._stationary_release_since: Optional[float] = None
+        self._stationary_release_last_fz: Dict[str, float] = {}
+        self._stationary_creep_drift_n: Dict[str, float] = {}
+        self._ever_responded_fingers: Set[str] = set()
+        self._last_unloaded_fz_n: Dict[str, float] = {}
+        self._last_attempt_fingers: Set[str] = set()
+        self._last_attempt_release_ceiling_n: Dict[str, float] = {}
         self._z_hist: Dict[str, Deque[float]] = {}
 
         self.session.register_undo_hook(self._undo_hook)
+
+    @staticmethod
+    def _frame_responding_fingers(frame: HardwareFrameSample) -> Set[str]:
+        """Return finger names showing any finite non-zero force or taxel reading in ``frame``."""
+        responded: Set[str] = set()
+        for fname, vec in frame.forces_n.items():
+            try:
+                fx, fy, fz = float(vec[0]), float(vec[1]), float(vec[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (math.isfinite(fx) and math.isfinite(fy) and math.isfinite(fz)):
+                continue
+            if abs(fx) > 1e-6 or abs(fy) > 1e-6 or abs(fz) > 1e-6:
+                responded.add(str(fname))
+                continue
+            pts = frame.distributed_lsb.get(fname, ())
+            for p in pts:
+                if int(p[0]) != 0 or int(p[1]) != 0 or int(p[2]) != 0:
+                    responded.add(str(fname))
+                    break
+        return responded
 
     @staticmethod
     def _pinch_to_episode_tensors(pinch: CapturedPinch) -> Any:
@@ -1238,6 +1443,8 @@ class WorkerModeController:
             ports=self._connect_ports,
         )
         self.sensor_health.set_fingers(self.fingers)
+        if self._ever_responded_fingers:
+            self.sensor_health.mark_responded(self._ever_responded_fingers)
         self.sensor_health_status = SensorHealthLevel.HEALTHY.value
         self.glove_status = "connected"
         self._contact = {n: False for n in self.fingers}
@@ -1271,6 +1478,20 @@ class WorkerModeController:
         self._connect_ports = tuple(ports)
         self._pinch = None
         self._drift = False
+        self._drift_severity = DRIFT_SEVERITY_NONE
+        self._drift_max_n = 0.0
+        self._drift_fingers = ()
+        self._awaiting_full_release = False
+        self._full_release_since = None
+        self._stationary_release_since = None
+        self._stationary_release_last_fz.clear()
+        self._stationary_creep_drift_n.clear()
+        self._ever_responded_fingers.clear()
+        for pf in probe_frames:
+            self._ever_responded_fingers.update(self._frame_responding_fingers(pf))
+        self._last_unloaded_fz_n.clear()
+        self._last_attempt_fingers.clear()
+        self._last_attempt_release_ceiling_n.clear()
         self.pre_shift_gate = None
         self.pre_shift_blocked = False
 
@@ -1312,6 +1533,10 @@ class WorkerModeController:
         """
         t_now = self._last_t if now is None else float(now)
         self._last_t = t_now
+        for pf in probe_frames:
+            self._ever_responded_fingers.update(self._frame_responding_fingers(pf))
+        if self._ever_responded_fingers:
+            self.sensor_health.mark_responded(self._ever_responded_fingers)
         gate = evaluate_pre_shift_sensor_gate(
             self.fingers,
             expected_fingers=self.expected_fingers,
@@ -1342,6 +1567,19 @@ class WorkerModeController:
         self._pinch = None
         self._pre_contact_ring.clear()
         self._recent_fz_history.clear()
+        self._drift = False
+        self._drift_severity = DRIFT_SEVERITY_NONE
+        self._drift_max_n = 0.0
+        self._drift_fingers = ()
+        self._awaiting_full_release = False
+        self._full_release_since = None
+        self._stationary_release_since = None
+        self._stationary_release_last_fz.clear()
+        self._stationary_creep_drift_n.clear()
+        self._ever_responded_fingers.clear()
+        self._last_unloaded_fz_n.clear()
+        self._last_attempt_fingers.clear()
+        self._last_attempt_release_ceiling_n.clear()
         self.pre_shift_blocked = False
         self.glove_status = "reconnecting" if reconnecting else "disconnected"
         self.phase = WorkerPhase.DISCONNECTED
@@ -1351,6 +1589,33 @@ class WorkerModeController:
         if was_connected:
             self.audio.play("error")
             self._event("glove disconnected")
+
+    def _is_fully_released(self, reading: CalibratedReading) -> bool:
+        """Return True iff every participating fingertip is truly unloaded.
+
+        Uses canonical ``is_fingertip_contact`` (``self._contact``) plus a force-above-ceiling
+        check anchored to each finger's pre-contact resting baseline (no single-taxel trap on
+        drifting/creeping gloves, and no mid-hold ``_drift_fingers`` bypass).
+        """
+        if any(self._contact.values()):
+            return False
+        check_fingers = self._last_attempt_fingers or set(self.fingers)
+        for name in check_fingers:
+            fz = float(reading.calibrated_forces_n.get(name, (0.0, 0.0, 0.0))[2])
+            ceiling = float(self._last_attempt_release_ceiling_n.get(name, self.cfg.contact_threshold_n))
+            if fz >= (max(ceiling, self.cfg.contact_threshold_n) + 0.15):
+                return False
+        return True
+
+    def _clear_full_release_lock(self, *, preserve_unloaded_baseline: bool = False) -> None:
+        self._awaiting_full_release = False
+        self._full_release_since = None
+        self._stationary_release_since = None
+        self._stationary_release_last_fz.clear()
+        if not preserve_unloaded_baseline:
+            self._last_unloaded_fz_n.clear()
+        self._last_attempt_fingers.clear()
+        self._last_attempt_release_ceiling_n.clear()
 
     # ---- frame processing ---------------------------------------------------
     def process_frame(self, frame: HardwareFrameSample, now: Optional[float] = None) -> Optional[CalibratedReading]:
@@ -1367,17 +1632,31 @@ class WorkerModeController:
         else:
             self.alerts.discard("alert_missing_finger")
 
+        responded_now = self._frame_responding_fingers(frame)
+        if responded_now:
+            newly_responded = responded_now - self._ever_responded_fingers
+            if newly_responded:
+                self._ever_responded_fingers.update(newly_responded)
+                self.sensor_health.mark_responded(newly_responded)
+
         if self.phase == WorkerPhase.CALIBRATING:
             self._step_calibration(frame, t_now)
             return self.calibration.apply(frame)
 
-        reading = self.calibration.apply(frame)
+        # Never classify mid-pinch or unbroken-hold bread force as resting baseline drift (C1 & C2).
+        in_active_interaction = (
+            (self.phase == WorkerPhase.PINCHING)
+            or self._awaiting_full_release
+            or any(self._contact.values())
+        )
+        reading = self.calibration.apply(frame, in_contact=(True if in_active_interaction else None))
         health_report = self.sensor_health.update(
             raw_forces_n=reading.raw_forces_n,
             raw_taxels_lsb=reading.raw_distributed_lsb,
             calibrated_forces_n=reading.calibrated_forces_n,
             calibrated_taxels_lsb=reading.calibrated_distributed_lsb,
             faulted_fingers=frame.faulted_fingers,
+            in_contact=(True if in_active_interaction else None),
         )
         self.sensor_health_status = health_report.status.value
         for h_key in ("alert_stuck_baseline", "alert_dead_taxel"):
@@ -1386,13 +1665,62 @@ class WorkerModeController:
             else:
                 self.alerts.discard(h_key)
         self._update_diagnostics(frame, reading)
-        if (reading.drift_detected or health_report.has_drift) and not self._drift:
-            self._drift = True
-            self.alerts.add("alert_baseline_drift")
-            self._set_guidance("baseline_drift")
-            self._event(f"baseline drift on {list(reading.drift_fingers)}")
+        if not in_active_interaction:
+            # Update/clear any post-release stationary creep drift tracked across recovery frames
+            for fn in list(self._stationary_creep_drift_n):
+                cfz_abs = abs(float(reading.calibrated_forces_n.get(fn, (0.0, 0.0, 0.0))[2]))
+                if cfz_abs < DEFAULT_DRIFT_MINOR_THRESHOLD_N * 0.5:
+                    self._stationary_creep_drift_n.pop(fn, None)
+                elif cfz_abs < float(self.cfg.stationary_release_max_fz_n):
+                    self._stationary_creep_drift_n[fn] = cfz_abs
 
+            cur_sev = reading.drift_severity
+            cur_max = float(reading.drift_max_n)
+            if _DRIFT_SEVERITY_RANK.get(health_report.drift_severity, 0) > _DRIFT_SEVERITY_RANK.get(cur_sev, 0):
+                cur_sev = health_report.drift_severity
+                cur_max = max(cur_max, float(health_report.max_drift_n))
+            elif health_report.has_drift:
+                cur_max = max(cur_max, float(health_report.max_drift_n))
+            if self._stationary_creep_drift_n:
+                creep_max = max(self._stationary_creep_drift_n.values())
+                creep_sev = classify_drift_severity(creep_max)
+                if _DRIFT_SEVERITY_RANK.get(creep_sev, 0) > _DRIFT_SEVERITY_RANK.get(cur_sev, 0):
+                    cur_sev = creep_sev
+                cur_max = max(cur_max, creep_max)
+            self._drift_severity = cur_sev
+            self._drift_max_n = cur_max
+            drift_fset = (
+                set(reading.drift_fingers)
+                | {fn for fn, fr in health_report.per_finger.items() if fr.drift_detected}
+                | set(self._stationary_creep_drift_n.keys())
+            )
+            self._drift_fingers = tuple(sorted(drift_fset))
+            has_any_drift = bool(reading.drift_detected or health_report.has_drift or self._stationary_creep_drift_n)
+            if has_any_drift and not self._drift:
+                self._drift = True
+                self.alerts.add("alert_baseline_drift")
+                self._set_guidance("baseline_drift")
+                self._event(f"baseline drift ({cur_sev}, {cur_max:.2f}N) on {list(self._drift_fingers)}")
+            elif (not has_any_drift) and self._drift:
+                self._drift = False
+                self.alerts.discard("alert_baseline_drift")
+
+        # Merge single-frame health faults with multi-frame SensorHealthMonitor channel faults
+        # (zero_stuck on 3/4-finger gloves ONLY if channel never responded, missing, non-finite) (C3).
+        # Note: saturation is already enforced by reading.sensor_health (25.4 N) + max_peak_n (24.0 N),
+        # and dead_taxels_critical is tracked as a sensor-health alert rather than blocking healthy
+        # localized bread-tip pinches.
         faults = {n for n, h in reading.sensor_health.items() if not h.ok}
+        for fname, f_rep in health_report.per_finger.items():
+            if f_rep.missing or ("non_finite_reading" in f_rep.issues):
+                faults.add(fname)
+            elif (
+                f_rep.zero_stuck
+                and len(self.fingers) >= 3
+                and (fname not in self._ever_responded_fingers)
+            ):
+                faults.add(fname)
+
         any_contact = False
         for name in self.fingers:
             force = reading.calibrated_forces_n.get(name, (0.0, 0.0, 0.0))
@@ -1408,15 +1736,82 @@ class WorkerModeController:
             self._contact[name] = touching
             any_contact = any_contact or touching
 
+        # Enforce full-release latch before starting another attempt (Requirement 5 & 6; D1 & C2).
+        if self._awaiting_full_release:
+            if self._is_fully_released(reading):
+                self._stationary_release_since = None
+                self._stationary_release_last_fz.clear()
+                if self._full_release_since is None:
+                    self._full_release_since = t_now
+                elif t_now - self._full_release_since >= self.cfg.release_debounce_s:
+                    self._clear_full_release_lock()
+            else:
+                self._full_release_since = None
+                # Stationary post-release creep timeout (D1): when canonical contact is absent and
+                # every participating finger sits steady below stationary_release_max_fz_n (up to
+                # severe drift threshold 2.5 N, covering 0.45-2.49 N elastomer/glove creep) for
+                # stationary_release_timeout_s, record any elevated creep as resting drift, update
+                # unloaded baseline, and clear the lock so later real pinches are never dropped.
+                check_f = self._last_attempt_fingers or set(self.fingers)
+                cur_fzs = {
+                    fn: float(reading.calibrated_forces_n.get(fn, (0.0, 0.0, 0.0))[2])
+                    for fn in check_f
+                }
+                below_creep_cap = (not any_contact) and all(
+                    fz < float(self.cfg.stationary_release_max_fz_n) for fz in cur_fzs.values()
+                )
+                is_stationary = bool(self._stationary_release_last_fz) and all(
+                    abs(cur_fzs[fn] - self._stationary_release_last_fz.get(fn, cur_fzs[fn]))
+                    <= float(self.cfg.stationary_release_delta_n)
+                    for fn in check_f
+                )
+                self._stationary_release_last_fz = cur_fzs
+                if below_creep_cap and is_stationary:
+                    if self._stationary_release_since is None:
+                        self._stationary_release_since = t_now
+                    elif t_now - self._stationary_release_since >= float(self.cfg.stationary_release_timeout_s):
+                        for fn in self.fingers:
+                            fz_all = max(0.0, float(reading.calibrated_forces_n.get(fn, (0.0, 0.0, 0.0))[2]))
+                            if fz_all < float(self.cfg.stationary_release_max_fz_n):
+                                self._last_unloaded_fz_n[fn] = fz_all
+                            if fz_all >= DEFAULT_DRIFT_MINOR_THRESHOLD_N and fz_all < float(
+                                self.cfg.stationary_release_max_fz_n
+                            ):
+                                self._stationary_creep_drift_n[fn] = fz_all
+                        if self._stationary_creep_drift_n:
+                            creep_max = max(self._stationary_creep_drift_n.values())
+                            creep_sev = classify_drift_severity(creep_max)
+                            if _DRIFT_SEVERITY_RANK.get(creep_sev, 0) > _DRIFT_SEVERITY_RANK.get(
+                                self._drift_severity, 0
+                            ):
+                                self._drift_severity = creep_sev
+                            self._drift_max_n = max(self._drift_max_n, creep_max)
+                            self._drift_fingers = tuple(
+                                sorted(set(self._drift_fingers) | set(self._stationary_creep_drift_n.keys()))
+                            )
+                            self._drift = True
+                            self.alerts.add("alert_baseline_drift")
+                        self._clear_full_release_lock(preserve_unloaded_baseline=True)
+                        self._event("full-release lock cleared after stationary post-release baseline")
+                elif below_creep_cap:
+                    self._stationary_release_since = t_now
+                else:
+                    self._stationary_release_since = None
+                if self._awaiting_full_release and t_now >= self._feedback_until and self.instruction_key != "release_bread":
+                    self._set_instruction("release_bread", "warning")
+
         if self.phase == WorkerPhase.PAUSED:
             return reading
 
         if self.phase == WorkerPhase.FEEDBACK:
+            if any_contact:
+                self._awaiting_full_release = True
+                self._full_release_since = None
             self.tick(t_now)
             return reading
 
         if self.phase in (WorkerPhase.READY, WorkerPhase.NEEDS_BATCH, WorkerPhase.BATCH_COMPLETE):
-            if any_contact:
+            if any_contact and not self._awaiting_full_release:
                 frame_prov = normalize_source_provenance(getattr(frame, "source_provenance", None))
                 frame_is_replay = bool(
                     self.replay_mode
@@ -1456,6 +1851,11 @@ class WorkerModeController:
                         ]
                         pre_baseline[fname] = round(float(np.median(vals)), 4)
 
+                _f_cnt, _active_f, layout_grade, degraded_layout = classify_finger_layout(self.fingers)
+                if self.pre_shift_gate is not None and self.pre_shift_gate.finger_layout_grade:
+                    layout_grade = self.pre_shift_gate.finger_layout_grade
+                    degraded_layout = bool(self.pre_shift_gate.degraded_layout)
+
                 self._pinch = CapturedPinch(
                     finger_names=self.fingers,
                     calibration_id=reading.calibration_id,
@@ -1475,6 +1875,12 @@ class WorkerModeController:
                         else (frame_prov or SourceProvenance.ORIGINAL_PHYSICAL.value)
                     ),
                     source_specimen_id=getattr(frame, "source_specimen_id", None),
+                    drift_severity=self._drift_severity,
+                    drift_max_n=self._drift_max_n,
+                    drift_fingers=self._drift_fingers,
+                    finger_layout_grade=layout_grade,
+                    degraded_layout=degraded_layout,
+                    session_responded_fingers=set(self._ever_responded_fingers),
                 )
                 self._pinch_start_t = t_now
                 self._release_t = None
@@ -1483,7 +1889,11 @@ class WorkerModeController:
                 if self.cfg.guided_hold_s > 0:
                     self._set_instruction("hold_pinch", "action")
                 self._event("pinch started")
-            elif int(self.cfg.pre_contact_buffer_frames) > 0:
+            elif (not any_contact) and (not self._awaiting_full_release) and int(self.cfg.pre_contact_buffer_frames) > 0:
+                for fname in self.fingers:
+                    fz_u = max(0.0, float(reading.calibrated_forces_n.get(fname, (0.0, 0.0, 0.0))[2]))
+                    if fz_u < float(self.cfg.stationary_release_max_fz_n):
+                        self._last_unloaded_fz_n[fname] = fz_u
                 self._pre_contact_ring.append(
                     (
                         t_now,
@@ -1531,6 +1941,7 @@ class WorkerModeController:
             )
             p.contact_fingers.update(n for n, c in self._contact.items() if c)
             p.sensor_faults.update(faults)
+            p.session_responded_fingers = set(self._ever_responded_fingers)
             if any_contact:
                 p.last_contact_s = t_now
                 self._release_t = None
@@ -1565,6 +1976,14 @@ class WorkerModeController:
         out = cal.feed_calibration_sample(frame)
         if out.completed:
             self._drift = False
+            self._drift_severity = DRIFT_SEVERITY_NONE
+            self._drift_max_n = 0.0
+            self._drift_fingers = ()
+            self._stationary_creep_drift_n.clear()
+            self._awaiting_full_release = False
+            self._full_release_since = None
+            self._last_attempt_fingers.clear()
+            self._last_attempt_release_ceiling_n.clear()
             self._pre_contact_ring.clear()
             self.alerts.discard("alert_baseline_drift")
             self.alerts.discard("alert_stuck_baseline")
@@ -1635,6 +2054,7 @@ class WorkerModeController:
             self.phase == WorkerPhase.FEEDBACK
             and now >= self._feedback_until
             and not any(self._contact.values())
+            and not self._awaiting_full_release
         ):
             self._enter_idle()
 
@@ -1703,6 +2123,34 @@ class WorkerModeController:
                 )
                 for fname in pinch.finger_names
             }
+        # Latch full-release guard if any participating finger has not yet returned to resting baseline
+        # so one continuous contact can NEVER trigger repeated rejection counting.
+        self._last_attempt_fingers = set(pinch.contact_fingers or self.fingers)
+        self._last_attempt_release_ceiling_n = {
+            fname: max(
+                self.cfg.contact_threshold_n,
+                max(
+                    float(pinch.pre_contact_baseline_fz_n.get(fname, 0.0)),
+                    float(self._last_unloaded_fz_n.get(fname, 0.0)),
+                )
+                + 0.15,
+            )
+            for fname in self.fingers
+        }
+        still_loaded = any(self._contact.values())
+        if not still_loaded and pinch.cal_forces:
+            last_cal = pinch.cal_forces[-1]
+            for fname in self._last_attempt_fingers:
+                fz_tail = float(last_cal.get(fname, (0.0, 0.0, 0.0))[2])
+                ceiling = self._last_attempt_release_ceiling_n.get(fname, self.cfg.contact_threshold_n)
+                if fz_tail >= (max(ceiling, self.cfg.contact_threshold_n) + 0.15):
+                    still_loaded = True
+                    break
+        if still_loaded:
+            self._awaiting_full_release = True
+            self._full_release_since = None
+            self._stationary_release_since = None
+            self._stationary_release_last_fz.clear()
         if self.pre_shift_blocked:
             self.audio.play("error")
             self._event("pinch refused (pre-shift named-sensor gate blocked)")
@@ -1819,6 +2267,10 @@ class WorkerModeController:
                 return
 
         accepted, reason, summary = assess_pinch_quality(pinch, self.cfg)
+        blocking_fault = bool(summary.get("blocking_fault", False))
+        training_eligible = bool(summary.get("training_eligible", False))
+        training_eligibility_reasons: List[str] = list(summary.get("training_eligibility_reasons") or ())
+        recording_saved = False
         prediction: Optional[Dict[str, Any]] = None
         if accepted and self.predictor is not None:
             try:
@@ -1848,7 +2300,10 @@ class WorkerModeController:
             if self.exploration_action is not None
             else (self.hierarchy.active_exploration_action if self.hierarchy is not None else None)
         )
-        if accepted and self.episode_sink is not None:
+        # Requirement 2: ALWAYS persist every detected pinch attempt with raw sensor data,
+        # pre-contact frames, QC flags, quality grade, and explicit training eligibility
+        # (never drop a detected attempt silently).
+        if self.episode_sink is not None:
             task = self.session.active_task
             assert task is not None
             hier_meta: Dict[str, Any] = {}
@@ -1884,6 +2339,21 @@ class WorkerModeController:
                 "specimen_index": progress.next_specimen_index,
                 "ground_truth_label": task.ground_truth_label,
                 "quality": summary,
+                "quality_grade": summary["quality_grade"],
+                "qc_flags": list(summary["qc_flags"]),
+                "finger_count": int(summary["finger_count"]),
+                "active_fingers": list(summary["active_fingers"]),
+                "active_finger_count": int(summary["active_finger_count"]),
+                "finger_layout_grade": str(summary["finger_layout_grade"]),
+                "degraded_layout": bool(summary["degraded_layout"]),
+                "drift_severity": str(summary["drift_severity"]),
+                "drift_max_n": float(summary["drift_max_n"]),
+                "drift_fingers": list(summary["drift_fingers"]),
+                "blocking_fault": blocking_fault,
+                "recording_saved": True,
+                "training_eligible": training_eligible,
+                "training_eligibility_reasons": list(training_eligibility_reasons),
+                "collection_quality_schema_version": COLLECTION_QUALITY_SCHEMA_VERSION,
                 "model_prediction_before_update": prediction,
                 "calibration_id": pinch.calibration_id,
                 "tare_offset": tare_offset_meta,
@@ -1904,9 +2374,18 @@ class WorkerModeController:
                 data_ref = self.episode_sink(pinch, meta)
             except Exception as exc:
                 accepted, reason = False, "quality_sensor_fault"
+                recording_saved = False
+                training_eligible = False
+                if "data_save_error" not in training_eligibility_reasons:
+                    training_eligibility_reasons.append("data_save_error")
                 summary["data_save_error"] = str(exc)
+                summary["recording_saved"] = False
+                summary["training_eligible"] = False
+                summary["training_eligibility_reasons"] = list(training_eligibility_reasons)
                 self._event(f"episode save failed: {exc}")
             else:
+                recording_saved = True
+                summary["recording_saved"] = True
                 qc_info = self._resolve_sink_qc(self.episode_sink, data_ref)
                 if qc_info is not None:
                     qc_status = str(qc_info.get("status", "")).strip().upper()
@@ -1915,10 +2394,38 @@ class WorkerModeController:
                     summary["qc_status"] = qc_status
                     summary["qc_training_eligible"] = qc_eligible
                     summary["qc_reason_codes"] = list(qc_reasons)
+                    if qc_reasons:
+                        summary["qc_flags"] = list(dict.fromkeys([*summary["qc_flags"], *qc_reasons]))
                     if not qc_eligible or qc_status not in ("GOLD", "SILVER"):
-                        accepted = False
-                        reason = self._qc_reason_to_guidance(qc_reasons, pinch, self.cfg)
-                        self._event(f"qc rejected ({qc_status}: {list(qc_reasons)})")
+                        training_eligible = False
+                        for r in qc_reasons:
+                            if r not in training_eligibility_reasons:
+                                training_eligibility_reasons.append(r)
+                        if not qc_reasons and f"qc_status:{qc_status}" not in training_eligibility_reasons:
+                            training_eligibility_reasons.append(f"qc_status:{qc_status}")
+                        has_blocking_qc = any(r in _BLOCKING_QC_REASONS for r in qc_reasons)
+                        if has_blocking_qc:
+                            blocking_fault = True
+                            accepted = False
+                            summary["blocking_fault"] = True
+                            summary["quality_grade"] = QUALITY_GRADE_BLOCKED
+                            reason = reason or self._qc_reason_to_guidance(qc_reasons, pinch, self.cfg)
+                            self._event(f"qc blocked ({qc_status}: {list(qc_reasons)})")
+                        else:
+                            # Non-blocking QC flag (e.g. minor/moderate drift baseline offset,
+                            # incomplete_release, abnormal_sampling_gaps): keep raw recording SAVED,
+                            # mark training_eligible=False so degraded recordings are never auto-admitted.
+                            if summary["quality_grade"] == QUALITY_GRADE_GOLD:
+                                summary["quality_grade"] = QUALITY_GRADE_DEGRADED_MODERATE
+                            self._event(f"saved non-training-eligible ({qc_status}: {list(qc_reasons)})")
+                summary["training_eligible"] = training_eligible
+                summary["training_eligibility_reasons"] = list(dict.fromkeys(training_eligibility_reasons))
+        else:
+            recording_saved = bool(accepted)
+            summary["recording_saved"] = recording_saved
+            summary["training_eligible"] = training_eligible
+            summary["training_eligibility_reasons"] = list(dict.fromkeys(training_eligibility_reasons))
+
         try:
             rec = self.session.record_episode(
                 accepted=accepted,
@@ -1926,6 +2433,13 @@ class WorkerModeController:
                 quality=summary,
                 model_prediction=prediction,
                 data_ref=data_ref,
+                recording_saved=recording_saved,
+                training_eligible=training_eligible,
+                training_eligibility_reasons=summary["training_eligibility_reasons"],
+                quality_grade=str(summary.get("quality_grade") or ""),
+                qc_flags=summary.get("qc_flags") or (),
+                finger_count=int(summary.get("finger_count") or 0),
+                active_fingers=summary.get("active_fingers") or (),
             )
         except BatchNotReadyError:
             self._show_feedback("warning", "batch_not_ready_no_record", t_now)
@@ -1944,7 +2458,7 @@ class WorkerModeController:
             except Exception as exc:
                 self._event(f"hierarchy touch sync skipped: {exc}")
         if accepted:
-            qc_ok_for_tier1 = (
+            qc_ok_for_tier1 = bool(training_eligible) and (
                 qc_info is None
                 or (
                     bool(qc_info.get("training_eligible", False))
@@ -2070,14 +2584,19 @@ class WorkerModeController:
                     except Exception as exc:
                         self._event(f"batch-complete hook failed: {exc}")
             else:
-                self._show_feedback("success", "sample_recorded", t_now)
+                if training_eligible:
+                    self._show_feedback("success", "sample_recorded", t_now)
+                else:
+                    self._show_feedback("warning", "sample_saved_degraded", t_now)
                 self._say("next_bread")
         else:
+            if recording_saved:
+                self.sync.mark_new_data(1)
             self.calibration.mark_try_again(reason)
             self.audio.play("sample_rejected")
             self._set_guidance(reason or None)
             self._show_feedback("error", "try_again", t_now)
-            self._event(f"rejected ({reason})")
+            self._event(f"rejected ({reason}, saved={recording_saved})")
 
     # ---- worker actions -----------------------------------------------------
     def start_negative_collection(self, negative_label: str) -> str:
@@ -2548,6 +3067,16 @@ class WorkerModeController:
         self.alerts.discard("alert_recalibration_refused_under_load")
         self.alerts.discard("alert_baseline_drift")
         self._drift = False
+        self._drift_severity = DRIFT_SEVERITY_NONE
+        self._drift_max_n = 0.0
+        self._drift_fingers = ()
+        self._awaiting_full_release = False
+        self._full_release_since = None
+        self._stationary_release_since = None
+        self._stationary_release_last_fz.clear()
+        self._last_unloaded_fz_n.clear()
+        self._last_attempt_fingers.clear()
+        self._last_attempt_release_ceiling_n.clear()
         self._contact = {n: False for n in self.fingers}
         self._pinch = None
         self._release_t = None
@@ -2730,8 +3259,14 @@ class WorkerModeController:
             rejected=prog.rejected,
             today_accepted=prog.today_accepted,
             today_rejected=prog.today_rejected,
+            saved=prog.saved,
+            training_eligible=prog.training_eligible,
+            today_saved=prog.today_saved,
+            today_training_eligible=prog.today_training_eligible,
             sync_status=self.sync.status,
             sync_pending=self.sync.pending,
+            sync_last_ok_utc=self.sync.last_ok_utc,
+            sync_last_error=self.sync.last_error,
             paused=self.phase == WorkerPhase.PAUSED,
             batch_complete=prog.complete,
             alerts=tuple(sorted(self.alerts)),
@@ -3020,6 +3555,69 @@ class WorkerDatasetSink:
         eff_phys_spec = meta.get("physical_specimen_id") or meta.get("specimen_id")
         eff_operator_id = meta.get("operator_id") or meta.get("worker_id", "")
         eff_session_id = meta.get("session_id") or self.session_id
+
+        # Preserve PR #37 evaluate_episode_qc unchanged, while enforcing that any attempt marked
+        # training_eligible=False at collection time (e.g. minor/moderate drift, 3-finger degraded
+        # layout, blocking fault, or soft technique failure) is NEVER auto-admitted as GOLD/SILVER.
+        pre_training_eligible = meta.get("training_eligible")
+        pre_reasons = tuple(str(r) for r in (meta.get("training_eligibility_reasons") or ()) if str(r).strip())
+        pre_blocking = bool(meta.get("blocking_fault", False))
+        override_qc: Optional[Any] = None
+        if self.run_qc and pre_training_eligible is False:
+            from .episode_qc import (
+                QCResult,
+                QC_STATUS_REJECTED,
+                QC_STATUS_REVIEW,
+                RETENTION_BUCKETS,
+                RETENTION_POLICY_DAYS,
+                compute_raw_tactile_sha256,
+                evaluate_episode_qc,
+            )
+
+            t_len = len(pinch.timestamps_s)
+            ts_rel = np.asarray(pinch.timestamps_s, dtype=np.float64)
+            ts_rel = ts_rel - ts_rel[0] if t_len else ts_rel
+            tax_arr = np.zeros((t_len, len(names), n_tax, 3), dtype=np.int16)
+            for ti, fr in enumerate(pinch.raw_taxels):
+                for fi, fname in enumerate(names):
+                    pts = fr.get(fname, ())
+                    m_len = min(n_tax, len(pts))
+                    if m_len > 0:
+                        tax_arr[ti, fi, :m_len, :] = np.asarray(pts[:m_len], dtype=np.int16)
+            wr_arr = np.asarray([[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces], dtype=np.float32)
+            met_arr = np.asarray([[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics], dtype=np.float32)
+            qc_wr_arr = np.asarray(cal_wrench_seq, dtype=np.float32) if cal_wrench_seq is not None else None
+            base_qc = evaluate_episode_qc(
+                timestamps_s=ts_rel,
+                taxels_seq=tax_arr,
+                wrench_seq=wr_arr,
+                metrics_seq=met_arr,
+                qc_wrench_seq=qc_wr_arr,
+                ground_truth_label=meta.get("ground_truth_label"),
+                ground_truth_source=eff_gt_source,
+                calibration_valid=bool(meta.get("calibration_valid", True)),
+                sensor_comm_ok=not bool(pinch.sensor_faults),
+                sensor_faults=sorted(pinch.sensor_faults),
+                seen_episode_ids=rec._seen_episode_ids,
+                seen_content_hashes=rec._seen_content_hashes,
+                content_sha256=compute_raw_tactile_sha256(tax_arr, wr_arr),
+                action_type=str(meta.get("action_type") or "squeeze"),
+                config=rec.qc_config,
+            )
+            merged_reasons = tuple(dict.fromkeys([*base_qc.reason_codes, *pre_reasons]))
+            if base_qc.status == QC_STATUS_REJECTED or pre_blocking:
+                eff_status = QC_STATUS_REJECTED
+            else:
+                eff_status = QC_STATUS_REVIEW
+            override_qc = QCResult(
+                status=eff_status,
+                reason_codes=merged_reasons,
+                retention_bucket=RETENTION_BUCKETS[eff_status],
+                retention_days=RETENTION_POLICY_DAYS[eff_status],
+                training_eligible=False,
+                diagnostics=dict(base_qc.diagnostics),
+            )
+
         saved = rec.save_episode(
             timestamps_s=pinch.timestamps_s,
             taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
@@ -3044,11 +3642,17 @@ class WorkerDatasetSink:
                 "prediction": dict(pred_obj) if isinstance(pred_obj, Mapping) else None,
                 "confidence": conf_val,
                 "derived_features": dict(meta.get("quality") or {}),
-                "trust_tier": "GOLD",
+                "trust_tier": "UNVERIFIED" if pre_training_eligible is False else "GOLD",
+                "excluded_from_training": bool(meta.get("excluded_from_training", False)) or (pre_training_eligible is False),
                 "calibrated_wrench_n": [[list(fr.get(n, (0.0, 0.0, 0.0))) for n in names] for fr in pinch.cal_forces],
                 "is_replay": eff_is_replay,
+                "recording_saved": True,
+                "collection_quality_schema_version": str(
+                    meta.get("collection_quality_schema_version") or COLLECTION_QUALITY_SCHEMA_VERSION
+                ),
             },
             run_qc=self.run_qc,
+            qc_result=override_qc,
             camera_enabled=False,
             source_provenance=eff_src_prov,
             original_source_provenance=eff_orig_prov,
@@ -3063,6 +3667,9 @@ class WorkerDatasetSink:
             qc_status = str(dq or "GOLD").strip().upper()
             qc_eligible = qc_status in ("GOLD", "SILVER")
             qc_reasons = ()
+        if pre_training_eligible is False:
+            qc_eligible = False
+            qc_reasons = tuple(dict.fromkeys([*qc_reasons, *pre_reasons]))
         self.last_qc_status = qc_status
         self.last_qc_training_eligible = qc_eligible
         self.last_qc_reason_codes = qc_reasons
@@ -3101,6 +3708,20 @@ class WorkerDatasetSink:
             )
         enriched_for_canonical = dict(saved)
         enriched_for_canonical["calibration_and_sensor_health"] = cal_health
+        enriched_for_canonical["recording_saved"] = True
+        enriched_for_canonical["training_eligible"] = bool(qc_eligible)
+        enriched_for_canonical["training_eligibility_reasons"] = list(qc_reasons)
+        enriched_for_canonical["quality_grade"] = str(
+            meta.get("quality_grade") or (QUALITY_GRADE_GOLD if qc_eligible else QUALITY_GRADE_DEGRADED_MODERATE)
+        )
+        enriched_for_canonical["qc_flags"] = list(dict.fromkeys([*(meta.get("qc_flags") or ()), *qc_reasons]))
+        enriched_for_canonical["finger_count"] = int(meta.get("finger_count") or len(names))
+        enriched_for_canonical["active_fingers"] = list(meta.get("active_fingers") or sorted(pinch.contact_fingers))
+        enriched_for_canonical["finger_layout_grade"] = str(meta.get("finger_layout_grade") or "")
+        enriched_for_canonical["drift_severity"] = str(meta.get("drift_severity") or pinch.drift_severity)
+        enriched_for_canonical["collection_quality_schema_version"] = str(
+            meta.get("collection_quality_schema_version") or COLLECTION_QUALITY_SCHEMA_VERSION
+        )
         canonical = upgrade_legacy_record(enriched_for_canonical)
         val_errs = validate_worker_collection_record(canonical)
         if val_errs:
@@ -3138,6 +3759,22 @@ class WorkerDatasetSink:
         disk_meta["label_corrections"] = canonical["label_corrections"]
         disk_meta["missing_label_indicators"] = canonical["missing_label_indicators"]
         disk_meta["training_eligibility_by_task"] = canonical["training_eligibility_by_task"]
+        if canonical.get("training_eligible") is False:
+            disk_meta["excluded_from_training"] = True
+        for opt_key in (
+            "collection_quality_schema_version",
+            "recording_saved",
+            "training_eligible",
+            "training_eligibility_reasons",
+            "quality_grade",
+            "qc_flags",
+            "finger_count",
+            "active_fingers",
+            "finger_layout_grade",
+            "drift_severity",
+        ):
+            if opt_key in canonical:
+                disk_meta[opt_key] = canonical[opt_key]
         disk_meta["worker_collection_record"] = canonical
         _atomic_write_text(meta_path, json.dumps(disk_meta, indent=2, default=str))
         return disk_meta
@@ -3295,6 +3932,19 @@ def _handle_shift_correction(
     return res
 
 
+# Trigger background cloud sync automatically after this many accepted samples
+# (in addition to startup, batch completion, periodic timer, and clean shutdown).
+SYNC_BATCH_FLUSH_EVERY = 5
+LEGACY_STALE_DATASET_REPO = "YiChuLau/paxini-factory-shifts"
+
+
+def _redact_sync_error(exc: BaseException, token: Optional[str] = None) -> str:
+    msg = f"{type(exc).__name__}: {exc}"
+    if token and len(token) >= 6:
+        msg = msg.replace(token, "[REDACTED]")
+    return msg
+
+
 def _flush_pending_sync_queue(
     *,
     sync_queue: PendingSyncQueue,
@@ -3357,8 +4007,21 @@ def _flush_pending_sync_queue(
                 synced_fingerprint=dir_fp or None,
             )
             sync.record_upload(q_pending, note=f"{q_kind} {q_shift}")
+            print(
+                f"[worker-sync] uploaded {q_kind} {q_shift} ({q_pending} pending cleared) -> {dataset_repo}",
+                flush=True,
+            )
         except Exception as exc:
+            redacted = _redact_sync_error(exc, token)
             sync.fail(exc)
+            if token and len(token) >= 6:
+                with sync._lock:
+                    sync.last_error = redacted
+            print(
+                f"[worker-sync] upload failed ({sync.status}) for {q_kind} {q_shift} -> "
+                f"{dataset_repo}: {redacted}",
+                flush=True,
+            )
             failed = True
             break
     if not failed:
@@ -3376,10 +4039,16 @@ def sync_worker_pending_shifts(
     push_negative_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Discover offline bread shifts AND isolated negatives under ``worker_home`` and flush ``sync_queue.json``."""
-    from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token
+    from .worker_lifecycle import (
+        WorkerPaths,
+        import_one_time_provisioning_file,
+        load_worker_config,
+        load_worker_secret_token,
+    )
 
     paths = WorkerPaths.resolve(worker_home)
     paths.ensure_dirs()
+    import_one_time_provisioning_file(paths)
     cfg = load_worker_config(paths)
     resolved_repo = (
         str(dataset_repo or "").strip()
@@ -3514,7 +4183,7 @@ def run_worker_mode(
     controls: bool = True,
     duration: Optional[float] = None,
     sensor_part: Optional[str] = None,
-    sync_interval_s: float = 600.0,
+    sync_interval_s: float = 120.0,
     pilot_collection: bool = True,
     disable_online_learning: bool = False,
     voice: bool = True,
@@ -3547,7 +4216,13 @@ def run_worker_mode(
     from .tactile_mapper import _open_boards, detect_paxini_ports
     from .worker_hardware import GloveConnectionSupervisor, HardwareAutoDetector
     from .language_prefs import resolve_worker_language, save_language_preference
-    from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token, run_worker_startup
+    from .worker_lifecycle import (
+        WorkerPaths,
+        import_one_time_provisioning_file,
+        load_worker_config,
+        load_worker_secret_token,
+        run_worker_startup,
+    )
 
     # Defense-in-depth: honor Collection-Only Pilot environment locks (e.g. from pilot_config.env)
     if os.environ.get("PAXINI_PILOT_COLLECTION_ONLY", "").strip().lower() in ("1", "true", "yes"):
@@ -3557,6 +4232,13 @@ def run_worker_mode(
 
     paths = WorkerPaths.resolve(worker_home)
     paths.ensure_dirs()
+    prov_import = import_one_time_provisioning_file(paths)
+    if prov_import.get("imported"):
+        print(
+            f"[worker] Imported one-time provisioning for {prov_import.get('device_id')} "
+            f"-> {prov_import.get('hf_dataset_repo')} (deleted_source={prov_import.get('deleted_source')})",
+            flush=True,
+        )
     cfg = load_worker_config(paths)
     lang_resolution = resolve_worker_language(
         cli_language=lang,
@@ -3702,16 +4384,27 @@ def run_worker_mode(
 
     token = None
     dataset_repo = cfg.hf_dataset_repo if cfg else ""
+    if dataset_repo.strip().lower() == LEGACY_STALE_DATASET_REPO.lower():
+        print(
+            f"[worker] WARNING: worker_config.json still points to retired repo {dataset_repo!r}. "
+            "Re-provision with --dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz or drop paxini_provision.json.",
+            flush=True,
+        )
     if dataset_repo and not no_sync:
         try:
             token = load_worker_secret_token(paths, config=cfg)
         except Exception:
             token = None
     sync_enabled = bool(dataset_repo) and bool(token) and not no_sync
-    if dataset_repo and not no_sync and not token:
+    if not no_sync and not sync_enabled:
+        reason_detail = (
+            f"no HF write token provisioned for {dataset_repo}"
+            if dataset_repo
+            else "no hf_dataset_repo configured in worker_config.json"
+        )
         print(
-            f"[worker] Cloud upload disabled for {dataset_repo} (no HF write token provisioned); "
-            "shifts stay saved locally in state/sync_queue.json until provisioned with --hf-token-env HF_TOKEN.",
+            f"[worker] Cloud upload disabled ({reason_detail}); "
+            "shifts stay saved locally in state/sync_queue.json until provisioned.",
             flush=True,
         )
     sync = SyncStatusTracker(enabled=sync_enabled)
@@ -3719,11 +4412,13 @@ def run_worker_mode(
     sync_request = threading.Event()
     neg_root = paths.shifts_dir.parent / "negatives"
     neg_shift_dir = neg_root / shift_id
-    if sync.enabled:
-        sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
-        sync_queue.enqueue_untracked_negatives(neg_root)
-        if sync_queue.total() > 0:
-            sync.mark_new_data(sync_queue.total())  # offline / pre-provisioning data from earlier launches
+    # Always discover unsynced local shifts so the HUD displays the exact pending count
+    # even before credentials are provisioned.
+    sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
+    sync_queue.enqueue_untracked_negatives(neg_root)
+    if sync_queue.total() > 0:
+        sync.set_pending(sync_queue.total())  # offline / pre-provisioning data from earlier launches
+        if sync.enabled:
             sync_request.set()  # flush immediately on startup instead of waiting sync_interval_s
 
     def _on_negative_recorded(_neg_rec: Any) -> None:
@@ -3731,10 +4426,18 @@ def run_worker_mode(
         sync.mark_new_data(1)
 
     class _QueuedSink:
+        def __init__(self) -> None:
+            self._since_flush = 0
+
         def __call__(self, pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
             ref = sink(pinch, meta)
-            if sink.last_qc_training_eligible is not False:
-                sync_queue.add(shift_id, shift_dir, 1)
+            # Enqueue every saved raw attempt (training-eligible and quarantined/degraded)
+            # so raw sensor data is uploaded safely without auto-admitting degraded episodes.
+            sync_queue.add(shift_id, shift_dir, 1)
+            self._since_flush += 1
+            if sync.enabled and self._since_flush >= SYNC_BATCH_FLUSH_EVERY:
+                self._since_flush = 0
+                sync_request.set()
             return ref
 
         @property
@@ -3819,22 +4522,24 @@ def run_worker_mode(
             if fired:
                 sync_request.clear()
             due = (time.monotonic() - last) >= sync_interval_s
-            if controller.quit_requested and not fired:
+            quitting = bool(controller.quit_requested)
+            if (fired or due or quitting) and sync_queue.total() > 0:
+                _flush_pending_sync_queue(
+                    sync_queue=sync_queue,
+                    sync=sync,
+                    dataset_repo=dataset_repo,
+                    worker_id=worker_id,
+                    extra_files=[session.journal_path],
+                    token=token,
+                )
+                last = time.monotonic()
+            if quitting:
                 return
-            if not (fired or due) or sync_queue.total() <= 0:
-                continue
-            _flush_pending_sync_queue(
-                sync_queue=sync_queue,
-                sync=sync,
-                dataset_repo=dataset_repo,
-                worker_id=worker_id,
-                extra_files=[session.journal_path],
-                token=token,
-            )
-            last = time.monotonic()
 
+    sync_thread: Optional[threading.Thread] = None
     if sync.enabled:
-        threading.Thread(target=_sync_loop, daemon=True).start()
+        sync_thread = threading.Thread(target=_sync_loop, daemon=True)
+        sync_thread.start()
 
     rr, _ = _import_rerun()
     lite_2d = detect_low_ram_windows()
@@ -4097,13 +4802,17 @@ def run_worker_mode(
                 online_worker.close(timeout=2.0)
             except Exception:
                 pass
-        # Anything not yet uploaded stays in state/sync_queue.json and is retried next launch.
+        # Give the background sync thread a bounded window to push pending episodes on clean exit;
+        # anything not yet uploaded stays in state/sync_queue.json and is retried next launch.
+        if sync_thread is not None and sync_queue.total() > 0:
+            sync_request.set()
+            sync_thread.join(timeout=8.0)
         hud.close()
         spoken.close()
     prog = session.progress()
     print(
-        f"[worker] Stopped. Today: {prog.today_accepted} accepted / {prog.today_rejected} rejected | "
-        f"journal={session.journal_path}",
+        f"[worker] Stopped. Today: {prog.today_saved} saved ({prog.today_training_eligible} training-eligible) / "
+        f"{prog.today_rejected} rejected | journal={session.journal_path}",
         flush=True,
     )
     return 0
@@ -4112,6 +4821,7 @@ def run_worker_mode(
 __all__ = [
     "AUDIO_CUES",
     "AudioFeedback",
+    "COLLECTION_QUALITY_SCHEMA_VERSION",
     "CapturedPinch",
     "LIVE_GUIDED_HOLD_S",
     "DECISION_MODE_EXPERIMENTAL",
@@ -4119,7 +4829,12 @@ __all__ = [
     "PRODUCTION_VERDICT_KEYS",
     "PendingSyncQueue",
     "PredictionDecisionPolicy",
+    "QUALITY_GRADE_BLOCKED",
+    "QUALITY_GRADE_DEGRADED_MINOR",
+    "QUALITY_GRADE_DEGRADED_MODERATE",
+    "QUALITY_GRADE_GOLD",
     "SESSION_POLICY_FILENAME",
+    "SYNC_BATCH_FLUSH_EVERY",
     "ScannerKeyBuffer",
     "SyncStatusTracker",
     "WORKER_KEY_ACTIONS",

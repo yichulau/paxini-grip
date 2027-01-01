@@ -120,3 +120,43 @@ begin
     Exec(sUnInstallString, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, iResultCode);
   end;
 end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  sSrcProv: String;
+  sHomeDir: String;
+  sDstProv: String;
+  sDownloadsProv: String;
+  sCliExe: String;
+  bHasProv: Boolean;
+  iResultCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    sHomeDir := ExpandConstant('{localappdata}\PaxiniGrip');
+    sSrcProv := ExpandConstant('{src}\paxini_provision.json');
+    sDstProv := sHomeDir + '\paxini_provision.json';
+    sDownloadsProv := ExpandConstant('{%USERPROFILE}\Downloads\paxini_provision.json');
+    bHasProv := False;
+    if FileExists(sSrcProv) then
+    begin
+      ForceDirectories(sHomeDir);
+      if FileCopy(sSrcProv, sDstProv, False) then
+      begin
+        DeleteFile(sSrcProv);
+        bHasProv := True;
+      end;
+    end;
+    if FileExists(sDstProv) or FileExists(sDownloadsProv) then
+      bHasProv := True;
+    if bHasProv then
+    begin
+      sCliExe := ExpandConstant('{app}\PaxiniGripCLI.exe');
+      if FileExists(sCliExe) then
+      begin
+        { Import one-time paxini_provision.json, delete it, and flush queued shifts immediately }
+        Exec(sCliExe, 'worker-sync', '', SW_HIDE, ewWaitUntilTerminated, iResultCode);
+      end;
+    end;
+  end;
+end;

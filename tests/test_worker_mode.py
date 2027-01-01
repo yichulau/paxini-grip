@@ -163,7 +163,14 @@ def test_quality_rejections_guide_worker_and_do_not_advance(tmp_path: Path, kwar
     assert "sample_rejected" in rig.audio.history
     prog = rig.session.progress()
     assert prog.accepted == 0 and prog.rejected == 1 and prog.next_specimen_id == "B20261225-01-S0001"
-    assert rig.saved == []
+    # Hotfix Req 2 & 4: raw attempt is still persisted with QC flags/grade and training_eligible=False
+    assert prog.saved == 1 and prog.training_eligible == 0
+    assert len(rig.saved) == 1
+    _pinch, meta = rig.saved[0]
+    assert meta["recording_saved"] is True
+    assert meta["training_eligible"] is False
+    assert meta["quality_grade"] in ("DEGRADED_MODERATE", "BLOCKED")
+    assert len(meta["qc_flags"]) >= 1
 
 
 def test_calibration_refused_under_pressure_then_completes_hands_free(tmp_path: Path):
@@ -859,7 +866,13 @@ def test_masked_saturated_fpc_fault_refuses_calibration_and_rejects_multifinger_
         )
     assert rig.c.guidance_key == "quality_sensor_fault"
     assert rig.session.progress().accepted == 0 and rig.session.progress().rejected == 1
-    assert rig.saved == []
+    # Hotfix Req 1 & 2: hardware fault stays blocking (accepted=0, training_eligible=False),
+    # while raw attempt is persisted with blocking_fault=True & quality_grade=BLOCKED (never dropped silently).
+    assert rig.session.progress().training_eligible == 0
+    assert len(rig.saved) == 1
+    assert rig.saved[0][1]["blocking_fault"] is True
+    assert rig.saved[0][1]["training_eligible"] is False
+    assert rig.saved[0][1]["quality_grade"] == "BLOCKED"
 
 
 def test_worker_shift_roundtrip_pack_unpack_merge_excludes_undone_and_preserves_flat_archives(tmp_path: Path):

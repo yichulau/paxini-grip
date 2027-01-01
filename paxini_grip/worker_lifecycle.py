@@ -34,6 +34,7 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.request
+from uuid import uuid4
 
 import numpy as np
 
@@ -69,6 +70,8 @@ def _normalize_provisioned_language(lang: Optional[str]) -> str:
     return normalize_language(raw) if is_supported_language(raw) else raw
 KEYCHAIN_SERVICE_NAME = "com.paxini.grip.worker.hf_token"
 ENV_WORKER_HOME = "PAXINI_WORKER_HOME"
+ONE_TIME_PROVISION_FILENAME = "paxini_provision.json"
+ONE_TIME_PROVISION_SCHEMA = "paxini_one_time_provision_v1"
 
 
 def _utc_now_iso() -> str:
@@ -536,6 +539,200 @@ def redact_config_for_log(cfg: Optional[AdminProvisioningConfig]) -> Dict[str, A
     data.pop("hf_token", None)
     data["provisioned"] = True
     return data
+
+
+def _secure_delete_file(path: Path) -> None:
+    """Best-effort overwrite with zeros, fsync, and unlink for one-time secret files."""
+    try:
+        if path.is_file():
+            size = max(0, int(path.stat().st_size))
+            if size > 0:
+                with path.open("r+b") as fh:
+                    fh.seek(0)
+                    fh.write(b"\x00" * size)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            path.unlink()
+    except OSError:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _default_auto_device_id() -> str:
+    """Generate a privacy-preserving opaque device ID (never embeds COMPUTERNAME / HOSTNAME)."""
+    prefix = "glove_win_" if (sys.platform == "win32" or os.name == "nt") else "glove_"
+    return f"{prefix}{uuid4().hex[:8]}"
+
+
+def import_one_time_provisioning_file(
+    paths: WorkerPaths,
+    *,
+    search_dirs: Optional[Sequence[Path]] = None,
+    delete_on_import: bool = True,
+) -> Dict[str, Any]:
+    """Import a one-time ``paxini_provision.json`` drop file (e.g. from Private Drive) and delete it.
+
+    Expected minimal JSON format::
+
+        {"hf_token": "...", "hf_dataset_repo": "YiChuLau/paxini-paper-bag-tactile-91hz"}
+
+    Fail-closed security guards:
+      - Accepts minimal JSON without a ``schema`` field (or ``schema == "paxini_one_time_provision_v1"``).
+      - Rejects missing/placeholder tokens and admin/master/privileged tokens.
+      - Restricts ``hf_dataset_repo`` strictly to ``PUBLIC_DATASET_ALLOWLIST``
+        (``YiChuLau/paxini-paper-bag-tactile-91hz``) so an untrusted drop file can never
+        redirect uploads to an attacker repo or inject ``hf_model_repo`` / ``update_manifest_url``.
+      - Preserves existing ``device_id``, ``site_id``, ``default_language``, ``product_catalog``,
+        ``expected_fingers``, recordings, ``batch_tasks.json``, and ``state/sync_queue.json``.
+      - Securely zeroes and deletes the source drop file immediately after atomic credential save.
+      - Never logs or returns the token string.
+    """
+    from .hf_sync import (
+        CredentialPermissionError,
+        DEFAULT_PUBLIC_DATASET_REPO,
+        PUBLIC_DATASET_ALLOWLIST,
+        _is_valid_token_value,
+        validate_token_not_admin_for_worker,
+    )
+
+    if search_dirs is None:
+        raw_dirs: List[Path] = []
+        env_dir = os.environ.get("PAXINI_PROVISION_SEARCH_DIR", "").strip()
+        if env_dir:
+            raw_dirs.append(Path(env_dir))
+        raw_dirs.extend([paths.root, Path.home() / "Downloads"])
+    else:
+        raw_dirs = [Path(d) for d in search_dirs]
+
+    seen_dirs: set[str] = set()
+    candidate: Optional[Path] = None
+    for d in raw_dirs:
+        try:
+            key = os.path.normcase(str(d.expanduser().resolve()))
+        except OSError:
+            continue
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        probe = Path(key) / ONE_TIME_PROVISION_FILENAME
+        if probe.is_file():
+            candidate = probe
+            break
+
+    if candidate is None:
+        return {"imported": False, "found": False, "reason": "no_drop_file"}
+
+    try:
+        raw = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "imported": False,
+            "found": True,
+            "source_name": candidate.name,
+            "reason": f"invalid_json: {type(exc).__name__}",
+        }
+
+    if not isinstance(raw, Mapping):
+        return {
+            "imported": False,
+            "found": True,
+            "source_name": candidate.name,
+            "reason": "invalid_schema",
+        }
+    raw_schema = str(raw.get("schema", "")).strip()
+    if raw_schema and raw_schema != ONE_TIME_PROVISION_SCHEMA:
+        return {
+            "imported": False,
+            "found": True,
+            "source_name": candidate.name,
+            "reason": "invalid_schema",
+        }
+
+    tok = str(raw.get("hf_token", "")).strip()
+    if not _is_valid_token_value(tok):
+        return {
+            "imported": False,
+            "found": True,
+            "source_name": candidate.name,
+            "reason": "invalid_token",
+        }
+    try:
+        validate_token_not_admin_for_worker(tok)
+    except CredentialPermissionError:
+        return {
+            "imported": False,
+            "found": True,
+            "source_name": candidate.name,
+            "reason": "rejected_privileged_token",
+        }
+
+    dataset_repo = str(raw.get("hf_dataset_repo") or DEFAULT_PUBLIC_DATASET_REPO).strip()
+    if dataset_repo.lower() not in PUBLIC_DATASET_ALLOWLIST:
+        return {
+            "imported": False,
+            "found": True,
+            "source_name": candidate.name,
+            "reason": f"disallowed_dataset_repo:{dataset_repo}",
+        }
+
+    existing_cfg = load_worker_config(paths)
+    raw_dev = str(raw.get("device_id", "")).strip()
+    if existing_cfg is not None and existing_cfg.device_id.strip():
+        device_id = existing_cfg.device_id.strip()
+    elif raw_dev and raw_dev != "__AUTO_COMPUTERNAME__":
+        device_id = raw_dev
+    else:
+        device_id = _default_auto_device_id()
+
+    site_id = (
+        (existing_cfg.site_id.strip() if existing_cfg is not None and existing_cfg.site_id.strip() else "")
+        or str(raw.get("site_id", "")).strip()
+        or "pilot_bakery"
+    )
+    default_language = (
+        (existing_cfg.default_language if existing_cfg is not None and existing_cfg.default_language else "")
+        or str(raw.get("default_language", "")).strip()
+        or "id"
+    )
+    product_catalog = existing_cfg.product_catalog if existing_cfg is not None else None
+    expected_fingers = existing_cfg.expected_fingers if existing_cfg is not None else None
+    worker_mode = existing_cfg.worker_mode if existing_cfg is not None else "worker"
+    existing_model_repo = existing_cfg.hf_model_repo if existing_cfg is not None else ""
+    existing_manifest_url = existing_cfg.update_manifest_url if existing_cfg is not None else ""
+
+    res = provision_worker(
+        paths,
+        device_id=device_id,
+        site_id=site_id,
+        default_language=default_language,
+        product_catalog=product_catalog,
+        hf_model_repo=existing_model_repo,
+        hf_dataset_repo=dataset_repo,
+        hf_token=tok,
+        use_macos_keychain=False,
+        update_manifest_url=existing_manifest_url,
+        worker_mode=worker_mode,
+        provisioned_by="one_time_drop_file",
+        expected_fingers=expected_fingers,
+    )
+
+    deleted = False
+    if delete_on_import:
+        _secure_delete_file(candidate)
+        deleted = not candidate.exists()
+
+    return {
+        "imported": True,
+        "found": True,
+        "deleted_source": deleted,
+        "device_id": res["device_id"],
+        "site_id": res["site_id"],
+        "hf_dataset_repo": res["hf_dataset_repo"],
+        "sync_ready": bool(res.get("sync_ready")),
+        "previous_dataset_repo": existing_cfg.hf_dataset_repo if existing_cfg is not None else "",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1586,12 +1783,15 @@ __all__ = [
     "KEYCHAIN_SERVICE_NAME",
     "ModelLoadResult",
     "ModelReleaseManager",
+    "ONE_TIME_PROVISION_FILENAME",
+    "ONE_TIME_PROVISION_SCHEMA",
     "ReleaseOperationResult",
     "SUPPORTED_LANGUAGES",
     "UpdateCheckResult",
     "WorkerPaths",
     "WorkerStartupReport",
     "check_for_updates",
+    "import_one_time_provisioning_file",
     "is_worker_provisioned",
     "load_worker_config",
     "load_worker_secret_token",
