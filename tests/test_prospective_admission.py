@@ -3260,3 +3260,29 @@ def test_p0a_buffered_raw_shift_catches_in_tolerance_clamp_bypass_and_admits_cle
     assert d3["decision"] == EligibilityDecision.QUARANTINED.value
     assert "sensor_drift_post_contact_shift:Index-Tip" in d3["reason_codes"]
 
+
+def test_discover_shift_episodes_lazy_arrays_matches_eager_hashes(tmp_path: Path):
+    """load_arrays=False must compute identical tactile hashes while keeping O(1) placeholder arrays."""
+    shifts = tmp_path / "lazy_shift"
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_lazy_01",
+        physical_specimen_id="BAG=BK9-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK9",
+        production_batch_id="B_BK9_01",
+    )
+    eager = discover_shift_episodes(shifts, load_arrays=True)
+    lazy = discover_shift_episodes(shifts, load_arrays=False)
+    assert len(eager) == len(lazy) == 1
+    assert lazy[0].raw_tactile_sha256 == eager[0].raw_tactile_sha256
+    assert lazy[0].active_contact_tactile_sha256 == eager[0].active_contact_tactile_sha256
+    assert lazy[0].tactile_taxels.size == 0
+    assert lazy[0]._arrays_loaded is False
+    lazy[0]._load_arrays_from_source()
+    assert lazy[0]._arrays_loaded is True
+    assert lazy[0].tactile_taxels.shape == eager[0].tactile_taxels.shape
+    lazy[0].release_arrays()
+    assert lazy[0].tactile_taxels.size == 0
+    assert lazy[0]._arrays_loaded is False
+
+

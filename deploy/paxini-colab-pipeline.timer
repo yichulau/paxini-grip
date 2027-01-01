@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Paxini Simplified HF -> Colab GPU Pipeline every 30 minutes
+
+[Timer]
+OnCalendar=*:00/30:00
+RandomizedDelaySec=20
+Persistent=true
+Unit=paxini-colab-pipeline.service
+
+[Install]
+WantedBy=timers.target

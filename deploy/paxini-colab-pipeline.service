@@ -1,0 +1,32 @@
+[Unit]
+Description=Paxini Simplified HF -> Google Colab MCP GPU Pipeline (Zero Mac Studio)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/paxini-grip
+Restart=no
+
+# Lightweight HTTP orchestrator only (heavy compute runs 100% on 1-shot Colab GPU)
+MemoryHigh=192M
+MemoryMax=384M
+CPUQuota=50%
+TimeoutStartSec=1500
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/paxini-grip
+EnvironmentFile=-/home/ubuntu/.paxini/colab-pipeline.env
+
+ExecStart=/usr/bin/flock -n /tmp/paxini-colab-pipeline.lock \
+  /opt/paxini-grip/.venv/bin/python /opt/paxini-grip/scripts/lightsail_colab_pipeline.py \
+  --repo-dir /opt/paxini-grip \
+  --oauth-path /home/ubuntu/.paxini/colab_oauth.json \
+  --state-path /home/ubuntu/.paxini/colab_pipeline_state.json \
+  --runs-dir /home/ubuntu/.paxini/colab_runs \
+  --min-new-zips 3
+
+StandardOutput=journal
+StandardError=journal

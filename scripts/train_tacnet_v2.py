@@ -247,6 +247,22 @@ def _eval_arrays(model, stats, Xp_v: np.ndarray, Xs_v: np.ndarray, Xsp_v: np.nda
 def main() -> int:
     parser = argparse.ArgumentParser(description="Train & export Gen 5 Multi-View SWA TacNetV2 to pure-NumPy .npz")
     parser.add_argument("--hf-dataset", default="YiChuLau/paxini-paper-bag-tactile-91hz")
+    parser.add_argument(
+        "--hf-revision",
+        default=None,
+        help="Optional frozen 40-char HF dataset commit SHA for reproducible training.",
+    )
+    parser.add_argument(
+        "--exclude-dates",
+        default="",
+        help="Optional comma-separated YYYY-MM-DD shift dates to exclude (e.g. noisy pilot or faulty-wiring days).",
+    )
+    parser.add_argument(
+        "--report-out",
+        type=Path,
+        default=None,
+        help="Optional JSON path to write per-day CV metrics, parity diff, and gate summary.",
+    )
     parser.add_argument("--out", type=Path, default=Path("models/bakery_tacnet_v2.npz"))
     parser.add_argument("--epochs", type=int, default=140)
     parser.add_argument("--swa-start", type=int, default=110)
@@ -267,15 +283,27 @@ def main() -> int:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     t0 = time.time()
-    snap = Path(
-        snapshot_download(
-            repo_id=args.hf_dataset,
-            repo_type="dataset",
-            allow_patterns=["shifts/*.zip", "shifts/*/*.zip"],
-        )
+    snap_kwargs: Dict[str, object] = {
+        "repo_id": args.hf_dataset,
+        "repo_type": "dataset",
+        "allow_patterns": ["shifts/*.zip", "shifts/*/*.zip"],
+    }
+    if args.hf_revision:
+        snap_kwargs["revision"] = str(args.hf_revision).strip()
+    snap = Path(snapshot_download(**snap_kwargs))
+    excluded_dates = {d.strip() for d in str(args.exclude_dates or "").split(",") if d.strip()}
+    all_shift_zips = sorted(snap.glob("shifts/**/*.zip"))
+    shift_zips = []
+    for zp in all_shift_zips:
+        rel_str = zp.relative_to(snap).as_posix()
+        compact_excl = {d.replace("-", "") for d in excluded_dates}
+        if any((d in rel_str) for d in excluded_dates) or any((cd in zp.name) for cd in compact_excl):
+            continue
+        shift_zips.append(zp)
+    print(
+        f"Downloaded {len(all_shift_zips)} shift zips (using {len(shift_zips)}, "
+        f"excluded_dates={sorted(excluded_dates)}) in {time.time() - t0:.1f}s"
     )
-    shift_zips = sorted(snap.glob("shifts/**/*.zip"))
-    print(f"Downloaded {len(shift_zips)} shift zips in {time.time() - t0:.1f}s")
 
     classes = list(DEFAULT_BAKERY_JOINT_CLASSES)
     with tempfile.TemporaryDirectory(prefix="paxini_tacnet_v2_") as td:
@@ -335,7 +363,7 @@ def main() -> int:
         Xp_4f, Xs_4f, Xsp_4f = [], [], []
         Xp_2f, Xs_2f, Xsp_2f = [], [], []
         Xp_2fb, Xs_2fb, Xsp_2fb = [], [], []
-        y_list, g_list = [], []
+        y_list, g_list, date_list = [], [], []
         for s in samples:
             r = s.record
             em = r.get("training_eligibility_by_task") or {}
@@ -378,6 +406,8 @@ def main() -> int:
 
             y_list.append(classes.index(key))
             g_list.append(str(r.get("physical_specimen_id") or sha))
+            rec_ts = str(r.get("recorded_at_utc") or r.get("timestamp_utc") or "")
+            date_list.append(rec_ts[:10] if len(rec_ts) >= 10 else "unknown")
 
     Xp_4f_a = np.nan_to_num(np.stack(Xp_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     Xs_4f_a = np.nan_to_num(np.stack(Xs_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
@@ -497,6 +527,40 @@ def main() -> int:
 
     w_path, m_path = np_model.save(args.out)
     print(f"Saved {w_path} ({w_path.stat().st_size / 1024:.1f} KB) + {m_path}")
+
+    if args.report_out is not None:
+        s4 = oof_lg_4f / max(temp, 1e-3)
+        s4 -= s4.max(axis=1, keepdims=True)
+        p4 = np.exp(s4) / np.exp(s4).sum(axis=1, keepdims=True)
+        pred4 = p4.argmax(1)
+        p_fr4 = np.stack([p4[:, 0] + p4[:, 2] + p4[:, 4], p4[:, 1] + p4[:, 3] + p4[:, 5]], axis=1)
+        pred_fr4 = p_fr4.argmax(1)
+        dates_arr = np.asarray(date_list)
+        per_day: Dict[str, Dict[str, object]] = {}
+        for day in sorted(set(date_list)):
+            mask = dates_arr == day
+            per_day[day] = {
+                "episodes": int(mask.sum()),
+                "joint_6class_acc": round(float(accuracy_score(y[mask], pred4[mask])), 4),
+                "blind_freshness_acc": round(float(accuracy_score((y % 2)[mask], pred_fr4[mask])), 4),
+            }
+        report_payload = {
+            "hf_dataset": args.hf_dataset,
+            "hf_revision": args.hf_revision,
+            "excluded_dates": sorted(excluded_dates),
+            "total_episodes": int(len(y)),
+            "unique_specimens": int(len(set(g_list))),
+            "metrics_4f": m4,
+            "metrics_2f": m2,
+            "per_day_cv": per_day,
+            "parity_max_diff_4f": round(float(diff4), 8),
+            "parity_max_diff_2f": round(float(diff2), 8),
+            "weights_path": str(w_path),
+            "meta_path": str(m_path),
+        }
+        args.report_out.parent.mkdir(parents=True, exist_ok=True)
+        args.report_out.write_text(json.dumps(report_payload, indent=2) + "\n", encoding="utf-8")
+        print(f"Saved report to {args.report_out}")
     return 0
 
 

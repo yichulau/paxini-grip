@@ -1950,9 +1950,75 @@ class DiscoveredEpisode:
     contact_metrics: Optional[np.ndarray]
     raw_tactile_sha256: str
     active_contact_tactile_sha256: str
+    _arrays_loaded: bool = True
+
+    def _load_arrays_from_source(
+        self,
+        zip_cache: Optional[Dict[str, zipfile.ZipFile]] = None,
+    ) -> None:
+        """Lazily load tactile `.npz` arrays from the episode's archive or directory."""
+        if self._arrays_loaded:
+            return
+        src = Path(self.source_archive)
+        if src.is_file() and src.suffix.lower() == ".zip":
+            if zip_cache is not None:
+                zf = zip_cache.get(self.source_archive)
+                if zf is None:
+                    zf = zipfile.ZipFile(src, "r")
+                    zip_cache[self.source_archive] = zf
+                raw_bytes = zf.read(self.npz_rel_path)
+            else:
+                with zipfile.ZipFile(src, "r") as zf:
+                    raw_bytes = zf.read(self.npz_rel_path)
+            with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as d:
+                self.timestamps_s = (
+                    np.array(d["timestamps_s"], copy=True) if "timestamps_s" in d.files else np.zeros((0,), dtype=np.float64)
+                )
+                self.tactile_taxels = (
+                    np.array(d["tactile_taxels"], copy=True) if "tactile_taxels" in d.files else np.zeros((0,), dtype=np.int16)
+                )
+                self.resultant_wrench = (
+                    np.array(d["resultant_wrench"], copy=True) if "resultant_wrench" in d.files else np.zeros((0,), dtype=np.float32)
+                )
+                self.contact_metrics = (
+                    np.array(d["contact_metrics"], copy=True) if "contact_metrics" in d.files else None
+                )
+        else:
+            npz_path = src / self.npz_rel_path
+            with np.load(npz_path, allow_pickle=False) as d:
+                self.timestamps_s = (
+                    np.array(d["timestamps_s"], copy=True) if "timestamps_s" in d.files else np.zeros((0,), dtype=np.float64)
+                )
+                self.tactile_taxels = (
+                    np.array(d["tactile_taxels"], copy=True) if "tactile_taxels" in d.files else np.zeros((0,), dtype=np.int16)
+                )
+                self.resultant_wrench = (
+                    np.array(d["resultant_wrench"], copy=True) if "resultant_wrench" in d.files else np.zeros((0,), dtype=np.float32)
+                )
+                self.contact_metrics = (
+                    np.array(d["contact_metrics"], copy=True) if "contact_metrics" in d.files else None
+                )
+        self._arrays_loaded = True
+
+    def release_arrays(self) -> None:
+        """Release resident numpy arrays to keep peak memory O(1) across large cohorts."""
+        self.timestamps_s = np.zeros((0,), dtype=np.float64)
+        self.tactile_taxels = np.zeros((0,), dtype=np.int16)
+        self.resultant_wrench = np.zeros((0,), dtype=np.float32)
+        self.contact_metrics = None
+        self._arrays_loaded = False
 
 
-def _discover_episodes_from_zip(zip_path: Path) -> List[DiscoveredEpisode]:
+def _slim_manifest_meta(man: Mapping[str, Any]) -> Dict[str, Any]:
+    """Copy manifest header metadata without duplicating the per-shift episodes list."""
+    return {k: v for k, v in man.items() if k != "episodes"}
+
+
+def _discover_episodes_from_zip(
+    zip_path: Path,
+    *,
+    load_arrays: bool = True,
+) -> List[DiscoveredEpisode]:
     discovered: List[DiscoveredEpisode] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
@@ -1991,13 +2057,18 @@ def _discover_episodes_from_zip(zip_path: Path) -> List[DiscoveredEpisode]:
                     meta["staging_source_mode"] = str(ssm).strip()
 
             with np.load(io.BytesIO(zf.read(npz_name)), allow_pickle=False) as d:
-                ts = np.array(d["timestamps_s"], copy=True) if "timestamps_s" in d.files else np.zeros((0,), dtype=np.float64)
+                ts = np.array(d["timestamps_s"], copy=True) if (load_arrays and "timestamps_s" in d.files) else np.zeros((0,), dtype=np.float64)
                 tax = np.array(d["tactile_taxels"], copy=True) if "tactile_taxels" in d.files else np.zeros((0,), dtype=np.int16)
                 wr = np.array(d["resultant_wrench"], copy=True) if "resultant_wrench" in d.files else np.zeros((0,), dtype=np.float32)
-                met = np.array(d["contact_metrics"], copy=True) if "contact_metrics" in d.files else None
+                met = np.array(d["contact_metrics"], copy=True) if (load_arrays and "contact_metrics" in d.files) else None
 
             raw_sha = compute_raw_tactile_sha256(tax, wr)
             active_sha = compute_active_contact_tactile_sha256(tax, wr) if (tax.ndim == 4 and wr.ndim == 3) else ""
+            if not load_arrays:
+                ts = np.zeros((0,), dtype=np.float64)
+                tax = np.zeros((0,), dtype=np.int16)
+                wr = np.zeros((0,), dtype=np.float32)
+                met = None
             ep_id = str(meta.get("episode_id") or PurePosixPath(npz_name).stem).strip()
             discovered.append(
                 DiscoveredEpisode(
@@ -2006,13 +2077,14 @@ def _discover_episodes_from_zip(zip_path: Path) -> List[DiscoveredEpisode]:
                     npz_rel_path=npz_name,
                     meta=meta,
                     shift_meta=dict(shift_meta),
-                    manifest_meta=dict(manifest_meta),
+                    manifest_meta=_slim_manifest_meta(manifest_meta),
                     timestamps_s=ts,
                     tactile_taxels=tax,
                     resultant_wrench=wr,
                     contact_metrics=met,
                     raw_tactile_sha256=raw_sha,
                     active_contact_tactile_sha256=active_sha,
+                    _arrays_loaded=bool(load_arrays),
                 )
             )
 
@@ -2047,12 +2119,16 @@ def _discover_episodes_from_zip(zip_path: Path) -> List[DiscoveredEpisode]:
     return discovered
 
 
-def _discover_episodes_from_dir(root_dir: Path) -> List[DiscoveredEpisode]:
+def _discover_episodes_from_dir(
+    root_dir: Path,
+    *,
+    load_arrays: bool = True,
+) -> List[DiscoveredEpisode]:
     discovered: List[DiscoveredEpisode] = []
     # 1. All .zip shift archives under root_dir
     for zp in sorted(root_dir.rglob("*.zip")):
         if zp.is_file() and ".tmp." not in zp.name:
-            discovered.extend(_discover_episodes_from_zip(zp))
+            discovered.extend(_discover_episodes_from_zip(zp, load_arrays=load_arrays))
 
     # 2. Any unpacked *_meta.json + .npz directories under root_dir
     shift_meta: Dict[str, Any] = {}
@@ -2105,13 +2181,18 @@ def _discover_episodes_from_dir(root_dir: Path) -> List[DiscoveredEpisode]:
                 meta["staging_source_mode"] = str(ssm).strip()
 
         with np.load(npz_path, allow_pickle=False) as d:
-            ts = np.array(d["timestamps_s"], copy=True) if "timestamps_s" in d.files else np.zeros((0,), dtype=np.float64)
+            ts = np.array(d["timestamps_s"], copy=True) if (load_arrays and "timestamps_s" in d.files) else np.zeros((0,), dtype=np.float64)
             tax = np.array(d["tactile_taxels"], copy=True) if "tactile_taxels" in d.files else np.zeros((0,), dtype=np.int16)
             wr = np.array(d["resultant_wrench"], copy=True) if "resultant_wrench" in d.files else np.zeros((0,), dtype=np.float32)
-            met = np.array(d["contact_metrics"], copy=True) if "contact_metrics" in d.files else None
+            met = np.array(d["contact_metrics"], copy=True) if (load_arrays and "contact_metrics" in d.files) else None
 
         raw_sha = compute_raw_tactile_sha256(tax, wr)
         active_sha = compute_active_contact_tactile_sha256(tax, wr) if (tax.ndim == 4 and wr.ndim == 3) else ""
+        if not load_arrays:
+            ts = np.zeros((0,), dtype=np.float64)
+            tax = np.zeros((0,), dtype=np.int16)
+            wr = np.zeros((0,), dtype=np.float32)
+            met = None
         ep_id = str(meta.get("episode_id") or npz_path.stem).strip()
         discovered.append(
             DiscoveredEpisode(
@@ -2120,13 +2201,14 @@ def _discover_episodes_from_dir(root_dir: Path) -> List[DiscoveredEpisode]:
                 npz_rel_path=npz_path.relative_to(root_dir).as_posix(),
                 meta=meta,
                 shift_meta=dict(shift_meta),
-                manifest_meta=dict(man_meta),
+                manifest_meta=_slim_manifest_meta(man_meta),
                 timestamps_s=ts,
                 tactile_taxels=tax,
                 resultant_wrench=wr,
                 contact_metrics=met,
                 raw_tactile_sha256=raw_sha,
                 active_contact_tactile_sha256=active_sha,
+                _arrays_loaded=bool(load_arrays),
             )
         )
     return discovered
@@ -2134,20 +2216,22 @@ def _discover_episodes_from_dir(root_dir: Path) -> List[DiscoveredEpisode]:
 
 def discover_shift_episodes(
     shifts_path: Union[Path, str, Sequence[Union[Path, str]]],
+    *,
+    load_arrays: bool = True,
 ) -> List[DiscoveredEpisode]:
     """Discover all tactile episodes from a shift directory, single shift `.zip`, or sequence of paths."""
     if isinstance(shifts_path, (list, tuple)):
         discovered: List[DiscoveredEpisode] = []
         for item in shifts_path:
-            discovered.extend(discover_shift_episodes(item))
+            discovered.extend(discover_shift_episodes(item, load_arrays=load_arrays))
         return discovered
     p = Path(shifts_path)
     if not p.exists():
         raise FileNotFoundError(f"Shifts path does not exist: {p}")
     if p.is_file() and p.suffix.lower() == ".zip":
-        return _discover_episodes_from_zip(p)
+        return _discover_episodes_from_zip(p, load_arrays=load_arrays)
     if p.is_dir():
-        return _discover_episodes_from_dir(p)
+        return _discover_episodes_from_dir(p, load_arrays=load_arrays)
     raise ProspectiveAdmissionError(f"Unsupported shifts input path: {p}")
 
 
@@ -3037,7 +3121,9 @@ def admit_prospective_cohort(
                 ),
             )
 
-    episodes = discover_shift_episodes(shifts_dir)
+    # Discover episode metadata + content-verified hashes without retaining all `.npz`
+    # tactile arrays in RAM simultaneously (keeps peak memory O(1) on constrained hosts).
+    episodes = discover_shift_episodes(shifts_dir, load_arrays=False)
     cfg = qc_config or QCConfig()
 
     # Fail-closed staging payload guard BEFORE requiring historical splits or mutating the registry
@@ -3413,14 +3499,18 @@ def admit_prospective_cohort(
                 decisions_this_run.append(rec)
                 continue
 
-        # 1d. Per-recording QC
-        domain, canon_label, parsed_ident, qc_reasons, finger_names, diag = _evaluate_single_episode_qc(
-            ep,
-            is_staging=bool(is_staging),
-            historical_index=historical_index,
-            qc_config=cfg,
-            worker_compatibility=worker_compatibility,
-        )
+        # 1d. Per-recording QC (lazy-load arrays for this single episode and release immediately)
+        ep._load_arrays_from_source()
+        try:
+            domain, canon_label, parsed_ident, qc_reasons, finger_names, diag = _evaluate_single_episode_qc(
+                ep,
+                is_staging=bool(is_staging),
+                historical_index=historical_index,
+                qc_config=cfg,
+                worker_compatibility=worker_compatibility,
+            )
+        finally:
+            ep.release_arrays()
         all_reasons = list(dict.fromkeys([*deriv_reasons, *qc_reasons]))
 
         # Mark seen in batch by scoped (source_archive/session, episode_id) and content hashes
