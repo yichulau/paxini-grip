@@ -1907,6 +1907,8 @@ class ProspectiveRegistryState:
     seen_episode_ids: Set[str] = field(default_factory=set)
     seen_episode_ids_lower: Set[str] = field(default_factory=set)
     seen_scoped_episode_ids: Set[Tuple[str, str]] = field(default_factory=set)
+    seen_scoped_episode_raw_hashes: Dict[Tuple[str, str], Set[str]] = field(default_factory=dict)
+    seen_scoped_episode_active_hashes: Dict[Tuple[str, str], Set[str]] = field(default_factory=dict)
     seen_raw_hashes: Set[str] = field(default_factory=set)
     seen_active_hashes: Set[str] = field(default_factory=set)
     seen_specimen_ids: Set[str] = field(default_factory=set)
@@ -2080,6 +2082,10 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                             state.episode_to_partition[ep_id.lower()] = part
                     if scoped_ep_tuple is not None:
                         state.seen_scoped_episode_ids.add(scoped_ep_tuple)
+                        if rsha:
+                            state.seen_scoped_episode_raw_hashes.setdefault(scoped_ep_tuple, set()).add(rsha)
+                        if asha:
+                            state.seen_scoped_episode_active_hashes.setdefault(scoped_ep_tuple, set()).add(asha)
                         if part:
                             state.scoped_episode_to_partition[scoped_ep_tuple] = part
                     if rsha:
@@ -2731,6 +2737,12 @@ def admit_prospective_cohort(
     passing_candidates: List[Dict[str, Any]] = []
 
     batch_seen_scoped_ep_ids: Set[Tuple[str, str]] = set(state.seen_scoped_episode_ids)
+    batch_seen_scoped_raw_hashes: Dict[Tuple[str, str], Set[str]] = {
+        k: set(v) for k, v in state.seen_scoped_episode_raw_hashes.items()
+    }
+    batch_seen_scoped_active_hashes: Dict[Tuple[str, str], Set[str]] = {
+        k: set(v) for k, v in state.seen_scoped_episode_active_hashes.items()
+    }
     batch_seen_raw_hashes: Set[str] = set(state.seen_raw_hashes)
     batch_seen_active_hashes: Set[str] = set(state.seen_active_hashes)
 
@@ -2743,15 +2755,58 @@ def admit_prospective_cohort(
         ep_session_id: str = sc_info["session_id"]
         ep_shift_id: str = sc_info["shift_id"]
         ep_scope_keys: Tuple[str, ...] = sc_info["scope_keys"]
+        ep_raw_low: str = ep.raw_tactile_sha256.strip().lower() if ep.raw_tactile_sha256 else ""
+        ep_active_low: str = (
+            ep.active_contact_tactile_sha256.strip().lower() if ep.active_contact_tactile_sha256 else ""
+        )
 
         # 1a. Within-archive/session scoped (source_archive_or_session_id, episode_id) re-upload check.
         #     NEVER treat a bare episode_id from a different shift/archive as a duplicate!
+        #     Treat a scoped match as DUPLICATE_SKIPPED ONLY when raw_tactile_sha256 or
+        #     active_contact_tactile_sha256 also matches; if the scoped ID collides with
+        #     DIFFERENT tactile content (e.g., local shift folder reset restarting at ep_0001),
+        #     fail-closed as QUARANTINED (scoped_episode_id_content_conflict) instead of
+        #     silently dropping it as DUPLICATE_SKIPPED.
         if ep_scoped_tuple is not None and ep_scoped_tuple in batch_seen_scoped_ep_ids:
-            dup_reasons = ["duplicate_scoped_episode_id"]
-            if ep.raw_tactile_sha256 and ep.raw_tactile_sha256 in batch_seen_raw_hashes:
-                dup_reasons.append("duplicate_raw_tactile_sha256")
-            if ep.active_contact_tactile_sha256 and ep.active_contact_tactile_sha256 in batch_seen_active_hashes:
-                dup_reasons.append("duplicate_active_contact_tactile_sha256")
+            scoped_raws = batch_seen_scoped_raw_hashes.get(ep_scoped_tuple, set())
+            scoped_actives = batch_seen_scoped_active_hashes.get(ep_scoped_tuple, set())
+            raw_matched = bool(ep_raw_low and ep_raw_low in scoped_raws)
+            active_matched = bool(ep_active_low and ep_active_low in scoped_actives)
+
+            if raw_matched or active_matched:
+                dup_reasons = ["duplicate_scoped_episode_id"]
+                if raw_matched:
+                    dup_reasons.append("duplicate_raw_tactile_sha256")
+                if active_matched:
+                    dup_reasons.append("duplicate_active_contact_tactile_sha256")
+                rec = {
+                    "schema": PROSPECTIVE_REGISTRY_SCHEMA,
+                    "record_type": "episode_decision",
+                    "timestamp_utc": now_iso,
+                    "hf_revision": frozen_rev,
+                    "is_staging": bool(is_staging),
+                    "episode_id": ep.episode_id,
+                    "episode_scope": ep_scope_str,
+                    "session_id": ep_session_id,
+                    "shift_id": ep_shift_id,
+                    "decision": EligibilityDecision.DUPLICATE_SKIPPED.value,
+                    "partition": None,
+                    "reason_codes": dup_reasons,
+                    "raw_tactile_sha256": ep.raw_tactile_sha256,
+                    "active_contact_tactile_sha256": ep.active_contact_tactile_sha256,
+                    "source_provenance": normalize_source_provenance(ep.meta.get("source_provenance")),
+                    "source_archive": ep.source_archive,
+                    "npz_file": ep.npz_rel_path,
+                }
+                decisions_this_run.append(rec)
+                continue
+
+            if ep_raw_low:
+                batch_seen_raw_hashes.add(ep_raw_low)
+                batch_seen_scoped_raw_hashes.setdefault(ep_scoped_tuple, set()).add(ep_raw_low)
+            if ep_active_low:
+                batch_seen_active_hashes.add(ep_active_low)
+                batch_seen_scoped_active_hashes.setdefault(ep_scoped_tuple, set()).add(ep_active_low)
             rec = {
                 "schema": PROSPECTIVE_REGISTRY_SCHEMA,
                 "record_type": "episode_decision",
@@ -2762,9 +2817,9 @@ def admit_prospective_cohort(
                 "episode_scope": ep_scope_str,
                 "session_id": ep_session_id,
                 "shift_id": ep_shift_id,
-                "decision": EligibilityDecision.DUPLICATE_SKIPPED.value,
-                "partition": None,
-                "reason_codes": dup_reasons,
+                "decision": EligibilityDecision.QUARANTINED.value,
+                "partition": ProspectivePartition.QUARANTINE.value,
+                "reason_codes": ["scoped_episode_id_content_conflict"],
                 "raw_tactile_sha256": ep.raw_tactile_sha256,
                 "active_contact_tactile_sha256": ep.active_contact_tactile_sha256,
                 "source_provenance": normalize_source_provenance(ep.meta.get("source_provenance")),
@@ -2772,6 +2827,7 @@ def admit_prospective_cohort(
                 "npz_file": ep.npz_rel_path,
             }
             decisions_this_run.append(rec)
+            state.quarantined_records.append(rec)
             continue
 
         # 1b. Order-independent derivative lineage check against the FULL Pass-0 index
@@ -2895,10 +2951,14 @@ def admit_prospective_cohort(
         # Mark seen in batch by scoped (source_archive/session, episode_id) and content hashes
         if ep_scoped_tuple is not None:
             batch_seen_scoped_ep_ids.add(ep_scoped_tuple)
-        if ep.raw_tactile_sha256:
-            batch_seen_raw_hashes.add(ep.raw_tactile_sha256)
-        if ep.active_contact_tactile_sha256:
-            batch_seen_active_hashes.add(ep.active_contact_tactile_sha256)
+            if ep_raw_low:
+                batch_seen_scoped_raw_hashes.setdefault(ep_scoped_tuple, set()).add(ep_raw_low)
+            if ep_active_low:
+                batch_seen_scoped_active_hashes.setdefault(ep_scoped_tuple, set()).add(ep_active_low)
+        if ep_raw_low:
+            batch_seen_raw_hashes.add(ep_raw_low)
+        if ep_active_low:
+            batch_seen_active_hashes.add(ep_active_low)
 
         if all_reasons or parsed_ident is None or canon_label is None or domain is None:
             rec = {

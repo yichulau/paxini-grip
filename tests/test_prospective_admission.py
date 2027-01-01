@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -2083,3 +2084,112 @@ def test_scoped_lineage_prevents_bare_ep_0012_cross_shift_linking(
     assert by_ep3["ep_s3_aligned"]["decision"] == EligibilityDecision.QUARANTINED.value
     assert "derivative_parent_episode_leakage" in by_ep3["ep_s3_aligned"]["reason_codes"]
 
+
+def test_scoped_episode_id_content_conflict_quarantined_after_folder_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """If a worker resets a local shift folder on the same day and restarts numbering so
+    Shift B reuses the exact same path, session_id, and episode_id ('ep_0012') with a
+    DIFFERENT tactile hash, Pass 1a MUST quarantine it as 'scoped_episode_id_content_conflict'
+    rather than silently dropping it as DUPLICATE_SKIPPED, while re-ingesting the same
+    scoped ID with the same tactile hash remains DUPLICATE_SKIPPED."""
+    hist_path, _ = _write_canonical_historical_splits(tmp_path, monkeypatch)
+    reg_dir = tmp_path / "prod_registry"
+    shift_dir = tmp_path / "shift_same_day"
+
+    # Shift A: admit ep_0012 under session 'sess_2027_01_01'
+    _, _, sha_a, active_a = _write_physical_episode(
+        shift_dir,
+        episode_id="ep_0012",
+        class_key="croissant|verified_fresh",
+        seed=8401,
+        physical_specimen_id="BAG=BK1-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK1",
+        production_batch_id="B_BK1_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_2027_01_01"},
+    )
+
+    r1 = admit_prospective_cohort(
+        shifts_dir=shift_dir,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert r1.manifest["total_admitted_episodes"] == 1
+    assert r1.manifest["total_quarantined_episodes"] == 0
+
+    # Re-ingest Shift A unchanged (same scoped ID + same tactile hash) -> DUPLICATE_SKIPPED
+    r2 = admit_prospective_cohort(
+        shifts_dir=shift_dir,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert len(r2.decisions_this_run) == 1
+    assert r2.decisions_this_run[0]["decision"] == EligibilityDecision.DUPLICATE_SKIPPED.value
+    assert "duplicate_scoped_episode_id" in r2.decisions_this_run[0]["reason_codes"]
+    assert "duplicate_raw_tactile_sha256" in r2.decisions_this_run[0]["reason_codes"]
+    assert r2.manifest["dataset_fingerprint"] == r1.manifest["dataset_fingerprint"]
+    assert r2.manifest["duplicate_skipped_episodes"] == 1
+    assert r2.manifest["quarantined_episodes_this_run"] == 0
+
+    # Simulate local shift folder reset -> Shift B writes at the EXACT same path, session_id,
+    # and episode_id ('ep_0012'), but with DIFFERENT tactile content (new specimen / hash).
+    shutil.rmtree(shift_dir)
+    _, _, sha_b, active_b = _write_physical_episode(
+        shift_dir,
+        episode_id="ep_0012",
+        class_key="soft_bun|verified_stale",
+        seed=8499,
+        physical_specimen_id="BAG=BK2-BKG01-L01-P01F|AGE_H=24",
+        bakery_id="BK2",
+        production_batch_id="B_BK2_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        age_hours=24.0,
+        extra_meta={"session_id": "sess_2027_01_01"},
+    )
+    assert sha_b != sha_a
+    assert active_b != active_a
+
+    r3 = admit_prospective_cohort(
+        shifts_dir=shift_dir,
+        hf_revision=VALID_COMMIT_SHA_2,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert len(r3.decisions_this_run) == 1
+    dec_b = r3.decisions_this_run[0]
+    assert dec_b["episode_id"] == "ep_0012"
+    assert dec_b["decision"] == EligibilityDecision.QUARANTINED.value
+    assert dec_b["partition"] == ProspectivePartition.QUARANTINE.value
+    assert dec_b["reason_codes"] == ["scoped_episode_id_content_conflict"]
+    assert r3.manifest["new_admitted_episodes"] == 0
+    assert r3.manifest["duplicate_skipped_episodes"] == 0
+    assert r3.manifest["quarantined_episodes_this_run"] == 1
+    assert r3.manifest["total_admitted_episodes"] == 1
+    assert r3.manifest["total_quarantined_episodes"] == 1
+    assert r3.manifest["dataset_fingerprint"] == r1.manifest["dataset_fingerprint"]
+    assert r3.manifest["quarantine_reason_breakdown"]["this_run"]["scoped_episode_id_content_conflict"] == 1
+
+    # Re-ingesting Shift B unchanged is idempotent (same scoped ID + already-recorded Shift B hash)
+    r4 = admit_prospective_cohort(
+        shifts_dir=shift_dir,
+        hf_revision=VALID_COMMIT_SHA_2,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert len(r4.decisions_this_run) == 1
+    assert r4.decisions_this_run[0]["decision"] == EligibilityDecision.DUPLICATE_SKIPPED.value
+    assert r4.manifest["quarantined_episodes_this_run"] == 0
+    assert r4.manifest["total_quarantined_episodes"] == 1
+    assert r4.manifest["dataset_fingerprint"] == r1.manifest["dataset_fingerprint"]
