@@ -1701,3 +1701,385 @@ def test_g6_f6_windows_nested_zip_manifest_paths(
         assert by_id[ep_id].meta["finger_names"] == list(FOUR_SENSOR_FINGERS)
         assert by_id[ep_id].meta["is_staging"] is True
         assert by_id[ep_id].manifest_meta["finger_names"] == list(FOUR_SENSOR_FINGERS)
+
+
+# ---------------------------------------------------------------------------
+# 8. Scoped Episode Identity Regressions (Per-Shift Sequential ep_0001..ep_N)
+# ---------------------------------------------------------------------------
+
+
+def test_scoped_episode_id_admits_new_worker_specimen_despite_historical_holdout_bare_ep_0012(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """(a) Recorders generate sequential ep_0001..ep_N per shift; a brand-new worker specimen
+    BAG=BK15-BKG01-L01-P01F recorded as episode_id='ep_0012' with a fresh tactile hash MUST be
+    ADMITTED even when bare 'ep_0012' (and a historical dict with ep_0012 from another specimen)
+    is in historical holdout, while true historical hash/specimen/scoped matches stay blocked."""
+    shifts = tmp_path / "worker_shift_bk15"
+    reg_dir = tmp_path / "prod_registry"
+
+    # Also build one truly colliding historical episode (matching hash) and one scoped historical match
+    _, _, hist_colliding_sha, _ = _write_physical_episode(
+        shifts,
+        episode_id="ep_0099",
+        class_key="croissant|verified_fresh",
+        seed=8101,
+        physical_specimen_id="BAG=BK16-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK16",
+        production_batch_id="B_BK16_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_worker_20270102"},
+    )
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_0012",
+        class_key="croissant|verified_fresh",
+        seed=8102,
+        physical_specimen_id="BAG=BK15-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK15",
+        production_batch_id="B_BK15_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_worker_20270102"},
+    )
+    # Exact historical session+episode match (re-ingestion of a historical session's ep_0013) -> BLOCKED
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_0013",
+        class_key="soft_bun|verified_fresh",
+        seed=8103,
+        physical_specimen_id="BAG=BK17-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK17",
+        production_batch_id="B_BK17_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_hist_20261229"},
+    )
+
+    hist_path, _ = _write_canonical_historical_splits(
+        tmp_path,
+        monkeypatch,
+        bucket_injections={
+            "untouched_final_holdout": [
+                # Bare sequential episode_id in historical holdout (like canonical ep_0001..ep_1680)
+                "ep_0012",
+                # Dict entry also carrying ep_0012 for a DIFFERENT historical specimen + hash
+                {
+                    "episode_id": "ep_0012",
+                    "physical_specimen_id": "BK1-BKG90-L01-P01F",
+                    "raw_tactile_sha256": hashlib.sha256(b"hist_ep_0012_bytes").hexdigest(),
+                },
+                # True hash hit for ep_0099
+                hist_colliding_sha,
+                # Scoped historical session+episode hit for ep_0013
+                {
+                    "episode_id": "ep_0013",
+                    "session_id": "sess_hist_20261229",
+                },
+            ],
+        },
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+    assert by_ep["ep_0012"]["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    ), by_ep["ep_0012"]
+    assert by_ep["ep_0012"]["physical_specimen_id"] == "bk15-BKG01-L01-P01F"
+    assert res.manifest["total_admitted_episodes"] == 1
+    assert res.manifest["total_eligible_bread_specimens"] == 1
+
+    # True historical hash match and exact scoped historical session match MUST still be quarantined
+    assert by_ep["ep_0099"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert any(
+        r.startswith("historical_holdout_excluded:untouched_final_holdout:raw_tactile_sha256")
+        for r in by_ep["ep_0099"]["reason_codes"]
+    )
+    assert by_ep["ep_0013"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert any(
+        r.startswith("historical_holdout_excluded:untouched_final_holdout:scoped_episode_id")
+        for r in by_ep["ep_0013"]["reason_codes"]
+    )
+
+
+def test_scoped_episode_id_admits_second_shift_reusing_ep_9001_while_deduping_true_hashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """(b) A different specimen in a second shift reusing episode_id='ep_9001' with a different
+    tactile hash MUST be ADMITTED (not DUPLICATE_SKIPPED), while true hash duplicates and
+    within-archive re-ingestions remain DUPLICATE_SKIPPED."""
+    hist_path, _ = _write_canonical_historical_splits(tmp_path, monkeypatch)
+    reg_dir = tmp_path / "prod_registry"
+
+    # Shift 1: 3 bakeries (so grouping_level locks to 'bakery'), with BK1 recorded as ep_9001
+    shift1 = tmp_path / "shift_01"
+    npz_s1_9001, _, sha_s1_9001, _ = _write_physical_episode(
+        shift1,
+        episode_id="ep_9001",
+        class_key="croissant|verified_fresh",
+        seed=8201,
+        physical_specimen_id="BAG=BK1-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK1",
+        production_batch_id="B_BK1_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_shift_01"},
+    )
+    for idx, bk in enumerate(("BK2", "BK3"), start=2):
+        _write_physical_episode(
+            shift1,
+            episode_id=f"ep_900{idx}",
+            class_key=BREAD_CLASSES_6[idx % len(BREAD_CLASSES_6)],
+            seed=8200 + idx,
+            physical_specimen_id=f"BAG={bk}-BKG01-L01-P01F|AGE_H=0",
+            bakery_id=bk,
+            production_batch_id=f"B_{bk}_01",
+            pack_id="BKG01",
+            loaf_id="L01",
+            slice_id="P01F",
+            extra_meta={"session_id": "sess_shift_01"},
+        )
+
+    r1 = admit_prospective_cohort(
+        shifts_dir=shift1,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert r1.manifest["total_admitted_episodes"] == 3
+    assert r1.manifest["total_eligible_bread_specimens"] == 3
+
+    # Shift 2: Brand-new specimen (BK4, different tactile hash) reusing ep_9001, PLUS a true
+    # hash duplicate of Shift 1's ep_9001 recorded under ep_9005
+    shift2 = tmp_path / "shift_02"
+    _, _, sha_s2_9001, _ = _write_physical_episode(
+        shift2,
+        episode_id="ep_9001",
+        class_key="soft_bun|verified_stale",
+        seed=8299,
+        physical_specimen_id="BAG=BK4-BKG01-L01-P01F|AGE_H=24",
+        bakery_id="BK4",
+        production_batch_id="B_BK4_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        age_hours=24.0,
+        extra_meta={"session_id": "sess_shift_02"},
+    )
+    assert sha_s2_9001 != sha_s1_9001
+
+    with np.load(npz_s1_9001) as d:
+        dup_arrays = (
+            d["timestamps_s"].copy(),
+            d["tactile_taxels"].copy(),
+            d["resultant_wrench"].copy(),
+            d["contact_metrics"].copy(),
+        )
+    _write_physical_episode(
+        shift2,
+        episode_id="ep_9005",
+        class_key="croissant|verified_fresh",
+        physical_specimen_id="BAG=BK5-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK5",
+        production_batch_id="B_BK5_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        custom_arrays=dup_arrays,
+        extra_meta={"session_id": "sess_shift_02"},
+    )
+
+    r2 = admit_prospective_cohort(
+        shifts_dir=shift2,
+        hf_revision=VALID_COMMIT_SHA_2,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep2 = {d["episode_id"]: d for d in r2.decisions_this_run}
+    assert by_ep2["ep_9001"]["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    ), by_ep2["ep_9001"]
+    assert by_ep2["ep_9005"]["decision"] == EligibilityDecision.DUPLICATE_SKIPPED.value
+    assert "duplicate_raw_tactile_sha256" in by_ep2["ep_9005"]["reason_codes"]
+
+    assert r2.manifest["new_admitted_episodes"] == 1
+    assert r2.manifest["new_eligible_bread_specimens"] == 1
+    assert r2.manifest["duplicate_skipped_episodes"] == 1
+    assert r2.manifest["total_admitted_episodes"] == 4
+    assert r2.manifest["total_eligible_bread_specimens"] == 4
+    admitted_9001_shas = {
+        e["raw_tactile_sha256"]
+        for e in r2.manifest["admitted_episodes"]
+        if e["episode_id"] == "ep_9001"
+    }
+    assert admitted_9001_shas == {sha_s1_9001, sha_s2_9001}
+    assert r2.manifest["leakage_audit"]["ok"] is True
+
+    # Re-ingesting Shift 1 (exact within-archive re-ingestion) MUST still be 100% DUPLICATE_SKIPPED
+    r3 = admit_prospective_cohort(
+        shifts_dir=shift1,
+        hf_revision=VALID_COMMIT_SHA_2,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert r3.manifest["dataset_fingerprint"] == r2.manifest["dataset_fingerprint"]
+    assert r3.manifest["new_admitted_episodes"] == 0
+    assert r3.manifest["duplicate_skipped_episodes"] == 3
+    assert all(d["decision"] == EligibilityDecision.DUPLICATE_SKIPPED.value for d in r3.decisions_this_run)
+
+
+def test_scoped_lineage_prevents_bare_ep_0012_cross_shift_linking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Lineage pointers (parent_episode_id / derived_from_episode_id / source_episode_id) MUST
+    match scoped (source_archive/session_id, parent_id) or aligned specimen/hash lineage so bare
+    ep_0012 in a new shift never cross-links to an unrelated shift's or historical holdout's ep_0012."""
+    hist_path, _ = _write_canonical_historical_splits(
+        tmp_path,
+        monkeypatch,
+        bucket_injections={"untouched_final_holdout": ["ep_0012"]},
+    )
+    reg_dir = tmp_path / "prod_registry"
+
+    # Shift 1 records ep_0012 for BK1
+    shift1 = tmp_path / "shift_lineage_01"
+    _write_physical_episode(
+        shift1,
+        episode_id="ep_0012",
+        class_key="croissant|verified_fresh",
+        seed=8301,
+        physical_specimen_id="BAG=BK1-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK1",
+        production_batch_id="B_BK1_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_lin_01"},
+    )
+    r1 = admit_prospective_cohort(
+        shifts_dir=shift1,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert r1.manifest["total_admitted_episodes"] == 1
+
+    # Shift 2 has:
+    #  - ep_0012 (brand new specimen BK2) -> ADMITTED
+    #  - ep_s2_child (same shift, parent_episode_id='ep_0012') -> derivative_parent_episode_leakage
+    #    (linked to Shift 2's ep_0012, NOT historical_derivative_parent_leakage!)
+    shift2 = tmp_path / "shift_lineage_02"
+    _write_physical_episode(
+        shift2,
+        episode_id="ep_0012",
+        class_key="soft_bun|verified_fresh",
+        seed=8302,
+        physical_specimen_id="BAG=BK2-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK2",
+        production_batch_id="B_BK2_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_lin_02"},
+    )
+    _write_physical_episode(
+        shift2,
+        episode_id="ep_s2_child",
+        class_key="soft_bun|verified_fresh",
+        seed=8303,
+        physical_specimen_id="BAG=BK2-BKG01-L02-P01F|AGE_H=0",
+        bakery_id="BK2",
+        production_batch_id="B_BK2_01",
+        pack_id="BKG01",
+        loaf_id="L02",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_lin_02", "parent_episode_id": "ep_0012"},
+    )
+    r2 = admit_prospective_cohort(
+        shifts_dir=shift2,
+        hf_revision=VALID_COMMIT_SHA_2,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep2 = {d["episode_id"]: d for d in r2.decisions_this_run}
+    assert by_ep2["ep_0012"]["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    )
+    assert by_ep2["ep_s2_child"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "derivative_parent_episode_leakage" in by_ep2["ep_s2_child"]["reason_codes"]
+    assert "historical_derivative_parent_leakage" not in by_ep2["ep_s2_child"]["reason_codes"]
+
+    # Shift 3 has NO ep_0012 of its own:
+    #  - ep_s3_unlinked references bare parent_episode_id='ep_0012' with unrelated specimen BK3 ->
+    #    MUST NOT cross-link to Shift 1/2 or historical ep_0012 (blocked as unlinked only!)
+    #  - ep_s3_aligned references parent_episode_id='ep_0012' AND aligns on BK1's specimen ->
+    #    MUST link to Shift 1's ep_0012 as derivative_parent_episode_leakage!
+    shift3 = tmp_path / "shift_lineage_03"
+    _write_physical_episode(
+        shift3,
+        episode_id="ep_s3_unlinked",
+        class_key="white_sandwich_bread|verified_fresh",
+        seed=8304,
+        physical_specimen_id="BAG=BK3-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK3",
+        production_batch_id="B_BK3_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_lin_03", "parent_episode_id": "ep_0012"},
+    )
+    _write_physical_episode(
+        shift3,
+        episode_id="ep_s3_aligned",
+        class_key="croissant|verified_fresh",
+        seed=8305,
+        physical_specimen_id="BAG=BK1-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK1",
+        production_batch_id="B_BK1_01",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+        extra_meta={"session_id": "sess_lin_03", "source_episode_id": "ep_0012"},
+    )
+    r3 = admit_prospective_cohort(
+        shifts_dir=shift3,
+        hf_revision=VALID_COMMIT_SHA_2,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep3 = {d["episode_id"]: d for d in r3.decisions_this_run}
+    assert by_ep3["ep_s3_unlinked"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "derivative_parent_episode_unlinked_blocked" in by_ep3["ep_s3_unlinked"]["reason_codes"]
+    assert "derivative_parent_episode_leakage" not in by_ep3["ep_s3_unlinked"]["reason_codes"]
+    assert "historical_derivative_parent_leakage" not in by_ep3["ep_s3_unlinked"]["reason_codes"]
+
+    assert by_ep3["ep_s3_aligned"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "derivative_parent_episode_leakage" in by_ep3["ep_s3_aligned"]["reason_codes"]
+

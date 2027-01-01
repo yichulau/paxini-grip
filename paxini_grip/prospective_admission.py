@@ -468,9 +468,104 @@ def _canonical_specimen_id_lower(raw_specimen: str) -> str:
     return sorted(spec_keys)[0]
 
 
+def _extract_archive_scope(source_archive: str, npz_rel_path: str = "") -> str:
+    """Normalize archive/shift container scope so distinct shift archives or subdirs never collide."""
+    arch = str(source_archive or "").strip().replace("\\", "/").rstrip("/")
+    rel = str(npz_rel_path or "").strip().replace("\\", "/").lstrip("/")
+    if not arch:
+        return ""
+    if rel:
+        parent_dir = posixpath.dirname(rel)
+        if parent_dir in ("", ".", "episodes"):
+            subdir = ""
+        elif parent_dir.endswith("/episodes"):
+            subdir = parent_dir[:-len("/episodes")]
+        else:
+            subdir = parent_dir
+        if subdir:
+            return f"{arch}::{subdir}".lower()
+    return arch.lower()
+
+
+def _extract_session_or_shift_id(
+    meta: Optional[Mapping[str, Any]] = None,
+    shift_meta: Optional[Mapping[str, Any]] = None,
+    manifest_meta: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Extract normalized session_id or shift_id for episode scoping."""
+    m = meta if isinstance(meta, Mapping) else {}
+    sm = shift_meta if isinstance(shift_meta, Mapping) else {}
+    mm = manifest_meta if isinstance(manifest_meta, Mapping) else {}
+    for candidate in (
+        m.get("session_id"),
+        m.get("shift_id"),
+        sm.get("shift_id"),
+        sm.get("session_id"),
+        mm.get("shift_id"),
+        mm.get("session_id"),
+    ):
+        s = str(candidate or "").strip()
+        if s:
+            return s.lower()
+    return ""
+
+
+def _episode_scope_keys(
+    *,
+    source_archive: str = "",
+    npz_rel_path: str = "",
+    session_id: str = "",
+    shift_id: str = "",
+) -> Tuple[str, ...]:
+    """Return all normalized scope keys (archive, shift, session) for an episode."""
+    scopes: List[str] = []
+    arch_scope = _extract_archive_scope(source_archive, npz_rel_path)
+    shid = str(shift_id or "").strip().lower()
+    sess = str(session_id or "").strip().lower()
+    if arch_scope:
+        scopes.append(f"archive:{arch_scope}")
+    if shid:
+        scopes.append(f"shift:{shid}")
+    if sess:
+        scopes.append(f"session:{sess}")
+    return tuple(dict.fromkeys(scopes))
+
+
+def _canonical_scoped_episode_id(
+    *,
+    episode_id: str,
+    source_archive: str = "",
+    npz_rel_path: str = "",
+    session_id: str = "",
+    shift_id: str = "",
+) -> Optional[Tuple[str, str]]:
+    """Return the scoped ``(source_archive_or_session_id, episode_id)`` identity tuple.
+
+    Combines archive scope and shift/session scope when both are present so:
+      - Within-archive re-ingestion of the exact same shift matches identically.
+      - Distinct shifts (different archive, subdir, or session) reusing sequential
+        ``ep_0001`` / ``ep_9001`` NEVER collide.
+    Returns ``None`` when neither archive nor session/shift scope is present (bare ID).
+    """
+    eid = str(episode_id or "").strip().lower()
+    if not eid:
+        return None
+    arch_scope = _extract_archive_scope(source_archive, npz_rel_path)
+    sess_scope = str(shift_id or session_id or "").strip().lower()
+    if arch_scope and sess_scope:
+        scope = f"{arch_scope}|session:{sess_scope}"
+    elif arch_scope:
+        scope = arch_scope
+    elif sess_scope:
+        scope = f"session:{sess_scope}"
+    else:
+        return None
+    return (scope, eid)
+
+
 @dataclass(frozen=True)
 class HistoricalSplitIndex:
-    """Immutable lookup index of historical f5e872b4 hashes, episode IDs, specimen IDs,
+    """Immutable lookup index of historical f5e872b4 hashes, scoped episode IDs, specimen IDs,
     loaf IDs, and ageing-group IDs."""
 
     source_path: Optional[str]
@@ -479,6 +574,7 @@ class HistoricalSplitIndex:
     matches_expected_counts: Optional[bool] = None
     hash_to_bucket: Dict[str, str] = field(default_factory=dict)
     episode_id_to_bucket: Dict[str, str] = field(default_factory=dict)
+    scoped_episode_id_to_bucket: Dict[Tuple[str, str], str] = field(default_factory=dict)
     specimen_id_to_bucket: Dict[str, str] = field(default_factory=dict)
     loaf_id_to_bucket: Dict[str, str] = field(default_factory=dict)
     ageing_group_to_bucket: Dict[str, str] = field(default_factory=dict)
@@ -490,20 +586,61 @@ class HistoricalSplitIndex:
         raw_tactile_sha256: str = "",
         active_contact_tactile_sha256: str = "",
         episode_id: str = "",
+        source_archive: str = "",
+        npz_rel_path: str = "",
+        session_id: str = "",
+        shift_id: str = "",
+        episode_scope: str = "",
+        scope_keys: Sequence[str] = (),
         physical_specimen_id: str = "",
         loaf_group_key: str = "",
         ageing_group_key: str = "",
     ) -> Optional[Tuple[str, str]]:
-        """Return ``(bucket_name, match_kind)`` if any identifier collides with historical data."""
+        """Return ``(bucket_name, match_kind)`` if any identifier collides with historical data.
+
+        NEVER treats a bare ``episode_id`` match alone as a historical collision — recorders
+        generate sequential ``ep_0001``..``ep_N`` per shift. Matches on:
+          - ``raw_tactile_sha256`` / ``active_contact_tactile_sha256``
+          - Exact scoped ``(source_archive_or_session_id, episode_id)`` tuple
+          - Normalized ``physical_specimen_id`` / ``loaf_group_key`` / ``ageing_group_key``
+        """
         rsha = str(raw_tactile_sha256 or "").strip().lower()
         if rsha and rsha in self.hash_to_bucket:
             return self.hash_to_bucket[rsha], "raw_tactile_sha256"
         asha = str(active_contact_tactile_sha256 or "").strip().lower()
         if asha and asha in self.hash_to_bucket:
             return self.hash_to_bucket[asha], "active_contact_tactile_sha256"
+
         eid = str(episode_id or "").strip().lower()
-        if eid and eid in self.episode_id_to_bucket:
-            return self.episode_id_to_bucket[eid], "episode_id"
+        if eid and self.scoped_episode_id_to_bucket:
+            cand_scopes: List[str] = []
+            if episode_scope:
+                cand_scopes.append(str(episode_scope).strip().lower())
+            canon_tuple = _canonical_scoped_episode_id(
+                episode_id=eid,
+                source_archive=source_archive,
+                npz_rel_path=npz_rel_path,
+                session_id=session_id,
+                shift_id=shift_id,
+            )
+            if canon_tuple is not None:
+                cand_scopes.append(canon_tuple[0])
+            cand_scopes.extend(
+                _episode_scope_keys(
+                    source_archive=source_archive,
+                    npz_rel_path=npz_rel_path,
+                    session_id=session_id,
+                    shift_id=shift_id,
+                )
+            )
+            for sk in scope_keys:
+                s_sk = str(sk or "").strip().lower()
+                if s_sk:
+                    cand_scopes.append(s_sk)
+            for sc in dict.fromkeys(s for s in cand_scopes if s):
+                hit = self.scoped_episode_id_to_bucket.get((sc, eid))
+                if hit is not None:
+                    return hit, "scoped_episode_id"
 
         if physical_specimen_id:
             spec_keys, loaf_keys, age_keys = _normalize_specimen_and_group_keys(physical_specimen_id)
@@ -567,11 +704,12 @@ def _ingest_historical_entries(
     obj: Any,
     hash_map: Dict[str, str],
     ep_map: Dict[str, str],
+    scoped_ep_map: Dict[Tuple[str, str], str],
     spec_map: Dict[str, str],
     loaf_map: Dict[str, str],
     ageing_map: Dict[str, str],
 ) -> int:
-    """Recursively index hashes, episode_ids, normalized specimen/loaf/ageing IDs from historical split JSON."""
+    """Recursively index hashes, scoped episode_ids, normalized specimen/loaf/ageing IDs from historical split JSON."""
     count = 0
     bname = _normalize_hist_bucket_name(bucket)
 
@@ -583,6 +721,13 @@ def _ingest_historical_entries(
         if prev is None or prev == "train":
             target[key] = bname
 
+    def _put_scoped(key: Tuple[str, str]) -> None:
+        if not key[0] or not key[1]:
+            return
+        prev = scoped_ep_map.get(key)
+        if prev is None or prev == "train":
+            scoped_ep_map[key] = bname
+
     def _record_hash(val: Any) -> None:
         s = str(val or "").strip().lower()
         if _SHA256_RE.match(s):
@@ -592,6 +737,39 @@ def _ingest_historical_entries(
         s = str(val or "").strip().lower()
         if s:
             _put(ep_map, s)
+
+    def _record_scoped_ep(val: Any, item: Mapping[str, Any]) -> None:
+        ep_low = str(val or "").strip().lower()
+        if not ep_low:
+            return
+        item_arch = str(
+            item.get("source_archive")
+            or item.get("archive")
+            or item.get("shift_zip")
+            or ""
+        ).strip()
+        item_npz = str(item.get("npz_file") or item.get("npz_rel_path") or "").strip()
+        item_sess = str(item.get("session_id") or "").strip()
+        item_shift = str(item.get("shift_id") or "").strip()
+        item_scope_raw = str(item.get("episode_scope") or "").strip().lower()
+        if item_scope_raw:
+            _put_scoped((item_scope_raw, ep_low))
+        canon_sc = _canonical_scoped_episode_id(
+            episode_id=ep_low,
+            source_archive=item_arch,
+            npz_rel_path=item_npz,
+            session_id=item_sess,
+            shift_id=item_shift,
+        )
+        if canon_sc is not None:
+            _put_scoped(canon_sc)
+        for sk in _episode_scope_keys(
+            source_archive=item_arch,
+            npz_rel_path=item_npz,
+            session_id=item_sess,
+            shift_id=item_shift,
+        ):
+            _put_scoped((sk, ep_low))
 
     def _record_spec_and_groups(raw_val: Any = "", *, meta: Optional[Mapping[str, Any]] = None) -> None:
         spec_keys, loaf_keys, age_keys = _normalize_specimen_and_group_keys(
@@ -631,6 +809,7 @@ def _ingest_historical_entries(
                 for ek in ("episode_id", "original_recording_id"):
                     if item.get(ek):
                         _record_ep(item.get(ek))
+                        _record_scoped_ep(item.get(ek), item)
                 _record_spec_and_groups("", meta=item)
                 count += 1
     elif isinstance(obj, Mapping):
@@ -668,7 +847,7 @@ def _ingest_historical_entries(
         for key in ("episodes", "items", "records"):
             if isinstance(obj.get(key), list):
                 count += _ingest_historical_entries(
-                    bname, obj[key], hash_map, ep_map, spec_map, loaf_map, ageing_map
+                    bname, obj[key], hash_map, ep_map, scoped_ep_map, spec_map, loaf_map, ageing_map
                 )
         # Map of episode_id -> sha256 or dict
         if count == 0:
@@ -679,8 +858,9 @@ def _ingest_historical_entries(
                     count += 1
                 elif isinstance(v, Mapping):
                     _record_ep(k)
+                    v_item = v if "episode_id" in v else {**v, "episode_id": k}
                     count += _ingest_historical_entries(
-                        bname, [v], hash_map, ep_map, spec_map, loaf_map, ageing_map
+                        bname, [v_item], hash_map, ep_map, scoped_ep_map, spec_map, loaf_map, ageing_map
                     )
     return count
 
@@ -726,6 +906,7 @@ def load_historical_split_index(
 
     hash_map: Dict[str, str] = {}
     ep_map: Dict[str, str] = {}
+    scoped_ep_map: Dict[Tuple[str, str], str] = {}
     spec_map: Dict[str, str] = {}
     loaf_map: Dict[str, str] = {}
     ageing_map: Dict[str, str] = {}
@@ -767,7 +948,7 @@ def load_historical_split_index(
                 continue
             if isinstance(v, (list, Mapping)):
                 n = _ingest_historical_entries(
-                    str(k), v, hash_map, ep_map, spec_map, loaf_map, ageing_map
+                    str(k), v, hash_map, ep_map, scoped_ep_map, spec_map, loaf_map, ageing_map
                 )
                 if n > 0:
                     bname = _normalize_hist_bucket_name(str(k))
@@ -779,7 +960,7 @@ def load_historical_split_index(
             if isinstance(item, Mapping):
                 b = str(item.get("split") or item.get("partition") or item.get("bucket") or "reserved")
                 n = _ingest_historical_entries(
-                    b, [item], hash_map, ep_map, spec_map, loaf_map, ageing_map
+                    b, [item], hash_map, ep_map, scoped_ep_map, spec_map, loaf_map, ageing_map
                 )
                 if n > 0:
                     bname = _normalize_hist_bucket_name(b)
@@ -810,6 +991,7 @@ def load_historical_split_index(
         matches_expected_counts=matches_counts,
         hash_to_bucket=hash_map,
         episode_id_to_bucket=ep_map,
+        scoped_episode_id_to_bucket=scoped_ep_map,
         specimen_id_to_bucket=spec_map,
         loaf_id_to_bucket=loaf_map,
         ageing_group_to_bucket=ageing_map,
@@ -879,6 +1061,7 @@ class LineageRefs:
 
     parent_episode_ids: Tuple[str, ...] = ()
     explicit_derived_from_ids: Tuple[str, ...] = ()
+    parent_scope_keys: Tuple[str, ...] = ()
     source_raw_hashes: Tuple[str, ...] = ()
     source_active_hashes: Tuple[str, ...] = ()
     source_specimen_ids: Tuple[str, ...] = ()
@@ -913,6 +1096,7 @@ def _extract_lineage_refs(
 
     parent_eps: List[str] = []
     explicit_derived: List[str] = []
+    parent_scopes: List[str] = []
     src_raws: List[str] = []
     src_acts: List[str] = []
     src_specs: List[str] = []
@@ -924,6 +1108,20 @@ def _extract_lineage_refs(
                 parent_eps.append(v)
                 if k == "derived_from_episode_id":
                     explicit_derived.append(v)
+        for k in ("parent_source_archive", "source_archive_id", "derived_from_source_archive"):
+            v = str(src.get(k) or "").strip()
+            if v:
+                arch_sc = _extract_archive_scope(v)
+                if arch_sc:
+                    parent_scopes.append(f"archive:{arch_sc}")
+        for k in ("parent_shift_id", "source_shift_id", "derived_from_shift_id"):
+            v = str(src.get(k) or "").strip().lower()
+            if v:
+                parent_scopes.append(f"shift:{v}")
+        for k in ("parent_session_id", "source_session_id", "derived_from_session_id"):
+            v = str(src.get(k) or "").strip().lower()
+            if v:
+                parent_scopes.append(f"session:{v}")
         for k in ("source_raw_tactile_sha256", "parent_raw_tactile_sha256", "derived_from_raw_tactile_sha256"):
             v = str(src.get(k) or "").strip().lower()
             if v and v != own_raw_l:
@@ -947,6 +1145,7 @@ def _extract_lineage_refs(
     return LineageRefs(
         parent_episode_ids=tuple(dict.fromkeys(parent_eps)),
         explicit_derived_from_ids=tuple(dict.fromkeys(explicit_derived)),
+        parent_scope_keys=tuple(dict.fromkeys(parent_scopes)),
         source_raw_hashes=tuple(dict.fromkeys(src_raws)),
         source_active_hashes=tuple(dict.fromkeys(src_acts)),
         source_specimen_ids=tuple(dict.fromkeys(src_specs)),
@@ -1625,6 +1824,78 @@ def discover_shift_episodes(shifts_path: Union[Path, str]) -> List[DiscoveredEpi
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _KnownEpisodeInfo:
+    """Scoped identity & lineage metadata for a known episode (registry or current batch)."""
+
+    episode_id_lower: str
+    episode_scope: str
+    scope_keys: Tuple[str, ...]
+    raw_tactile_sha256: str
+    active_contact_tactile_sha256: str
+    specimen_keys: frozenset[str]
+    loaf_keys: frozenset[str]
+    ageing_keys: frozenset[str]
+
+
+def _known_parent_matches(
+    parent: _KnownEpisodeInfo,
+    *,
+    ep_scope_keys: Sequence[str],
+    ep_canonical_scope: str,
+    parent_scope_hints: Sequence[str],
+    ep_raw_sha: str,
+    ep_active_sha: str,
+    ep_spec_keys: Set[str],
+    ep_loaf_keys: Set[str],
+    ep_age_keys: Set[str],
+    lrefs: LineageRefs,
+) -> bool:
+    """Return True iff ``parent`` aligns with the candidate's scope OR specimen/hash lineage.
+
+    Prevents bare sequential episode IDs (e.g. ``ep_0012``) in a new shift from falsely
+    cross-linking to an unrelated shift's ``ep_0012``.
+    """
+    if ep_canonical_scope and parent.episode_scope and ep_canonical_scope == parent.episode_scope:
+        return True
+    parent_scopes = set(parent.scope_keys)
+    if parent.episode_scope:
+        parent_scopes.add(parent.episode_scope)
+    if parent_scopes and (set(ep_scope_keys) & parent_scopes):
+        return True
+    if parent_scopes and (set(parent_scope_hints) & parent_scopes):
+        return True
+
+    cand_raws = set(lrefs.source_raw_hashes)
+    if ep_raw_sha:
+        cand_raws.add(ep_raw_sha.lower())
+    if parent.raw_tactile_sha256 and parent.raw_tactile_sha256 in cand_raws:
+        return True
+
+    cand_acts = set(lrefs.source_active_hashes)
+    if ep_active_sha:
+        cand_acts.add(ep_active_sha.lower())
+    if parent.active_contact_tactile_sha256 and parent.active_contact_tactile_sha256 in cand_acts:
+        return True
+
+    cand_specs = set(ep_spec_keys) | set(lrefs.source_specimen_ids)
+    cand_loaves = set(ep_loaf_keys)
+    cand_ages = set(ep_age_keys)
+    for ssp in lrefs.source_specimen_ids:
+        s_k, l_k, a_k = _normalize_specimen_and_group_keys(ssp)
+        cand_specs.update(s_k)
+        cand_loaves.update(l_k)
+        cand_ages.update(a_k)
+    if (
+        (cand_specs and (cand_specs & parent.specimen_keys))
+        or (cand_loaves and (cand_loaves & parent.loaf_keys))
+        or (cand_ages and (cand_ages & parent.ageing_keys))
+    ):
+        return True
+
+    return False
+
+
 @dataclass
 class ProspectiveRegistryState:
     """Materialized state replayed from the append-only ``prospective_registry.jsonl``."""
@@ -1635,10 +1906,13 @@ class ProspectiveRegistryState:
     grouping_level: Optional[str] = None
     seen_episode_ids: Set[str] = field(default_factory=set)
     seen_episode_ids_lower: Set[str] = field(default_factory=set)
+    seen_scoped_episode_ids: Set[Tuple[str, str]] = field(default_factory=set)
     seen_raw_hashes: Set[str] = field(default_factory=set)
     seen_active_hashes: Set[str] = field(default_factory=set)
     seen_specimen_ids: Set[str] = field(default_factory=set)
+    known_episodes: List[_KnownEpisodeInfo] = field(default_factory=list)
     episode_to_partition: Dict[str, str] = field(default_factory=dict)
+    scoped_episode_to_partition: Dict[Tuple[str, str], str] = field(default_factory=dict)
     raw_sha_to_partition: Dict[str, str] = field(default_factory=dict)
     active_sha_to_partition: Dict[str, str] = field(default_factory=dict)
     specimen_to_partition: Dict[str, str] = field(default_factory=dict)
@@ -1667,14 +1941,20 @@ def _identity_lock_keys(
     include_bakery: bool,
     include_batch: bool,
     episode_id: str = "",
+    episode_scope: str = "",
     raw_tactile_sha256: str = "",
     active_contact_tactile_sha256: str = "",
     lineage_refs: Optional[LineageRefs] = None,
 ) -> List[str]:
-    """Return all symmetric anti-leakage keys bound to an admitted recording's immutable partition."""
+    """Return all symmetric anti-leakage keys bound to an admitted recording's immutable partition.
+
+    Episode IDs are ALWAYS scoped by ``episode_scope`` (never bare ``episode:<id>``) so
+    sequential per-shift IDs (``ep_0001``..``ep_N``) from distinct shifts never collide.
+    """
     keys: List[str] = []
-    if episode_id:
-        keys.append(f"episode:{episode_id.strip().lower()}")
+    sc_low = str(episode_scope or "").strip().lower()
+    if episode_id and sc_low:
+        keys.append(f"scoped_episode:{sc_low}|{episode_id.strip().lower()}")
     if raw_tactile_sha256:
         keys.append(f"raw_sha:{raw_tactile_sha256.strip().lower()}")
     if active_contact_tactile_sha256:
@@ -1699,8 +1979,9 @@ def _identity_lock_keys(
             keys.append(ident.bakery_group_key.lower())
 
     if lineage_refs is not None:
-        for pid in lineage_refs.parent_episode_ids:
-            keys.append(f"episode:{pid.strip().lower()}")
+        if sc_low:
+            for pid in lineage_refs.parent_episode_ids:
+                keys.append(f"scoped_episode:{sc_low}|{pid.strip().lower()}")
         for sh in lineage_refs.source_raw_hashes:
             keys.append(f"raw_sha:{sh.strip().lower()}")
         for sah in lineage_refs.source_active_hashes:
@@ -1708,7 +1989,13 @@ def _identity_lock_keys(
         for ssp in lineage_refs.source_specimen_ids:
             keys.append(f"specimen:{ssp.strip().lower()}")
 
-    keys.extend(f"lineage:{lk.lower()}" for lk in ident.lineage_keys)
+    for lk in ident.lineage_keys:
+        lk_low = lk.lower()
+        if lk_low.startswith(("parent_episode_id:", "source_episode_id:", "derived_from_episode_id:")):
+            if sc_low:
+                keys.append(f"lineage:{sc_low}|{lk_low}")
+        else:
+            keys.append(f"lineage:{lk_low}")
     return list(dict.fromkeys(k for k in keys if k))
 
 
@@ -1752,7 +2039,8 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                     state.group_to_partition[gkey] = part
                 for lk in rec.get("bound_keys") or ():
                     lks = str(lk).strip().lower()
-                    if lks and part in ADMITTED_PARTITIONS:
+                    # Never allow bare unscoped episode:<id> keys to cross-link distinct shifts
+                    if lks and not lks.startswith("episode:") and part in ADMITTED_PARTITIONS:
                         state.key_to_partition[lks] = part
             elif rtype == "episode_decision":
                 decision = str(rec.get("decision") or "")
@@ -1762,12 +2050,38 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                 part = str(rec.get("partition") or "")
                 sid = str(rec.get("physical_specimen_id") or "").strip()
                 norm_sid = _canonical_specimen_id_lower(sid) if sid else ""
+                src_arch = str(rec.get("source_archive") or "").strip()
+                npz_rel = str(rec.get("npz_file") or "").strip()
+                sess_id = str(rec.get("session_id") or "").strip()
+                sh_id = str(rec.get("shift_id") or "").strip()
+                ep_scope = str(rec.get("episode_scope") or "").strip().lower()
+                if not ep_scope and ep_id:
+                    canon_sc = _canonical_scoped_episode_id(
+                        episode_id=ep_id,
+                        source_archive=src_arch,
+                        npz_rel_path=npz_rel,
+                        session_id=sess_id,
+                        shift_id=sh_id,
+                    )
+                    if canon_sc is not None:
+                        ep_scope = canon_sc[0]
+                scoped_ep_tuple = (ep_scope, ep_id.lower()) if (ep_scope and ep_id) else None
+                scope_keys = _episode_scope_keys(
+                    source_archive=src_arch,
+                    npz_rel_path=npz_rel,
+                    session_id=sess_id,
+                    shift_id=sh_id,
+                )
                 if decision != EligibilityDecision.DUPLICATE_SKIPPED.value:
                     if ep_id:
                         state.seen_episode_ids.add(ep_id)
                         state.seen_episode_ids_lower.add(ep_id.lower())
                         if part:
                             state.episode_to_partition[ep_id.lower()] = part
+                    if scoped_ep_tuple is not None:
+                        state.seen_scoped_episode_ids.add(scoped_ep_tuple)
+                        if part:
+                            state.scoped_episode_to_partition[scoped_ep_tuple] = part
                     if rsha:
                         state.seen_raw_hashes.add(rsha)
                         if part:
@@ -1780,6 +2094,22 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                         state.seen_specimen_ids.add(norm_sid)
                         if part:
                             state.specimen_to_partition[norm_sid] = part
+                    rec_spec_keys, rec_loaf_keys, rec_age_keys = _normalize_specimen_and_group_keys(
+                        sid, meta=rec
+                    )
+                    if ep_id:
+                        state.known_episodes.append(
+                            _KnownEpisodeInfo(
+                                episode_id_lower=ep_id.lower(),
+                                episode_scope=ep_scope,
+                                scope_keys=scope_keys,
+                                raw_tactile_sha256=rsha,
+                                active_contact_tactile_sha256=asha,
+                                specimen_keys=frozenset(rec_spec_keys),
+                                loaf_keys=frozenset(rec_loaf_keys),
+                                ageing_keys=frozenset(rec_age_keys),
+                            )
+                        )
                 if decision in (
                     EligibilityDecision.ADMITTED_TRAIN.value,
                     EligibilityDecision.ADMITTED_DEV_VAL.value,
@@ -1799,8 +2129,8 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                         bt = str(rec.get("batch_group_key") or "").strip()
                         if bt:
                             state.bread_batches_by_partition[part].add(bt)
-                    if ep_id:
-                        state.key_to_partition[f"episode:{ep_id.lower()}"] = part
+                    if scoped_ep_tuple is not None:
+                        state.key_to_partition[f"scoped_episode:{scoped_ep_tuple[0]}|{scoped_ep_tuple[1]}"] = part
                     if rsha:
                         state.key_to_partition[f"raw_sha:{rsha}"] = part
                     if asha:
@@ -1809,7 +2139,7 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                         state.key_to_partition[f"specimen:{norm_sid}"] = part
                     for lk in rec.get("bound_keys") or ():
                         lks = str(lk).strip().lower()
-                        if lks:
+                        if lks and not lks.startswith("episode:"):
                             state.key_to_partition[lks] = part
                     gkey = str(rec.get("group_key") or "").strip()
                     if gkey:
@@ -2100,11 +2430,31 @@ def _evaluate_single_episode_qc(
         reasons.append(f"invalid_specimen_identity:{exc}")
 
     # 5. Historical split exclusion check (NEVER allow historical holdout/val/quarantine/reserved/train
-    #    nor any aged re-pinch / sibling slice of a historical loaf or ageing group)
+    #    nor any aged re-pinch / sibling slice of a historical loaf or ageing group; NEVER exclude on
+    #    bare sequential episode_id alone without matching hash/specimen/loaf/ageing or archive/session scope)
+    ep_session_id = _extract_session_or_shift_id(meta, ep.shift_meta, ep.manifest_meta)
+    ep_shift_id = str(
+        ep.shift_meta.get("shift_id")
+        or ep.manifest_meta.get("shift_id")
+        or meta.get("shift_id")
+        or ""
+    ).strip().lower()
+    ep_scoped = _canonical_scoped_episode_id(
+        episode_id=ep.episode_id,
+        source_archive=ep.source_archive,
+        npz_rel_path=ep.npz_rel_path,
+        session_id=ep_session_id,
+        shift_id=ep_shift_id,
+    )
     hist_hit = historical_index.lookup(
         raw_tactile_sha256=ep.raw_tactile_sha256,
         active_contact_tactile_sha256=ep.active_contact_tactile_sha256,
         episode_id=ep.episode_id,
+        source_archive=ep.source_archive,
+        npz_rel_path=ep.npz_rel_path,
+        session_id=ep_session_id,
+        shift_id=ep_shift_id,
+        episode_scope=ep_scoped[0] if ep_scoped is not None else "",
         physical_specimen_id=parsed_ident.physical_specimen_id if parsed_ident else "",
         loaf_group_key=parsed_ident.loaf_group_key if parsed_ident else "",
         ageing_group_key=parsed_ident.ageing_group_key if parsed_ident else "",
@@ -2271,29 +2621,70 @@ def admit_prospective_cohort(
     # Index EVERY episode in the incoming batch alongside ALL registry records BEFORE
     # evaluating any single episode so derivatives ALWAYS link to their parent regardless
     # of scan/alphabetical order and can never shadow their parent or leak into TRAIN.
-    all_known_ep_ids: Set[str] = set(state.seen_episode_ids_lower)
+    # All episode identities are scoped by (source_archive_or_session_id, episode_id) so
+    # sequential per-shift IDs (ep_0001..ep_N) never cross-link unrelated shifts.
+    known_by_ep_id: Dict[str, List[_KnownEpisodeInfo]] = defaultdict(list)
+    for kinfo in state.known_episodes:
+        known_by_ep_id[kinfo.episode_id_lower].append(kinfo)
     all_known_raw_hashes: Set[str] = set(state.seen_raw_hashes)
     all_known_active_hashes: Set[str] = set(state.seen_active_hashes)
     all_known_specimen_ids: Set[str] = set(state.seen_specimen_ids)
 
     ep_lineage_by_key: Dict[Tuple[str, str, str], LineageRefs] = {}
     ep_is_derivative_candidate: Dict[Tuple[str, str, str], bool] = {}
+    ep_meta_scope_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 
     for ep in episodes:
         ep_key = (ep.source_archive, ep.npz_rel_path, ep.episode_id)
-        if ep.episode_id:
-            all_known_ep_ids.add(ep.episode_id.lower())
+        ep_session_id = _extract_session_or_shift_id(ep.meta, ep.shift_meta, ep.manifest_meta)
+        ep_shift_id = str(
+            ep.shift_meta.get("shift_id")
+            or ep.manifest_meta.get("shift_id")
+            or ep.meta.get("shift_id")
+            or ""
+        ).strip().lower()
+        ep_scoped_tuple = _canonical_scoped_episode_id(
+            episode_id=ep.episode_id,
+            source_archive=ep.source_archive,
+            npz_rel_path=ep.npz_rel_path,
+            session_id=ep_session_id,
+            shift_id=ep_shift_id,
+        )
+        ep_scope_str = ep_scoped_tuple[0] if ep_scoped_tuple is not None else ""
+        ep_scope_keys = _episode_scope_keys(
+            source_archive=ep.source_archive,
+            npz_rel_path=ep.npz_rel_path,
+            session_id=ep_session_id,
+            shift_id=ep_shift_id,
+        )
+
         if ep.raw_tactile_sha256:
             all_known_raw_hashes.add(ep.raw_tactile_sha256.lower())
         if ep.active_contact_tactile_sha256:
             all_known_active_hashes.add(ep.active_contact_tactile_sha256.lower())
 
-        ep_spec_keys, _, _ = _normalize_specimen_and_group_keys("", meta=ep.meta)
+        ep_spec_keys, ep_loaf_keys, ep_age_keys = _normalize_specimen_and_group_keys("", meta=ep.meta)
         own_spec_canon = ""
         if ep_spec_keys:
             all_known_specimen_ids.update(ep_spec_keys)
             bag_like = [k for k in ep_spec_keys if k.count("-") == 3 and "/" not in k and "=" not in k]
             own_spec_canon = sorted(bag_like)[0] if bag_like else sorted(ep_spec_keys)[0]
+
+        if ep.episode_id:
+            known_by_ep_id[ep.episode_id.lower()].append(
+                _KnownEpisodeInfo(
+                    episode_id_lower=ep.episode_id.lower(),
+                    episode_scope=ep_scope_str,
+                    scope_keys=ep_scope_keys,
+                    raw_tactile_sha256=ep.raw_tactile_sha256.lower() if ep.raw_tactile_sha256 else "",
+                    active_contact_tactile_sha256=(
+                        ep.active_contact_tactile_sha256.lower() if ep.active_contact_tactile_sha256 else ""
+                    ),
+                    specimen_keys=frozenset(ep_spec_keys),
+                    loaf_keys=frozenset(ep_loaf_keys),
+                    ageing_keys=frozenset(ep_age_keys),
+                )
+            )
 
         lrefs = _extract_lineage_refs(
             ep.meta,
@@ -2303,6 +2694,17 @@ def admit_prospective_cohort(
             own_specimen_id=own_spec_canon,
         )
         ep_lineage_by_key[ep_key] = lrefs
+        ep_meta_scope_by_key[ep_key] = {
+            "session_id": ep_session_id,
+            "shift_id": ep_shift_id,
+            "scoped_tuple": ep_scoped_tuple,
+            "episode_scope": ep_scope_str,
+            "scope_keys": ep_scope_keys,
+            "spec_keys": ep_spec_keys,
+            "loaf_keys": ep_loaf_keys,
+            "age_keys": ep_age_keys,
+            "own_spec_canon": own_spec_canon,
+        }
 
         src_prov_norm = normalize_source_provenance(ep.meta.get("source_provenance"))
         is_deriv = bool(
@@ -2328,17 +2730,24 @@ def admit_prospective_cohort(
     decisions_this_run: List[Dict[str, Any]] = []
     passing_candidates: List[Dict[str, Any]] = []
 
-    batch_seen_ep_ids: Set[str] = set(state.seen_episode_ids_lower)
+    batch_seen_scoped_ep_ids: Set[Tuple[str, str]] = set(state.seen_scoped_episode_ids)
     batch_seen_raw_hashes: Set[str] = set(state.seen_raw_hashes)
     batch_seen_active_hashes: Set[str] = set(state.seen_active_hashes)
 
     for ep in episodes:
         ep_key = (ep.source_archive, ep.npz_rel_path, ep.episode_id)
         lrefs = ep_lineage_by_key[ep_key]
+        sc_info = ep_meta_scope_by_key[ep_key]
+        ep_scoped_tuple: Optional[Tuple[str, str]] = sc_info["scoped_tuple"]
+        ep_scope_str: str = sc_info["episode_scope"]
+        ep_session_id: str = sc_info["session_id"]
+        ep_shift_id: str = sc_info["shift_id"]
+        ep_scope_keys: Tuple[str, ...] = sc_info["scope_keys"]
 
-        # 1a. Exact episode_id re-upload duplicate check (always idempotent DUPLICATE_SKIPPED)
-        if ep.episode_id.lower() in batch_seen_ep_ids:
-            dup_reasons = ["duplicate_episode_id"]
+        # 1a. Within-archive/session scoped (source_archive_or_session_id, episode_id) re-upload check.
+        #     NEVER treat a bare episode_id from a different shift/archive as a duplicate!
+        if ep_scoped_tuple is not None and ep_scoped_tuple in batch_seen_scoped_ep_ids:
+            dup_reasons = ["duplicate_scoped_episode_id"]
             if ep.raw_tactile_sha256 and ep.raw_tactile_sha256 in batch_seen_raw_hashes:
                 dup_reasons.append("duplicate_raw_tactile_sha256")
             if ep.active_contact_tactile_sha256 and ep.active_contact_tactile_sha256 in batch_seen_active_hashes:
@@ -2350,6 +2759,9 @@ def admit_prospective_cohort(
                 "hf_revision": frozen_rev,
                 "is_staging": bool(is_staging),
                 "episode_id": ep.episode_id,
+                "episode_scope": ep_scope_str,
+                "session_id": ep_session_id,
+                "shift_id": ep_shift_id,
                 "decision": EligibilityDecision.DUPLICATE_SKIPPED.value,
                 "partition": None,
                 "reason_codes": dup_reasons,
@@ -2363,12 +2775,54 @@ def admit_prospective_cohort(
             continue
 
         # 1b. Order-independent derivative lineage check against the FULL Pass-0 index
-        #     (all episodes in batch + all registry records + historical splits)
+        #     (scoped by archive/session OR specimen/hash alignment so bare ep_0012 in a new
+        #     shift never cross-links to an unrelated shift's ep_0012)
         deriv_reasons: List[str] = []
+        ep_hist_lineage_aligned = bool(
+            historical_index.lookup(
+                raw_tactile_sha256=ep.raw_tactile_sha256,
+                active_contact_tactile_sha256=ep.active_contact_tactile_sha256,
+                physical_specimen_id=sc_info["own_spec_canon"],
+            )
+            or any(historical_index.lookup(loaf_group_key=lk) for lk in sc_info["loaf_keys"])
+            or any(historical_index.lookup(ageing_group_key=ak) for ak in sc_info["age_keys"])
+            or any(historical_index.lookup(raw_tactile_sha256=sh) for sh in lrefs.source_raw_hashes)
+            or any(historical_index.lookup(active_contact_tactile_sha256=sah) for sah in lrefs.source_active_hashes)
+            or any(historical_index.lookup(physical_specimen_id=ssp) for ssp in lrefs.source_specimen_ids)
+        )
         for pid in lrefs.parent_episode_ids:
-            if historical_index.lookup(episode_id=pid):
+            pid_l = pid.lower()
+            hist_parent_scoped_hit = historical_index.lookup(
+                episode_id=pid,
+                source_archive=ep.source_archive,
+                npz_rel_path=ep.npz_rel_path,
+                session_id=ep_session_id,
+                shift_id=ep_shift_id,
+                episode_scope=ep_scope_str,
+                scope_keys=(*ep_scope_keys, *lrefs.parent_scope_keys),
+            )
+            hist_parent_aligned_hit = bool(
+                ep_hist_lineage_aligned and pid_l in historical_index.episode_id_to_bucket
+            )
+            known_parent_matched = any(
+                _known_parent_matches(
+                    parent,
+                    ep_scope_keys=ep_scope_keys,
+                    ep_canonical_scope=ep_scope_str,
+                    parent_scope_hints=lrefs.parent_scope_keys,
+                    ep_raw_sha=ep.raw_tactile_sha256,
+                    ep_active_sha=ep.active_contact_tactile_sha256,
+                    ep_spec_keys=sc_info["spec_keys"],
+                    ep_loaf_keys=sc_info["loaf_keys"],
+                    ep_age_keys=sc_info["age_keys"],
+                    lrefs=lrefs,
+                )
+                for parent in known_by_ep_id.get(pid_l, ())
+                if not (parent.episode_scope == ep_scope_str and parent.episode_id_lower == ep.episode_id.lower())
+            )
+            if hist_parent_scoped_hit or hist_parent_aligned_hit:
                 deriv_reasons.append("historical_derivative_parent_leakage")
-            elif pid.lower() in all_known_ep_ids:
+            elif known_parent_matched:
                 deriv_reasons.append("derivative_parent_episode_leakage")
             elif pid in lrefs.explicit_derived_from_ids:
                 deriv_reasons.append("derivative_episode_blocked")
@@ -2414,6 +2868,9 @@ def admit_prospective_cohort(
                     "hf_revision": frozen_rev,
                     "is_staging": bool(is_staging),
                     "episode_id": ep.episode_id,
+                    "episode_scope": ep_scope_str,
+                    "session_id": ep_session_id,
+                    "shift_id": ep_shift_id,
                     "decision": EligibilityDecision.DUPLICATE_SKIPPED.value,
                     "partition": None,
                     "reason_codes": dup_reasons,
@@ -2435,8 +2892,9 @@ def admit_prospective_cohort(
         )
         all_reasons = list(dict.fromkeys([*deriv_reasons, *qc_reasons]))
 
-        # Mark seen in batch so subsequent identical copies in the same batch are DUPLICATE_SKIPPED
-        batch_seen_ep_ids.add(ep.episode_id.lower())
+        # Mark seen in batch by scoped (source_archive/session, episode_id) and content hashes
+        if ep_scoped_tuple is not None:
+            batch_seen_scoped_ep_ids.add(ep_scoped_tuple)
         if ep.raw_tactile_sha256:
             batch_seen_raw_hashes.add(ep.raw_tactile_sha256)
         if ep.active_contact_tactile_sha256:
@@ -2450,6 +2908,9 @@ def admit_prospective_cohort(
                 "hf_revision": frozen_rev,
                 "is_staging": bool(is_staging),
                 "episode_id": ep.episode_id,
+                "episode_scope": ep_scope_str,
+                "session_id": ep_session_id,
+                "shift_id": ep_shift_id,
                 "decision": EligibilityDecision.QUARANTINED.value,
                 "partition": ProspectivePartition.QUARANTINE.value,
                 "reason_codes": all_reasons or ["unknown_qc_failure"],
@@ -2473,6 +2934,9 @@ def admit_prospective_cohort(
         passing_candidates.append(
             {
                 "ep": ep,
+                "episode_scope": ep_scope_str,
+                "session_id": ep_session_id,
+                "shift_id": ep_shift_id,
                 "domain": domain,
                 "canonical_label": canon_label,
                 "ident": parsed_ident,
@@ -2534,6 +2998,7 @@ def admit_prospective_cohort(
                 include_bakery=inc_bakery,
                 include_batch=inc_batch,
                 episode_id=ep_c.episode_id,
+                episode_scope=c["episode_scope"],
                 raw_tactile_sha256=ep_c.raw_tactile_sha256,
                 active_contact_tactile_sha256=ep_c.active_contact_tactile_sha256,
                 lineage_refs=c["lineage_refs"],
@@ -2693,6 +3158,9 @@ def admit_prospective_cohort(
                         "hf_revision": frozen_rev,
                         "is_staging": bool(is_staging),
                         "episode_id": ep.episode_id,
+                        "episode_scope": c["episode_scope"],
+                        "session_id": c["session_id"],
+                        "shift_id": c["shift_id"],
                         "decision": EligibilityDecision.QUARANTINED.value,
                         "partition": ProspectivePartition.QUARANTINE.value,
                         "reason_codes": conflict_reasons or ["partition_assignment_failed"],
@@ -2719,6 +3187,9 @@ def admit_prospective_cohort(
                     "hf_revision": frozen_rev,
                     "is_staging": bool(is_staging),
                     "episode_id": ep.episode_id,
+                    "episode_scope": c["episode_scope"],
+                    "session_id": c["session_id"],
+                    "shift_id": c["shift_id"],
                     "decision": decision_val,
                     "partition": part,
                     "reason_codes": [],
