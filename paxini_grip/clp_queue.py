@@ -328,10 +328,12 @@ def _coerce_specimen_record(
     if isinstance(item, Mapping):
         sid = str(item.get("specimen_id") or item.get("physical_specimen_id") or "").strip()
         cls = str(item.get("class_label") or item.get("label") or "").strip().lower()
-        raw_dom = str(
-            item.get("domain") or item.get("bakery_id") or item.get("collector_id") or ""
-        ).strip().lower()
-        dom = raw_dom if is_real_domain(raw_dom) else ""
+        dom = ""
+        for cand in (item.get("domain"), item.get("bakery_id"), item.get("collector_id")):
+            norm = str(cand or "").strip().lower()
+            if is_real_domain(norm):
+                dom = norm
+                break
         raw_hashes = item.get("content_hashes")
         if raw_hashes is None:
             single = item.get("raw_tactile_sha256") or item.get("content_sha256") or ""
@@ -460,6 +462,8 @@ class TriggerEvaluation:
     integrity_failures: int
     duplicate_fingerprint: bool
     thresholds: Dict[str, Any]
+    train_specimen_ids: Tuple[str, ...] = ()
+    dev_val_specimen_ids: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -470,6 +474,8 @@ class TriggerEvaluation:
             "total_eligible_specimens": self.total_eligible_specimens,
             "new_specimen_ids": list(self.new_specimen_ids),
             "all_specimen_ids": list(self.all_specimen_ids),
+            "train_specimen_ids": list(self.train_specimen_ids),
+            "dev_val_specimen_ids": list(self.dev_val_specimen_ids),
             "class_counts": dict(self.class_counts),
             "domain_counts": dict(self.domain_counts),
             "dev_val_specimens": self.dev_val_specimens,
@@ -494,7 +500,7 @@ def evaluate_training_trigger(
     Enforces ALL of:
     1. Zero integrity failures (`integrity_failures == 0`).
     2. Non-duplicate `dataset_fingerprint` (suppresses duplicate uploads & timestamp-only diffs).
-    3. At least `config.min_new_specimens` (default 30) new independent eligible physical specimens.
+    3. At least `config.min_new_specimens` (default 30) new independent eligible physical train specimens.
     4. Sufficient class coverage (`min_classes`, `min_specimens_per_class`, `required_classes`).
     5. Sufficient domain coverage (`min_domains`).
     6. Sufficient dev-val specimen count (`min_dev_val_specimens`).
@@ -503,13 +509,36 @@ def evaluate_training_trigger(
     trained_set = {str(s).strip() for s in trained_specimen_ids if str(s).strip()}
     known_fp_set = {str(fp).strip().lower() for fp in known_fingerprints if str(fp).strip()}
 
-    # Group production-eligible physical records by specimen_id (scan-order-invariant).
-    # Detect conflicting labels or splits as integrity failures and strictly exclude
-    # holdout/test evaluation splits from training eligibility.
+    # Pre-scan ALL raw records (including ineligible, replayed, and tombstoned records)
+    # BEFORE provenance filtering so holdout/locked/test tags and cross-split conflicts
+    # can never be stripped away before exclusion.
+    raw_splits_by_sid: Dict[str, Set[str]] = {}
+    holdout_sids: Set[str] = set()
     grouped: Dict[str, List[EligibleSpecimenRecord]] = {}
     for item in specimens:
+        is_tombstoned = isinstance(item, Mapping) and bool(
+            item.get("deleted") or item.get("tombstoned") or item.get("excluded")
+        )
         rec = _coerce_specimen_record(item)
         if not rec.specimen_id:
+            continue
+        if isinstance(item, Mapping):
+            raw_split_explicit = str(
+                item.get("split") or item.get("split_tag") or ""
+            ).strip().lower()
+            if raw_split_explicit:
+                raw_splits_by_sid.setdefault(rec.specimen_id, set()).add(raw_split_explicit)
+                if raw_split_explicit in EXCLUDED_EVAL_SPLITS:
+                    holdout_sids.add(rec.specimen_id)
+            elif not is_tombstoned:
+                raw_splits_by_sid.setdefault(rec.specimen_id, set()).add("train")
+        else:
+            raw_sp = rec.split.strip().lower() or "train"
+            raw_splits_by_sid.setdefault(rec.specimen_id, set()).add(raw_sp)
+            if raw_sp in EXCLUDED_EVAL_SPLITS:
+                holdout_sids.add(rec.specimen_id)
+
+        if is_tombstoned:
             continue
         if not _record_is_production_eligible_provenance(rec):
             continue
@@ -517,10 +546,23 @@ def evaluate_training_trigger(
 
     conflict_integrity_failures = 0
     unique_specimens: Dict[str, EligibleSpecimenRecord] = {}
-    for sid in sorted(grouped.keys()):
-        recs = grouped[sid]
+    for sid in sorted(set(grouped.keys()) | holdout_sids):
+        recs = grouped.get(sid, [])
         labels = sorted({r.class_label.strip().lower() for r in recs if r.class_label.strip()})
-        splits = sorted({(r.split.strip().lower() or "train") for r in recs})
+        eligible_splits = {(r.split.strip().lower() or "train") for r in recs}
+        all_splits = sorted(set(raw_splits_by_sid.get(sid, set())) | eligible_splits)
+        is_holdout = (sid in holdout_sids) or any(sp in EXCLUDED_EVAL_SPLITS for sp in all_splits)
+
+        if is_holdout:
+            # Specimen was ever tagged holdout/test/locked_final_evaluation/untouched_final_holdout:
+            # always exclude it, and record a split conflict if it also appeared in a non-holdout split.
+            if any(sp not in EXCLUDED_EVAL_SPLITS for sp in all_splits):
+                conflict_integrity_failures += 1
+            continue
+
+        if not recs:
+            continue
+
         real_domains = sorted({r.domain.strip().lower() for r in recs if is_real_domain(r.domain)})
         merged_hashes = tuple(
             sorted({h.strip().lower() for r in recs for h in r.content_hashes if h.strip()})
@@ -528,15 +570,12 @@ def evaluate_training_trigger(
         provs = sorted({(normalize_source_provenance(r.provenance) or "") for r in recs if r.provenance})
 
         has_label_conflict = len(labels) > 1
-        has_split_conflict = len(splits) > 1
+        has_split_conflict = len(all_splits) > 1
         if has_label_conflict or has_split_conflict:
             conflict_integrity_failures += 1
             continue
 
-        eff_split = splits[0] if splits else "train"
-        if eff_split in EXCLUDED_EVAL_SPLITS:
-            continue
-
+        eff_split = all_splits[0] if all_splits else "train"
         eff_label = labels[0] if labels else ""
         eff_domain = real_domains[0] if real_domains else ""
         eff_prov = provs[0] if provs else SourceProvenance.ORIGINAL_PHYSICAL.value
@@ -558,24 +597,28 @@ def evaluate_training_trigger(
     )
 
     all_ids = tuple(sorted(unique_specimens.keys()))
-    new_ids = tuple(sid for sid in all_ids if sid not in trained_set)
+    train_ids = tuple(
+        sorted(sid for sid, rec in unique_specimens.items() if rec.split not in DEV_VAL_SPLITS)
+    )
+    dev_val_ids = tuple(
+        sorted(sid for sid, rec in unique_specimens.items() if rec.split in DEV_VAL_SPLITS)
+    )
+    # Count ONLY train specimens toward min_new_specimens / trained_specimen_ids.
+    new_ids = tuple(sid for sid in train_ids if sid not in trained_set)
 
     class_counts: Dict[str, int] = {}
     domain_counts: Dict[str, int] = {}
-    explicit_dev_val = 0
     for rec in unique_specimens.values():
         if rec.class_label:
             class_counts[rec.class_label] = class_counts.get(rec.class_label, 0) + 1
         if is_real_domain(rec.domain):
             domain_counts[rec.domain] = domain_counts.get(rec.domain, 0) + 1
-        if rec.split in DEV_VAL_SPLITS:
-            explicit_dev_val += 1
 
     # Never fabricate dev-val specimens when none are explicitly tagged.
     if dev_val_specimens is not None:
         eff_dev_val = int(dev_val_specimens)
     else:
-        eff_dev_val = explicit_dev_val
+        eff_dev_val = len(dev_val_ids)
 
     reasons: List[str] = []
     if eff_integrity_failures > 0:
@@ -616,6 +659,8 @@ def evaluate_training_trigger(
         total_eligible_specimens=len(all_ids),
         new_specimen_ids=new_ids,
         all_specimen_ids=all_ids,
+        train_specimen_ids=train_ids,
+        dev_val_specimen_ids=dev_val_ids,
         class_counts=dict(sorted(class_counts.items())),
         domain_counts=dict(sorted(domain_counts.items())),
         dev_val_specimens=eff_dev_val,
@@ -904,6 +949,8 @@ class CLPJob:
     escalation_required: bool = False
     staging: bool = False
     specimen_ids: List[str] = field(default_factory=list)
+    train_specimen_ids: List[str] = field(default_factory=list)
+    dev_val_specimen_ids: List[str] = field(default_factory=list)
     started_at: Optional[str] = None
     completed_at: Optional[str] = None
     heartbeat_at: Optional[str] = None
@@ -945,6 +992,8 @@ class CLPJob:
             escalation_required=bool(data.get("escalation_required", False)),
             staging=bool(data.get("staging", False)),
             specimen_ids=[str(s) for s in (data.get("specimen_ids") or [])],
+            train_specimen_ids=[str(s) for s in (data.get("train_specimen_ids") or [])],
+            dev_val_specimen_ids=[str(s) for s in (data.get("dev_val_specimen_ids") or [])],
             started_at=str(data["started_at"]) if data.get("started_at") else None,
             completed_at=str(data["completed_at"]) if data.get("completed_at") else None,
             heartbeat_at=str(data["heartbeat_at"]) if data.get("heartbeat_at") else None,
@@ -1105,6 +1154,8 @@ class CLPQueue:
         checkpoint_path: Optional[str] = None,
         gpu_runtime_status: Optional[Dict[str, Any]] = None,
         specimen_ids: Sequence[str] = (),
+        train_specimen_ids: Sequence[str] = (),
+        dev_val_specimen_ids: Sequence[str] = (),
         trigger_summary: Optional[Dict[str, Any]] = None,
         max_retries: int = 3,
         escalation_required: bool = False,
@@ -1139,7 +1190,15 @@ class CLPQueue:
                     return CLPJob.from_dict(raw), False
 
             now = utc_now_iso()
-            norm_sids = sorted({str(s).strip() for s in specimen_ids if str(s).strip()})
+            norm_train_sids = sorted({str(s).strip() for s in train_specimen_ids if str(s).strip()})
+            norm_dev_val_sids = sorted(
+                {str(s).strip() for s in dev_val_specimen_ids if str(s).strip()}
+            )
+            norm_sids = sorted(
+                {str(s).strip() for s in specimen_ids if str(s).strip()}
+                | set(norm_train_sids)
+                | set(norm_dev_val_sids)
+            )
             new_sid_set = set(norm_sids)
             job = CLPJob(
                 run_id=run_id or make_run_id(norm_fp, staging=self.staging),
@@ -1159,20 +1218,30 @@ class CLPQueue:
                 escalation_required=bool(escalation_required),
                 staging=self.staging,
                 specimen_ids=norm_sids,
+                train_specimen_ids=norm_train_sids,
+                dev_val_specimen_ids=norm_dev_val_sids,
                 trigger_summary=dict(trigger_summary or {}),
             )
 
             # Prevent unbounded queue growth: if a newer superset fingerprint arrives while
-            # older PENDING / WAITING_FOR_GPU jobs are still queued, supersede them cleanly.
+            # older PENDING / WAITING_FOR_GPU / FAILED_RETRYABLE jobs are still queued,
+            # supersede them cleanly.
             if new_sid_set:
                 for raw in doc["jobs"]:
                     if str(raw.get("state")) not in (
                         JobState.PENDING.value,
                         JobState.WAITING_FOR_GPU.value,
+                        JobState.FAILED_RETRYABLE.value,
                     ):
                         continue
                     old_sids = {
-                        str(s).strip() for s in (raw.get("specimen_ids") or []) if str(s).strip()
+                        str(s).strip()
+                        for s in (
+                            list(raw.get("specimen_ids") or [])
+                            + list(raw.get("train_specimen_ids") or [])
+                            + list(raw.get("dev_val_specimen_ids") or [])
+                        )
+                        if str(s).strip()
                     }
                     if old_sids and old_sids.issubset(new_sid_set):
                         raw["state"] = JobState.SUPERSEDED.value
@@ -1254,10 +1323,17 @@ class CLPQueue:
 
                 if job.state == JobState.COMPLETED.value:
                     doc["consecutive_failures"] = 0
-                    if mark_trained_specimens and job.specimen_ids:
-                        existing = set(str(s) for s in doc.get("trained_specimen_ids", []))
-                        existing.update(job.specimen_ids)
-                        doc["trained_specimen_ids"] = sorted(existing)
+                    if mark_trained_specimens:
+                        # Count only train specimens toward trained_specimen_ids when split lists are present.
+                        to_mark = (
+                            job.train_specimen_ids
+                            if (job.train_specimen_ids or job.dev_val_specimen_ids)
+                            else job.specimen_ids
+                        )
+                        if to_mark:
+                            existing = set(str(s) for s in doc.get("trained_specimen_ids", []))
+                            existing.update(to_mark)
+                            doc["trained_specimen_ids"] = sorted(existing)
                 elif job.state in (JobState.FAILED_RETRYABLE.value, JobState.REJECTED.value):
                     doc["consecutive_failures"] = int(doc.get("consecutive_failures", 0)) + 1
 

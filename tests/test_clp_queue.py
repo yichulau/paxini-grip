@@ -90,6 +90,7 @@ def _write_shift_zip(
     *,
     uploaded_at: str = "2027-01-01T00:00:00Z",
     manifest_rel: str = "shift_01/manifest.json",
+    manifest_extra: dict | None = None,
 ) -> Path:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = {
@@ -97,6 +98,8 @@ def _write_shift_zip(
         "uploaded_at": uploaded_at,
         "episodes": episodes,
     }
+    if manifest_extra:
+        manifest.update(manifest_extra)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(manifest_rel, json.dumps(manifest, indent=2))
     return zip_path
@@ -108,25 +111,30 @@ def _write_shift_zip(
 
 
 def test_trigger_passes_when_all_gates_satisfied():
-    specimens = _make_specimens(32)
+    # 38 specimens with dev_val_every=5 -> 30 train + 8 dev_val
+    specimens = _make_specimens(38)
     ev = evaluate_training_trigger(specimens, integrity_failures=0)
     assert ev.should_trigger is True
     assert ev.reasons == ()
-    assert ev.new_eligible_specimens == 32
-    assert ev.total_eligible_specimens == 32
+    assert ev.new_eligible_specimens == 30
+    assert ev.total_eligible_specimens == 38
+    assert len(ev.train_specimen_ids) == 30
+    assert len(ev.dev_val_specimen_ids) == 8
+    assert set(ev.train_specimen_ids).isdisjoint(set(ev.dev_val_specimen_ids))
     assert len(ev.class_counts) == 4
     assert len(ev.domain_counts) == 2
-    assert ev.dev_val_specimens >= 6
+    assert ev.dev_val_specimens == 8
     assert ev.integrity_failures == 0
     assert ev.duplicate_fingerprint is False
     assert len(ev.dataset_fingerprint) == 64
 
 
 def test_trigger_blocks_below_min_specimens_and_respects_staging_threshold():
-    specimens = _make_specimens(12, dev_val_every=2)
+    # 16 specimens with dev_val_every=3 -> 10 train + 6 dev_val
+    specimens = _make_specimens(16, dev_val_every=3)
     ev_prod = evaluate_training_trigger(specimens)
     assert ev_prod.should_trigger is False
-    assert any("insufficient_new_specimens:12<30" in r for r in ev_prod.reasons)
+    assert any("insufficient_new_specimens:10<30" in r for r in ev_prod.reasons)
 
     # Staging threshold can be lowered cleanly
     ev_stg = evaluate_training_trigger(
@@ -423,6 +431,7 @@ def test_cross_session_continuation_waiting_for_gpu_to_mps_completion_and_dedup(
     state_dir = tmp_path / "clp_state"
     dash_path = state_dir / "dashboard.json"
 
+    # 38 episodes with i % 5 == 0 as dev_val -> 30 train + 8 dev_val
     episodes = [
         {
             "physical_specimen_id": f"spec_{i:03d}",
@@ -433,7 +442,7 @@ def test_cross_session_continuation_waiting_for_gpu_to_mps_completion_and_dedup(
             "split_tag": "dev_val" if i % 5 == 0 else "train",
             "source_provenance": "original_physical",
         }
-        for i in range(32)
+        for i in range(38)
     ]
     _write_shift_zip(shifts_dir / "shift_01.zip", episodes)
 
@@ -506,7 +515,7 @@ def test_cross_session_continuation_waiting_for_gpu_to_mps_completion_and_dedup(
     assert job_s2 is not None
     assert job_s2.state == JobState.COMPLETED.value
     assert job_s2.metrics_summary["joint_6class_acc"] == 0.925
-    assert len(CLPQueue(state_dir).trained_specimen_ids()) == 32
+    assert len(CLPQueue(state_dir).trained_specimen_ids()) == 30
 
     # Session 3: Re-uploading identical shift with new timestamp must NOT trigger retraining
     _write_shift_zip(
@@ -542,7 +551,7 @@ def test_retry_exhaustion_transitions_failed_retryable_to_rejected(tmp_path):
             "split": "dev_val" if i % 4 == 0 else "train",
             "source_provenance": "original_physical",
         }
-        for i in range(10)
+        for i in range(12)
     ]
     _write_shift_zip(shifts_dir / "s.zip", episodes)
     probe = ComputeProbeResult(
@@ -670,6 +679,7 @@ def test_staging_isolation_and_worker_protection_guardrails(tmp_path):
 def test_dashboard_json_schema_and_end_to_end_cli_subprocess(tmp_path):
     shifts_dir = tmp_path / "shifts"
     state_dir = tmp_path / "clp_root"
+    # 15 episodes with i % 3 == 0 as dev_val -> 10 train + 5 dev_val
     episodes = [
         {
             "physical_specimen_id": f"e2e_{i:03d}",
@@ -680,7 +690,7 @@ def test_dashboard_json_schema_and_end_to_end_cli_subprocess(tmp_path):
             "split_tag": "dev_val" if i % 3 == 0 else "train",
             "source_provenance": "original_physical",
         }
-        for i in range(12)
+        for i in range(15)
     ]
     _write_shift_zip(shifts_dir / "shift_e2e.zip", episodes)
 
@@ -741,7 +751,7 @@ def test_dashboard_json_schema_and_end_to_end_cli_subprocess(tmp_path):
         assert section in dash and isinstance(dash[section], dict)
 
     assert dash["data"]["hf_revision"] == VALID_SHA
-    assert dash["data"]["total_eligible_specimens"] == 12
+    assert dash["data"]["total_eligible_specimens"] == 15
     assert dash["data"]["integrity_failures"] == 0
     assert dash["data"]["duplicate_fingerprint"] is False
 
@@ -1074,7 +1084,7 @@ def test_p1_2_failed_retryable_and_rejected_fingerprints_never_reenqueue(tmp_pat
             "split": "dev_val" if i % 4 == 0 else "train",
             "source_provenance": "original_physical",
         }
-        for i in range(10)
+        for i in range(12)
     ]
     _write_shift_zip(shifts_dir / "s.zip", episodes)
     probe = ComputeProbeResult(False, True, False, True, 1.0, 8, 16.0)
@@ -1170,7 +1180,7 @@ def test_p1_3_crash_recovery_claim_retry_cap_and_trainer_exception_handling(tmp_
             "split": "dev_val" if i % 4 == 0 else "train",
             "source_provenance": "original_physical",
         }
-        for i in range(10)
+        for i in range(12)
     ]
     _write_shift_zip(shifts_dir / "s.zip", episodes)
 
@@ -1214,6 +1224,7 @@ def test_p1_4_holdout_excluded_and_no_fabricated_dev_val(tmp_path):
     # 2. Holdout / test splits strictly excluded from scan, trigger, fingerprint, trained set, and trainer inputs
     shifts_dir = tmp_path / "shifts"
     state_dir = tmp_path / "state"
+    # 15 episodes with i % 3 == 0 as dev_val -> 10 train + 5 dev_val
     episodes = [
         {
             "physical_specimen_id": f"train_{i:03d}",
@@ -1223,7 +1234,7 @@ def test_p1_4_holdout_excluded_and_no_fabricated_dev_val(tmp_path):
             "split": "dev_val" if i % 3 == 0 else "train",
             "source_provenance": "original_physical",
         }
-        for i in range(12)
+        for i in range(15)
     ]
     holdout_splits = ("holdout", "test", "locked_final_evaluation", "untouched_final_holdout")
     for idx, hsplit in enumerate(holdout_splits):
@@ -1241,16 +1252,20 @@ def test_p1_4_holdout_excluded_and_no_fabricated_dev_val(tmp_path):
 
     recs, fails = scan_shifts_dir(shifts_dir)
     assert fails == 0
-    assert len(recs) == 12
+    assert len(recs) == 15
     assert all(not r.specimen_id.startswith("secret_") for r in recs)
 
-    # Subprocess trainer verifies PAXINI_CLP_ELIGIBLE_SPECIMENS_PATH excludes all holdout IDs
+    # Subprocess trainer verifies PAXINI_CLP_ELIGIBLE_SPECIMENS_PATH separates train/dev_val
+    # and excludes all holdout IDs
     trainer_script = tmp_path / "check_allowlist.py"
     trainer_script.write_text(
         "import json, os\n"
         "from pathlib import Path\n"
         "allow_doc = json.loads(Path(os.environ['PAXINI_CLP_ELIGIBLE_SPECIMENS_PATH']).read_text(encoding='utf-8'))\n"
-        "assert len(allow_doc['specimen_ids']) == 12\n"
+        "assert len(allow_doc['train_specimen_ids']) == 10\n"
+        "assert len(allow_doc['dev_val_specimen_ids']) == 5\n"
+        "assert set(allow_doc['train_specimen_ids']).isdisjoint(set(allow_doc['dev_val_specimen_ids']))\n"
+        "assert len(allow_doc['specimen_ids']) == 15\n"
         "assert all(not s.startswith('secret_') for s in allow_doc['specimen_ids'])\n"
         "Path(os.environ['PAXINI_CLP_METRICS_OUT']).write_text(json.dumps({'ok': True}), encoding='utf-8')\n",
         encoding="utf-8",
@@ -1265,10 +1280,12 @@ def test_p1_4_holdout_excluded_and_no_fabricated_dev_val(tmp_path):
         compute_probe=ComputeProbeResult(False, True, False, True, 1.0, 8, 16.0),
     )
     assert res["executed_state"] == JobState.COMPLETED.value
-    assert res["trigger"]["total_eligible_specimens"] == 12
+    assert res["trigger"]["total_eligible_specimens"] == 15
+    assert res["trigger"]["new_eligible_specimens"] == 10
     trained = CLPQueue(state_dir).trained_specimen_ids()
-    assert len(trained) == 12
+    assert len(trained) == 10
     assert all(not s.startswith("secret_") for s in trained)
+    assert all(s not in trained for s in res["trigger"]["dev_val_specimen_ids"])
 
 
 def test_p1_5_superset_fingerprint_supersedes_older_pending_or_waiting_jobs(tmp_path):
@@ -1314,10 +1331,34 @@ def test_p1_5_superset_fingerprint_supersedes_older_pending_or_waiting_jobs(tmp_
     assert j2_after.last_error == f"superseded_by:{j3.run_id}"
     assert j3_after is not None and j3_after.state == JobState.WAITING_FOR_GPU.value
 
-    # Only 1 active/queued job remains; claiming picks latest superset j3 directly
+    # Also verify FAILED_RETRYABLE subset job is superseded by a newer superset job (P3)
+    j4_failed, c4 = q.enqueue(
+        hf_revision=VALID_SHA,
+        dataset_fingerprint="d" * 64,
+        new_eligible_specimens=70,
+        initial_state=JobState.PENDING.value,
+        specimen_ids=[f"spec_{i:03d}" for i in range(70)],
+    )
+    assert c4 is True
+    q.update_job(j4_failed.run_id, state=JobState.FAILED_RETRYABLE.value, retry_count=1, last_error="oom")
+
+    j5_superset, c5 = q.enqueue(
+        hf_revision=VALID_SHA,
+        dataset_fingerprint="e" * 64,
+        new_eligible_specimens=80,
+        initial_state=JobState.PENDING.value,
+        specimen_ids=[f"spec_{i:03d}" for i in range(80)],
+    )
+    assert c5 is True
+    j4_after = q.get_job(j4_failed.run_id)
+    assert j4_after is not None and j4_after.state == JobState.SUPERSEDED.value
+    assert j4_after.last_error == f"superseded_by:{j5_superset.run_id}"
+
+    # Claiming skips superseded FAILED_RETRYABLE job and picks latest superset j5_superset directly
+    q.update_job(j3.run_id, state=JobState.COMPLETED.value)
     routing = select_compute_target(ComputeProbeResult(False, True, True, True, 1.0, 16, 24.0))
     claimed = q.claim_next_runnable_job(routing)
-    assert claimed is not None and claimed.run_id == j3.run_id
+    assert claimed is not None and claimed.run_id == j5_superset.run_id
 
 
 def test_p2_6_resolved_staging_isolation_and_single_queue_lock(tmp_path):
@@ -1449,3 +1490,354 @@ def test_p2_8_missing_or_default_domain_not_counted_for_min_domains(tmp_path):
     assert ev_nodom.domain_counts == {}
     assert ev_nodom.should_trigger is False
     assert any("insufficient_domain_coverage:0<2" in r for r in ev_nodom.reasons)
+
+
+# ---------------------------------------------------------------------------
+# 8. Final G6 Review Regression Tests (Holdout Pre-Scan, Domain Order, Split Allowlist)
+# ---------------------------------------------------------------------------
+
+
+def test_g6_p1_holdout_prescan_before_provenance_and_tombstone_filter(tmp_path):
+    """P1: Holdout/locked/test tags on ineligible, replayed, or tombstoned records must be
+    collected BEFORE provenance filtering so those specimens are always excluded and
+    trigger a split conflict if they also appear as train/dev_val.
+    """
+    # 1. scan_shifts_dir: replayed holdout + physical train, and tombstoned locked + physical train,
+    #    plus clean replayed-only holdout (no conflict).
+    shifts_dir = tmp_path / "prescan_shifts"
+    _write_shift_zip(
+        shifts_dir / "z_raw_holdout.zip",
+        [
+            {
+                "physical_specimen_id": "leak_replay",
+                "class_label": "croissant|verified_fresh",
+                "domain": "bakery_a",
+                "split": "holdout",
+                "source_provenance": "recorded_replay",
+            },
+            {
+                "physical_specimen_id": "leak_tombstone",
+                "class_label": "croissant|verified_fresh",
+                "domain": "bakery_a",
+                "split": "locked_final_evaluation",
+                "source_provenance": "original_physical",
+                "tombstoned": True,
+            },
+            {
+                "physical_specimen_id": "clean_replay_holdout",
+                "class_label": "croissant|verified_fresh",
+                "domain": "bakery_a",
+                "split": "untouched_final_holdout",
+                "source_provenance": "recorded_replay",
+            },
+        ],
+    )
+    _write_shift_zip(
+        shifts_dir / "z_train_overlap.zip",
+        [
+            {
+                "physical_specimen_id": "leak_replay",
+                "class_label": "croissant|verified_fresh",
+                "domain": "bakery_a",
+                "split": "train",
+                "source_provenance": "original_physical",
+            },
+            {
+                "physical_specimen_id": "leak_tombstone",
+                "class_label": "croissant|verified_fresh",
+                "domain": "bakery_a",
+                "split": "train",
+                "source_provenance": "original_physical",
+            },
+            {
+                "physical_specimen_id": "safe_train",
+                "class_label": "soft_bun|verified_stale",
+                "domain": "bakery_b",
+                "split": "train",
+                "source_provenance": "original_physical",
+            },
+        ],
+    )
+
+    recs, fails = scan_shifts_dir(shifts_dir)
+    assert fails == 2  # leak_replay + leak_tombstone split conflicts; clean_replay_holdout is not a conflict
+    assert [r.specimen_id for r in recs] == ["safe_train"]
+
+    # 2. Direct evaluate_training_trigger: scan-order-invariant pre-scan across raw dicts & records
+    base = _make_specimens(38)  # 30 train + 8 dev_val (passes all gates on its own)
+    replay_test_tag = {
+        "specimen_id": "leak_direct_replay",
+        "class_label": "croissant|verified_fresh",
+        "domain": "bakery_a",
+        "split": "test",
+        "source_provenance": "recorded_replay",
+    }
+    phys_train_tag = {
+        "specimen_id": "leak_direct_replay",
+        "class_label": "croissant|verified_fresh",
+        "domain": "bakery_a",
+        "split": "train",
+        "source_provenance": "original_physical",
+    }
+    tombstoned_holdout_tag = {
+        "specimen_id": "leak_direct_tombstone",
+        "class_label": "croissant|verified_fresh",
+        "domain": "bakery_a",
+        "split": "untouched_final_holdout",
+        "source_provenance": "original_physical",
+        "deleted": True,
+    }
+    phys_train_tag_2 = {
+        "specimen_id": "leak_direct_tombstone",
+        "class_label": "croissant|verified_fresh",
+        "domain": "bakery_a",
+        "split": "train",
+        "source_provenance": "original_physical",
+    }
+    clean_ineligible_holdout = {
+        "specimen_id": "clean_ineligible_holdout",
+        "class_label": "croissant|verified_fresh",
+        "domain": "bakery_a",
+        "split": "locked_final_evaluation",
+        "source_provenance": "synthetic_fixture",
+    }
+
+    ev_fwd = evaluate_training_trigger(
+        list(base) + [replay_test_tag, phys_train_tag, tombstoned_holdout_tag, phys_train_tag_2, clean_ineligible_holdout]
+    )
+    ev_rev = evaluate_training_trigger(
+        [clean_ineligible_holdout, phys_train_tag_2, tombstoned_holdout_tag, phys_train_tag, replay_test_tag] + list(base)
+    )
+    for ev in (ev_fwd, ev_rev):
+        assert ev.should_trigger is False
+        assert ev.integrity_failures == 2
+        assert "leak_direct_replay" not in ev.all_specimen_ids
+        assert "leak_direct_tombstone" not in ev.all_specimen_ids
+        assert "clean_ineligible_holdout" not in ev.all_specimen_ids
+        assert "leak_direct_replay" not in ev.train_specimen_ids
+        assert "leak_direct_tombstone" not in ev.train_specimen_ids
+    assert ev_fwd.dataset_fingerprint == ev_rev.dataset_fingerprint
+
+
+def test_g6_p2_domain_lookup_order_never_uses_device_or_glove_id(tmp_path):
+    """P2: Per-episode device_id/glove_id must never override manifest-level bakery_id/collector_id
+    and must never count as a bakery domain. Lookup priority:
+    episode domain/bakery_id -> manifest domain/bakery_id -> collector_id.
+    """
+    # 1. Single-bakery manifest with multiple device_id / glove_id values -> still 1 domain (blocked)
+    shifts_single = tmp_path / "single_bakery_multi_glove"
+    eps_single = [
+        {
+            "physical_specimen_id": f"sg_{i:03d}",
+            "class_label": "croissant|verified_fresh" if i % 2 == 0 else "soft_bun|verified_stale",
+            "device_id": f"paxini_dev_{i % 4}",
+            "glove_id": f"glove_{i % 3}",
+            "split": "dev_val" if i % 5 == 0 else "train",
+            "source_provenance": "original_physical",
+        }
+        for i in range(38)
+    ]
+    _write_shift_zip(
+        shifts_single / "shift_single.zip",
+        eps_single,
+        manifest_extra={"bakery_id": "bakery_kl_central", "collector_id": "worker_01"},
+    )
+    recs_single, fails_single = scan_shifts_dir(shifts_single)
+    assert fails_single == 0
+    assert {r.domain for r in recs_single} == {"bakery_kl_central"}
+    ev_single = evaluate_training_trigger(recs_single)
+    assert ev_single.domain_counts == {"bakery_kl_central": 38}
+    assert ev_single.should_trigger is False
+    assert any("insufficient_domain_coverage:1<2" in r for r in ev_single.reasons)
+
+    # 2. Manifest without bakery/domain/collector, episodes only having device_id/glove_id -> empty domain
+    shifts_devonly = tmp_path / "device_only"
+    _write_shift_zip(
+        shifts_devonly / "shift_devonly.zip",
+        [
+            {
+                "physical_specimen_id": f"do_{i:03d}",
+                "class_label": "croissant|verified_fresh",
+                "device_id": f"dev_{i}",
+                "glove_id": f"glove_{i}",
+                "split": "train",
+                "source_provenance": "original_physical",
+            }
+            for i in range(4)
+        ],
+    )
+    recs_devonly, fails_devonly = scan_shifts_dir(shifts_devonly)
+    assert fails_devonly == 0
+    assert all(r.domain == "" for r in recs_devonly)
+
+    # 3. Full precedence check:
+    #    ep.domain -> ep.bakery_id -> manifest.bakery_id -> ep.collector_id -> manifest.collector_id
+    shifts_prec = tmp_path / "precedence"
+    _write_shift_zip(
+        shifts_prec / "with_bakery.zip",
+        [
+            {
+                "physical_specimen_id": "p_ep_domain",
+                "class_label": "croissant|verified_fresh",
+                "domain": "ep_dom",
+                "bakery_id": "ep_bak",
+                "collector_id": "ep_col",
+                "device_id": "dev_1",
+                "source_provenance": "original_physical",
+            },
+            {
+                "physical_specimen_id": "p_ep_bakery",
+                "class_label": "croissant|verified_fresh",
+                "domain": "default",  # placeholder falls through to ep bakery_id
+                "bakery_id": "ep_bak",
+                "collector_id": "ep_col",
+                "device_id": "dev_2",
+                "source_provenance": "original_physical",
+            },
+            {
+                "physical_specimen_id": "p_manifest_bakery_beats_ep_collector",
+                "class_label": "croissant|verified_fresh",
+                "collector_id": "ep_col",
+                "device_id": "dev_3",
+                "glove_id": "glove_3",
+                "source_provenance": "original_physical",
+            },
+        ],
+        manifest_extra={"bakery_id": "manifest_bak", "collector_id": "manifest_col"},
+    )
+    _write_shift_zip(
+        shifts_prec / "collector_only.zip",
+        [
+            {
+                "physical_specimen_id": "p_ep_collector",
+                "class_label": "croissant|verified_fresh",
+                "collector_id": "ep_col",
+                "device_id": "dev_4",
+                "source_provenance": "original_physical",
+            },
+            {
+                "physical_specimen_id": "p_manifest_collector",
+                "class_label": "croissant|verified_fresh",
+                "device_id": "dev_5",
+                "glove_id": "glove_5",
+                "source_provenance": "original_physical",
+            },
+        ],
+        manifest_extra={"collector_id": "manifest_col"},
+    )
+    recs_prec, fails_prec = scan_shifts_dir(shifts_prec)
+    assert fails_prec == 0
+    by_sid = {r.specimen_id: r.domain for r in recs_prec}
+    assert by_sid == {
+        "p_ep_domain": "ep_dom",
+        "p_ep_bakery": "ep_bak",
+        "p_manifest_bakery_beats_ep_collector": "manifest_bak",
+        "p_ep_collector": "ep_col",
+        "p_manifest_collector": "manifest_col",
+    }
+
+
+def test_g6_p2_split_separated_allowlist_and_train_only_counting(tmp_path):
+    """P2: eligible_specimens.json must separate train_specimen_ids and dev_val_specimen_ids,
+    and only train specimens may count toward min_new_specimens and trained_specimen_ids.
+    """
+    # 1. 25 train + 10 dev_val = 35 total eligible -> must NOT satisfy min_new_specimens=30
+    train_25 = [
+        EligibleSpecimenRecord(
+            specimen_id=f"tr_{i:03d}",
+            class_label="croissant|verified_fresh" if i % 2 == 0 else "soft_bun|verified_stale",
+            domain="bakery_a" if i % 2 == 0 else "bakery_b",
+            content_hashes=(f"{i + 1:064x}",),
+            split="train",
+            provenance="original_physical",
+        )
+        for i in range(25)
+    ]
+    dev_val_10 = [
+        EligibleSpecimenRecord(
+            specimen_id=f"dv_{i:03d}",
+            class_label="croissant|verified_fresh" if i % 2 == 0 else "soft_bun|verified_stale",
+            domain="bakery_a" if i % 2 == 0 else "bakery_b",
+            content_hashes=(f"{i + 1000:064x}",),
+            split="dev_val",
+            provenance="original_physical",
+        )
+        for i in range(10)
+    ]
+    ev_short = evaluate_training_trigger(train_25 + dev_val_10)
+    assert ev_short.should_trigger is False
+    assert ev_short.total_eligible_specimens == 35
+    assert ev_short.new_eligible_specimens == 25
+    assert ev_short.dev_val_specimens == 10
+    assert len(ev_short.train_specimen_ids) == 25
+    assert len(ev_short.dev_val_specimen_ids) == 10
+    assert any("insufficient_new_specimens:25<30" in r for r in ev_short.reasons)
+
+    # 2. If all 25 train specimens are already trained, adding 10 unseen dev_val specimens
+    #    must still yield 0 new train specimens and NOT trigger even with min_new_specimens=5.
+    ev_only_new_dv = evaluate_training_trigger(
+        train_25 + dev_val_10,
+        trained_specimen_ids=[r.specimen_id for r in train_25],
+        config=TriggerConfig(min_new_specimens=5, min_classes=2, min_domains=2, min_dev_val_specimens=4),
+    )
+    assert ev_only_new_dv.should_trigger is False
+    assert ev_only_new_dv.new_eligible_specimens == 0
+    assert any("insufficient_new_specimens:0<5" in r for r in ev_only_new_dv.reasons)
+
+    # 3. End-to-end tick writes separate train_specimen_ids & dev_val_specimen_ids in
+    #    eligible_specimens.json and marks ONLY train_specimen_ids in trained_specimen_ids.
+    shifts_dir = tmp_path / "split_shifts"
+    state_dir = tmp_path / "split_state"
+    episodes = [
+        {
+            "physical_specimen_id": f"tr_{i:03d}",
+            "class_label": "croissant|verified_fresh" if i % 2 == 0 else "soft_bun|verified_stale",
+            "domain": "bakery_a" if i % 2 == 0 else "bakery_b",
+            "raw_tactile_sha256": f"{i + 1:064x}",
+            "split": "train",
+            "source_provenance": "original_physical",
+        }
+        for i in range(10)
+    ] + [
+        {
+            "physical_specimen_id": f"dv_{i:03d}",
+            "class_label": "croissant|verified_fresh" if i % 2 == 0 else "soft_bun|verified_stale",
+            "domain": "bakery_a" if i % 2 == 0 else "bakery_b",
+            "raw_tactile_sha256": f"{i + 200:064x}",
+            "split": "dev_val",
+            "source_provenance": "original_physical",
+        }
+        for i in range(4)
+    ]
+    _write_shift_zip(shifts_dir / "shift_split.zip", episodes)
+
+    captured_allowlist = tmp_path / "captured_allowlist.json"
+    trainer_script = tmp_path / "split_trainer.py"
+    trainer_script.write_text(
+        "import json, os, shutil\n"
+        "from pathlib import Path\n"
+        f"shutil.copyfile(os.environ['PAXINI_CLP_ELIGIBLE_SPECIMENS_PATH'], {str(captured_allowlist)!r})\n"
+        "Path(os.environ['PAXINI_CLP_METRICS_OUT']).write_text(json.dumps({'ok': True}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    res = run_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=shifts_dir,
+        hf_revision=VALID_SHA,
+        trigger_config=TriggerConfig(min_new_specimens=10, min_classes=2, min_domains=2, min_dev_val_specimens=4),
+        trainer_cmd=f'"{sys.executable}" "{trainer_script}"',
+        compute_probe=ComputeProbeResult(False, True, False, True, 1.0, 8, 16.0),
+    )
+    assert res["executed_state"] == JobState.COMPLETED.value
+
+    allow_doc = json.loads(captured_allowlist.read_text(encoding="utf-8"))
+    expected_train = [f"tr_{i:03d}" for i in range(10)]
+    expected_dv = [f"dv_{i:03d}" for i in range(4)]
+    assert allow_doc["train_specimen_ids"] == expected_train
+    assert allow_doc["dev_val_specimen_ids"] == expected_dv
+    assert set(allow_doc["train_specimen_ids"]).isdisjoint(set(allow_doc["dev_val_specimen_ids"]))
+
+    trained_after = CLPQueue(state_dir).trained_specimen_ids()
+    assert trained_after == set(expected_train)
+    assert trained_after.isdisjoint(set(expected_dv))

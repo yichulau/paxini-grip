@@ -28,7 +28,7 @@ import shlex
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 import zipfile
 
 from paxini_grip.clp_queue import (
@@ -169,12 +169,32 @@ def validate_trainer_command(trainer_cmd: str) -> str:
     return cleaned
 
 
-def _extract_specimen_record(ep: Mapping[str, Any], *, fallback_domain: str = "") -> Tuple[Optional[EligibleSpecimenRecord], bool]:
+def _resolve_domain(*candidates: Any) -> str:
+    """Return the first real domain/bakery/collector identifier in priority order."""
+    for cand in candidates:
+        norm = str(cand or "").strip().lower()
+        if is_real_domain(norm):
+            return norm
+    return ""
+
+
+def _extract_specimen_record(
+    ep: Mapping[str, Any],
+    *,
+    manifest_domain: str = "",
+    manifest_collector: str = "",
+    fallback_domain: str = "",
+) -> Tuple[Optional[EligibleSpecimenRecord], bool]:
     """Convert an episode/specimen dict into an ``EligibleSpecimenRecord``.
 
     Enforces canonical provenance filtering via ``is_production_eligible_provenance``
     (blocking ``recorded_replay``, ``derived``, ``augmented``, ``synthetic_fixture``,
     unknown, and missing provenance).
+
+    Domain lookup order strictly prefers:
+    episode ``domain`` / ``bakery_id`` -> manifest ``domain`` / ``bakery_id`` ->
+    episode ``collector_id`` -> manifest ``collector_id`` -> ``fallback_domain``.
+    Per-episode ``device_id`` / ``glove_id`` are never treated as a bakery domain.
 
     Returns ``(record_or_None, integrity_error)``.
     """
@@ -218,16 +238,14 @@ def _extract_specimen_record(ep: Mapping[str, Any], *, fallback_domain: str = ""
     if not cls:
         return None, True
 
-    raw_dom = str(
-        ep.get("domain")
-        or ep.get("bakery_id")
-        or ep.get("collector_id")
-        or ep.get("device_id")
-        or ep.get("glove_id")
-        or fallback_domain
-        or ""
-    ).strip().lower()
-    dom = raw_dom if is_real_domain(raw_dom) else ""
+    dom = _resolve_domain(
+        ep.get("domain"),
+        ep.get("bakery_id"),
+        manifest_domain,
+        ep.get("collector_id"),
+        manifest_collector,
+        fallback_domain,
+    )
 
     raw_hashes = ep.get("content_hashes")
     hashes: Tuple[str, ...]
@@ -253,28 +271,69 @@ def _extract_specimen_record(ep: Mapping[str, Any], *, fallback_domain: str = ""
     )
 
 
+def _record_raw_split_tags(
+    ep: Any,
+    *,
+    raw_splits_by_sid: Dict[str, Set[str]],
+    holdout_sids: Set[str],
+) -> None:
+    """Collect specimen split tags & holdout/locked/test IDs across ALL raw records
+    (including ineligible, replayed, and tombstoned records) BEFORE provenance filtering.
+    """
+    if not isinstance(ep, Mapping):
+        return
+    sid = str(
+        ep.get("physical_specimen_id")
+        or ep.get("specimen_id")
+        or ep.get("sample_id")
+        or ""
+    ).strip()
+    if not sid:
+        return
+    is_tombstoned = bool(ep.get("deleted") or ep.get("tombstoned") or ep.get("excluded"))
+    raw_split_explicit = str(ep.get("split") or ep.get("split_tag") or "").strip().lower()
+    if raw_split_explicit:
+        raw_splits_by_sid.setdefault(sid, set()).add(raw_split_explicit)
+        if raw_split_explicit in EXCLUDED_EVAL_SPLITS:
+            holdout_sids.add(sid)
+    elif not is_tombstoned:
+        raw_splits_by_sid.setdefault(sid, set()).add("train")
+
+
 def _ingest_manifest_payload(
     payload: Any,
     *,
     fallback_domain: str = "",
+    raw_splits_by_sid: Optional[Dict[str, Set[str]]] = None,
+    holdout_sids: Optional[Set[str]] = None,
 ) -> Tuple[List[EligibleSpecimenRecord], int]:
     records: List[EligibleSpecimenRecord] = []
     integrity_failures = 0
+    raw_splits = raw_splits_by_sid if raw_splits_by_sid is not None else {}
+    holdouts = holdout_sids if holdout_sids is not None else set()
     if isinstance(payload, dict):
         items = payload.get("episodes")
         if items is None:
             items = payload.get("specimens")
         if not isinstance(items, list):
             return [], 1
-        dom = str(payload.get("domain") or payload.get("bakery_id") or payload.get("collector_id") or fallback_domain)
+        manifest_domain = _resolve_domain(payload.get("domain"), payload.get("bakery_id"))
+        manifest_collector = _resolve_domain(payload.get("collector_id"))
         for ep in items:
-            rec, bad = _extract_specimen_record(ep, fallback_domain=dom)
+            _record_raw_split_tags(ep, raw_splits_by_sid=raw_splits, holdout_sids=holdouts)
+            rec, bad = _extract_specimen_record(
+                ep,
+                manifest_domain=manifest_domain,
+                manifest_collector=manifest_collector,
+                fallback_domain=fallback_domain,
+            )
             if bad:
                 integrity_failures += 1
             elif rec is not None:
                 records.append(rec)
     elif isinstance(payload, list):
         for ep in payload:
+            _record_raw_split_tags(ep, raw_splits_by_sid=raw_splits, holdout_sids=holdouts)
             rec, bad = _extract_specimen_record(ep, fallback_domain=fallback_domain)
             if bad:
                 integrity_failures += 1
@@ -296,6 +355,8 @@ def scan_shifts_dir(shifts_dir: Path | str) -> Tuple[List[EligibleSpecimenRecord
         return [], 0
 
     records: List[EligibleSpecimenRecord] = []
+    raw_splits_by_sid: Dict[str, Set[str]] = {}
+    holdout_sids: Set[str] = set()
     integrity_failures = 0
 
     # 1. Scan shift .zip archives
@@ -316,7 +377,11 @@ def scan_shifts_dir(shifts_dir: Path | str) -> Tuple[List[EligibleSpecimenRecord
                     except Exception:
                         integrity_failures += 1
                         continue
-                    recs, fails = _ingest_manifest_payload(payload)
+                    recs, fails = _ingest_manifest_payload(
+                        payload,
+                        raw_splits_by_sid=raw_splits_by_sid,
+                        holdout_sids=holdout_sids,
+                    )
                     records.extend(recs)
                     integrity_failures += fails
         except Exception:
@@ -333,25 +398,39 @@ def scan_shifts_dir(shifts_dir: Path | str) -> Tuple[List[EligibleSpecimenRecord
         except Exception:
             integrity_failures += 1
             continue
-        recs, fails = _ingest_manifest_payload(payload)
+        recs, fails = _ingest_manifest_payload(
+            payload,
+            raw_splits_by_sid=raw_splits_by_sid,
+            holdout_sids=holdout_sids,
+        )
         records.extend(recs)
         integrity_failures += fails
 
-    # Detect per-specimen label/split conflicts (scan-order-invariant) and exclude
-    # holdout/test evaluation splits from returned training-eligible records.
+    # Detect per-specimen label/split conflicts (scan-order-invariant) using ALL raw split tags
+    # (including ineligible/replayed/tombstoned records) and strictly exclude any specimen ever
+    # tagged holdout/test/locked_final_evaluation/untouched_final_holdout.
     grouped: Dict[str, List[EligibleSpecimenRecord]] = {}
     for rec in records:
         grouped.setdefault(rec.specimen_id, []).append(rec)
 
     filtered_records: List[EligibleSpecimenRecord] = []
-    for sid in sorted(grouped.keys()):
-        group = grouped[sid]
+    for sid in sorted(set(grouped.keys()) | holdout_sids):
+        group = grouped.get(sid, [])
         labels = {r.class_label.strip().lower() for r in group if r.class_label.strip()}
-        splits = {(r.split.strip().lower() or "train") for r in group}
-        if len(labels) > 1 or len(splits) > 1:
-            integrity_failures += 1
+        eligible_splits = {(r.split.strip().lower() or "train") for r in group}
+        all_splits = set(raw_splits_by_sid.get(sid, set())) | eligible_splits
+        is_holdout = (sid in holdout_sids) or any(sp in EXCLUDED_EVAL_SPLITS for sp in all_splits)
+
+        if is_holdout:
+            if any(sp not in EXCLUDED_EVAL_SPLITS for sp in all_splits):
+                integrity_failures += 1
             continue
-        if any(sp in EXCLUDED_EVAL_SPLITS for sp in splits):
+
+        if not group:
+            continue
+
+        if len(labels) > 1 or len(all_splits) > 1:
+            integrity_failures += 1
             continue
         filtered_records.extend(group)
 
@@ -423,7 +502,15 @@ def execute_trainer_command(
     eligible_specimens_path = output_dir / "eligible_specimens.json"
     log_path = output_dir / "trainer.log"
 
-    # Persist the strictly filtered eligible specimen allowlist (excludes holdout/test & non-physical)
+    # Persist the strictly filtered, split-separated eligible specimen allowlist
+    # (separates train_specimen_ids from dev_val_specimen_ids; excludes holdout/test & non-physical)
+    train_sids = (
+        list(job.train_specimen_ids)
+        if (job.train_specimen_ids or job.dev_val_specimen_ids)
+        else list(job.specimen_ids)
+    )
+    dev_val_sids = list(job.dev_val_specimen_ids)
+    all_sids = sorted(set(train_sids) | set(dev_val_sids))
     atomic_write_json(
         eligible_specimens_path,
         {
@@ -431,7 +518,9 @@ def execute_trainer_command(
             "hf_revision": job.hf_revision,
             "dataset_fingerprint": job.dataset_fingerprint,
             "excluded_splits": sorted(EXCLUDED_EVAL_SPLITS),
-            "specimen_ids": list(job.specimen_ids),
+            "train_specimen_ids": train_sids,
+            "dev_val_specimen_ids": dev_val_sids,
+            "specimen_ids": all_sids,
         },
     )
 
@@ -580,6 +669,8 @@ def run_clp_tick(
                     initial_state=init_state,
                     gpu_runtime_status=routing.to_runtime_status(),
                     specimen_ids=trigger_eval.all_specimen_ids,
+                    train_specimen_ids=trigger_eval.train_specimen_ids,
+                    dev_val_specimen_ids=trigger_eval.dev_val_specimen_ids,
                     trigger_summary=trigger_eval.to_dict(),
                     max_retries=max_retries,
                     escalation_required=routing.escalation_required,
