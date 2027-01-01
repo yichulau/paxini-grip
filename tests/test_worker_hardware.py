@@ -479,3 +479,63 @@ def test_baseline_drift_detected_when_unloaded_resting_force_reaches_1_5_n():
     assert last_reading is not None
     assert last_reading.drift_detected is True
     assert "Thumb-Tip" in last_reading.drift_fingers
+
+
+def test_clear_calibration_resets_baseline_and_drift_state():
+    """clear_calibration() clears stale software tare and drift flags without weakening drift detection."""
+    mgr = SafeCalibrationManager(
+        expected_fingers=("Thumb-Tip", "Index-Tip"),
+        min_samples=6,
+        min_duration_s=0.15,
+        drift_threshold_n=0.22,
+        drift_window_samples=8,
+    )
+    mgr.on_connected(fingers=("Thumb-Tip", "Index-Tip"))
+    mgr.start_calibration()
+    for i in range(8):
+        mgr.feed_calibration_sample(_make_frame(i * 0.03, {"Thumb-Tip": 0.12, "Index-Tip": 0.08}))
+    assert mgr.active_calibration is not None
+
+    # Trigger drift >= 1.5 N before clearing.
+    for i in range(10):
+        r = mgr.apply(
+            _make_frame(5.0 + i * 0.05, {"Thumb-Tip": 1.60, "Index-Tip": 0.08}, taxel_z=0),
+            in_contact=False,
+        )
+    assert r.drift_detected is True
+
+    mgr.clear_calibration()
+    assert mgr.active_calibration is None
+    uncal = mgr.apply(_make_frame(10.0, {"Thumb-Tip": 0.02, "Index-Tip": 0.02}, taxel_z=0))
+    assert uncal.calibration_id is None
+    assert uncal.drift_detected is False
+    assert uncal.drift_fingers == ()
+    assert uncal.calibrated_forces_n["Thumb-Tip"][2] == pytest.approx(0.02)
+
+
+def test_can_recalibrate_reports_saturation_fault_before_load_pressure():
+    """Saturated or missing sensors must report sensor_fault_check/missing_finger, while healthy load still refuses."""
+    mgr = SafeCalibrationManager(
+        expected_fingers=("Thumb-Tip", "Index-Tip"),
+        min_samples=6,
+        min_duration_s=0.15,
+    )
+    mgr.on_connected(fingers=("Thumb-Tip", "Index-Tip"))
+
+    # Saturated fingertip (25.5 N) -> sensor_fault_check (NOT pressure_detected_release)
+    sat_frame = _make_frame(1.0, {"Thumb-Tip": 25.5, "Index-Tip": 0.02}, taxel_z=255)
+    allowed, _reason, key = mgr.can_recalibrate(sat_frame)
+    assert allowed is False
+    assert key == "sensor_fault_check"
+
+    # Missing fingertip even while peer has pressure -> missing_finger
+    miss_frame = _make_frame(2.0, {"Thumb-Tip": 1.2}, taxel_z=4)
+    allowed, _reason, key = mgr.can_recalibrate(miss_frame)
+    assert allowed is False
+    assert key == "missing_finger"
+
+    # Healthy sensors under resting load (0.6 N > 0.35 N) -> strict pressure_detected_release
+    load_frame = _make_frame(3.0, {"Thumb-Tip": 0.6, "Index-Tip": 0.02}, taxel_z=0)
+    allowed, _reason, key = mgr.can_recalibrate(load_frame)
+    assert allowed is False
+    assert key == "pressure_detected_release"
