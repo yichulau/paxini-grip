@@ -496,6 +496,7 @@ def _gui_worker_mode(app_root: Path, worker_home: Path) -> int:
         f"Paxini Grip {info.get('app_version')} ({info.get('git_commit_short')}) "
         f"Windows Worker Mode via {sys.executable}"
     )
+    _import_one_time_provisioning(worker_home)
     try:
         args = _prepare_cli_args(["worker"], app_root=app_root, worker_home=worker_home)
         rc = _run_cli(args)
@@ -506,6 +507,29 @@ def _gui_worker_mode(app_root: Path, worker_home: Path) -> int:
     if rc != 0:
         _alert(FAIL_DIALOG)
     return rc
+
+
+def _import_one_time_provisioning(worker_home: Path) -> Optional[Dict[str, Any]]:
+    """Import and shred an optional one-time paxini_provision.json drop file (never logs tokens)."""
+    try:
+        from paxini_grip.worker_lifecycle import WorkerPaths, import_one_time_provisioning_file
+
+        res = import_one_time_provisioning_file(WorkerPaths.resolve(worker_home))
+        if res.get("imported"):
+            print(
+                f"[launcher] Imported one-time provisioning for {res.get('device_id')} "
+                f"-> {res.get('hf_dataset_repo')} (deleted_source={res.get('deleted_source')})",
+                flush=True,
+            )
+        elif res.get("found"):
+            print(
+                f"[launcher] Skipped one-time provisioning file ({res.get('reason')})",
+                flush=True,
+            )
+        return res
+    except Exception as exc:
+        print(f"[launcher] One-time provisioning check skipped ({type(exc).__name__})", flush=True)
+        return None
 
 
 def main(
@@ -534,6 +558,8 @@ def main(
     if args[0] == "--print-effective-config":
         print(json.dumps(_effective_config_report(root, home, pilot_vals), indent=2, ensure_ascii=False))
         return 0
+    if args[0] in ("worker", "worker-sync"):
+        _import_one_time_provisioning(home)
     return _run_cli(_prepare_cli_args(args, app_root=root, worker_home=home))
 
 
