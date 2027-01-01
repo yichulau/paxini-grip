@@ -1210,6 +1210,7 @@ class WorkerModeController:
 
     # ---- glove connection lifecycle -----------------------------------------
     def _activate_connected_glove(self, now: float) -> None:
+        self.calibration.clear_calibration()
         self.calibration.on_connected(
             fingers=self.fingers,
             glove_config_id=self._connect_glove_config_id,
@@ -1248,6 +1249,7 @@ class WorkerModeController:
         self._connect_ports = tuple(ports)
         self._pinch = None
         self._drift = False
+        self.calibration.clear_calibration()
         self.pre_shift_gate = None
         self.pre_shift_blocked = False
 
@@ -2436,6 +2438,8 @@ class WorkerModeController:
         self._pinch = None
         self._release_t = None
         self.phase = WorkerPhase.CALIBRATING
+        if hw_rezeroed:
+            self.calibration.clear_calibration()
         self.calibration.state = CalibrationState.CONNECTED
         self._cal_retry_after = t_now
         self._set_feedback("", None)

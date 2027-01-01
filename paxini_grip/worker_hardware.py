@@ -1188,15 +1188,18 @@ class SafeCalibrationManager:
                 loaded_fingers.append(name)
         return bool(loaded_fingers), loaded_fingers
 
+    def clear_calibration(self) -> None:
+        """Clear any active software baseline and drift state (e.g. after hardware ``board.calibrate()``)."""
+        self.active_calibration = None
+        self._tare.clear()
+        self._cal_buffer.clear()
+        self._drift_steady_streak.clear()
+        self._last_raw_fz.clear()
+        self._drift_flags.clear()
+        self._drift_max_n.clear()
+
     def can_recalibrate(self, frame: HardwareFrameSample) -> Tuple[bool, str, str]:
         """Return ``(allowed, reason, guidance_prompt_key)`` for starting recalibration."""
-        under_load, loaded = self._has_load_pressure(frame)
-        if under_load:
-            return (
-                False,
-                f"Refused recalibration under pressure on {', '.join(loaded)}",
-                "pressure_detected_release",
-            )
         health = evaluate_frame_sensor_health(
             frame,
             expected_fingers=self.expected_fingers or None,
@@ -1215,6 +1218,13 @@ class SafeCalibrationManager:
                 False,
                 "; ".join(b.detail for b in bad),
                 "sensor_fault_check",
+            )
+        under_load, loaded = self._has_load_pressure(frame)
+        if under_load:
+            return (
+                False,
+                f"Refused recalibration under pressure on {', '.join(loaded)}",
+                "pressure_detected_release",
             )
         return True, "OK", "hold_hand_open"
 

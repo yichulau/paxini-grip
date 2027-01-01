@@ -423,16 +423,36 @@ def ensure_rerun_on_path(
     executable: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """Prepend bundled Python bin/Scripts and ``rerun_cli`` dirs to PATH so ``rerun`` / ``rerun.exe`` resolves."""
+    """Prepend bundled/venv Python bin/Scripts and ``rerun_cli`` dirs to PATH so ``rerun`` / ``rerun.exe`` resolves.
+
+    Preserves symlinked virtual-environment paths (e.g. ``.venv/bin/python -> /opt/homebrew/.../python3.14``)
+    by inspecting ``abspath(executable).parent`` and ``sys.prefix/{bin,Scripts}`` before dereferencing the
+    Python binary symlink, so ``.venv/bin/rerun`` is found even when the venv is not activated.
+    """
     target_env = os.environ if env is None else env
-    exe_dir = Path(executable or sys.executable).resolve().parent
-    candidate_dirs: List[Path] = [exe_dir]
-    scripts_dir = exe_dir / "Scripts"
-    if scripts_dir.is_dir():
-        candidate_dirs.append(scripts_dir)
-    bin_dir = exe_dir / "bin"
-    if bin_dir.is_dir():
-        candidate_dirs.append(bin_dir)
+    raw_exe = Path(os.path.abspath(str(executable or sys.executable)))
+    venv_exe_dir = raw_exe.parent
+    resolved_exe_dir = raw_exe.resolve().parent
+
+    base_dirs: List[Path] = []
+    for d in (venv_exe_dir, venv_exe_dir.resolve(), resolved_exe_dir):
+        if d.is_dir():
+            base_dirs.append(d)
+    if executable is None:
+        prefix = Path(os.path.abspath(sys.prefix))
+        for sub in ("bin", "Scripts"):
+            sub_dir = prefix / sub
+            if sub_dir.is_dir():
+                base_dirs.append(sub_dir)
+                base_dirs.append(sub_dir.resolve())
+
+    candidate_dirs: List[Path] = []
+    for d in base_dirs:
+        candidate_dirs.append(d)
+        for sub in ("Scripts", "bin"):
+            sub_dir = d / sub
+            if sub_dir.is_dir():
+                candidate_dirs.append(sub_dir)
     try:
         import rerun_cli  # type: ignore[import-not-found]
 

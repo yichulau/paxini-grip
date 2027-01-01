@@ -1470,3 +1470,41 @@ def test_low_ram_2d_lite_rerun_hud_skips_3d_domes_and_preserves_controls(monkeyp
     assert "signals/fz/middle" in logged_paths
     assert not any("/surface/shell" in p for p in logged_paths)
     assert rr.blueprints, "2D-lite HUD must still send a valid Rerun blueprint"
+
+
+def test_reconnect_and_hardware_rezero_clear_stale_calibration_and_drift(tmp_path: Path):
+    """Reconnect and successful hardware zero-tare clear stale software baselines/drift; refused recal keeps them."""
+    rig = Rig(tmp_path, target=5)
+    orig_cal_id = rig.c.calibration.active_calibration.calibration_id
+
+    # 1. Refused recalibration under active load preserves active_calibration.
+    for _ in range(5):
+        rig.step({n: 0.6 for n in FINGERS}, z=0)
+    assert rig.c.request_recalibration(now=rig.t) is False
+    assert rig.c.calibration.active_calibration is not None
+    assert rig.c.calibration.active_calibration.calibration_id == orig_cal_id
+
+    # 2. Hardware re-zero on stationary drift clears stale calibration until fresh calibration finishes.
+    rezero_calls = []
+    rig.c.on_hardware_rezero = lambda: (rezero_calls.append(rig.t) or True)
+    for _ in range(16):
+        rig.step({n: 0.55 for n in FINGERS}, z=3)
+    assert rig.c.request_recalibration(now=rig.t) is True
+    assert len(rezero_calls) == 1
+    assert rig.c.calibration.active_calibration is None
+    assert rig.c.calibration_status == "required"
+    rig.idle(3.0)
+    assert rig.c.calibration.active_calibration is not None
+    new_cal_id = rig.c.calibration.active_calibration.calibration_id
+    assert new_cal_id != orig_cal_id
+
+    # 3. Disconnect + reconnect clears stale calibration and drift flags immediately before fresh calibration.
+    rig.c.on_glove_disconnected(reconnecting=True, now=rig.t)
+    rig.c.on_glove_connected(FINGERS, now=rig.t)
+    assert rig.c.phase == WorkerPhase.CALIBRATING
+    assert rig.c.calibration.active_calibration is None
+    assert rig.c.calibration_status == "required"
+    rig.idle(3.0)
+    assert rig.c.calibration_status == "ready"
+    assert rig.c.calibration.active_calibration is not None
+    assert rig.c.calibration.active_calibration.calibration_id != new_cal_id

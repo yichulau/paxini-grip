@@ -51,3 +51,75 @@ def test_score_press_episode_and_markdown():
     s["id"], s2["id"] = "#1", "#2"
     md = rerun_ui.format_qa_markdown([s, s2], v2)
     assert "WARN — Hollow / Uneven Crumb" in md and "Yield:" in md
+
+
+def test_ensure_rerun_on_path_preserves_symlinked_venv_bin_dir(tmp_path, monkeypatch):
+    """When .venv/bin/python symlinks to Homebrew/system Python, ensure_rerun_on_path must still find .venv/bin/rerun."""
+    import os
+    import shutil
+    import sys
+    from pathlib import Path
+
+    brew_bin = tmp_path / "homebrew" / "bin"
+    brew_bin.mkdir(parents=True)
+    brew_py = brew_bin / ("python3.14.exe" if sys.platform == "win32" else "python3.14")
+    brew_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    brew_py.chmod(0o755)
+
+    venv_bin = tmp_path / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+    venv_bin.mkdir(parents=True)
+    venv_py = venv_bin / ("python.exe" if sys.platform == "win32" else "python")
+    try:
+        venv_py.symlink_to(brew_py)
+    except OSError:
+        # Windows hosts without SeCreateSymbolicLinkPrivilege: simulate symlink dereferencing.
+        venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        orig_resolve = Path.resolve
+
+        def fake_resolve(self, strict=False):
+            if os.path.normcase(os.path.abspath(str(self))) == os.path.normcase(os.path.abspath(str(venv_py))):
+                return orig_resolve(brew_py, strict=strict)
+            return orig_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    rerun_name = "rerun.exe" if sys.platform == "win32" else "rerun"
+    venv_rerun = venv_bin / rerun_name
+    venv_rerun.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv_rerun.chmod(0o755)
+
+    env = {"PATH": "/usr/bin"}
+    added = rerun_ui.ensure_rerun_on_path(executable=venv_py, env=env)
+    path_entries = [os.path.normcase(p) for p in env["PATH"].split(os.pathsep)]
+    assert (
+        os.path.normcase(str(venv_bin)) in path_entries
+        or os.path.normcase(str(venv_bin.resolve())) in path_entries
+    )
+    assert added
+    found = shutil.which("rerun", path=env["PATH"])
+    assert found is not None
+    assert os.path.samefile(found, venv_rerun)
+
+
+def test_ensure_rerun_on_path_checks_sys_prefix_when_executable_omitted(tmp_path, monkeypatch):
+    """When executable=None, ensure_rerun_on_path also inspects sys.prefix/{bin,Scripts}."""
+    import os
+    import sys
+
+    prefix = tmp_path / "custom_venv"
+    prefix_bin = prefix / ("Scripts" if sys.platform == "win32" else "bin")
+    prefix_bin.mkdir(parents=True)
+
+    sys_bin = tmp_path / "system" / "bin"
+    sys_bin.mkdir(parents=True)
+    sys_py = sys_bin / ("python.exe" if sys.platform == "win32" else "python")
+    sys_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "executable", str(sys_py))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+
+    env = {"PATH": "/usr/bin"}
+    added = rerun_ui.ensure_rerun_on_path(env=env)
+    path_entries = [os.path.normcase(p) for p in env["PATH"].split(os.pathsep)]
+    assert os.path.normcase(str(prefix_bin)) in path_entries
+    assert added
