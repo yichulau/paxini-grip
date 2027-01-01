@@ -17,12 +17,13 @@ zero PyTorch dependency at runtime.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -32,6 +33,7 @@ from .blind_classifier import (
     DEFAULT_QA_STATUS_MAP,
     EMBED_DIM,
     PHYS_FEATURE_DIM,
+    PHYS_FEATURE_NAMES,
     SEQ_CHANNELS,
     SEQ_LEN,
     BlindPrediction,
@@ -41,6 +43,7 @@ from .blind_classifier import (
     _default_spoken_template,
     _resolve_meta_path,
     _softmax,
+    extract_episode_tensors,
     format_spoken_reveal,
 )
 
@@ -51,6 +54,36 @@ SPATIAL_TAXELS = 85
 EXTRA_PHYS_DIM = 12
 V2_PHYS_DIM = PHYS_FEATURE_DIM + EXTRA_PHYS_DIM  # 40
 V2_EMBED_DIM = EMBED_DIM  # 32 (matches OnlineRecursiveAdapter)
+
+EXTRA_PHYS_FEATURE_NAMES: Tuple[str, ...] = (
+    "spatial_entropy",                  # 28
+    "spatial_top5_share",               # 29
+    "spatial_top15_share",              # 30
+    "spatial_active_frac",              # 31
+    "spatial_load_active",              # 32
+    "spatial_rel_active",               # 33
+    "spatial_hyst_l1",                  # 34
+    "spatial_crackle_map_mean",         # 35
+    "spatial_crackle_map_max",          # 36
+    "spatial_shear_map_mean",           # 37
+    "spatial_cross_finger_disagree",    # 38
+    "spatial_finger_dom",               # 39
+)
+
+V2_PHYS_FEATURE_NAMES: Tuple[str, ...] = PHYS_FEATURE_NAMES + EXTRA_PHYS_FEATURE_NAMES
+
+SPATIAL_CHANNEL_NAMES: Tuple[str, ...] = (
+    "peak_fz_norm",
+    "peak_fxy_norm",
+    "load_mean_fz_norm",
+    "release_mean_fz_norm",
+    "hysteresis_map",
+    "load_crackle_std_map",
+    "peak_fx_norm",
+    "peak_fy_norm",
+    "cross_finger_std_map",
+    "local_friction_ratio",
+)
 
 DEFAULT_BAKERY_JOINT_CLASSES: Tuple[str, ...] = (
     "croissant|verified_fresh",
@@ -227,6 +260,264 @@ def extract_spatial_from_taxels(
     )
     extra = np.nan_to_num(extra, nan=0.0, posinf=0.0, neginf=0.0)
     return spat, extra
+
+
+@dataclass(frozen=True)
+class V2EpisodeInputs:
+    """Canonical unstandardized 3-branch inputs for TacNetV2 (train, eval & live parity)."""
+
+    x_phys: np.ndarray        # (40,) float32 = concat([x_phys_28, x_extra_phys_12])
+    x_seq: np.ndarray         # (6, 64) float32
+    x_spatial: np.ndarray     # (10, 85) float32
+    episode: Optional[EpisodeTensors] = None
+
+
+@dataclass(frozen=True)
+class V2NormStats:
+    """Canonical normalization statistics for TacNetV2."""
+
+    phys_mean: np.ndarray     # (40,) float32
+    phys_std: np.ndarray      # (40,) float32
+    seq_mean: np.ndarray      # (6,) float32
+    seq_std: np.ndarray       # (6,) float32
+    sp_mean: np.ndarray       # (10,) float32
+    sp_std: np.ndarray        # (10,) float32
+
+    def as_tuple(
+        self,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return (
+            self.phys_mean,
+            self.phys_std,
+            self.seq_mean,
+            self.seq_std,
+            self.sp_mean,
+            self.sp_std,
+        )
+
+
+def compose_tacnet_v2_phys(
+    x_phys: np.ndarray,
+    x_extra_phys: Optional[np.ndarray] = None,
+    *,
+    allow_zero_extra: bool = False,
+) -> np.ndarray:
+    """Compose the canonical `(40,)` float32 TacNetV2 physics feature vector.
+
+    Accepts either an already-composed `(40,)` vector or `(28,)` + `(12,)` spatial scalars.
+    Raises `ValueError` if a `(28,)` vector is passed without `x_extra_phys` unless
+    `allow_zero_extra=True` (legacy direct-array inference fallback).
+    """
+    xp = np.nan_to_num(
+        np.asarray(x_phys, dtype=np.float32).reshape(-1),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    if xp.size == V2_PHYS_DIM:
+        return xp
+    if xp.size != PHYS_FEATURE_DIM:
+        raise ValueError(
+            f"Expected x_phys size {PHYS_FEATURE_DIM} or {V2_PHYS_DIM}, got {xp.size}"
+        )
+    if x_extra_phys is None:
+        if not allow_zero_extra:
+            raise ValueError(
+                f"TacNetV2 requires {V2_PHYS_DIM}-dim physics features "
+                f"({PHYS_FEATURE_DIM}-dim x_phys + {EXTRA_PHYS_DIM}-dim x_extra_phys), "
+                "but x_extra_phys was None."
+            )
+        xex = np.zeros((EXTRA_PHYS_DIM,), dtype=np.float32)
+    else:
+        raw_ex = np.nan_to_num(
+            np.asarray(x_extra_phys, dtype=np.float32).reshape(-1),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        if raw_ex.size != EXTRA_PHYS_DIM:
+            raise ValueError(
+                f"Expected x_extra_phys size {EXTRA_PHYS_DIM}, got {raw_ex.size}"
+            )
+        xex = raw_ex
+    return np.concatenate([xp, xex], axis=0).astype(np.float32)
+
+
+def preprocess_tacnet_v2_episode(
+    episode_or_timestamps: Union[EpisodeTensors, Sequence[float], np.ndarray],
+    taxels_seq: Optional[Union[Sequence[Any], np.ndarray]] = None,
+    wrench_seq: Optional[Union[Sequence[Any], np.ndarray]] = None,
+    metrics_seq: Optional[Union[Sequence[Any], np.ndarray]] = None,
+    finger_names: Optional[Sequence[str]] = None,
+    *,
+    contact_threshold_n: float = 0.20,
+    allow_missing_spatial: bool = False,
+) -> V2EpisodeInputs:
+    """Single canonical TacNetV2 preprocessing function for training, evaluation & live inference.
+
+    Accepts either:
+      1. A pre-extracted `EpisodeTensors` object (e.g. from `extract_episode_tensors`,
+         `load_prospective_manifest`, `challenge_runner`, or `worker_mode`), OR
+      2. Raw recording arrays `(timestamps_s, taxels_seq, wrench_seq, metrics_seq=None, finger_names=None)`.
+
+    Always returns finite `float32` tensors with exact canonical shapes:
+      - `x_phys`: `(40,)` = `[x_phys_28, x_extra_phys_12]`
+      - `x_seq`: `(6, 64)`
+      - `x_spatial`: `(10, 85)`
+    """
+    if isinstance(episode_or_timestamps, EpisodeTensors):
+        ep = episode_or_timestamps
+    else:
+        if taxels_seq is None or wrench_seq is None:
+            raise ValueError(
+                "preprocess_tacnet_v2_episode requires either an EpisodeTensors instance "
+                "or (timestamps_s, taxels_seq, wrench_seq)."
+            )
+        ep = extract_episode_tensors(
+            episode_or_timestamps,
+            taxels_seq,
+            wrench_seq,
+            metrics_seq,
+            finger_names=finger_names,
+            contact_threshold_n=contact_threshold_n,
+        )
+
+    x_phys = compose_tacnet_v2_phys(
+        ep.x_phys,
+        ep.x_extra_phys,
+        allow_zero_extra=allow_missing_spatial,
+    )
+    x_seq = np.nan_to_num(
+        np.asarray(ep.x_seq, dtype=np.float32),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    if x_seq.shape != (SEQ_CHANNELS, SEQ_LEN):
+        raise ValueError(
+            f"Expected x_seq shape {(SEQ_CHANNELS, SEQ_LEN)}, got {x_seq.shape}"
+        )
+
+    if ep.x_spatial is None:
+        if not allow_missing_spatial:
+            raise ValueError(
+                f"TacNetV2 requires x_spatial shape {(SPATIAL_CHANNELS, SPATIAL_TAXELS)}, got None."
+            )
+        x_spatial = np.zeros((SPATIAL_CHANNELS, SPATIAL_TAXELS), dtype=np.float32)
+    else:
+        x_spatial = np.nan_to_num(
+            np.asarray(ep.x_spatial, dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        if x_spatial.shape != (SPATIAL_CHANNELS, SPATIAL_TAXELS):
+            raise ValueError(
+                f"Expected x_spatial shape {(SPATIAL_CHANNELS, SPATIAL_TAXELS)}, got {x_spatial.shape}"
+            )
+
+    return V2EpisodeInputs(
+        x_phys=x_phys,
+        x_seq=x_seq,
+        x_spatial=x_spatial,
+        episode=ep,
+    )
+
+
+def compute_tacnet_v2_norm_stats(
+    x_phys_batch: np.ndarray,
+    x_seq_batch: np.ndarray,
+    x_spatial_batch: np.ndarray,
+) -> V2NormStats:
+    """Compute canonical TRAIN-only normalization statistics for TacNetV2."""
+    xp = np.nan_to_num(np.asarray(x_phys_batch, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    xs = np.nan_to_num(np.asarray(x_seq_batch, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    xsp = np.nan_to_num(np.asarray(x_spatial_batch, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if xp.ndim != 2 or xp.shape[1] != V2_PHYS_DIM:
+        raise ValueError(f"Expected x_phys_batch shape (N, {V2_PHYS_DIM}), got {xp.shape}")
+    if xs.ndim != 3 or xs.shape[1:] != (SEQ_CHANNELS, SEQ_LEN):
+        raise ValueError(f"Expected x_seq_batch shape (N, {SEQ_CHANNELS}, {SEQ_LEN}), got {xs.shape}")
+    if xsp.ndim != 3 or xsp.shape[1:] != (SPATIAL_CHANNELS, SPATIAL_TAXELS):
+        raise ValueError(
+            f"Expected x_spatial_batch shape (N, {SPATIAL_CHANNELS}, {SPATIAL_TAXELS}), got {xsp.shape}"
+        )
+    return V2NormStats(
+        phys_mean=xp.mean(axis=0).astype(np.float32),
+        phys_std=np.maximum(xp.std(axis=0), 1e-6).astype(np.float32),
+        seq_mean=xs.mean(axis=(0, 2)).astype(np.float32),
+        seq_std=np.maximum(xs.std(axis=(0, 2)), 1e-6).astype(np.float32),
+        sp_mean=xsp.mean(axis=(0, 2)).astype(np.float32),
+        sp_std=np.maximum(xsp.std(axis=(0, 2)), 1e-6).astype(np.float32),
+    )
+
+
+def standardize_tacnet_v2_inputs(
+    x_phys: np.ndarray,
+    x_seq: np.ndarray,
+    x_spatial: Optional[np.ndarray],
+    stats: Union[
+        V2NormStats,
+        Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Canonical standardization & [-8, 8] clamping shared identically across train, eval & live.
+
+    Supports both single-episode inputs `(40,), (6, 64), (10, 85)` and batched
+    inputs `(N, 40), (N, 6, 64), (N, 10, 85)`.
+    """
+    if isinstance(stats, V2NormStats):
+        pm, ps, sm, ss, spm, sps = stats.as_tuple()
+    else:
+        pm, ps, sm, ss, spm, sps = stats
+
+    pm = np.asarray(pm, dtype=np.float32).reshape(V2_PHYS_DIM)
+    ps = np.maximum(np.asarray(ps, dtype=np.float32).reshape(V2_PHYS_DIM), 1e-6)
+    sm = np.asarray(sm, dtype=np.float32).reshape(SEQ_CHANNELS)
+    ss = np.maximum(np.asarray(ss, dtype=np.float32).reshape(SEQ_CHANNELS), 1e-6)
+    spm = np.asarray(spm, dtype=np.float32).reshape(SPATIAL_CHANNELS)
+    sps = np.maximum(np.asarray(sps, dtype=np.float32).reshape(SPATIAL_CHANNELS), 1e-6)
+
+    xp = np.nan_to_num(np.asarray(x_phys, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    xs = np.nan_to_num(np.asarray(x_seq, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+
+    if xp.ndim == 1:
+        if xp.shape != (V2_PHYS_DIM,):
+            raise ValueError(f"Expected single x_phys shape ({V2_PHYS_DIM},), got {xp.shape}")
+        if xs.shape != (SEQ_CHANNELS, SEQ_LEN):
+            raise ValueError(f"Expected single x_seq shape {(SEQ_CHANNELS, SEQ_LEN)}, got {xs.shape}")
+        xp_s = np.clip((xp - pm) / ps, -8.0, 8.0).astype(np.float32)
+        xs_s = np.clip((xs - sm[:, None]) / ss[:, None], -8.0, 8.0).astype(np.float32)
+        if x_spatial is None:
+            xsp_s = np.zeros((SPATIAL_CHANNELS, SPATIAL_TAXELS), dtype=np.float32)
+        else:
+            xsp = np.nan_to_num(np.asarray(x_spatial, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            if xsp.shape != (SPATIAL_CHANNELS, SPATIAL_TAXELS):
+                raise ValueError(
+                    f"Expected single x_spatial shape {(SPATIAL_CHANNELS, SPATIAL_TAXELS)}, got {xsp.shape}"
+                )
+            xsp_s = np.clip((xsp - spm[:, None]) / sps[:, None], -8.0, 8.0).astype(np.float32)
+        return xp_s, xs_s, xsp_s
+
+    if xp.ndim == 2:
+        n = xp.shape[0]
+        if xp.shape[1] != V2_PHYS_DIM:
+            raise ValueError(f"Expected batched x_phys shape (N, {V2_PHYS_DIM}), got {xp.shape}")
+        if xs.shape != (n, SEQ_CHANNELS, SEQ_LEN):
+            raise ValueError(f"Expected batched x_seq shape {(n, SEQ_CHANNELS, SEQ_LEN)}, got {xs.shape}")
+        xp_s = np.clip((xp - pm[None, :]) / ps[None, :], -8.0, 8.0).astype(np.float32)
+        xs_s = np.clip((xs - sm[None, :, None]) / ss[None, :, None], -8.0, 8.0).astype(np.float32)
+        if x_spatial is None:
+            xsp_s = np.zeros((n, SPATIAL_CHANNELS, SPATIAL_TAXELS), dtype=np.float32)
+        else:
+            xsp = np.nan_to_num(np.asarray(x_spatial, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            if xsp.shape != (n, SPATIAL_CHANNELS, SPATIAL_TAXELS):
+                raise ValueError(
+                    f"Expected batched x_spatial shape {(n, SPATIAL_CHANNELS, SPATIAL_TAXELS)}, got {xsp.shape}"
+                )
+            xsp_s = np.clip((xsp - spm[None, :, None]) / sps[None, :, None], -8.0, 8.0).astype(np.float32)
+        return xp_s, xs_s, xsp_s
+
+    raise ValueError(f"Expected x_phys ndim 1 or 2, got shape {xp.shape}")
 
 
 def _gelu(x: np.ndarray) -> np.ndarray:
@@ -419,22 +710,18 @@ class TacNetV2:
             np.float32
         )
 
+    def norm_stats(self) -> V2NormStats:
+        return V2NormStats(
+            phys_mean=self.phys_mean,
+            phys_std=self.phys_std,
+            seq_mean=self.seq_mean,
+            seq_std=self.seq_std,
+            sp_mean=self.sp_mean,
+            sp_std=self.sp_std,
+        )
+
     def _compose_full_phys(self, x_phys: np.ndarray, x_extra_phys: Optional[np.ndarray]) -> np.ndarray:
-        xp = np.nan_to_num(np.asarray(x_phys, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
-        if xp.size == V2_PHYS_DIM:
-            return xp
-        if xp.size != PHYS_FEATURE_DIM:
-            raise ValueError(f"Expected x_phys size {PHYS_FEATURE_DIM} or {V2_PHYS_DIM}, got {xp.size}")
-        if x_extra_phys is None:
-            xex = np.zeros((EXTRA_PHYS_DIM,), dtype=np.float32)
-        else:
-            xex = np.nan_to_num(
-                np.asarray(x_extra_phys, dtype=np.float32).reshape(EXTRA_PHYS_DIM),
-                nan=0.0,
-                posinf=0.0,
-                neginf=0.0,
-            )
-        return np.concatenate([xp, xex], axis=0).astype(np.float32)
+        return compose_tacnet_v2_phys(x_phys, x_extra_phys, allow_zero_extra=True)
 
     def forward(
         self,
@@ -445,9 +732,7 @@ class TacNetV2:
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, bool]:
         """Run exact pure-NumPy 3-branch forward pass."""
         xp_full = self._compose_full_phys(x_phys, x_extra_phys)
-        xp = self.standardize_phys(xp_full)
-        xs = self.standardize_seq(x_seq)
-        xsp = self.standardize_spatial(x_spatial)
+        xp, xs, xsp = standardize_tacnet_v2_inputs(xp_full, x_seq, x_spatial, self.norm_stats())
 
         # Temporal dilated residual branch
         h = _gelu(_conv1d_dilated_numpy(xs, self.seq_stem_w, self.seq_stem_b, padding=2, dilation=1))
@@ -483,7 +768,8 @@ class TacNetV2:
         self,
         ep: EpisodeTensors,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, bool]:
-        return self.forward(ep.x_phys, ep.x_seq, ep.x_spatial, ep.x_extra_phys)
+        inp = preprocess_tacnet_v2_episode(ep, allow_missing_spatial=True)
+        return self.forward(inp.x_phys, inp.x_seq, inp.x_spatial)
 
     def mahalanobis_distance(self, z: np.ndarray, centroids: Optional[np.ndarray] = None) -> float:
         z64 = np.asarray(z, dtype=np.float64).reshape(V2_EMBED_DIM)
@@ -861,3 +1147,58 @@ def export_torch_tacnet_v2_weights(
     w["ood_inv_cov"] = np.asarray(ood_inv_cov, dtype=np.float32)
     w["ood_threshold"] = np.array([float(ood_threshold)], dtype=np.float32)
     return w
+
+
+def load_folded_tacnet_v2_into_torch(np_model: TacNetV2):
+    """Load a folded pure-NumPy `TacNetV2` into `_TorchTacNetV2` with exact FP32 parity.
+
+    Sets every `BatchNorm1d` layer to frozen identity (`weight=1, bias=0, running_mean=0,
+    running_var=1-eps, eval()`) so fine-tuning starts at exact `< 1e-5` logit parity with
+    the pure-NumPy checkpoint and exports cleanly back via `export_torch_tacnet_v2_weights`.
+    """
+    import torch  # type: ignore[import-not-found]
+    import torch.nn as nn  # type: ignore[import-not-found]
+
+    m = build_torch_tacnet_v2(len(np_model.class_names))
+
+    def _set_wb(mod: Any, w_arr: np.ndarray, b_arr: np.ndarray) -> None:
+        with torch.no_grad():
+            mod.weight.copy_(torch.from_numpy(np.asarray(w_arr, dtype=np.float32)))
+            mod.bias.copy_(torch.from_numpy(np.asarray(b_arr, dtype=np.float32)))
+
+    _set_wb(m.seq_stem_c, np_model.seq_stem_w, np_model.seq_stem_b)
+    for bname in ("seq_b1", "seq_b2", "seq_b3", "sp_b1", "sp_b2"):
+        blk = getattr(m, bname)
+        _set_wb(blk.c1, getattr(np_model, f"{bname}_c1_w"), getattr(np_model, f"{bname}_c1_b"))
+        _set_wb(blk.c2, getattr(np_model, f"{bname}_c2_w"), getattr(np_model, f"{bname}_c2_b"))
+    _set_wb(m.sp_stem_c, np_model.sp_stem_w, np_model.sp_stem_b)
+    for aname in ("seq_attn1", "seq_attn2", "sp_attn1", "sp_attn2"):
+        _set_wb(getattr(m, aname), getattr(np_model, f"{aname}_w"), getattr(np_model, f"{aname}_b"))
+    _set_wb(m.phys_l1, np_model.phys_l1_w, np_model.phys_l1_b)
+    _set_wb(m.phys_l2, np_model.phys_l2_w, np_model.phys_l2_b)
+    _set_wb(m.fuse_l1, np_model.fuse_l1_w, np_model.fuse_l1_b)
+    _set_wb(m.fuse_l2, np_model.fuse_l2_w, np_model.fuse_l2_b)
+    _set_wb(m.head, np_model.head_w, np_model.head_b)
+
+    for mod in m.modules():
+        if isinstance(mod, nn.BatchNorm1d):
+            with torch.no_grad():
+                mod.weight.fill_(1.0)
+                mod.bias.zero_()
+                mod.running_mean.zero_()
+                mod.running_var.fill_(1.0 - float(mod.eps))
+                mod.num_batches_tracked.zero_()
+            mod.weight.requires_grad_(False)
+            mod.bias.requires_grad_(False)
+            mod.eval()
+
+    stats = V2NormStats(
+        phys_mean=np.asarray(np_model.phys_mean, dtype=np.float32).copy(),
+        phys_std=np.asarray(np_model.phys_std, dtype=np.float32).copy(),
+        seq_mean=np.asarray(np_model.seq_mean, dtype=np.float32).copy(),
+        seq_std=np.asarray(np_model.seq_std, dtype=np.float32).copy(),
+        sp_mean=np.asarray(np_model.sp_mean, dtype=np.float32).copy(),
+        sp_std=np.asarray(np_model.sp_std, dtype=np.float32).copy(),
+    )
+    m.eval()
+    return m, stats

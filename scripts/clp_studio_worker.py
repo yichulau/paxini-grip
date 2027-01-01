@@ -1176,53 +1176,27 @@ def _verify_manifest_and_specimens_fail_closed(
 
 def _extract_tacnet_v2_episode_arrays(ep: Any) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compose the 40-dim TacNetV2 physics vector (28-dim ``x_phys`` + 12-dim ``x_extra_phys``),
-    temporal sequence tensor, and 85-taxel spatial tensor matching ``TacNetV2._compose_full_phys``
-    and ``scripts/clp_colab_train.py``.
+    temporal sequence tensor, and 85-taxel spatial tensor via the canonical TacNetV2 preprocessor.
     """
-    from paxini_grip.blind_classifier import PHYS_FEATURE_DIM
-    from paxini_grip.tacnet_v2 import EXTRA_PHYS_DIM, SPATIAL_CHANNELS, SPATIAL_TAXELS, V2_PHYS_DIM
-
-    xp = np.nan_to_num(
-        np.asarray(ep.x_phys, dtype=np.float32).reshape(-1),
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
+    from paxini_grip.tacnet_v2 import (
+        EpisodeTensors,
+        SPATIAL_CHANNELS,
+        SPATIAL_TAXELS,
+        compose_tacnet_v2_phys,
+        preprocess_tacnet_v2_episode,
     )
-    if xp.size == V2_PHYS_DIM:
-        xp_full = xp
-    elif xp.size == PHYS_FEATURE_DIM:
-        x_extra = getattr(ep, "x_extra_phys", None)
-        if x_extra is None:
-            xex = np.zeros((EXTRA_PHYS_DIM,), dtype=np.float32)
-        else:
-            xex = np.nan_to_num(
-                np.asarray(x_extra, dtype=np.float32).reshape(EXTRA_PHYS_DIM),
-                nan=0.0,
-                posinf=0.0,
-                neginf=0.0,
-            )
-        xp_full = np.concatenate([xp, xex], axis=0).astype(np.float32)
-    else:
-        raise ValueError(
-            f"Expected x_phys size {PHYS_FEATURE_DIM} or {V2_PHYS_DIM}, got {xp.size}"
-        )
 
-    xs = np.nan_to_num(
-        np.asarray(ep.x_seq, dtype=np.float32),
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
-    )
+    if isinstance(ep, EpisodeTensors):
+        inp = preprocess_tacnet_v2_episode(ep, allow_missing_spatial=True)
+        return inp.x_phys, inp.x_seq, inp.x_spatial
+
+    xp_full = compose_tacnet_v2_phys(ep.x_phys, getattr(ep, "x_extra_phys", None), allow_zero_extra=True)
+    xs = np.nan_to_num(np.asarray(ep.x_seq, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     x_sp_raw = getattr(ep, "x_spatial", None)
     if x_sp_raw is None:
         xsp = np.zeros((SPATIAL_CHANNELS, SPATIAL_TAXELS), dtype=np.float32)
     else:
-        xsp = np.nan_to_num(
-            np.asarray(x_sp_raw, dtype=np.float32),
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
-        )
+        xsp = np.nan_to_num(np.asarray(x_sp_raw, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     return xp_full, xs, xsp
 
 
@@ -1266,6 +1240,8 @@ def train_tacnet_v2_on_device(
         DEFAULT_BAKERY_JOINT_CLASSES,
         TacNetV2,
         build_torch_tacnet_v2,
+        compute_tacnet_v2_norm_stats,
+        standardize_tacnet_v2_inputs,
     )
     from scripts.clp_colab_train import (
         _export_tacnet_v2_artifact,
@@ -1319,26 +1295,15 @@ def train_tacnet_v2_on_device(
         model, stats = load_folded_tacnet_into_torch(base_np)
         init_sha = _sha256_file(init_model_npz)
     else:
-        pm = Xp.mean(axis=0).astype(np.float32)
-        ps = np.maximum(Xp.std(axis=0), 1e-6).astype(np.float32)
-        sm = Xs.mean(axis=(0, 2)).astype(np.float32)
-        ss = np.maximum(Xs.std(axis=(0, 2)), 1e-6).astype(np.float32)
-        spm = Xsp.mean(axis=(0, 2)).astype(np.float32)
-        sps = np.maximum(Xsp.std(axis=(0, 2)), 1e-6).astype(np.float32)
-        stats = (pm, ps, sm, ss, spm, sps)
+        stats = compute_tacnet_v2_norm_stats(Xp, Xs, Xsp).as_tuple()
         model = build_torch_tacnet_v2(len(DEFAULT_BAKERY_JOINT_CLASSES))
         init_sha = ""
 
     model = model.to(device)
-    pm, ps, sm, ss, spm, sps = stats
-
-    xp_t = torch.from_numpy(np.clip((Xp - pm) / np.maximum(ps, 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
-    xs_t = torch.from_numpy(
-        np.clip((Xs - sm[None, :, None]) / np.maximum(ss[None, :, None], 1e-6), -8.0, 8.0).astype(np.float32)
-    ).to(device)
-    xsp_t = torch.from_numpy(
-        np.clip((Xsp - spm[None, :, None]) / np.maximum(sps[None, :, None], 1e-6), -8.0, 8.0).astype(np.float32)
-    ).to(device)
+    xp_s, xs_s, xsp_s = standardize_tacnet_v2_inputs(Xp, Xs, Xsp, stats)
+    xp_t = torch.from_numpy(xp_s).to(device)
+    xs_t = torch.from_numpy(xs_s).to(device)
+    xsp_t = torch.from_numpy(xsp_s).to(device)
     y_t = torch.from_numpy(y_train).to(device)
 
     cnts = np.bincount(y_train, minlength=len(CANONICAL_6_CLASSES)).astype(np.float32)
@@ -1373,7 +1338,7 @@ def train_tacnet_v2_on_device(
     for ep in range(start_epoch, epochs):
         model.train()
         for mod in model.modules():
-            if isinstance(mod, nn.BatchNorm1d):
+            if isinstance(mod, nn.BatchNorm1d) and not getattr(mod.weight, "requires_grad", False):
                 mod.eval()
         perm = torch.randperm(n_tot, device=device)
         loss_sum, steps = 0.0, 0
@@ -1428,13 +1393,15 @@ def train_tacnet_v2_on_device(
             dv_xsp.append(xsp_i)
             dv_y.append(cls_to_idx[lbl])
         if dv_y:
-            dv_xp_t = torch.from_numpy(np.clip((np.stack(dv_xp) - pm) / np.maximum(ps, 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
-            dv_xs_t = torch.from_numpy(
-                np.clip((np.stack(dv_xs) - sm[None, :, None]) / np.maximum(ss[None, :, None], 1e-6), -8.0, 8.0).astype(np.float32)
-            ).to(device)
-            dv_xsp_t = torch.from_numpy(
-                np.clip((np.stack(dv_xsp) - spm[None, :, None]) / np.maximum(sps[None, :, None], 1e-6), -8.0, 8.0).astype(np.float32)
-            ).to(device)
+            dv_xp_s, dv_xs_s, dv_xsp_s = standardize_tacnet_v2_inputs(
+                np.stack(dv_xp, axis=0),
+                np.stack(dv_xs, axis=0),
+                np.stack(dv_xsp, axis=0),
+                stats,
+            )
+            dv_xp_t = torch.from_numpy(dv_xp_s).to(device)
+            dv_xs_t = torch.from_numpy(dv_xs_s).to(device)
+            dv_xsp_t = torch.from_numpy(dv_xsp_s).to(device)
             with torch.no_grad():
                 dv_logits, _ = model(dv_xp_t, dv_xs_t, dv_xsp_t)
                 preds = dv_logits.argmax(dim=1).detach().cpu().numpy()

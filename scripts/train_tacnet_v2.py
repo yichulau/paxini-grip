@@ -26,7 +26,6 @@ import zipfile
 
 import numpy as np
 
-from paxini_grip.blind_classifier import extract_episode_tensors
 from paxini_grip.tacnet_v2 import (
     DEFAULT_BAKERY_DISPLAY_NAMES,
     DEFAULT_BAKERY_JOINT_CLASSES,
@@ -36,8 +35,10 @@ from paxini_grip.tacnet_v2 import (
     TACNET_V2_SCHEMA,
     TacNetV2,
     build_torch_tacnet_v2,
+    compute_tacnet_v2_norm_stats,
     export_torch_tacnet_v2_weights,
-    extract_spatial_from_taxels,
+    preprocess_tacnet_v2_episode,
+    standardize_tacnet_v2_inputs,
 )
 from paxini_grip.task_training import load_task_samples_from_dataset_dirs
 
@@ -139,16 +140,13 @@ def train_multiview_swa_tacnet_v2(
         ]
     )
 
-    pm = Xp_tr.mean(axis=0).astype(np.float32)
-    ps = np.maximum(Xp_tr.std(axis=0), 1e-6).astype(np.float32)
-    sm = Xs_tr.mean(axis=(0, 2)).astype(np.float32)
-    ss = np.maximum(Xs_tr.std(axis=(0, 2)), 1e-6).astype(np.float32)
-    spm = Xsp_tr.mean(axis=(0, 2)).astype(np.float32)
-    sps = np.maximum(Xsp_tr.std(axis=(0, 2)), 1e-6).astype(np.float32)
+    norm_stats = compute_tacnet_v2_norm_stats(Xp_tr, Xs_tr, Xsp_tr)
+    pm, ps, sm, ss, spm, sps = norm_stats.as_tuple()
 
-    xp = torch.from_numpy(np.clip((Xp_tr - pm) / ps, -8.0, 8.0).astype(np.float32)).to(device)
-    xs = torch.from_numpy(np.clip((Xs_tr - sm[None, :, None]) / ss[None, :, None], -8.0, 8.0).astype(np.float32)).to(device)
-    xsp = torch.from_numpy(np.clip((Xsp_tr - spm[None, :, None]) / sps[None, :, None], -8.0, 8.0).astype(np.float32)).to(device)
+    xp_s, xs_s, xsp_s = standardize_tacnet_v2_inputs(Xp_tr, Xs_tr, Xsp_tr, norm_stats)
+    xp = torch.from_numpy(xp_s).to(device)
+    xs = torch.from_numpy(xs_s).to(device)
+    xsp = torch.from_numpy(xsp_s).to(device)
     yt = torch.from_numpy(y_tr.astype(np.int64)).to(device)
     vw = torch.from_numpy(view_w).to(device)
 
@@ -234,10 +232,10 @@ def train_multiview_swa_tacnet_v2(
 def _eval_arrays(model, stats, Xp_v: np.ndarray, Xs_v: np.ndarray, Xsp_v: np.ndarray, device):
     import torch
 
-    pm, ps, sm, ss, spm, sps = stats
-    xp = torch.from_numpy(np.clip((Xp_v - pm) / ps, -8.0, 8.0).astype(np.float32)).to(device)
-    xs = torch.from_numpy(np.clip((Xs_v - sm[None, :, None]) / ss[None, :, None], -8.0, 8.0).astype(np.float32)).to(device)
-    xsp = torch.from_numpy(np.clip((Xsp_v - spm[None, :, None]) / sps[None, :, None], -8.0, 8.0).astype(np.float32)).to(device)
+    xp_s, xs_s, xsp_s = standardize_tacnet_v2_inputs(Xp_v, Xs_v, Xsp_v, stats)
+    xp = torch.from_numpy(xp_s).to(device)
+    xs = torch.from_numpy(xs_s).to(device)
+    xsp = torch.from_numpy(xsp_s).to(device)
     with torch.no_grad():
         lg, z = model(xp, xs, xsp)
     return lg.cpu().numpy(), z.cpu().numpy()
@@ -338,27 +336,37 @@ def main() -> int:
             if tax.ndim != 4 or tax.shape[1] < 2:
                 continue
 
-            sp4, ex4 = extract_spatial_from_taxels(tax, wr)
-            Xp_4f.append(np.concatenate([np.asarray(s.tensors.x_phys, dtype=np.float32), ex4], axis=0))
-            Xs_4f.append(np.asarray(s.tensors.x_seq, dtype=np.float32))
-            Xsp_4f.append(sp4)
+            inp4 = preprocess_tacnet_v2_episode(s.tensors)
+            Xp_4f.append(inp4.x_phys)
+            Xs_4f.append(inp4.x_seq)
+            Xsp_4f.append(inp4.x_spatial)
 
             f_peaks = np.maximum(tax[:, :, :, 2], 0.0).sum(axis=2).max(axis=0)
             top2 = sorted(np.argsort(f_peaks)[-2:].tolist())
-            ep2 = extract_episode_tensors(ts, tax[:, top2], wr[:, top2], met[:, top2] if met is not None and met.ndim == 3 else None)
-            Xp_2f.append(np.concatenate([ep2.x_phys, ep2.x_extra_phys], axis=0))
-            Xs_2f.append(ep2.x_seq)
-            Xsp_2f.append(ep2.x_spatial)
+            inp2 = preprocess_tacnet_v2_episode(
+                ts,
+                tax[:, top2],
+                wr[:, top2],
+                met[:, top2] if met is not None and met.ndim == 3 else None,
+            )
+            Xp_2f.append(inp2.x_phys)
+            Xs_2f.append(inp2.x_seq)
+            Xsp_2f.append(inp2.x_spatial)
 
             if tax.shape[1] >= 3:
                 order = np.argsort(f_peaks)
                 alt2 = sorted([int(order[-1]), int(order[-3])]) if f_peaks[order[-3]] > 0.1 * f_peaks[order[-1]] else [0, 1]
             else:
                 alt2 = [0, 1]
-            ep2b = extract_episode_tensors(ts, tax[:, alt2], wr[:, alt2], met[:, alt2] if met is not None and met.ndim == 3 else None)
-            Xp_2fb.append(np.concatenate([ep2b.x_phys, ep2b.x_extra_phys], axis=0))
-            Xs_2fb.append(ep2b.x_seq)
-            Xsp_2fb.append(ep2b.x_spatial)
+            inp2b = preprocess_tacnet_v2_episode(
+                ts,
+                tax[:, alt2],
+                wr[:, alt2],
+                met[:, alt2] if met is not None and met.ndim == 3 else None,
+            )
+            Xp_2fb.append(inp2b.x_phys)
+            Xs_2fb.append(inp2b.x_seq)
+            Xsp_2fb.append(inp2b.x_spatial)
 
             y_list.append(classes.index(key))
             g_list.append(str(r.get("physical_specimen_id") or sha))

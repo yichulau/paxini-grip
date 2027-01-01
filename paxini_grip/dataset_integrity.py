@@ -510,8 +510,10 @@ def run_leakage_and_partition_audit(
 
     dec28_signal_audit: List[Dict[str, Any]] = []
     if clean_4f and quarantined_dec28 and len({r["joint_class"] for r in clean_4f}) >= 2:
+        from .tacnet_v2 import preprocess_tacnet_v2_episode
+
         X_ref = np.stack([
-            np.concatenate([r["ep_native"].x_phys, r["ep_native"].x_extra_phys])
+            preprocess_tacnet_v2_episode(r["ep_native"]).x_phys
             for r in clean_4f
         ])
         y_ref = np.array([r["joint_class"] for r in clean_4f])
@@ -527,7 +529,7 @@ def run_leakage_and_partition_audit(
 
         for (bid, day, dev, fset), rows in sorted(dec28_sub.items()):
             X_q = np.stack([
-                np.concatenate([r["ep_native"].x_phys, r["ep_native"].x_extra_phys])
+                preprocess_tacnet_v2_episode(r["ep_native"]).x_phys
                 for r in rows
             ])[:, keep_idx]
             p_rf = rf.predict(X_q)

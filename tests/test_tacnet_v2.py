@@ -14,15 +14,24 @@ from paxini_grip.blind_classifier import (
 from paxini_grip.tacnet_v2 import (
     DEFAULT_BAKERY_JOINT_CLASSES,
     EXTRA_PHYS_DIM,
+    EXTRA_PHYS_FEATURE_NAMES,
     REQUIRED_V2_WEIGHT_KEYS,
+    SPATIAL_CHANNEL_NAMES,
     SPATIAL_CHANNELS,
     SPATIAL_TAXELS,
     V2_EMBED_DIM,
     V2_PHYS_DIM,
+    V2_PHYS_FEATURE_NAMES,
     TacNetV2,
+    compose_tacnet_v2_phys,
+    compute_tacnet_v2_norm_stats,
+    export_torch_tacnet_v2_weights,
     extract_spatial_from_taxels,
     is_tacnet_v2_checkpoint,
+    load_folded_tacnet_v2_into_torch,
     load_tactile_model,
+    preprocess_tacnet_v2_episode,
+    standardize_tacnet_v2_inputs,
 )
 
 
@@ -155,4 +164,160 @@ def test_shipped_bakery_tacnet_v2_checkpoint_loads_and_predicts():
         assert pred.predicted_class in DEFAULT_BAKERY_JOINT_CLASSES
         assert abs(sum(pred.probabilities.values()) - 1.0) < 1e-4
         assert "fresh_prob_pct" in pred.summary
+
+
+def test_canonical_preprocessing_parity_train_eval_and_live():
+    """Verify bit-identical 40-dim phys, 6x64 seq, and 10x85 spatial features across raw, eval, and live paths."""
+    from scripts.clp_studio_worker import _extract_tacnet_v2_episode_arrays
+
+    assert len(EXTRA_PHYS_FEATURE_NAMES) == EXTRA_PHYS_DIM == 12
+    assert len(V2_PHYS_FEATURE_NAMES) == V2_PHYS_DIM == 40
+    assert len(SPATIAL_CHANNEL_NAMES) == SPATIAL_CHANNELS == 10
+
+    # Fail-closed guard: 28-dim without x_extra_phys must raise unless allow_zero_extra=True
+    with pytest.raises(ValueError, match="40-dim"):
+        compose_tacnet_v2_phys(np.zeros((28,), dtype=np.float32), None, allow_zero_extra=False)
+
+    model = _random_v2_model(n_classes=6, seed=123)
+    adapter = OnlineRecursiveAdapter(model)
+    stats = model.norm_stats()
+
+    raw_batch_p, raw_batch_s, raw_batch_sp = [], [], []
+    for nf in (2, 3, 4):
+        ts, tax, wr = _synthetic_pinch(n_fingers=nf, seed=50 + nf)
+        fnames = ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"][:nf]
+
+        # Path 1: Canonical direct raw-array preprocessing (training / eval from NPZ)
+        inp_raw = preprocess_tacnet_v2_episode(ts, tax, wr, None, finger_names=fnames)
+        assert inp_raw.x_phys.shape == (V2_PHYS_DIM,)
+        assert inp_raw.x_seq.shape == (6, 64)
+        assert inp_raw.x_spatial.shape == (SPATIAL_CHANNELS, SPATIAL_TAXELS)
+
+        # Path 2: Live inference path (challenge_runner / worker_mode -> extract_episode_tensors)
+        ep_live = extract_episode_tensors(ts, tax, wr, None, finger_names=fnames)
+        inp_live = preprocess_tacnet_v2_episode(ep_live)
+
+        # Path 3: CLP Studio Worker training path
+        xp_w, xs_w, xsp_w = _extract_tacnet_v2_episode_arrays(ep_live)
+
+        assert np.array_equal(inp_raw.x_phys, inp_live.x_phys)
+        assert np.array_equal(inp_raw.x_seq, inp_live.x_seq)
+        assert np.array_equal(inp_raw.x_spatial, inp_live.x_spatial)
+        assert np.array_equal(inp_raw.x_phys, xp_w)
+        assert np.array_equal(inp_raw.x_seq, xs_w)
+        assert np.array_equal(inp_raw.x_spatial, xsp_w)
+
+        # Single-item vs batched standardization bit-parity
+        xp_s1, xs_s1, xsp_s1 = standardize_tacnet_v2_inputs(inp_raw.x_phys, inp_raw.x_seq, inp_raw.x_spatial, stats)
+        xp_sb, xs_sb, xsp_sb = standardize_tacnet_v2_inputs(
+            inp_raw.x_phys[None, :], inp_raw.x_seq[None, :, :], inp_raw.x_spatial[None, :, :], stats
+        )
+        assert np.array_equal(xp_s1, xp_sb[0])
+        assert np.array_equal(xs_s1, xs_sb[0])
+        assert np.array_equal(xsp_s1, xsp_sb[0])
+
+        # Direct forward vs live adapter.predict_frozen exact parity
+        lg_dir, p_dir, z_dir, _, _ = model.forward(inp_raw.x_phys, inp_raw.x_seq, inp_raw.x_spatial)
+        pred_live = adapter.predict_frozen(ep_live)
+        assert np.array_equal(z_dir, pred_live.embedding)
+        for ci, cname in enumerate(model.class_names):
+            assert pred_live.probabilities[cname] == pytest.approx(float(p_dir[ci]), abs=1e-7)
+
+        raw_batch_p.append(inp_raw.x_phys)
+        raw_batch_s.append(inp_raw.x_seq)
+        raw_batch_sp.append(inp_raw.x_spatial)
+
+    computed_stats = compute_tacnet_v2_norm_stats(
+        np.stack(raw_batch_p, axis=0),
+        np.stack(raw_batch_s, axis=0),
+        np.stack(raw_batch_sp, axis=0),
+    )
+    assert computed_stats.phys_mean.shape == (V2_PHYS_DIM,)
+    assert computed_stats.phys_std.shape == (V2_PHYS_DIM,)
+    assert np.all(computed_stats.phys_std >= 1e-6)
+
+
+def test_tacnet_v2_torch_forward_backward_step_export_reload_parity(tmp_path: Path):
+    """Prove PyTorch forward, backward, AdamW step, export & reload parity (< 1e-5)."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    ckpt = Path("models/bakery_tacnet_v2.npz")
+    base_np = load_tactile_model(ckpt) if ckpt.exists() else _random_v2_model(n_classes=6, seed=7)
+    assert isinstance(base_np, TacNetV2)
+
+    torch.manual_seed(42)
+    pt_model, norm_stats = load_folded_tacnet_v2_into_torch(base_np)
+
+    # Build a small batch of 6 episodes (mix of 2F and 4F)
+    eps = []
+    for i in range(6):
+        ts, tax, wr = _synthetic_pinch(n_fingers=(4 if i % 2 == 0 else 2), seed=200 + i)
+        eps.append(preprocess_tacnet_v2_episode(ts, tax, wr))
+
+    Xp = np.stack([e.x_phys for e in eps], axis=0)
+    Xs = np.stack([e.x_seq for e in eps], axis=0)
+    Xsp = np.stack([e.x_spatial for e in eps], axis=0)
+    xp_s, xs_s, xsp_s = standardize_tacnet_v2_inputs(Xp, Xs, Xsp, norm_stats)
+
+    # 1. Pre-step forward parity (PyTorch vs pure-NumPy)
+    pt_model.eval()
+    with torch.no_grad():
+        lg_pt0, z_pt0 = pt_model(
+            torch.from_numpy(xp_s), torch.from_numpy(xs_s), torch.from_numpy(xsp_s)
+        )
+    lg_np0 = np.stack([base_np.forward_episode(e.episode)[0] for e in eps], axis=0)
+    z_np0 = np.stack([base_np.forward_episode(e.episode)[2] for e in eps], axis=0)
+    assert float(np.max(np.abs(lg_pt0.numpy() - lg_np0))) < 1e-5
+    assert float(np.max(np.abs(z_pt0.numpy() - z_np0))) < 1e-5
+
+    # 2. Backward pass + real optimizer steps
+    w_before = pt_model.head.weight.detach().clone()
+    trainable = [p for p in pt_model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=1e-3, weight_decay=1e-2)
+    y_t = torch.arange(6, dtype=torch.long) % len(base_np.class_names)
+    pt_model.train()
+    for mod in pt_model.modules():
+        if isinstance(mod, torch.nn.BatchNorm1d) and not mod.weight.requires_grad:
+            mod.eval()
+    for _ in range(3):
+        opt.zero_grad()
+        lg_tr, _ = pt_model(torch.from_numpy(xp_s), torch.from_numpy(xs_s), torch.from_numpy(xsp_s))
+        loss = F.cross_entropy(lg_tr, y_t)
+        loss.backward()
+        assert pt_model.phys_l1.weight.grad is not None
+        assert float(pt_model.phys_l1.weight.grad.abs().sum()) > 0.0
+        opt.step()
+    assert float((pt_model.head.weight.detach() - w_before).abs().max()) > 0.0
+
+    # 3. Export & reload parity
+    pt_model.eval()
+    with torch.no_grad():
+        lg_pt1, z_pt1 = pt_model(
+            torch.from_numpy(xp_s), torch.from_numpy(xs_s), torch.from_numpy(xsp_s)
+        )
+    weights = export_torch_tacnet_v2_weights(
+        pt_model,
+        phys_mean=norm_stats.phys_mean,
+        phys_std=norm_stats.phys_std,
+        seq_mean=norm_stats.seq_mean,
+        seq_std=norm_stats.seq_std,
+        sp_mean=norm_stats.sp_mean,
+        sp_std=norm_stats.sp_std,
+        temperature=float(base_np.temperature[0]),
+        class_centroids=base_np.class_centroids,
+        ood_inv_cov=base_np.ood_inv_cov,
+        ood_threshold=float(base_np.ood_threshold[0]),
+    )
+    exported = TacNetV2(weights=weights, meta=base_np.metadata_dict())
+    out_npz = tmp_path / "exported_v2.npz"
+    exported.save(out_npz)
+    reloaded = load_tactile_model(out_npz)
+    assert isinstance(reloaded, TacNetV2)
+
+    lg_rel = np.stack([reloaded.forward_episode(e.episode)[0] for e in eps], axis=0)
+    z_rel = np.stack([reloaded.forward_episode(e.episode)[2] for e in eps], axis=0)
+    assert float(np.max(np.abs(lg_pt1.numpy() - lg_rel))) < 1e-5
+    assert float(np.max(np.abs(z_pt1.numpy() - z_rel))) < 1e-5
+
 

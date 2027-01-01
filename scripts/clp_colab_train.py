@@ -357,7 +357,7 @@ def apply_shortcut_defences(
 
 
 def _extract_staging_episode_worker(args: Tuple[str, str, Tuple[str, ...]]) -> Dict[str, Any]:
-    from paxini_grip.blind_classifier import extract_episode_tensors
+    from paxini_grip.tacnet_v2 import preprocess_tacnet_v2_episode
 
     sha, npz_path_s, fnames_tuple = args
     with np.load(npz_path_s, allow_pickle=False) as d:
@@ -372,12 +372,14 @@ def _extract_staging_episode_worker(args: Tuple[str, str, Tuple[str, ...]]) -> D
 
     def _view(idxs: Sequence[int], names: Sequence[str]):
         idx_l = list(idxs)
-        ep = extract_episode_tensors(ts_c, tax_c[:, idx_l], wr_c[:, idx_l], None, finger_names=list(names))
-        xp = np.concatenate(
-            [np.asarray(ep.x_phys, dtype=np.float32), np.asarray(ep.x_extra_phys, dtype=np.float32)],
-            axis=0,
+        inp = preprocess_tacnet_v2_episode(
+            ts_c,
+            tax_c[:, idx_l],
+            wr_c[:, idx_l],
+            None,
+            finger_names=list(names),
         )
-        return xp, np.asarray(ep.x_seq, dtype=np.float32), np.asarray(ep.x_spatial, dtype=np.float32)
+        return inp.x_phys, inp.x_seq, inp.x_spatial
 
     full_def = _view(list(range(n_f)), fnames)
     f_peaks = np.maximum(tax_c[:, :, :, 2], 0.0).sum(axis=2).max(axis=0)
@@ -394,7 +396,7 @@ def _extract_staging_episode_worker(args: Tuple[str, str, Tuple[str, ...]]) -> D
 
 
 def build_empty_pinch_probes(n_probes: int = 20, seed: int = 1234) -> List[Tuple[str, np.ndarray, np.ndarray, np.ndarray]]:
-    from paxini_grip.blind_classifier import extract_episode_tensors
+    from paxini_grip.tacnet_v2 import preprocess_tacnet_v2_episode
 
     rng = np.random.default_rng(seed)
     probes: List[Tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
@@ -405,9 +407,8 @@ def build_empty_pinch_probes(n_probes: int = 20, seed: int = 1234) -> List[Tuple
         tax[:, :, :, 2] = np.clip(tax[:, :, :, 2], 0.0, 0.01)
         wr = tax.sum(axis=2)
         ts_c, tax_c, wr_c = apply_shortcut_defences(ts, tax, wr)
-        ep = extract_episode_tensors(ts_c, tax_c, wr_c, None, finger_names=["Index-Tip", "Middle-Tip"])
-        xp = np.concatenate([np.asarray(ep.x_phys, dtype=np.float32), np.asarray(ep.x_extra_phys, dtype=np.float32)])
-        probes.append((f"empty_pinch_{k:02d}", xp, np.asarray(ep.x_seq, dtype=np.float32), np.asarray(ep.x_spatial, dtype=np.float32)))
+        inp = preprocess_tacnet_v2_episode(ts_c, tax_c, wr_c, None, finger_names=["Index-Tip", "Middle-Tip"])
+        probes.append((f"empty_pinch_{k:02d}", inp.x_phys, inp.x_seq, inp.x_spatial))
     return probes
 
 
@@ -933,62 +934,20 @@ def fit_temperature_scalar(logits: np.ndarray, y_true: np.ndarray) -> float:
 
 def load_folded_tacnet_into_torch(np_model: Any):
     """Exact folded NumPy TacNetV2 -> _TorchTacNetV2 loader with identity BN (eps-compensated)."""
-    import torch
-    import torch.nn as nn
-    from paxini_grip.tacnet_v2 import build_torch_tacnet_v2
+    from paxini_grip.tacnet_v2 import load_folded_tacnet_v2_into_torch
 
-    m = build_torch_tacnet_v2(len(np_model.class_names))
-
-    def _set_wb(mod, w_arr, b_arr):
-        with torch.no_grad():
-            mod.weight.copy_(torch.from_numpy(np.asarray(w_arr, dtype=np.float32)))
-            mod.bias.copy_(torch.from_numpy(np.asarray(b_arr, dtype=np.float32)))
-
-    _set_wb(m.seq_stem_c, np_model.seq_stem_w, np_model.seq_stem_b)
-    for bname in ("seq_b1", "seq_b2", "seq_b3", "sp_b1", "sp_b2"):
-        blk = getattr(m, bname)
-        _set_wb(blk.c1, getattr(np_model, f"{bname}_c1_w"), getattr(np_model, f"{bname}_c1_b"))
-        _set_wb(blk.c2, getattr(np_model, f"{bname}_c2_w"), getattr(np_model, f"{bname}_c2_b"))
-    _set_wb(m.sp_stem_c, np_model.sp_stem_w, np_model.sp_stem_b)
-    for aname in ("seq_attn1", "seq_attn2", "sp_attn1", "sp_attn2"):
-        _set_wb(getattr(m, aname), getattr(np_model, f"{aname}_w"), getattr(np_model, f"{aname}_b"))
-    _set_wb(m.phys_l1, np_model.phys_l1_w, np_model.phys_l1_b)
-    _set_wb(m.phys_l2, np_model.phys_l2_w, np_model.phys_l2_b)
-    _set_wb(m.fuse_l1, np_model.fuse_l1_w, np_model.fuse_l1_b)
-    _set_wb(m.fuse_l2, np_model.fuse_l2_w, np_model.fuse_l2_b)
-    _set_wb(m.head, np_model.head_w, np_model.head_b)
-
-    for mod in m.modules():
-        if isinstance(mod, nn.BatchNorm1d):
-            with torch.no_grad():
-                mod.weight.fill_(1.0)
-                mod.bias.zero_()
-                mod.running_mean.zero_()
-                mod.running_var.fill_(1.0 - float(mod.eps))
-                mod.num_batches_tracked.zero_()
-            mod.weight.requires_grad_(False)
-            mod.bias.requires_grad_(False)
-            mod.eval()
-
-    stats = (
-        np.asarray(np_model.phys_mean, dtype=np.float32).copy(),
-        np.asarray(np_model.phys_std, dtype=np.float32).copy(),
-        np.asarray(np_model.seq_mean, dtype=np.float32).copy(),
-        np.asarray(np_model.seq_std, dtype=np.float32).copy(),
-        np.asarray(np_model.sp_mean, dtype=np.float32).copy(),
-        np.asarray(np_model.sp_std, dtype=np.float32).copy(),
-    )
-    m.eval()
-    return m, stats
+    m, norm_stats = load_folded_tacnet_v2_into_torch(np_model)
+    return m, norm_stats.as_tuple()
 
 
 def _torch_eval_logits_embeddings(model, stats, Xp_v, Xs_v, Xsp_v, device):
     import torch
+    from paxini_grip.tacnet_v2 import standardize_tacnet_v2_inputs
 
-    pm, ps, sm, ss, spm, sps = stats
-    xp = torch.from_numpy(np.clip((Xp_v - pm) / np.maximum(ps, 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
-    xs = torch.from_numpy(np.clip((Xs_v - sm[None, :, None]) / np.maximum(ss[None, :, None], 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
-    xsp = torch.from_numpy(np.clip((Xsp_v - spm[None, :, None]) / np.maximum(sps[None, :, None], 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
+    xp_s, xs_s, xsp_s = standardize_tacnet_v2_inputs(Xp_v, Xs_v, Xsp_v, stats)
+    xp = torch.from_numpy(xp_s).to(device)
+    xs = torch.from_numpy(xs_s).to(device)
+    xsp = torch.from_numpy(xsp_s).to(device)
     model.eval()
     with torch.no_grad():
         lg, z = model(xp, xs, xsp)
@@ -1275,9 +1234,12 @@ def train_staging_gpu_candidate_with_resume(
     y_tr = np.concatenate([y_train for _ in view_arrays], axis=0)
     view_w = np.concatenate([np.full(n_base, float(v[3]), dtype=np.float32) for v in view_arrays], axis=0)
 
-    xp = torch.from_numpy(np.clip((Xp_tr - pm) / np.maximum(ps, 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
-    xs = torch.from_numpy(np.clip((Xs_tr - sm[None, :, None]) / np.maximum(ss[None, :, None], 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
-    xsp = torch.from_numpy(np.clip((Xsp_tr - spm[None, :, None]) / np.maximum(sps[None, :, None], 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
+    from paxini_grip.tacnet_v2 import standardize_tacnet_v2_inputs
+
+    xp_s, xs_s, xsp_s = standardize_tacnet_v2_inputs(Xp_tr, Xs_tr, Xsp_tr, stats)
+    xp = torch.from_numpy(xp_s).to(device)
+    xs = torch.from_numpy(xs_s).to(device)
+    xsp = torch.from_numpy(xsp_s).to(device)
     yt = torch.from_numpy(y_tr.astype(np.int64)).to(device)
     vw = torch.from_numpy(view_w).to(device)
 
