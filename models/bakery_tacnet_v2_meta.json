@@ -1,7 +1,7 @@
 {
   "schema": "paxini_tacnet_v2",
   "architecture": "tacnet_v2_spatial",
-  "model_generation": 6,
+  "model_generation": 7,
   "class_names": [
     "croissant|verified_fresh",
     "croissant|verified_stale",
@@ -35,40 +35,34 @@
     "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 firm stale crumb, reject."
   },
   "total_episodes": 2106,
-  "holdout_accuracy": 0.7469,
+  "holdout_accuracy": 0.7531,
   "accuracy_history": [],
-  "ablation": {
-    "temporal_only_6class_acc": 0.65,
-    "v2_gen5_multiview_swa_4f_6class_acc": 0.7415,
-    "v2_gen5_multiview_swa_2f_6class_acc": 0.692,
-    "v2_gen6_clean_4f_6class_acc": 0.7469,
-    "v2_gen6_clean_2f_6class_acc": 0.716
-  },
+  "ablation": {},
   "metrics": {
-    "joint_6class_acc": 0.7469,
-    "joint_6class_macro_f1": 0.7406,
-    "marginal_3sku_acc": 0.8115,
-    "marginal_blind_freshness_acc": 0.8428,
+    "joint_6class_acc": 0.7531,
+    "joint_6class_macro_f1": 0.748,
+    "marginal_3sku_acc": 0.8134,
+    "marginal_blind_freshness_acc": 0.8542,
     "sku_conditioned_freshness_acc": 0.8917,
     "per_sku_freshness_acc": {
-      "croissant": 0.9137,
-      "soft_bun": 0.8892,
-      "white_sandwich_bread": 0.8674
+      "croissant": 0.91,
+      "soft_bun": 0.9138,
+      "white_sandwich_bread": 0.8476
     },
     "unseen_2f_metrics": {
       "joint_6class_acc": 0.716,
-      "joint_6class_macro_f1": 0.7061,
-      "marginal_3sku_acc": 0.7887,
-      "marginal_blind_freshness_acc": 0.8262,
-      "sku_conditioned_freshness_acc": 0.8694,
+      "joint_6class_macro_f1": 0.708,
+      "marginal_3sku_acc": 0.7849,
+      "marginal_blind_freshness_acc": 0.831,
+      "sku_conditioned_freshness_acc": 0.8685,
       "per_sku_freshness_acc": {
-        "croissant": 0.9025,
-        "soft_bun": 0.8831,
-        "white_sandwich_bread": 0.8155
+        "croissant": 0.8975,
+        "soft_bun": 0.8908,
+        "white_sandwich_bread": 0.811
       }
     },
-    "temperature": 1.1374,
-    "ood_threshold": 22.7291,
-    "ood_unseen_to_train_ratio": 3.0053
+    "temperature": 1.1556,
+    "ood_threshold": 23.6433,
+    "ood_unseen_to_train_ratio": 3.0825
   }
 }
