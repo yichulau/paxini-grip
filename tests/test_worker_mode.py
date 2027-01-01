@@ -731,10 +731,16 @@ def test_worker_mode_records_nonzero_contact_metrics_from_calibrated_readings_pr
     assert float(metrics[:, :, 2].max()) > 0.0
     # 20/85 of FINGERTIP_AREA_M2 (2.25e-4 m^2 = 225 mm^2) ~= 52.9 mm^2 (definitely < 100 mm^2, unlike 225 mm^2 raw).
     assert 40.0 < float(metrics[:, :, 0].max()) < 70.0
-    # Raw measurements in .npz MUST remain preserved verbatim (un-tared).
-    assert float(wrench[0, 0, 2]) == pytest.approx(2.12, abs=1e-4)
-    assert int(taxels[0, 0, 0, 2]) == 12
-    assert int(taxels[0, 0, 84, 2]) == 2
+    # Raw measurements in .npz MUST remain preserved verbatim (un-tared), including both
+    # the prepended pre-contact baseline frames and the contact-onset frames.
+    meta_p = npz.with_name(f"{npz.stem}_meta.json")
+    saved_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    pre_n = int(saved_meta.get("pre_contact_frames", 0))
+    assert pre_n > 0
+    assert float(wrench[0, 0, 2]) == pytest.approx(0.12, abs=1e-4)
+    assert float(wrench[pre_n, 0, 2]) == pytest.approx(2.12, abs=1e-4)
+    assert int(taxels[pre_n, 0, 0, 2]) == 12
+    assert int(taxels[pre_n, 0, 84, 2]) == 2
 
     # Downstream feature extractor reads non-zero area and pressure from saved contact_metrics.
     extracted = extract_episode_tensors(ts, taxels, wrench, metrics, finger_names=FINGERS)

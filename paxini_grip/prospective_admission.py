@@ -111,6 +111,9 @@ HISTORICAL_EXPECTED_COUNTS: Dict[str, int] = {
 PROSPECTIVE_REGISTRY_SCHEMA: str = "paxini_prospective_registry_v1"
 PROSPECTIVE_MANIFEST_SCHEMA: str = "paxini_prospective_manifest_v1"
 REGISTRY_FILENAME: str = "prospective_registry.jsonl"
+STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK: str = "hf_historical_train_repack"
+HISTORICAL_GUARD_MODE_PRODUCTION: str = "production_full_historical_lock"
+HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY: str = "staging_train_only_lock"
 
 GROUPING_LEVEL_BAKERY: str = "bakery"
 GROUPING_LEVEL_PRODUCTION_BATCH: str = "production_batch"
@@ -1322,8 +1325,13 @@ def extract_specimen_identity(
             raise SpecimenIdentityError(f"Episode {episode_id!r} missing physical_specimen_id.")
         bakery_id = normalize_bakery_id(bakery_raw) if bakery_raw else "bakery_unknown"
         pack_id = normalize_pack_id(pack_raw) if pack_raw else "PKG00"
-        loaf_id = normalize_loaf_id(loaf_raw) if loaf_raw else "L00"
         slice_id = re.sub(r"[^A-Za-z0-9._]+", "_", raw_fallback).strip("_")[:64] or "P00"
+        if loaf_raw:
+            loaf_id = normalize_loaf_id(loaf_raw)
+        else:
+            # Keep distinct legacy specimens (e.g. BATCH-S0001 vs BATCH-S0002) in separate
+            # atomic loaf groups while keeping aged re-pinches of the same specimen stem bound.
+            loaf_id = _canonical_slice_ageing_stem(slice_id) or "L00"
         phys_id = raw_fallback
 
     production_batch_id = (
@@ -1541,6 +1549,44 @@ def _validate_sensor_layout(
     return names, errors
 
 
+def _resolve_eval_wrench(
+    raw_wrench: np.ndarray,
+    meta: Mapping[str, Any],
+) -> Tuple[np.ndarray, bool]:
+    """Return ``(eval_wrench, used_calibrated)``, preferring valid ``calibrated_wrench_n`` when present.
+
+    Matches live worker QC (``WorkerDatasetSink`` passes calibrated wrench as ``qc_wrench_seq``)
+    while leaving ``raw_wrench`` untouched for content hashing and hardware saturation rail checks.
+    """
+    raw_arr = np.asarray(raw_wrench, dtype=np.float64)
+    cal_raw = meta.get("calibrated_wrench_n")
+    if cal_raw is not None:
+        try:
+            cal_arr = np.asarray(cal_raw, dtype=np.float64)
+            if (
+                cal_arr.ndim == 3
+                and cal_arr.shape == raw_arr.shape
+                and cal_arr.size > 0
+                and bool(np.all(np.isfinite(cal_arr)))
+            ):
+                return cal_arr, True
+        except Exception:
+            pass
+    return raw_arr, False
+
+
+def _extract_pre_contact_frames(meta: Mapping[str, Any]) -> int:
+    """Return persisted unloaded pre-contact frame count (0 for unbuffered legacy/43191c8f recordings)."""
+    raw_val = meta.get("pre_contact_frames")
+    if raw_val is None or isinstance(raw_val, bool):
+        return 0
+    try:
+        n = int(raw_val)
+        return n if n > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def _check_channel_health(
     taxels: np.ndarray,
     wrench: np.ndarray,
@@ -1549,9 +1595,23 @@ def _check_channel_health(
     *,
     recording_domain: str,
     canonical_label: Optional[str],
+    raw_wrench: Optional[np.ndarray] = None,
 ) -> Tuple[List[str], Dict[str, Any]]:
-    """Detect dead channels, flatline sensors, sensor drift, and metadata dead-finger flags."""
+    """Detect dead channels, flatline sensors, sensor drift, and metadata dead-finger flags.
+
+    Uses calibrated wrench (``wrench``) when available to match live worker QC while still
+    enforcing hardware saturation rails on ``raw_wrench``.
+    Never treats contact-onset frames (``fz[:3]`` when ``pre_contact_frames == 0``) as an
+    unloaded baseline:
+      - When ``pre_contact_frames > 0``: evaluates unloaded baseline on ``fz[:pre_contact_frames]``
+        (preserving ``> 0.45 N`` drift detection and ``abs(tail - pre) > 0.40`` post-contact shift).
+      - When ``pre_contact_frames == 0`` (unbuffered existing recordings like ``43191c8f`` and
+        ``f5e872b4`` where frame 0 is already in contact): evaluates unloaded baseline from
+        explicit ``pre_contact_baseline_fz_n`` metadata (if present) and/or post-release recovery
+        frames (``tail_fz > 0.45``), and flags upward post-contact shift ``(tail_fz - head_fz) > 0.40``.
+    """
     reasons: List[str] = []
+    sh_cfg = SensorHealthConfig()
 
     # 1. Explicit calibration/sensor health metadata faults
     cal_health = meta.get("calibration_and_sensor_health")
@@ -1571,19 +1631,36 @@ def _check_channel_health(
         taxels,
         wrench,
         finger_names,
-        config=SensorHealthConfig(),
+        config=sh_cfg,
     )
     is_air_pinch = recording_domain == "negative_object" and canonical_label == "negative|air_pinch"
+    pre_contact_frames = _extract_pre_contact_frames(meta)
+    pre_baseline_meta = (
+        meta.get("pre_contact_baseline_fz_n")
+        if isinstance(meta.get("pre_contact_baseline_fz_n"), Mapping)
+        else {}
+    )
 
     t_len = int(wrench.shape[0]) if wrench.ndim == 3 else 0
     n_f = int(wrench.shape[1]) if wrench.ndim == 3 else 0
+    raw_wr_arr = (
+        np.nan_to_num(np.asarray(raw_wrench, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        if raw_wrench is not None and np.asarray(raw_wrench).ndim == 3
+        else None
+    )
 
     for fi in range(n_f):
         fname = finger_names[fi] if fi < len(finger_names) else f"Finger-{fi}"
         f_rep = (health_report.get("per_finger") or {}).get(fname, {})
         if f_rep.get("zero_stuck"):
             reasons.append(f"dead_channel_zero_stuck:{fname}")
-        if f_rep.get("saturated"):
+        raw_sat = bool(
+            raw_wr_arr is not None
+            and fi < raw_wr_arr.shape[1]
+            and raw_wr_arr.shape[0] > 0
+            and float(np.max(np.abs(raw_wr_arr[:, fi, 2]))) >= sh_cfg.saturation_fz_n
+        )
+        if f_rep.get("saturated") or raw_sat:
             reasons.append(f"saturated_channel:{fname}")
         if f_rep.get("stuck_baseline"):
             reasons.append(f"sensor_drift_stuck_baseline:{fname}")
@@ -1600,14 +1677,35 @@ def _check_channel_health(
                     # Air pinch still shouldn't have a totally disconnected all-zero channel if peers show noise
                     pass
 
-            # Drift check: pre-contact head vs post-contact tail baseline shift
             k = max(1, min(3, t_len // 6))
             head_fz = float(np.mean(fz_f[:k]))
             tail_fz = float(np.mean(fz_f[-k:]))
-            if head_fz > 0.45:
-                reasons.append(f"sensor_drift_elevated_baseline:{fname}")
-            elif not is_air_pinch and abs(tail_fz - head_fz) > 0.40 and tail_fz > 0.35:
-                reasons.append(f"sensor_drift_post_contact_shift:{fname}")
+
+            if pre_contact_frames > 0:
+                # Genuine unloaded pre-contact frames persisted before contact onset
+                n_pre = max(1, min(pre_contact_frames, t_len // 2))
+                pre_fz = float(np.mean(fz_f[:n_pre]))
+                if pre_fz > 0.45:
+                    reasons.append(f"sensor_drift_elevated_baseline:{fname}")
+                elif not is_air_pinch and abs(tail_fz - pre_fz) > 0.40 and tail_fz > 0.35:
+                    reasons.append(f"sensor_drift_post_contact_shift:{fname}")
+            else:
+                # Unbuffered recording (pre_contact_frames == 0): frame 0 is already in contact
+                # (>= 0.35 N), so NEVER treat head_fz as an unloaded baseline.
+                # Evaluate unloaded baseline from explicit pre-contact metadata (if present)
+                # and/or post-release recovery frames (tail_fz).
+                meta_pre_elevated = False
+                if fname in pre_baseline_meta:
+                    try:
+                        if float(pre_baseline_meta[fname]) > 0.45:
+                            meta_pre_elevated = True
+                    except (TypeError, ValueError):
+                        pass
+                if meta_pre_elevated or tail_fz > 0.45:
+                    reasons.append(f"sensor_drift_elevated_baseline:{fname}")
+                elif not is_air_pinch and (tail_fz - head_fz) > 0.40 and tail_fz > 0.35:
+                    # Upward drift only: never misclassify unloading from contact-onset head_fz as drift
+                    reasons.append(f"sensor_drift_post_contact_shift:{fname}")
 
     return list(dict.fromkeys(reasons)), health_report
 
@@ -1668,6 +1766,10 @@ def _discover_episodes_from_zip(zip_path: Path) -> List[DiscoveredEpisode]:
                 meta["is_staging"] = manifest_meta["is_staging"]
             if "is_staging" not in meta and "is_staging" in shift_meta:
                 meta["is_staging"] = shift_meta["is_staging"]
+            if not meta.get("staging_source_mode"):
+                ssm = manifest_meta.get("staging_source_mode") or shift_meta.get("staging_source_mode")
+                if ssm:
+                    meta["staging_source_mode"] = str(ssm).strip()
 
             with np.load(io.BytesIO(zf.read(npz_name)), allow_pickle=False) as d:
                 ts = np.array(d["timestamps_s"], copy=True) if "timestamps_s" in d.files else np.zeros((0,), dtype=np.float64)
@@ -1778,6 +1880,10 @@ def _discover_episodes_from_dir(root_dir: Path) -> List[DiscoveredEpisode]:
             meta["is_staging"] = man_meta["is_staging"]
         if "is_staging" not in meta and "is_staging" in shift_meta:
             meta["is_staging"] = shift_meta["is_staging"]
+        if not meta.get("staging_source_mode"):
+            ssm = man_meta.get("staging_source_mode") or shift_meta.get("staging_source_mode")
+            if ssm:
+                meta["staging_source_mode"] = str(ssm).strip()
 
         with np.load(npz_path, allow_pickle=False) as d:
             ts = np.array(d["timestamps_s"], copy=True) if "timestamps_s" in d.files else np.zeros((0,), dtype=np.float64)
@@ -2368,10 +2474,21 @@ class AdmissionRunResult:
     decisions_this_run: List[Dict[str, Any]]
 
 
+def _extract_staging_source_mode(ep: DiscoveredEpisode) -> str:
+    """Return explicit staging_source_mode marker if present on episode/manifest/shift metadata."""
+    for src in (ep.meta, ep.manifest_meta, ep.shift_meta):
+        val = str(src.get("staging_source_mode") or "").strip()
+        if val:
+            return val
+    return ""
+
+
 def _is_staging_payload(ep: DiscoveredEpisode) -> bool:
     if bool(ep.shift_meta.get("is_staging", False)) or bool(ep.manifest_meta.get("is_staging", False)):
         return True
     if bool(ep.meta.get("is_staging", False)):
+        return True
+    if _extract_staging_source_mode(ep):
         return True
     sid = str(ep.shift_meta.get("shift_id") or "").strip().lower()
     if sid.startswith("staging-") or sid.startswith("stg_"):
@@ -2474,7 +2591,17 @@ def _evaluate_single_episode_qc(
     )
     if hist_hit is not None:
         bucket, match_kind = hist_hit
-        reasons.append(_historical_reason_code(bucket, match_kind))
+        # In staging mode with explicit hf_historical_train_repack, ONLY canonical historical
+        # TRAIN copies are permitted; independent_val, untouched_final_holdout, embargo_buffer,
+        # and quarantined_* are ALWAYS hard-blocked in both staging and production.
+        staging_repack_train_ok = bool(
+            is_staging
+            and bucket == "train"
+            and _is_staging_payload(ep)
+            and _extract_staging_source_mode(ep) == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK
+        )
+        if not staging_repack_train_ok:
+            reasons.append(_historical_reason_code(bucket, match_kind))
 
     # 6. Sensor tensor shape & named-sensor layout check (4 named sensors or explicit native 2F)
     finger_names: List[str] = []
@@ -2491,6 +2618,10 @@ def _evaluate_single_episode_qc(
         reasons.extend(layout_errs)
 
         # 7. Standard 11-check episode QC (peak pressure, complete release, saturation, gaps, calibration, etc.)
+        # Use calibrated_wrench_n when present and valid shape (matching live worker QC) while keeping
+        # raw resultant_wrench for content hashing and hardware saturation rail checks.
+        eval_wrench, used_calibrated_wrench = _resolve_eval_wrench(ep.resultant_wrench, meta)
+        qc_wrench_arg = eval_wrench if used_calibrated_wrench else None
         cal_health = meta.get("calibration_and_sensor_health")
         cal_valid = bool(cal_health.get("calibration_valid", True)) if isinstance(cal_health, Mapping) else True
         if domain == "negative_object" and canon_label is not None:
@@ -2500,6 +2631,7 @@ def _evaluate_single_episode_qc(
                 taxels_seq=ep.tactile_taxels,
                 wrench_seq=ep.resultant_wrench,
                 metrics_seq=ep.contact_metrics,
+                qc_wrench_seq=qc_wrench_arg,
                 calibration_valid=cal_valid,
                 action_type=str(meta.get("exploration_action") or "squeeze"),
                 config=qc_config,
@@ -2510,6 +2642,7 @@ def _evaluate_single_episode_qc(
                 taxels_seq=ep.tactile_taxels,
                 wrench_seq=ep.resultant_wrench,
                 metrics_seq=ep.contact_metrics,
+                qc_wrench_seq=qc_wrench_arg,
                 ground_truth_label=canon_label,
                 ground_truth_source="independent_batch_verification" if canon_label else "unlabelled",
                 calibration_valid=cal_valid,
@@ -2517,6 +2650,8 @@ def _evaluate_single_episode_qc(
                 config=qc_config,
             )
         diag["episode_qc"] = qc_res.to_dict()
+        diag["used_calibrated_wrench"] = bool(used_calibrated_wrench)
+        diag["pre_contact_frames"] = _extract_pre_contact_frames(meta)
         for rc in qc_res.reason_codes:
             reasons.append(f"qc:{rc}")
         if qc_res.status not in (QC_STATUS_GOLD, QC_STATUS_SILVER):
@@ -2526,11 +2661,12 @@ def _evaluate_single_episode_qc(
         # 8. Per-channel dead-channel / flatline / sensor drift health check
         health_reasons, health_report = _check_channel_health(
             ep.tactile_taxels,
-            ep.resultant_wrench,
+            eval_wrench,
             finger_names,
             meta,
             recording_domain=domain or "bread",
             canonical_label=canon_label,
+            raw_wrench=ep.resultant_wrench,
         )
         diag["sensor_health"] = health_report
         reasons.extend(health_reasons)
@@ -2612,13 +2748,29 @@ def admit_prospective_cohort(
             if _is_staging_payload(ep):
                 raise StagingIsolationError(
                     f"Staging fixture payload detected ({ep.episode_id} in {ep.source_archive}): "
-                    "refusing to mix synthetic staging data into a non-staging registry."
+                    "refusing to mix staging data into a non-staging production registry."
                 )
 
-    # Mandatory production historical lock with actual file SHA-256 & expected counts verification
+    has_staging_repack = bool(
+        is_staging
+        and any(_extract_staging_source_mode(ep) == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK for ep in episodes)
+    )
+    eff_historical_splits = historical_splits
+    if eff_historical_splits is None and has_staging_repack:
+        default_hist = Path(__file__).resolve().parents[1] / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+        if default_hist.exists():
+            eff_historical_splits = default_hist
+
+    # Mandatory canonical historical lock in production AND in staging hf_historical_train_repack mode
+    require_canon_hist = (not bool(is_staging)) or has_staging_repack
+    if is_staging and not has_staging_repack and eff_historical_splits is not None:
+        # Honor canonical SHA check automatically when pointing at the canonical splits file
+        hist_p = Path(eff_historical_splits)
+        if hist_p.exists() and _sha256_file(hist_p).lower() == HISTORICAL_SPLIT_SHA256:
+            require_canon_hist = True
     historical_index = load_historical_split_index(
-        historical_splits,
-        require_canonical=(not bool(is_staging)),
+        eff_historical_splits,
+        require_canonical=require_canon_hist,
     )
 
     now_iso = _utc_now_iso()
@@ -2841,28 +2993,45 @@ def admit_prospective_cohort(
         #     (scoped by archive/session OR specimen/hash alignment so bare ep_0012 in a new
         #     shift never cross-links to an unrelated shift's ep_0012)
         deriv_reasons: List[str] = []
+        ep_is_staging_repack = bool(
+            is_staging
+            and _is_staging_payload(ep)
+            and _extract_staging_source_mode(ep) == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK
+        )
+
+        def _is_blocked_hist_hit(hit: Optional[Tuple[str, str]]) -> bool:
+            if hit is None:
+                return False
+            if ep_is_staging_repack and hit[0] == "train":
+                return False
+            return True
+
         ep_hist_lineage_aligned = bool(
-            historical_index.lookup(
-                raw_tactile_sha256=ep.raw_tactile_sha256,
-                active_contact_tactile_sha256=ep.active_contact_tactile_sha256,
-                physical_specimen_id=sc_info["own_spec_canon"],
+            _is_blocked_hist_hit(
+                historical_index.lookup(
+                    raw_tactile_sha256=ep.raw_tactile_sha256,
+                    active_contact_tactile_sha256=ep.active_contact_tactile_sha256,
+                    physical_specimen_id=sc_info["own_spec_canon"],
+                )
             )
-            or any(historical_index.lookup(loaf_group_key=lk) for lk in sc_info["loaf_keys"])
-            or any(historical_index.lookup(ageing_group_key=ak) for ak in sc_info["age_keys"])
-            or any(historical_index.lookup(raw_tactile_sha256=sh) for sh in lrefs.source_raw_hashes)
-            or any(historical_index.lookup(active_contact_tactile_sha256=sah) for sah in lrefs.source_active_hashes)
-            or any(historical_index.lookup(physical_specimen_id=ssp) for ssp in lrefs.source_specimen_ids)
+            or any(_is_blocked_hist_hit(historical_index.lookup(loaf_group_key=lk)) for lk in sc_info["loaf_keys"])
+            or any(_is_blocked_hist_hit(historical_index.lookup(ageing_group_key=ak)) for ak in sc_info["age_keys"])
+            or any(_is_blocked_hist_hit(historical_index.lookup(raw_tactile_sha256=sh)) for sh in lrefs.source_raw_hashes)
+            or any(_is_blocked_hist_hit(historical_index.lookup(active_contact_tactile_sha256=sah)) for sah in lrefs.source_active_hashes)
+            or any(_is_blocked_hist_hit(historical_index.lookup(physical_specimen_id=ssp)) for ssp in lrefs.source_specimen_ids)
         )
         for pid in lrefs.parent_episode_ids:
             pid_l = pid.lower()
-            hist_parent_scoped_hit = historical_index.lookup(
-                episode_id=pid,
-                source_archive=ep.source_archive,
-                npz_rel_path=ep.npz_rel_path,
-                session_id=ep_session_id,
-                shift_id=ep_shift_id,
-                episode_scope=ep_scope_str,
-                scope_keys=(*ep_scope_keys, *lrefs.parent_scope_keys),
+            hist_parent_scoped_hit = _is_blocked_hist_hit(
+                historical_index.lookup(
+                    episode_id=pid,
+                    source_archive=ep.source_archive,
+                    npz_rel_path=ep.npz_rel_path,
+                    session_id=ep_session_id,
+                    shift_id=ep_shift_id,
+                    episode_scope=ep_scope_str,
+                    scope_keys=(*ep_scope_keys, *lrefs.parent_scope_keys),
+                )
             )
             hist_parent_aligned_hit = bool(
                 ep_hist_lineage_aligned and pid_l in historical_index.episode_id_to_bucket
@@ -2893,7 +3062,7 @@ def admit_prospective_cohort(
                 deriv_reasons.append("derivative_parent_episode_unlinked_blocked")
 
         for sh in lrefs.source_raw_hashes:
-            if historical_index.lookup(raw_tactile_sha256=sh):
+            if _is_blocked_hist_hit(historical_index.lookup(raw_tactile_sha256=sh)):
                 deriv_reasons.append("historical_derivative_source_hash_leakage")
             elif sh in all_known_raw_hashes:
                 deriv_reasons.append("derivative_source_hash_leakage")
@@ -2901,7 +3070,7 @@ def admit_prospective_cohort(
                 deriv_reasons.append("derivative_source_hash_blocked")
 
         for sah in lrefs.source_active_hashes:
-            if historical_index.lookup(active_contact_tactile_sha256=sah):
+            if _is_blocked_hist_hit(historical_index.lookup(active_contact_tactile_sha256=sah)):
                 deriv_reasons.append("historical_derivative_active_hash_leakage")
             elif sah in all_known_active_hashes:
                 deriv_reasons.append("derivative_source_active_hash_leakage")
@@ -2909,7 +3078,7 @@ def admit_prospective_cohort(
                 deriv_reasons.append("derivative_source_active_hash_blocked")
 
         for ssp in lrefs.source_specimen_ids:
-            if historical_index.lookup(physical_specimen_id=ssp):
+            if _is_blocked_hist_hit(historical_index.lookup(physical_specimen_id=ssp)):
                 deriv_reasons.append("historical_derivative_specimen_leakage")
             elif ssp in all_known_specimen_ids:
                 deriv_reasons.append("derivative_source_specimen_leakage")
@@ -3026,14 +3195,17 @@ def admit_prospective_cohort(
     all_batches = existing_batches | incoming_batches
 
     # Lock grouping level on registry creation and enforce it across ALL subsequent runs:
-    # - >= 3 bakeries -> "bakery"
-    # - else >= 3 batches -> "production_batch"
-    # - else -> "loaf_package"
+    # - In staging hf_historical_train_repack mode (where each historical TRAIN batch is 1 single
+    #   bread class), default to loaf_package (specimen-atomic) grouping so all 6 classes are
+    #   present in both TRAIN and DEVELOPMENT_VALIDATION with zero specimen/loaf leakage.
+    # - Otherwise: >= 3 bakeries -> "bakery", else >= 3 batches -> "production_batch", else "loaf_package".
     if state.initialized:
         assert state.grouping_level in VALID_GROUPING_LEVELS
         locked_grouping_level = state.grouping_level
     elif grouping_level is not None:
         locked_grouping_level = grouping_level
+    elif has_staging_repack:
+        locked_grouping_level = GROUPING_LEVEL_LOAF_PACKAGE
     elif len(all_bakeries) >= 3:
         locked_grouping_level = GROUPING_LEVEL_BAKERY
     elif len(all_batches) >= 3:
@@ -3286,6 +3458,12 @@ def admit_prospective_cohort(
                     "finger_names": c["finger_names"],
                     "source_archive": ep.source_archive,
                     "npz_file": ep.npz_rel_path,
+                    "staging_source_mode": _extract_staging_source_mode(ep) or None,
+                    "staging_source_provenance": (
+                        dict(ep.meta["staging_source_provenance"])
+                        if isinstance(ep.meta.get("staging_source_provenance"), Mapping)
+                        else None
+                    ),
                 }
                 decisions_this_run.append(rec)
                 state.admitted_records.append(rec)
@@ -3521,10 +3699,33 @@ def admit_prospective_cohort(
                 "source_archive": str(r.get("source_archive") or ""),
                 "npz_file": str(r.get("npz_file") or ""),
                 "hf_revision": str(r.get("hf_revision") or frozen_rev),
+                **(
+                    {"staging_source_mode": str(r["staging_source_mode"])}
+                    if r.get("staging_source_mode")
+                    else {}
+                ),
+                **(
+                    {"staging_source_provenance": dict(r["staging_source_provenance"])}
+                    if isinstance(r.get("staging_source_provenance"), Mapping)
+                    else {}
+                ),
             }
             for r in state.admitted_records
         ),
         key=lambda x: (x["episode_id"], x["raw_tactile_sha256"]),
+    )
+
+    admitted_staging_modes = sorted(
+        {str(r.get("staging_source_mode") or "").strip() for r in state.admitted_records if r.get("staging_source_mode")}
+    )
+    eff_manifest_staging_mode = (
+        admitted_staging_modes[0]
+        if is_staging and len(admitted_staging_modes) == 1
+        else (STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK if has_staging_repack else None)
+    )
+    hist_guard_active = bool(historical_index.source_path is not None)
+    hist_guard_mode = (
+        HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY if is_staging else HISTORICAL_GUARD_MODE_PRODUCTION
     )
 
     manifest: Dict[str, Any] = {
@@ -3532,11 +3733,18 @@ def admit_prospective_cohort(
         "created_at_utc": now_iso,
         "hf_revision": frozen_rev,
         "is_staging": bool(is_staging),
+        **(
+            {"staging_source_mode": eff_manifest_staging_mode}
+            if eff_manifest_staging_mode
+            else {}
+        ),
         "dataset_fingerprint": dataset_fp,
         "dataset_fingerprint_12": fp12,
         "canonical_manifest_filename": canonical_manifest_name,
         "registry_path": str(state.registry_path),
         "historical_guard": {
+            "historical_guard_active": hist_guard_active,
+            "historical_guard_mode": hist_guard_mode,
             "historical_hf_revision": HISTORICAL_HF_REVISION,
             "canonical_historical_split_sha256": HISTORICAL_SPLIT_SHA256,
             "historical_expected_counts": dict(HISTORICAL_EXPECTED_COUNTS),

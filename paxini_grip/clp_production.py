@@ -52,10 +52,14 @@ from paxini_grip.clp_queue import (
 from paxini_grip.dataset_recorder import _append_jsonl_durable
 from paxini_grip.episode_qc import SourceProvenance, normalize_source_provenance
 from paxini_grip.prospective_admission import (
+    HISTORICAL_GUARD_MODE_PRODUCTION,
+    HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY,
     HISTORICAL_HF_REVISION,
     HISTORICAL_SPLIT_SHA256,
+    STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
     HistoricalSplitIndex,
     ProspectivePartition,
+    StagingIsolationError,
     admit_prospective_cohort,
     load_historical_split_index,
 )
@@ -147,6 +151,100 @@ _LEGACY_BASELINE_FILENAMES: frozenset[str] = frozenset(
 )
 
 _FORBIDDEN_HIST_EVAL_CACHE: Dict[str, Tuple[frozenset[str], frozenset[str], frozenset[str]]] = {}
+_FORBIDDEN_HIST_NON_TRAIN_CACHE: Dict[str, Tuple[frozenset[str], frozenset[str], frozenset[str]]] = {}
+_CANONICAL_HIST_TRAIN_CACHE: Dict[str, Tuple[frozenset[str], frozenset[str], frozenset[str]]] = {}
+
+
+def load_forbidden_historical_non_train_sets(
+    historical_splits: Optional[Path | str] = None,
+) -> Tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return ``(specimen_ids_lower, raw_sha256s_lower, active_sha256s_lower)`` for ALL
+    non-train canonical historical buckets: ``independent_val``, ``untouched_final_holdout``,
+    ``embargo_buffer``, ``quarantined_dec28_disputed``, and ``quarantined_3f_hardware_confound``.
+    """
+    eff_path = DEFAULT_HISTORICAL_SPLITS_PATH if historical_splits is None else historical_splits
+    if eff_path is None:
+        return frozenset(), frozenset(), frozenset()
+    p = Path(eff_path)
+    if not p.exists() or not p.is_file():
+        return frozenset(), frozenset(), frozenset()
+    key = str(p.resolve())
+    cached = _FORBIDDEN_HIST_NON_TRAIN_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    sids: Set[str] = set()
+    raw_shas: Set[str] = set()
+    act_shas: Set[str] = set()
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        splits = doc.get("splits") if isinstance(doc, Mapping) else None
+        if isinstance(splits, Mapping):
+            for split_name, rows in splits.items():
+                if str(split_name).strip().lower() == "train":
+                    continue
+                for row in rows or ():
+                    if not isinstance(row, Mapping):
+                        continue
+                    sid = str(row.get("physical_specimen_id") or "").strip().lower()
+                    if sid:
+                        sids.add(sid)
+                    rsha = str(row.get("raw_tactile_sha256") or "").strip().lower()
+                    if rsha:
+                        raw_shas.add(rsha)
+                    asha = str(row.get("active_contact_tactile_sha256") or "").strip().lower()
+                    if asha:
+                        act_shas.add(asha)
+    except Exception:
+        return frozenset(), frozenset(), frozenset()
+
+    res = (frozenset(sids), frozenset(raw_shas), frozenset(act_shas))
+    _FORBIDDEN_HIST_NON_TRAIN_CACHE[key] = res
+    return res
+
+
+def load_canonical_historical_train_sets(
+    historical_splits: Optional[Path | str] = None,
+) -> Tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return ``(specimen_ids_lower, raw_sha256s_lower, active_sha256s_lower)`` strictly for
+    canonical historical ``train`` (890 episodes).
+    """
+    eff_path = DEFAULT_HISTORICAL_SPLITS_PATH if historical_splits is None else historical_splits
+    if eff_path is None:
+        return frozenset(), frozenset(), frozenset()
+    p = Path(eff_path)
+    if not p.exists() or not p.is_file():
+        return frozenset(), frozenset(), frozenset()
+    key = str(p.resolve())
+    cached = _CANONICAL_HIST_TRAIN_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    sids: Set[str] = set()
+    raw_shas: Set[str] = set()
+    act_shas: Set[str] = set()
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        splits = doc.get("splits") if isinstance(doc, Mapping) else None
+        if isinstance(splits, Mapping):
+            for row in splits.get("train") or ():
+                if not isinstance(row, Mapping):
+                    continue
+                sid = str(row.get("physical_specimen_id") or "").strip().lower()
+                if sid:
+                    sids.add(sid)
+                rsha = str(row.get("raw_tactile_sha256") or "").strip().lower()
+                if rsha:
+                    raw_shas.add(rsha)
+                asha = str(row.get("active_contact_tactile_sha256") or "").strip().lower()
+                if asha:
+                    act_shas.add(asha)
+    except Exception:
+        return frozenset(), frozenset(), frozenset()
+
+    res = (frozenset(sids), frozenset(raw_shas), frozenset(act_shas))
+    _CANONICAL_HIST_TRAIN_CACHE[key] = res
+    return res
 
 
 class HFArchiveResolutionError(RuntimeError):
@@ -691,6 +789,7 @@ def _classify_zip_archive(
     ep_count = 0
     hist_ep_hits = 0
     is_staging_archive = False
+    staging_source_mode = ""
     is_legacy_baseline = False
     path_before_cutoff = False
     path_post_cutoff = False
@@ -732,6 +831,10 @@ def _classify_zip_archive(
                     if isinstance(sm, Mapping):
                         if bool(sm.get("is_staging", False)):
                             is_staging_archive = True
+                        ssm = str(sm.get("staging_source_mode") or "").strip()
+                        if ssm:
+                            staging_source_mode = ssm
+                            is_staging_archive = True
                         all_timestamps.extend(_collect_timestamps_from_mapping(sm))
                 except Exception:
                     pass
@@ -746,6 +849,10 @@ def _classify_zip_archive(
                 if not isinstance(man, Mapping):
                     continue
                 if bool(man.get("is_staging", False)):
+                    is_staging_archive = True
+                ssm = str(man.get("staging_source_mode") or "").strip()
+                if ssm:
+                    staging_source_mode = ssm
                     is_staging_archive = True
                 all_timestamps.extend(_collect_timestamps_from_mapping(man))
                 eps = man.get("episodes")
@@ -768,6 +875,10 @@ def _classify_zip_archive(
                             all_timestamps.extend(_collect_timestamps_from_mapping(ep_m))
                             if bool(ep_m.get("is_staging", False)):
                                 is_staging_archive = True
+                            ssm = str(ep_m.get("staging_source_mode") or "").strip()
+                            if ssm:
+                                staging_source_mode = ssm
+                                is_staging_archive = True
                     except Exception:
                         continue
             if not meta_entries and standalone_docs:
@@ -776,6 +887,10 @@ def _classify_zip_archive(
             ep_count = max(len(meta_entries), len(standalone_metas))
             for ep in meta_entries:
                 if bool(ep.get("is_staging", False)):
+                    is_staging_archive = True
+                ssm = str(ep.get("staging_source_mode") or "").strip()
+                if ssm:
+                    staging_source_mode = ssm
                     is_staging_archive = True
                 all_timestamps.extend(_collect_timestamps_from_mapping(ep))
                 if historical_index is not None:
@@ -838,14 +953,26 @@ def _classify_zip_archive(
     if entirely_historical_split:
         historical_reasons.append(f"belongs_to_historical_split:{hist_ep_hits}/{len(meta_entries)}")
 
-    # Staging archives are prospective candidates when running in staging mode
-    if is_staging and (is_staging_archive or not historical_reasons):
+    # Production (is_staging=False) MUST hard-refuse any staging-marked archive
+    if (not is_staging) and (is_staging_archive or bool(staging_source_mode)):
+        raise StagingIsolationError(
+            f"Staging-marked archive refused in production inbox scoping: {rel_posix} "
+            f"(is_staging={is_staging_archive}, staging_source_mode={staging_source_mode!r})"
+        )
+
+    # Staging archives (including hf_historical_train_repack) are prospective candidates ONLY in staging
+    if is_staging and (is_staging_archive or bool(staging_source_mode) or not historical_reasons):
+        stg_reasons = list(prospective_reasons)
+        if staging_source_mode == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK:
+            stg_reasons.append("staging_hf_historical_train_repack_candidate")
+        elif not stg_reasons:
+            stg_reasons.append("staging_prospective_candidate")
         return InboxScopingDecision(
             archive_path=str(zip_path),
             archive_rel_path=rel_posix,
             archive_sha256=arch_sha,
             decision=DECISION_PROSPECTIVE_CANDIDATE,
-            reason_codes=tuple(dict.fromkeys(prospective_reasons or ["staging_prospective_candidate"])),
+            reason_codes=tuple(dict.fromkeys(stg_reasons)),
             cutoff_utc=cutoff_utc,
             hf_revision=hf_revision,
             episode_count_hint=ep_count,
@@ -944,6 +1071,7 @@ def _classify_unpacked_shift_dir(
     prospective_reasons: List[str] = []
     all_timestamps: List[datetime] = []
     is_staging_dir = False
+    staging_source_mode = ""
     path_before_cutoff = False
     path_post_cutoff = False
     meta_entries: List[Mapping[str, Any]] = []
@@ -969,6 +1097,10 @@ def _classify_unpacked_shift_dir(
             continue
         if bool(doc.get("is_staging", False)):
             is_staging_dir = True
+        ssm = str(doc.get("staging_source_mode") or "").strip()
+        if ssm:
+            staging_source_mode = ssm
+            is_staging_dir = True
         all_timestamps.extend(_collect_timestamps_from_mapping(doc))
         if isinstance(doc.get("episodes"), list):
             for ep in doc["episodes"]:
@@ -985,6 +1117,10 @@ def _classify_unpacked_shift_dir(
         if not isinstance(doc, Mapping):
             continue
         if bool(doc.get("is_staging", False)):
+            is_staging_dir = True
+        ssm = str(doc.get("staging_source_mode") or "").strip()
+        if ssm:
+            staging_source_mode = ssm
             is_staging_dir = True
         all_timestamps.extend(_collect_timestamps_from_mapping(doc))
         standalone_docs.append(doc)
@@ -1031,13 +1167,24 @@ def _classify_unpacked_shift_dir(
     if entirely_historical_split:
         historical_reasons.append(f"belongs_to_historical_split:{hist_ep_hits}/{len(meta_entries)}")
 
-    if is_staging and (is_staging_dir or not historical_reasons):
+    if (not is_staging) and (is_staging_dir or bool(staging_source_mode)):
+        raise StagingIsolationError(
+            f"Staging-marked shift directory refused in production inbox scoping: {rel_posix} "
+            f"(is_staging={is_staging_dir}, staging_source_mode={staging_source_mode!r})"
+        )
+
+    if is_staging and (is_staging_dir or bool(staging_source_mode) or not historical_reasons):
+        stg_reasons = list(prospective_reasons)
+        if staging_source_mode == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK:
+            stg_reasons.append("staging_hf_historical_train_repack_candidate")
+        elif not stg_reasons:
+            stg_reasons.append("staging_prospective_candidate")
         return InboxScopingDecision(
             archive_path=str(shift_dir),
             archive_rel_path=rel_posix,
             archive_sha256=dir_sha,
             decision=DECISION_PROSPECTIVE_CANDIDATE,
-            reason_codes=tuple(dict.fromkeys(prospective_reasons or ["staging_prospective_candidate"])),
+            reason_codes=tuple(dict.fromkeys(stg_reasons)),
             cutoff_utc=cutoff_utc,
             hf_revision=hf_revision,
             episode_count_hint=len(meta_files),
@@ -1131,8 +1278,13 @@ def scope_inbox_archives(
             historical_splits,
             require_canonical=True,
         )
-    elif historical_splits is not None and Path(historical_splits).exists():
-        historical_index = load_historical_split_index(historical_splits, require_canonical=False)
+    else:
+        eff_stg_hist = historical_splits
+        if eff_stg_hist is None and DEFAULT_HISTORICAL_SPLITS_PATH.exists():
+            eff_stg_hist = DEFAULT_HISTORICAL_SPLITS_PATH
+        if eff_stg_hist is not None and Path(eff_stg_hist).exists():
+            req_canon = _sha256_file(Path(eff_stg_hist)).lower() == HISTORICAL_SPLIT_SHA256
+            historical_index = load_historical_split_index(eff_stg_hist, require_canonical=req_canon)
 
     decisions: List[InboxScopingDecision] = []
     if base.exists():
@@ -1346,17 +1498,47 @@ def sanitize_public_dispatch_job(
     if overlap:
         raise ValueError(f"Refusing job {run_id}: train/dev_val specimen overlap {sorted(overlap)[:5]}")
 
-    # Never allow staging or production dispatch jobs to reference historical independent_val or frozen holdout
-    forb_hist_sids, _, _ = load_forbidden_historical_eval_sets()
+    staging_source_mode = str(job_doc.get("staging_source_mode") or "").strip()
+    if staging_source_mode and inst != "staging":
+        raise ValueError(
+            f"Refusing job {run_id}: staging_source_mode={staging_source_mode!r} is strictly forbidden in production"
+        )
+
+    # Never allow staging or production dispatch jobs to reference historical independent_val,
+    # untouched_final_holdout, embargo_buffer, or quarantined_* splits
+    forb_hist_sids, forb_hist_raw_shas, _ = load_forbidden_historical_non_train_sets()
     if forb_hist_sids:
         leaked_sids = sorted(
             s for s in (*train_sids, *dev_val_sids) if s.strip().lower() in forb_hist_sids
         )
         if leaked_sids:
             raise ValueError(
-                f"Refusing job {run_id}: references forbidden historical independent_val/untouched_final_holdout "
-                f"specimen(s) {leaked_sids[:5]}"
+                f"Refusing job {run_id}: references forbidden historical non-train "
+                f"(independent_val/untouched_final_holdout/embargo/quarantine) specimen(s) {leaked_sids[:5]}"
             )
+
+    clean_whitelisted_shas: List[str] = []
+    if job_doc.get("whitelisted_raw_tactile_sha256s"):
+        for raw_s in sorted(
+            {str(x).strip().lower() for x in (job_doc.get("whitelisted_raw_tactile_sha256s") or ()) if str(x).strip()}
+        ):
+            if not _SHA256_HEX_RE.match(raw_s):
+                raise ValueError(f"Invalid whitelisted_raw_tactile_sha256 {raw_s!r} in job {run_id}")
+            if raw_s in forb_hist_raw_shas:
+                raise ValueError(
+                    f"Refusing job {run_id}: whitelisted_raw_tactile_sha256 {raw_s[:16]} belongs to forbidden "
+                    "historical non-train split"
+                )
+            clean_whitelisted_shas.append(raw_s)
+        if staging_source_mode == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK:
+            _, canon_train_shas, _ = load_canonical_historical_train_sets()
+            if canon_train_shas:
+                non_train_shas = [s for s in clean_whitelisted_shas if s not in canon_train_shas]
+                if non_train_shas:
+                    raise ValueError(
+                        f"Refusing job {run_id}: hf_historical_train_repack contains non-canonical-TRAIN "
+                        f"raw_tactile_sha256(s): {non_train_shas[:3]}"
+                    )
 
     raw_archives = list(job_doc.get("prospective_archives") or ())
     raw_shas = dict(job_doc.get("archive_sha256s") or {})
@@ -1431,6 +1613,10 @@ def sanitize_public_dispatch_job(
         "created_at_utc": str(job_doc.get("created_at_utc") or utc_now_iso()),
         "updated_at_utc": str(job_doc.get("updated_at_utc") or utc_now_iso()),
     }
+    if staging_source_mode:
+        sanitized["staging_source_mode"] = staging_source_mode
+    if clean_whitelisted_shas:
+        sanitized["whitelisted_raw_tactile_sha256s"] = clean_whitelisted_shas
     if top_hf_path:
         sanitized["hf_path"] = top_hf_path
     if job_doc.get("hf_resolution_error"):
@@ -1475,6 +1661,8 @@ def sanitize_public_dispatch_result(
         "error",
         "metrics",
         "eval_summary",
+        "staging_source_mode",
+        "staging_not_generalization_claim",
         "champion_promoted",
         "consumed",
         "consumed_at_utc",
@@ -1883,6 +2071,10 @@ def write_dispatch_job_bundle(
         "created_at_utc": job.created_at,
         "updated_at_utc": utc_now_iso(),
     }
+    if job.staging and job.staging_source_mode:
+        payload["staging_source_mode"] = str(job.staging_source_mode)
+    if job.whitelisted_raw_tactile_sha256s:
+        payload["whitelisted_raw_tactile_sha256s"] = list(job.whitelisted_raw_tactile_sha256s)
     if len(hf_archives_list) == 1:
         payload["hf_path"] = hf_archives_list[0]["hf_path"]
     if job.last_error:
@@ -2099,6 +2291,8 @@ def _summarize_eval_for_dashboard(
         model_scores[str(mname)] = {
             "episode_6class_acc": (ep_lvl.get("six_class_accuracy") or {}).get("point"),
             "specimen_6class_acc": (sp_lvl.get("six_class_accuracy") or {}).get("point"),
+            "episode_macro_f1": (ep_lvl.get("six_class_macro_f1") or {}).get("point"),
+            "specimen_macro_f1": (sp_lvl.get("six_class_macro_f1") or {}).get("point"),
             "product_3class_acc": (ep_lvl.get("product_3class_accuracy") or {}).get("point"),
             "freshness_2class_acc": (ep_lvl.get("freshness_2class_accuracy") or {}).get("point"),
             "macro_f1": (ep_lvl.get("six_class_macro_f1") or {}).get("point"),
@@ -2693,8 +2887,11 @@ def run_production_clp_tick(
     )
 
     eff_hist_splits = historical_splits
-    if eff_hist_splits is None and not staging:
-        eff_hist_splits = DEFAULT_HISTORICAL_SPLITS_PATH
+    if eff_hist_splits is None:
+        if not staging:
+            eff_hist_splits = DEFAULT_HISTORICAL_SPLITS_PATH
+        elif DEFAULT_HISTORICAL_SPLITS_PATH.exists():
+            eff_hist_splits = DEFAULT_HISTORICAL_SPLITS_PATH
 
     registry_dir = eff_state / "registry"
     manifests_dir = eff_state / "manifests"
@@ -2738,7 +2935,7 @@ def run_production_clp_tick(
                     hf_revision=admit_rev,
                     registry_dir=registry_dir,
                     out_manifest=manifests_dir,
-                    historical_splits=eff_hist_splits if not staging else None,
+                    historical_splits=eff_hist_splits,
                     is_staging=staging,
                 )
                 manifest_doc = admit_res.manifest
@@ -2825,6 +3022,12 @@ def run_production_clp_tick(
                 trigger_records, n_neg_specimens = [], 0
                 manifest_fp = None
 
+            staging_source_mode: Optional[str] = None
+            if staging and isinstance(manifest_doc, Mapping):
+                cand_ssm = str(manifest_doc.get("staging_source_mode") or "").strip()
+                if cand_ssm:
+                    staging_source_mode = cand_ssm
+
             trigger_eval = evaluate_training_trigger(
                 trigger_records,
                 trained_specimen_ids=queue.trained_specimen_ids(),
@@ -2833,6 +3036,8 @@ def run_production_clp_tick(
                 config=trigger_config or TriggerConfig(),
                 dataset_fingerprint=manifest_fp,
                 allow_staging_synthetic=bool(staging and (manifest_doc or {}).get("is_staging", False)),
+                staging=staging,
+                staging_source_mode=staging_source_mode,
             )
 
             # 7. Enqueue if trigger passed (duplicate fingerprint suppressed atomically)
@@ -2844,27 +3049,84 @@ def run_production_clp_tick(
                     if routing.job_state_hint == JobState.WAITING_FOR_GPU.value
                     else JobState.PENDING.value
                 )
-                job_rel_archives, job_archive_shas = resolve_job_archives_and_sha256s(
-                    manifest_doc,
-                    shifts_dir=Path(shifts_dir),
-                    train_specimen_ids=trigger_eval.train_specimen_ids,
-                    dev_val_specimen_ids=trigger_eval.dev_val_specimen_ids,
-                    fallback_archives=scoping.prospective_paths,
-                )
-                job_archive_hf_paths: Dict[str, str] = {}
-                if (hf_local_mirror is not None or hf_tree_lister is not None) and job_rel_archives:
-                    try:
-                        resolved_hf = resolve_hf_archive_paths(
-                            job_rel_archives,
-                            job_archive_shas,
-                            hf_dataset=hf_dataset,
-                            hf_revision=frozen_rev,
-                            hf_local_mirror=hf_local_mirror,
-                            hf_tree_lister=hf_tree_lister,
-                        )
-                        job_archive_hf_paths = dict(resolved_hf.get("archive_hf_paths") or {})
-                    except HFArchiveResolutionError:
-                        job_archive_hf_paths = {}
+                job_hf_rev = frozen_rev
+                job_whitelisted_shas: List[str] = []
+                if staging and staging_source_mode == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK and manifest_doc is not None:
+                    # Extract real immutable HF f5e872b4 archive paths + real HF SHA-256s +
+                    # whitelisted canonical historical TRAIN raw_tactile_sha256s for TRAIN & DEV_VAL only.
+                    allowed_job_sids = {
+                        str(s).strip()
+                        for s in (*trigger_eval.train_specimen_ids, *trigger_eval.dev_val_specimen_ids)
+                        if str(s).strip()
+                    }
+                    _, forb_non_train_shas, _ = load_forbidden_historical_non_train_sets(eff_hist_splits)
+                    _, canon_train_shas, _ = load_canonical_historical_train_sets(eff_hist_splits)
+                    hf_arch_sha_map: Dict[str, str] = {}
+                    hf_path_map: Dict[str, str] = {}
+                    wl_shas: Set[str] = set()
+                    repack_hf_rev = HISTORICAL_HF_REVISION
+                    for ep_row in manifest_doc.get("admitted_episodes") or ():
+                        if not isinstance(ep_row, Mapping):
+                            continue
+                        part = str(ep_row.get("partition") or "").strip().upper()
+                        if part not in (
+                            ProspectivePartition.TRAIN.value,
+                            ProspectivePartition.DEVELOPMENT_VALIDATION.value,
+                        ):
+                            continue
+                        sid = str(ep_row.get("physical_specimen_id") or "").strip()
+                        if allowed_job_sids and sid not in allowed_job_sids:
+                            continue
+                        rsha = str(ep_row.get("raw_tactile_sha256") or "").strip().lower()
+                        if rsha:
+                            if rsha in forb_non_train_shas:
+                                raise ValueError(
+                                    f"Refusing staging repack job: episode {ep_row.get('episode_id')} "
+                                    f"matches forbidden non-train historical hash {rsha[:16]}"
+                                )
+                            if canon_train_shas and rsha not in canon_train_shas:
+                                raise ValueError(
+                                    f"Refusing staging repack job: episode {ep_row.get('episode_id')} "
+                                    f"hash {rsha[:16]} is not in canonical historical TRAIN"
+                                )
+                            wl_shas.add(rsha)
+                        prov = ep_row.get("staging_source_provenance")
+                        if isinstance(prov, Mapping):
+                            hfp = str(prov.get("hf_archive_path") or "").strip().replace("\\", "/").lstrip("/")
+                            hfsha = str(prov.get("hf_archive_sha256") or "").strip().lower()
+                            hrev = str(prov.get("hf_revision") or "").strip().lower()
+                            if hrev and re.match(r"^[0-9a-f]{40}$", hrev):
+                                repack_hf_rev = hrev
+                            if hfp and hfsha and not is_forbidden_archive_rel_path(hfp):
+                                hf_arch_sha_map[hfp] = hfsha
+                                hf_path_map[hfp] = hfp
+                    job_hf_rev = repack_hf_rev
+                    job_rel_archives = sorted(hf_arch_sha_map.keys())
+                    job_archive_shas = hf_arch_sha_map
+                    job_archive_hf_paths = hf_path_map
+                    job_whitelisted_shas = sorted(wl_shas)
+                else:
+                    job_rel_archives, job_archive_shas = resolve_job_archives_and_sha256s(
+                        manifest_doc,
+                        shifts_dir=Path(shifts_dir),
+                        train_specimen_ids=trigger_eval.train_specimen_ids,
+                        dev_val_specimen_ids=trigger_eval.dev_val_specimen_ids,
+                        fallback_archives=scoping.prospective_paths,
+                    )
+                    job_archive_hf_paths = {}
+                    if (hf_local_mirror is not None or hf_tree_lister is not None) and job_rel_archives:
+                        try:
+                            resolved_hf = resolve_hf_archive_paths(
+                                job_rel_archives,
+                                job_archive_shas,
+                                hf_dataset=hf_dataset,
+                                hf_revision=frozen_rev,
+                                hf_local_mirror=hf_local_mirror,
+                                hf_tree_lister=hf_tree_lister,
+                            )
+                            job_archive_hf_paths = dict(resolved_hf.get("archive_hf_paths") or {})
+                        except HFArchiveResolutionError:
+                            job_archive_hf_paths = {}
                 bound_tdv_fp = (
                     compute_train_dev_val_fingerprint(
                         manifest_doc.get("admitted_episodes") or [],
@@ -2875,7 +3137,7 @@ def run_production_clp_tick(
                     else train_dev_val_fp
                 )
                 cand_job, created = queue.enqueue(
-                    hf_revision=frozen_rev,
+                    hf_revision=job_hf_rev,
                     dataset_fingerprint=trigger_eval.dataset_fingerprint,
                     new_eligible_specimens=trigger_eval.new_eligible_specimens,
                     compute_target=routing.compute_target,
@@ -2893,6 +3155,8 @@ def run_production_clp_tick(
                     prospective_archives=job_rel_archives,
                     archive_sha256s=job_archive_shas,
                     archive_hf_paths=job_archive_hf_paths,
+                    staging_source_mode=(staging_source_mode if staging else None),
+                    whitelisted_raw_tactile_sha256s=job_whitelisted_shas,
                 )
                 if created:
                     ckpt_path = eff_state / "candidates" / cand_job.run_id / "checkpoint.pt"
@@ -3044,6 +3308,12 @@ def run_production_clp_tick(
                 "prospective_manifest_path": str(manifest_path) if manifest_path is not None else None,
                 "prospective_manifest_sha256": manifest_sha256 or None,
                 "negative_control_specimens": int(n_neg_specimens),
+                "domain_coverage_status": trigger_eval.domain_coverage_status,
+                **(
+                    {"staging_source_mode": staging_source_mode}
+                    if staging and staging_source_mode
+                    else {}
+                ),
             }
             extra_training: Dict[str, Any] = {
                 "dispatch_mode": dispatch_mode,
@@ -3058,9 +3328,15 @@ def run_production_clp_tick(
                 "active_learning_tasks_id_path": latest_eval_summary.get("worker_tasks_path"),
                 "active_learning_sample_id": latest_eval_summary.get("active_learning_sample_id", []),
             }
+            hist_guard_active = bool(eff_hist_splits is not None and Path(eff_hist_splits).exists())
             extra_health: Dict[str, Any] = {
                 "studio_worker_heartbeat": hb_info,
-                "historical_guard_active": not staging,
+                "historical_guard_active": hist_guard_active,
+                "historical_guard_mode": (
+                    HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY
+                    if staging
+                    else HISTORICAL_GUARD_MODE_PRODUCTION
+                ),
             }
 
             dashboard = write_dashboard_atomic(

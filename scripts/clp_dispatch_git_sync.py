@@ -556,6 +556,19 @@ def run_git_dispatch_sync(
                         except Exception:
                             pass
 
+                    # Hard-refuse any staging_source_mode job under production instance
+                    if inst_name != "staging" and (
+                        bool(job_doc.get("staging", False)) or bool(job_doc.get("staging_source_mode"))
+                    ):
+                        failed_hf_resolution_jobs.append(
+                            {
+                                "instance": inst_name,
+                                "run_id": run_id,
+                                "error": "staging_job_refused_in_production_instance",
+                            }
+                        )
+                        continue
+
                     # Resolve flat Lightsail archive paths -> exact HF dataset paths (basename + sha256)
                     enriched_job = dict(job_doc)
                     prosp_archives = list(enriched_job.get("prospective_archives") or ())

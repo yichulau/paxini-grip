@@ -2193,3 +2193,315 @@ def test_scoped_episode_id_content_conflict_quarantined_after_folder_reset(
     assert r4.manifest["quarantined_episodes_this_run"] == 0
     assert r4.manifest["total_quarantined_episodes"] == 1
     assert r4.manifest["dataset_fingerprint"] == r1.manifest["dataset_fingerprint"]
+
+
+# ---------------------------------------------------------------------------
+# P0-A Regression Tests: Pre-Contact Buffer & Calibrated-Wrench Ingestion QC
+# ---------------------------------------------------------------------------
+
+
+def _trim_to_strong_contact_onset(
+    ts: np.ndarray,
+    tax: np.ndarray,
+    wr: np.ndarray,
+    met: np.ndarray,
+    *,
+    min_onset_fz: float = 0.85,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Slice a synthesized episode so frame 0 starts directly in strong contact (>= min_onset_fz),
+    matching 43191c8f / f5e872b4 unbuffered worker_mode recordings (pre_contact_frames == 0).
+    """
+    fz_max = np.max(np.clip(wr[:, :, 2], 0.0, None), axis=1)
+    hits = np.flatnonzero(fz_max >= min_onset_fz)
+    assert hits.size > 0
+    s = int(hits[0])
+    ts_sub = (ts[s:] - ts[s]).astype(np.float64)
+    return ts_sub, tax[s:].copy(), wr[s:].copy(), met[s:].copy()
+
+
+def test_p0a_strong_initial_contact_without_pre_contact_buffer_admitted(tmp_path: Path):
+    """P0-A: Valid strong initial contact (head_fz > 0.45 N) without pre-contact buffer + clean release -> ADMITTED."""
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+
+    ts, tax, wr, met = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9101)
+    ts_c, tax_c, wr_c, met_c = _trim_to_strong_contact_onset(ts, tax, wr, met, min_onset_fz=0.90)
+    assert float(np.mean(np.max(wr_c[:3, :, 2], axis=1))) > 0.85
+    assert float(np.mean(np.max(wr_c[-3:, :, 2], axis=1))) < 0.25
+
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_unbuffered_strong_onset",
+        physical_specimen_id="BAG=BK1-BKG01-L01-P01F|AGE_H=0",
+        custom_arrays=(ts_c, tax_c, wr_c, met_c),
+        extra_meta={"calibrated_wrench_n": wr_c.tolist()},
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    dec = res.decisions_this_run[0]
+    assert dec["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    ), f"Valid unbuffered strong onset should be ADMITTED, got {dec}"
+
+
+def test_p0a_strong_initial_contact_with_pre_contact_buffer_and_drift_detection(tmp_path: Path):
+    """P0-A: Buffered recording with clean pre_contact_frames -> ADMITTED; elevated pre_contact_frames -> QUARANTINED."""
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+
+    # Build a 12-frame unloaded pre-contact prefix followed by immediate strong contact (> 1.0 N)
+    ts, tax, wr, met = synthesize_tactile_episode(class_key="soft_bun|verified_fresh", seed=9102)
+    ts_c, tax_c, wr_c, met_c = _trim_to_strong_contact_onset(ts, tax, wr, met, min_onset_fz=0.90)
+    n_pre = 12
+    dt = 1.0 / 91.0
+    pre_ts = np.arange(n_pre, dtype=np.float64) * dt
+    full_ts = np.concatenate([pre_ts, ts_c + n_pre * dt])
+    pre_tax = np.zeros((n_pre, tax_c.shape[1], tax_c.shape[2], tax_c.shape[3]), dtype=tax_c.dtype)
+    pre_wr = np.full((n_pre, wr_c.shape[1], 3), 0.02, dtype=np.float32)
+    pre_met = np.zeros((n_pre, met_c.shape[1], 3), dtype=np.float32)
+
+    good_tax = np.concatenate([pre_tax, tax_c], axis=0)
+    good_wr = np.concatenate([pre_wr, wr_c], axis=0)
+    good_met = np.concatenate([pre_met, met_c], axis=0)
+
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_buffered_clean",
+        physical_specimen_id="BAG=BK1-BKG01-L02-P01F|AGE_H=0",
+        custom_arrays=(full_ts, good_tax, good_wr, good_met),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": good_wr.tolist(),
+        },
+    )
+
+    # Genuinely elevated unloaded baseline (> 0.45 N) on pre_contact_frames -> QUARANTINED as drift
+    # Use a distinct recording seed so active_contact_tactile_sha256 does not deduplicate against good_wr.
+    ts2, tax2, wr2, met2 = synthesize_tactile_episode(class_key="soft_bun|verified_fresh", seed=9103)
+    ts2_c, tax2_c, wr2_c, met2_c = _trim_to_strong_contact_onset(ts2, tax2, wr2, met2, min_onset_fz=0.90)
+    full_ts2 = np.concatenate([pre_ts, ts2_c + n_pre * dt])
+    bad_tax = np.concatenate([pre_tax, tax2_c], axis=0)
+    bad_wr = np.concatenate([pre_wr, wr2_c], axis=0)
+    bad_met = np.concatenate([pre_met, met2_c], axis=0)
+    bad_wr[:n_pre, 0, 2] = 0.80
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_buffered_elevated_pre_drift",
+        physical_specimen_id="BAG=BK1-BKG01-L03-P01F|AGE_H=0",
+        custom_arrays=(full_ts2, bad_tax, bad_wr, bad_met),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": bad_wr.tolist(),
+        },
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+    assert by_ep["ep_p0a_buffered_clean"]["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    )
+    assert by_ep["ep_p0a_buffered_elevated_pre_drift"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "sensor_drift_elevated_baseline:Index-Tip" in by_ep["ep_p0a_buffered_elevated_pre_drift"]["reason_codes"]
+
+
+def test_p0a_preserves_post_release_drift_incomplete_release_dead_and_saturation_and_uses_calibrated_wrench(
+    tmp_path: Path,
+):
+    """P0-A: Genuine post-release drift, incomplete release, dead channel, and raw saturation STILL quarantine;
+    valid tared calibrated_wrench_n matching live worker QC is ADMITTED.
+    """
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+
+    # 1. Raw wrench has 0.65 N untared resting offset, but calibrated_wrench_n cleanly tares it to ~0 N -> ADMITTED
+    ts0, tax0, wr0, met0 = synthesize_tactile_episode(class_key="croissant|verified_stale", seed=9110)
+    ts0, tax0, wr0, met0 = _trim_to_strong_contact_onset(ts0, tax0, wr0, met0, min_onset_fz=0.90)
+    raw_offset_wr = wr0.copy()
+    raw_offset_wr[:, 1, 2] += 0.65
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_calibrated_tared_ok",
+        physical_specimen_id="BAG=BK1-BKG02-L01-P01F|AGE_H=0",
+        custom_arrays=(ts0, tax0, raw_offset_wr, met0),
+        extra_meta={"calibrated_wrench_n": wr0.tolist()},
+    )
+
+    # 2. Genuinely elevated post-release baseline on unbuffered recording (tail_fz > 0.45 N) -> QUARANTINED
+    ts1, tax1, wr1, met1 = synthesize_tactile_episode(class_key="soft_bun|verified_stale", seed=9111)
+    ts1, tax1, wr1, met1 = _trim_to_strong_contact_onset(ts1, tax1, wr1, met1, min_onset_fz=0.80)
+    wr1[-5:, 2, 2] = 0.78
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_elevated_post_release",
+        physical_specimen_id="BAG=BK1-BKG02-L02-P01F|AGE_H=0",
+        custom_arrays=(ts1, tax1, wr1, met1),
+        extra_meta={"calibrated_wrench_n": wr1.tolist()},
+    )
+
+    # 3. Incomplete release -> QUARANTINED
+    ts2, tax2, wr2, met2 = synthesize_tactile_episode(class_key="white_sandwich_bread|verified_fresh", seed=9112)
+    wr2[-12:, :, 2] = np.maximum(wr2[-12:, :, 2], 1.4)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_incomplete_release",
+        physical_specimen_id="BAG=BK1-BKG02-L03-P01F|AGE_H=0",
+        custom_arrays=(ts2, tax2, wr2, met2),
+        extra_meta={"calibrated_wrench_n": wr2.tolist()},
+    )
+
+    # 4. Dead sensor channel -> QUARANTINED
+    ts3, tax3, wr3, met3 = synthesize_tactile_episode(class_key="white_sandwich_bread|verified_stale", seed=9113)
+    wr3[:, 3, :] = 0.0
+    tax3[:, 3, :, :] = 0
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_dead_channel",
+        physical_specimen_id="BAG=BK1-BKG02-L04-P01F|AGE_H=0",
+        custom_arrays=(ts3, tax3, wr3, met3),
+        extra_meta={"calibrated_wrench_n": wr3.tolist()},
+    )
+
+    # 5. Hardware saturation rail on raw wrench (even if calibrated_wrench_n subtracts an offset) -> QUARANTINED
+    ts4, tax4, wr4, met4 = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9114)
+    raw_sat = wr4.copy()
+    raw_sat[20:40, 0, 2] = 25.5
+    cal_sat = raw_sat.copy()
+    cal_sat[:, 0, 2] -= 1.5  # 24.0 N < 24.5 N after tare, must STILL be caught on raw wrench!
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_raw_saturation",
+        physical_specimen_id="BAG=BK1-BKG02-L05-P01F|AGE_H=0",
+        custom_arrays=(ts4, tax4, raw_sat, met4),
+        extra_meta={"calibrated_wrench_n": cal_sat.tolist()},
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+
+    assert by_ep["ep_p0a_calibrated_tared_ok"]["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    )
+    assert by_ep["ep_p0a_elevated_post_release"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "sensor_drift_elevated_baseline:Ring-Tip" in by_ep["ep_p0a_elevated_post_release"]["reason_codes"]
+
+    assert by_ep["ep_p0a_incomplete_release"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "qc:incomplete_release" in by_ep["ep_p0a_incomplete_release"]["reason_codes"]
+
+    assert by_ep["ep_p0a_dead_channel"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "dead_channel_zero_stuck:Little-Tip" in by_ep["ep_p0a_dead_channel"]["reason_codes"]
+
+    assert by_ep["ep_p0a_raw_saturation"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert any(
+        r in ("saturated_channel:Index-Tip", "qc:excessive_sensor_saturation")
+        for r in by_ep["ep_p0a_raw_saturation"]["reason_codes"]
+    )
+
+
+def test_p0a_worker_mode_pre_contact_buffer_metadata_and_duration(tmp_path: Path):
+    """P0-A: WorkerModeController prepends unloaded pre-contact frames and persists metadata."""
+    from paxini_grip.batch_collection import BatchCollectionSession
+    from paxini_grip.worker_hardware import HardwareFrameSample
+    from paxini_grip.worker_mode import (
+        AudioFeedback,
+        WorkerDatasetSink,
+        WorkerModeController,
+        WorkerQualityConfig,
+    )
+
+    fingers = ("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
+    dt = 1.0 / 91.0
+    sink = WorkerDatasetSink(tmp_path / "shift")
+    session = BatchCollectionSession(tmp_path / "batch", worker_id="glove_01")
+    ctrl = WorkerModeController(
+        session,
+        audio=AudioFeedback(enabled=False),
+        episode_sink=sink,
+        quality=WorkerQualityConfig(pre_contact_buffer_frames=10),
+    )
+    ctrl.on_glove_connected(fingers, ports=["/dev/cu.usbmodemTEST"], now=0.0)
+
+    t = 0.0
+    rest_pts = [(0, 0, 0)] * 85
+    for _ in range(int(2.4 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.05) for n in fingers},
+                distributed_lsb={n: list(rest_pts) for n in fingers},
+            ),
+            t,
+        )
+    assert ctrl.calibration_status == "ready"
+    ctrl.handle_scan("PROD=croissant|BATCH=B20270101-01|COND=verified_fresh|TARGET=2", now=t)
+    # Idle frames before contact (populates the 10-frame pre-contact ring buffer)
+    for _ in range(int(2.0 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.06) for n in fingers},
+                distributed_lsb={n: list(rest_pts) for n in fingers},
+            ),
+            t,
+        )
+
+    pinch_pts = [(0, 0, 14)] * 16 + [(0, 0, 0)] * 69
+    for _ in range(int(0.55 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.2, 0.0, 2.2) for n in fingers},
+                distributed_lsb={n: list(pinch_pts) for n in fingers},
+            ),
+            t,
+        )
+    for _ in range(int(0.35 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.05) for n in fingers},
+                distributed_lsb={n: list(rest_pts) for n in fingers},
+            ),
+            t,
+        )
+
+    eps = session.episodes()
+    assert len(eps) == 1 and eps[0].accepted is True
+    meta_path = Path(eps[0].data_ref).with_name(f"{Path(eps[0].data_ref).stem}_meta.json")
+    saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert saved_meta["pre_contact_frames"] == 10
+    assert set(saved_meta["pre_contact_baseline_fz_n"].keys()) == set(fingers)
+    assert all(v <= 0.1 for v in saved_meta["pre_contact_baseline_fz_n"].values())
+    assert set(saved_meta["post_release_recovery_fz_n"].keys()) == set(fingers)
+    assert all(v <= 0.1 for v in saved_meta["post_release_recovery_fz_n"].values())
+
