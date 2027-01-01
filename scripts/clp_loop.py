@@ -37,17 +37,25 @@ from paxini_grip.clp_queue import (
     ComputeProbeResult,
     ComputeRoutingDecision,
     ComputeTarget,
+    EXCLUDED_EVAL_SPLITS,
     EligibleSpecimenRecord,
     JobState,
     TriggerConfig,
     TriggerEvaluation,
+    atomic_write_json,
     evaluate_training_trigger,
     file_lock,
+    is_real_domain,
     probe_compute_environment,
     select_compute_target,
     utc_now_iso,
     validate_hf_revision,
     write_dashboard_atomic,
+)
+from paxini_grip.episode_qc import (
+    SourceProvenance,
+    is_production_eligible_provenance,
+    normalize_source_provenance,
 )
 
 DEFAULT_HF_DATASET = "YiChuLau/paxini-paper-bag-tactile-91hz"
@@ -62,43 +70,40 @@ FORBIDDEN_TRAINER_TOKENS: Tuple[str, ...] = (
     "PAXINI_ALLOW_AUTO_PROMOTE=1",
 )
 
-NON_PHYSICAL_PROVENANCE_VALUES = frozenset(
-    {
-        "synthetic",
-        "mock",
-        "simulated",
-        "demo",
-        "replay_synthetic",
-        "test_synthetic",
-        "fake",
-        "non_physical",
-    }
-)
-
-
 def resolve_staging_paths(
     *,
     state_dir: Path,
     dashboard_out: Optional[Path],
     staging: bool,
 ) -> Tuple[Path, Path]:
-    """Enforce strict staging isolation so ``--staging`` never mutates production state."""
-    eff_state = Path(state_dir)
+    """Enforce strict staging isolation using resolved paths so ``--staging`` never mutates production state."""
+    eff_state = Path(state_dir).resolve()
     if staging:
         if "staging" not in {p.lower() for p in eff_state.parts}:
-            eff_state = eff_state / "staging"
+            eff_state = (eff_state / "staging").resolve()
         if dashboard_out is not None:
-            dash = Path(dashboard_out)
+            dash = Path(dashboard_out).resolve()
             if "staging" not in {p.lower() for p in dash.parts}:
-                if str(dash).startswith("/var/lib/paxini") and not str(dash).startswith(str(eff_state)):
+                dash_posix = dash.as_posix()
+                raw_posix = Path(dashboard_out).as_posix()
+                is_prod_var = (
+                    "/var/lib/paxini" in dash_posix
+                    or raw_posix.startswith("/var/lib/paxini")
+                )
+                is_under_state = dash == eff_state or eff_state in dash.parents
+                if is_prod_var and not is_under_state:
                     raise ValueError(
                         f"Refusing to write staging dashboard to non-staging production path: {dash}"
                     )
-                dash = eff_state / dash.name
+                dash = (eff_state / dash.name).resolve()
         else:
-            dash = eff_state / "dashboard.json"
+            dash = (eff_state / "dashboard.json").resolve()
     else:
-        dash = Path(dashboard_out) if dashboard_out is not None else (eff_state / "dashboard.json")
+        dash = (
+            Path(dashboard_out).resolve()
+            if dashboard_out is not None
+            else (eff_state / "dashboard.json").resolve()
+        )
     return eff_state, dash
 
 
@@ -167,6 +172,10 @@ def validate_trainer_command(trainer_cmd: str) -> str:
 def _extract_specimen_record(ep: Mapping[str, Any], *, fallback_domain: str = "") -> Tuple[Optional[EligibleSpecimenRecord], bool]:
     """Convert an episode/specimen dict into an ``EligibleSpecimenRecord``.
 
+    Enforces canonical provenance filtering via ``is_production_eligible_provenance``
+    (blocking ``recorded_replay``, ``derived``, ``augmented``, ``synthetic_fixture``,
+    unknown, and missing provenance).
+
     Returns ``(record_or_None, integrity_error)``.
     """
     if not isinstance(ep, Mapping):
@@ -176,11 +185,18 @@ def _extract_specimen_record(ep: Mapping[str, Any], *, fallback_domain: str = ""
     if ep.get("deleted") or ep.get("tombstoned") or ep.get("excluded"):
         return None, False
 
-    raw_prov = str(ep.get("source_provenance") or ep.get("provenance") or "physical").strip().lower()
-    if raw_prov in NON_PHYSICAL_PROVENANCE_VALUES:
+    prov_meta: Dict[str, Any] = dict(ep)
+    if "source_provenance" not in prov_meta and "provenance" in prov_meta:
+        prov_meta["source_provenance"] = prov_meta["provenance"]
+    eligible, _prov_reason = is_production_eligible_provenance(prov_meta)
+    if not eligible:
         return None, False
-    # Normalize known repo physical provenance markers
-    norm_prov = "physical"
+
+    norm_prov = (
+        normalize_source_provenance(prov_meta.get("source_provenance"))
+        or SourceProvenance.ORIGINAL_PHYSICAL.value
+    )
+    orig_prov = normalize_source_provenance(prov_meta.get("original_source_provenance"))
 
     sid = str(
         ep.get("physical_specimen_id")
@@ -202,15 +218,16 @@ def _extract_specimen_record(ep: Mapping[str, Any], *, fallback_domain: str = ""
     if not cls:
         return None, True
 
-    dom = str(
+    raw_dom = str(
         ep.get("domain")
         or ep.get("bakery_id")
         or ep.get("collector_id")
         or ep.get("device_id")
         or ep.get("glove_id")
         or fallback_domain
-        or "default"
+        or ""
     ).strip().lower()
+    dom = raw_dom if is_real_domain(raw_dom) else ""
 
     raw_hashes = ep.get("content_hashes")
     hashes: Tuple[str, ...]
@@ -230,6 +247,7 @@ def _extract_specimen_record(ep: Mapping[str, Any], *, fallback_domain: str = ""
             content_hashes=hashes,
             split=split,
             provenance=norm_prov,
+            original_source_provenance=orig_prov,
         ),
         False,
     )
@@ -319,7 +337,25 @@ def scan_shifts_dir(shifts_dir: Path | str) -> Tuple[List[EligibleSpecimenRecord
         records.extend(recs)
         integrity_failures += fails
 
-    return records, integrity_failures
+    # Detect per-specimen label/split conflicts (scan-order-invariant) and exclude
+    # holdout/test evaluation splits from returned training-eligible records.
+    grouped: Dict[str, List[EligibleSpecimenRecord]] = {}
+    for rec in records:
+        grouped.setdefault(rec.specimen_id, []).append(rec)
+
+    filtered_records: List[EligibleSpecimenRecord] = []
+    for sid in sorted(grouped.keys()):
+        group = grouped[sid]
+        labels = {r.class_label.strip().lower() for r in group if r.class_label.strip()}
+        splits = {(r.split.strip().lower() or "train") for r in group}
+        if len(labels) > 1 or len(splits) > 1:
+            integrity_failures += 1
+            continue
+        if any(sp in EXCLUDED_EVAL_SPLITS for sp in splits):
+            continue
+        filtered_records.extend(group)
+
+    return filtered_records, integrity_failures
 
 
 def build_candidate_trainer_env(
@@ -329,6 +365,7 @@ def build_candidate_trainer_env(
     metrics_out: Path,
     shifts_dir: Path,
     state_dir: Path,
+    eligible_specimens_path: Optional[Path] = None,
     base_env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, str]:
     """Construct subprocess environment preserving worker protections while authorizing candidate training."""
@@ -348,7 +385,25 @@ def build_candidate_trainer_env(
     env["PAXINI_CLP_SHIFTS_DIR"] = str(shifts_dir)
     env["PAXINI_CLP_STATE_DIR"] = str(state_dir)
     env["PAXINI_CLP_STAGING"] = "1" if job.staging else "0"
+    env["PAXINI_CLP_EXCLUDED_SPLITS"] = ",".join(sorted(EXCLUDED_EVAL_SPLITS))
+    if eligible_specimens_path is not None:
+        env["PAXINI_CLP_ELIGIBLE_SPECIMENS_PATH"] = str(eligible_specimens_path)
     return env
+
+
+def _split_command_argv(cmd: str, *, posix: Optional[bool] = None) -> List[str]:
+    """Split a command string into argv preserving Windows drive backslashes."""
+    use_posix = (os.name != "nt") if posix is None else bool(posix)
+    parts = shlex.split(cmd, posix=use_posix)
+    if use_posix:
+        return parts
+    cleaned: List[str] = []
+    for part in parts:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in ('"', "'"):
+            cleaned.append(part[1:-1])
+        else:
+            cleaned.append(part)
+    return cleaned
 
 
 def execute_trainer_command(
@@ -365,7 +420,20 @@ def execute_trainer_command(
     output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = Path(job.checkpoint_path) if job.checkpoint_path else (output_dir / "checkpoint.pt")
     metrics_out = output_dir / "metrics.json"
+    eligible_specimens_path = output_dir / "eligible_specimens.json"
     log_path = output_dir / "trainer.log"
+
+    # Persist the strictly filtered eligible specimen allowlist (excludes holdout/test & non-physical)
+    atomic_write_json(
+        eligible_specimens_path,
+        {
+            "run_id": job.run_id,
+            "hf_revision": job.hf_revision,
+            "dataset_fingerprint": job.dataset_fingerprint,
+            "excluded_splits": sorted(EXCLUDED_EVAL_SPLITS),
+            "specimen_ids": list(job.specimen_ids),
+        },
+    )
 
     fmt_values = {
         "run_id": job.run_id,
@@ -375,6 +443,7 @@ def execute_trainer_command(
         "checkpoint_path": str(checkpoint_path),
         "output_dir": str(output_dir),
         "metrics_out": str(metrics_out),
+        "eligible_specimens_path": str(eligible_specimens_path),
         "state_dir": str(state_dir),
         "shifts_dir": str(shifts_dir),
     }
@@ -383,13 +452,14 @@ def execute_trainer_command(
     except KeyError as exc:
         raise ValueError(f"Unknown placeholder in --trainer-cmd: {exc}") from exc
 
-    argv = shlex.split(rendered_cmd)
+    argv = _split_command_argv(rendered_cmd)
     env = build_candidate_trainer_env(
         job,
         output_dir=output_dir,
         metrics_out=metrics_out,
         shifts_dir=shifts_dir,
         state_dir=state_dir,
+        eligible_specimens_path=eligible_specimens_path,
     )
 
     t0 = time.monotonic()
@@ -457,7 +527,7 @@ def run_clp_tick(
         staging=staging,
     )
     eff_state.mkdir(parents=True, exist_ok=True)
-    loop_lock_path = eff_state / ("clp_loop_staging.lock" if staging else "clp_loop.lock")
+    loop_lock_path = eff_state / "clp_loop.lock"
 
     if trainer_cmd is not None:
         validate_trainer_command(trainer_cmd)
@@ -534,17 +604,22 @@ def run_clp_tick(
                     if not claimed.checkpoint_path:
                         ckpt_path = eff_state / "candidates" / claimed.run_id / "checkpoint.pt"
                         claimed = queue.update_job(claimed.run_id, checkpoint_path=str(ckpt_path))
-                    if trainer_runner is not None:
-                        rc, metrics, err_msg = trainer_runner(claimed, eff_state, Path(shifts_dir))
-                    else:
-                        assert trainer_cmd is not None
-                        rc, metrics, err_msg = execute_trainer_command(
-                            trainer_cmd,
-                            claimed,
-                            state_dir=eff_state,
-                            shifts_dir=Path(shifts_dir),
-                            timeout_s=train_timeout_s,
-                        )
+                    try:
+                        if trainer_runner is not None:
+                            rc, metrics, err_msg = trainer_runner(claimed, eff_state, Path(shifts_dir))
+                        else:
+                            assert trainer_cmd is not None
+                            rc, metrics, err_msg = execute_trainer_command(
+                                trainer_cmd,
+                                claimed,
+                                state_dir=eff_state,
+                                shifts_dir=Path(shifts_dir),
+                                timeout_s=train_timeout_s,
+                            )
+                    except Exception as exc:
+                        rc = 1
+                        metrics = {"champion_promoted": False}
+                        err_msg = f"trainer_exception:{type(exc).__name__}:{exc}"
 
                     if rc == 0:
                         executed_job = queue.update_job(

@@ -2,7 +2,8 @@
 deterministic trigger evaluator, crash/disconnect recovery, and YC §11-12 dashboard writer.
 
 Design guarantees:
-- Atomic persistence (`temp + flush + fsync + os.replace`) protected by POSIX `fcntl.flock`.
+- Atomic persistence (`temp + flush + fsync + os.replace`) protected by cross-platform file locking
+  (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows).
 - Exact 40-char hexadecimal HF dataset commit SHA pinning (rejects literal `'main'` or branches).
 - Deterministic dataset fingerprinting invariant to duplicate uploads, archive order, and timestamps.
 - Strict trigger gating: minimum new independent physical specimens, class/domain coverage,
@@ -19,7 +20,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-import fcntl
+import errno
 import hashlib
 import json
 import os
@@ -28,7 +29,24 @@ import re
 import secrets
 import shutil
 import subprocess
+import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+
+from paxini_grip.episode_qc import (
+    SourceProvenance,
+    is_production_eligible_provenance,
+    normalize_source_provenance,
+)
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 CLP_QUEUE_SCHEMA = "paxini_clp_queue_v1"
 CLP_DASHBOARD_SCHEMA = "paxini_clp_dashboard_v1"
@@ -46,13 +64,35 @@ class JobState(str, Enum):
     COMPLETED = "COMPLETED"
     FAILED_RETRYABLE = "FAILED_RETRYABLE"
     REJECTED = "REJECTED"
+    SUPERSEDED = "SUPERSEDED"
 
 
 VALID_JOB_STATES: Tuple[str, ...] = tuple(s.value for s in JobState)
 ACTIVE_OR_QUEUED_STATES: frozenset[str] = frozenset(
     {JobState.PENDING.value, JobState.RUNNING.value, JobState.WAITING_FOR_GPU.value}
 )
-TERMINAL_STATES: frozenset[str] = frozenset({JobState.COMPLETED.value, JobState.REJECTED.value})
+TERMINAL_STATES: frozenset[str] = frozenset(
+    {JobState.COMPLETED.value, JobState.REJECTED.value, JobState.SUPERSEDED.value}
+)
+
+EXCLUDED_EVAL_SPLITS: frozenset[str] = frozenset(
+    {
+        "holdout",
+        "test",
+        "locked_final_evaluation",
+        "untouched_final_holdout",
+    }
+)
+DEV_VAL_SPLITS: frozenset[str] = frozenset({"dev_val", "val", "validation", "dev"})
+PLACEHOLDER_DOMAINS: frozenset[str] = frozenset(
+    {"", "default", "unknown", "none", "null", "n/a", "na", "unassigned"}
+)
+
+
+def is_real_domain(domain: Optional[str]) -> bool:
+    """Return True only when ``domain`` identifies a real domain/bakery/collector."""
+    norm = str(domain or "").strip().lower()
+    return norm not in PLACEHOLDER_DOMAINS
 
 
 class ComputeTarget(str, Enum):
@@ -148,22 +188,101 @@ def atomic_write_json(path: Path | str, payload: Any) -> Path:
     return target
 
 
+_MSVCRT_LOCK_CONTENTION_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EDEADLK", None),
+        getattr(errno, "EDEADLOCK", None),
+    )
+    if e is not None
+)
+_WIN_LOCK_CONTENTION_WINERRORS = frozenset({32, 33})
+
+
+def _is_msvcrt_lock_contention(exc: OSError) -> bool:
+    if isinstance(exc, (PermissionError, BlockingIOError)):
+        return True
+    if exc.errno in _MSVCRT_LOCK_CONTENTION_ERRNOS:
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if winerr in _WIN_LOCK_CONTENTION_WINERRORS:
+        return True
+    return False
+
+
+def _acquire_msvcrt_lock(
+    fd: int,
+    lock_path: Path,
+    *,
+    blocking: bool,
+    timeout_s: float,
+) -> None:
+    assert msvcrt is not None
+    deadline = time.monotonic() + max(float(timeout_s), 0.0)
+    sleep_s = 0.005
+    while True:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            if not _is_msvcrt_lock_contention(exc):
+                raise
+            if not blocking:
+                raise BlockingIOError(errno.EAGAIN, f"Lock already held: {lock_path}") from exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"Timed out after {timeout_s}s waiting for file lock: {lock_path}"
+                ) from exc
+            time.sleep(min(sleep_s, remaining))
+            sleep_s = min(sleep_s * 1.5, 0.05)
+
+
 @contextmanager
-def file_lock(lock_path: Path | str, *, blocking: bool = True) -> Iterator[int]:
-    """Acquire an exclusive POSIX ``fcntl.flock`` lock on ``lock_path``."""
+def file_lock(
+    lock_path: Path | str,
+    *,
+    blocking: bool = True,
+    timeout_s: float = 30.0,
+) -> Iterator[int]:
+    """Acquire an exclusive cross-platform file lock on ``lock_path``.
+
+    Uses POSIX ``fcntl.flock`` when available and falls back to Windows
+    ``msvcrt.locking`` (with a bounded retry/timeout loop for ``blocking=True``,
+    ``BlockingIOError`` on contention when ``blocking=False``, and ``LK_UNLCK``
+    release in ``finally``).
+    """
     lp = Path(lock_path)
     lp.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o640)
-    flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
     try:
-        fcntl.flock(fd, flags)
-        try:
-            yield fd
-        finally:
+        if fcntl is not None:
+            flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+            fcntl.flock(fd, flags)
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+                yield fd
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        elif msvcrt is not None:
+            _acquire_msvcrt_lock(fd, lp, blocking=blocking, timeout_s=timeout_s)
+            try:
+                yield fd
+            finally:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            raise RuntimeError(
+                "No supported file locking backend available (neither fcntl nor msvcrt)"
+            )
     finally:
         os.close(fd)
 
@@ -186,92 +305,125 @@ class EligibleSpecimenRecord:
     domain: str
     content_hashes: Tuple[str, ...] = ()
     split: str = "train"
-    provenance: str = "physical"
+    provenance: str = SourceProvenance.ORIGINAL_PHYSICAL.value
+    original_source_provenance: Optional[str] = None
 
     def canonical_tuple(self) -> Tuple[str, str, str, Tuple[str, ...], str, str]:
+        norm_dom = self.domain.strip().lower()
         return (
             self.specimen_id.strip(),
             self.class_label.strip().lower(),
-            self.domain.strip().lower(),
+            norm_dom if is_real_domain(norm_dom) else "",
             tuple(sorted({str(h).strip().lower() for h in self.content_hashes if str(h).strip()})),
             self.split.strip().lower() or "train",
-            self.provenance.strip().lower() or "physical",
+            normalize_source_provenance(self.provenance) or "",
         )
+
+
+def _coerce_specimen_record(
+    item: EligibleSpecimenRecord | Mapping[str, Any],
+) -> EligibleSpecimenRecord:
+    if isinstance(item, EligibleSpecimenRecord):
+        return item
+    if isinstance(item, Mapping):
+        sid = str(item.get("specimen_id") or item.get("physical_specimen_id") or "").strip()
+        cls = str(item.get("class_label") or item.get("label") or "").strip().lower()
+        raw_dom = str(
+            item.get("domain") or item.get("bakery_id") or item.get("collector_id") or ""
+        ).strip().lower()
+        dom = raw_dom if is_real_domain(raw_dom) else ""
+        raw_hashes = item.get("content_hashes")
+        if raw_hashes is None:
+            single = item.get("raw_tactile_sha256") or item.get("content_sha256") or ""
+            hashes = (str(single),) if str(single).strip() else ()
+        elif isinstance(raw_hashes, (list, tuple, set, frozenset)):
+            hashes = tuple(str(h) for h in raw_hashes if str(h).strip())
+        else:
+            hashes = (str(raw_hashes),) if str(raw_hashes).strip() else ()
+        split = str(item.get("split") or item.get("split_tag") or "train").strip().lower() or "train"
+        raw_prov = item.get("source_provenance")
+        if raw_prov is None:
+            raw_prov = item.get("provenance")
+        prov = normalize_source_provenance(raw_prov) or ""
+        orig_prov = normalize_source_provenance(item.get("original_source_provenance"))
+        return EligibleSpecimenRecord(
+            specimen_id=sid,
+            class_label=cls,
+            domain=dom,
+            content_hashes=hashes,
+            split=split,
+            provenance=prov,
+            original_source_provenance=orig_prov,
+        )
+    raise TypeError(f"Unsupported specimen record type: {type(item)!r}")
+
+
+def _record_is_production_eligible_provenance(rec: EligibleSpecimenRecord) -> bool:
+    meta: Dict[str, Any] = {"source_provenance": rec.provenance or None}
+    if rec.original_source_provenance is not None:
+        meta["original_source_provenance"] = rec.original_source_provenance
+    eligible, _reason = is_production_eligible_provenance(meta)
+    return eligible
 
 
 def compute_dataset_fingerprint(
     specimens: Sequence[EligibleSpecimenRecord | Mapping[str, Any]],
 ) -> str:
-    """Compute a deterministic SHA-256 fingerprint over canonical eligible specimen content.
+    """Compute a deterministic, scan-order-invariant SHA-256 fingerprint over eligible specimens.
 
     Invariant to:
     - duplicate specimen/episode uploads
-    - archive/file ordering
+    - archive/file/record ordering (even when duplicate records carry differing fields)
     - upload timestamps, sync timestamps, file mtimes, and archive paths
+    - excluded holdout/test evaluation splits (never hashed into training fingerprints)
     """
-    canonical_rows: Set[Tuple[str, str, str, Tuple[str, ...], str, str]] = set()
+    by_specimen: Dict[str, Dict[str, Set[str]]] = {}
+    excluded_sids: Set[str] = set()
     for item in specimens:
-        if isinstance(item, EligibleSpecimenRecord):
-            rec = item
-        elif isinstance(item, Mapping):
-            sid = str(item.get("specimen_id") or item.get("physical_specimen_id") or "").strip()
-            cls = str(item.get("class_label") or item.get("label") or "").strip()
-            dom = str(item.get("domain") or item.get("bakery_id") or item.get("collector_id") or "default").strip()
-            raw_hashes = item.get("content_hashes")
-            if raw_hashes is None:
-                single = item.get("raw_tactile_sha256") or item.get("content_sha256") or ""
-                hashes = (str(single),) if str(single).strip() else ()
-            elif isinstance(raw_hashes, (list, tuple, set, frozenset)):
-                hashes = tuple(str(h) for h in raw_hashes if str(h).strip())
-            else:
-                hashes = (str(raw_hashes),) if str(raw_hashes).strip() else ()
-            split = str(item.get("split") or "train").strip()
-            prov = str(item.get("provenance") or "physical").strip()
-            rec = EligibleSpecimenRecord(
-                specimen_id=sid,
-                class_label=cls,
-                domain=dom,
-                content_hashes=hashes,
-                split=split,
-                provenance=prov,
-            )
-        else:
-            raise TypeError(f"Unsupported specimen record type: {type(item)!r}")
-        if not rec.specimen_id:
+        rec = _coerce_specimen_record(item)
+        sid, cls, dom, hashes, split, prov = rec.canonical_tuple()
+        if not sid:
             continue
-        canonical_rows.add(rec.canonical_tuple())
-
-    # Merge duplicate specimen_id rows deterministically (union of content_hashes)
-    by_specimen: Dict[str, Dict[str, Any]] = {}
-    for sid, cls, dom, hashes, split, prov in sorted(canonical_rows):
+        if split in EXCLUDED_EVAL_SPLITS:
+            excluded_sids.add(sid)
+            continue
         entry = by_specimen.setdefault(
             sid,
             {
-                "specimen_id": sid,
-                "class_label": cls,
-                "domain": dom,
+                "class_labels": set(),
+                "domains": set(),
                 "content_hashes": set(),
-                "split": split,
-                "provenance": prov,
+                "splits": set(),
+                "provenances": set(),
             },
         )
+        if cls:
+            entry["class_labels"].add(cls)
+        if is_real_domain(dom):
+            entry["domains"].add(dom)
         entry["content_hashes"].update(hashes)
-        if not entry["class_label"] and cls:
-            entry["class_label"] = cls
-        if entry["domain"] in ("", "default") and dom not in ("", "default"):
-            entry["domain"] = dom
+        if split:
+            entry["splits"].add(split)
+        if prov:
+            entry["provenances"].add(prov)
 
     h = hashlib.sha256()
     h.update(b"paxini_clp_dataset_fp_v1\n")
     for sid in sorted(by_specimen.keys()):
+        if sid in excluded_sids:
+            continue
         row = by_specimen[sid]
+        labels_sorted = sorted(row["class_labels"])
+        domains_sorted = sorted(row["domains"])
+        splits_sorted = sorted(row["splits"])
+        provs_sorted = sorted(row["provenances"])
         normalized = {
-            "specimen_id": row["specimen_id"],
-            "class_label": row["class_label"],
-            "domain": row["domain"],
+            "specimen_id": sid,
+            "class_label": labels_sorted[0] if len(labels_sorted) == 1 else labels_sorted,
+            "domain": domains_sorted[0] if len(domains_sorted) == 1 else domains_sorted,
             "content_hashes": sorted(row["content_hashes"]),
-            "split": row["split"],
-            "provenance": row["provenance"],
+            "split": splits_sorted[0] if len(splits_sorted) == 1 else splits_sorted,
+            "provenance": provs_sorted[0] if len(provs_sorted) == 1 else provs_sorted,
         }
         h.update(json.dumps(normalized, separators=(",", ":"), sort_keys=True).encode("utf-8"))
         h.update(b"\n")
@@ -351,54 +503,53 @@ def evaluate_training_trigger(
     trained_set = {str(s).strip() for s in trained_specimen_ids if str(s).strip()}
     known_fp_set = {str(fp).strip().lower() for fp in known_fingerprints if str(fp).strip()}
 
-    # Deduplicate by physical specimen_id and enforce physical provenance
-    unique_specimens: Dict[str, EligibleSpecimenRecord] = {}
+    # Group production-eligible physical records by specimen_id (scan-order-invariant).
+    # Detect conflicting labels or splits as integrity failures and strictly exclude
+    # holdout/test evaluation splits from training eligibility.
+    grouped: Dict[str, List[EligibleSpecimenRecord]] = {}
     for item in specimens:
-        if isinstance(item, EligibleSpecimenRecord):
-            rec = item
-        elif isinstance(item, Mapping):
-            sid = str(item.get("specimen_id") or item.get("physical_specimen_id") or "").strip()
-            cls = str(item.get("class_label") or item.get("label") or "").strip().lower()
-            dom = str(item.get("domain") or item.get("bakery_id") or item.get("collector_id") or "").strip().lower()
-            raw_hashes = item.get("content_hashes")
-            if raw_hashes is None:
-                single = item.get("raw_tactile_sha256") or item.get("content_sha256") or ""
-                hashes = (str(single),) if str(single).strip() else ()
-            elif isinstance(raw_hashes, (list, tuple, set, frozenset)):
-                hashes = tuple(str(h) for h in raw_hashes if str(h).strip())
-            else:
-                hashes = (str(raw_hashes),) if str(raw_hashes).strip() else ()
-            split = str(item.get("split") or "train").strip().lower() or "train"
-            prov = str(item.get("provenance") or "physical").strip().lower() or "physical"
-            rec = EligibleSpecimenRecord(
-                specimen_id=sid,
-                class_label=cls,
-                domain=dom,
-                content_hashes=hashes,
-                split=split,
-                provenance=prov,
-            )
-        else:
-            raise TypeError(f"Unsupported specimen record type: {type(item)!r}")
-
+        rec = _coerce_specimen_record(item)
         if not rec.specimen_id:
             continue
-        if rec.provenance not in ("physical", "production_physical", "real_physical", "worker_physical"):
+        if not _record_is_production_eligible_provenance(rec):
+            continue
+        grouped.setdefault(rec.specimen_id, []).append(rec)
+
+    conflict_integrity_failures = 0
+    unique_specimens: Dict[str, EligibleSpecimenRecord] = {}
+    for sid in sorted(grouped.keys()):
+        recs = grouped[sid]
+        labels = sorted({r.class_label.strip().lower() for r in recs if r.class_label.strip()})
+        splits = sorted({(r.split.strip().lower() or "train") for r in recs})
+        real_domains = sorted({r.domain.strip().lower() for r in recs if is_real_domain(r.domain)})
+        merged_hashes = tuple(
+            sorted({h.strip().lower() for r in recs for h in r.content_hashes if h.strip()})
+        )
+        provs = sorted({(normalize_source_provenance(r.provenance) or "") for r in recs if r.provenance})
+
+        has_label_conflict = len(labels) > 1
+        has_split_conflict = len(splits) > 1
+        if has_label_conflict or has_split_conflict:
+            conflict_integrity_failures += 1
             continue
 
-        prev = unique_specimens.get(rec.specimen_id)
-        if prev is None:
-            unique_specimens[rec.specimen_id] = rec
-        else:
-            merged_hashes = tuple(sorted(set(prev.content_hashes) | set(rec.content_hashes)))
-            unique_specimens[rec.specimen_id] = EligibleSpecimenRecord(
-                specimen_id=prev.specimen_id,
-                class_label=prev.class_label or rec.class_label,
-                domain=prev.domain or rec.domain,
-                content_hashes=merged_hashes,
-                split=prev.split if prev.split != "train" else rec.split,
-                provenance=prev.provenance,
-            )
+        eff_split = splits[0] if splits else "train"
+        if eff_split in EXCLUDED_EVAL_SPLITS:
+            continue
+
+        eff_label = labels[0] if labels else ""
+        eff_domain = real_domains[0] if real_domains else ""
+        eff_prov = provs[0] if provs else SourceProvenance.ORIGINAL_PHYSICAL.value
+        unique_specimens[sid] = EligibleSpecimenRecord(
+            specimen_id=sid,
+            class_label=eff_label,
+            domain=eff_domain,
+            content_hashes=merged_hashes,
+            split=eff_split,
+            provenance=eff_prov,
+        )
+
+    eff_integrity_failures = int(integrity_failures) + conflict_integrity_failures
 
     fp = (
         str(dataset_fingerprint).strip().lower()
@@ -415,21 +566,20 @@ def evaluate_training_trigger(
     for rec in unique_specimens.values():
         if rec.class_label:
             class_counts[rec.class_label] = class_counts.get(rec.class_label, 0) + 1
-        if rec.domain:
+        if is_real_domain(rec.domain):
             domain_counts[rec.domain] = domain_counts.get(rec.domain, 0) + 1
-        if rec.split in ("dev_val", "val", "validation", "dev"):
+        if rec.split in DEV_VAL_SPLITS:
             explicit_dev_val += 1
 
+    # Never fabricate dev-val specimens when none are explicitly tagged.
     if dev_val_specimens is not None:
         eff_dev_val = int(dev_val_specimens)
-    elif explicit_dev_val > 0:
-        eff_dev_val = explicit_dev_val
     else:
-        eff_dev_val = int(len(all_ids) * float(cfg.dev_val_fraction))
+        eff_dev_val = explicit_dev_val
 
     reasons: List[str] = []
-    if int(integrity_failures) > 0:
-        reasons.append(f"integrity_failures:{int(integrity_failures)}")
+    if eff_integrity_failures > 0:
+        reasons.append(f"integrity_failures:{eff_integrity_failures}")
 
     is_duplicate = bool(fp and fp in known_fp_set)
     if is_duplicate:
@@ -469,7 +619,7 @@ def evaluate_training_trigger(
         class_counts=dict(sorted(class_counts.items())),
         domain_counts=dict(sorted(domain_counts.items())),
         dev_val_specimens=eff_dev_val,
-        integrity_failures=int(integrity_failures),
+        integrity_failures=eff_integrity_failures,
         duplicate_fingerprint=is_duplicate,
         thresholds={
             "min_new_specimens": int(cfg.min_new_specimens),
@@ -627,9 +777,13 @@ def probe_compute_environment(
         eff_mps = bool(mps_available)
 
     if load_avg_1m is None:
-        try:
-            eff_load = float(os.getloadavg()[0])
-        except OSError:
+        getloadavg = getattr(os, "getloadavg", None)
+        if getloadavg is not None:
+            try:
+                eff_load = float(getloadavg()[0])
+            except OSError:
+                eff_load = 0.0
+        else:
             eff_load = 0.0
     else:
         eff_load = float(load_avg_1m)
@@ -811,8 +965,42 @@ def make_run_id(dataset_fingerprint: str, *, staging: bool = False, now: Optiona
 def _pid_is_alive(pid: Optional[int]) -> bool:
     if pid is None or pid <= 0:
         return False
+    pid_int = int(pid)
+    if os.name == "nt":
+        if pid_int == os.getpid():
+            return True
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            process_query_limited_info = 0x1000
+            still_active = 259
+            error_access_denied = 5
+
+            handle = kernel32.OpenProcess(process_query_limited_info, False, pid_int)
+            if not handle:
+                return ctypes.get_last_error() == error_access_denied
+            try:
+                exit_code = ctypes.c_uint32()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == still_active
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
-        os.kill(int(pid), 0)
+        os.kill(pid_int, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -830,8 +1018,8 @@ class CLPQueue:
         self.staging = bool(staging)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.queue_path = self.state_dir / "clp_queue.json"
-        lock_name = "clp_queue_staging.lock" if self.staging else "clp_queue.lock"
-        self.lock_path = self.state_dir / lock_name
+        # Single canonical lock file tied 1:1 to self.queue_path regardless of staging flag.
+        self.lock_path = self.queue_path.with_suffix(".lock")
 
     def _default_doc(self) -> Dict[str, Any]:
         return {
@@ -881,8 +1069,8 @@ class CLPQueue:
                 return job
         return None
 
-    def known_fingerprints(self, *, include_failed: bool = False) -> Set[str]:
-        """Return dataset fingerprints already completed or active/queued (never duplicate-retrain)."""
+    def known_fingerprints(self, *, include_failed: bool = True) -> Set[str]:
+        """Return dataset fingerprints already active, completed, failed, rejected, or superseded."""
         doc = self.load_document()
         out: Set[str] = set()
         allowed = {
@@ -890,9 +1078,11 @@ class CLPQueue:
             JobState.PENDING.value,
             JobState.RUNNING.value,
             JobState.WAITING_FOR_GPU.value,
+            JobState.SUPERSEDED.value,
         }
         if include_failed:
             allowed.add(JobState.FAILED_RETRYABLE.value)
+            allowed.add(JobState.REJECTED.value)
         for j in doc.get("jobs", []):
             if str(j.get("state")) in allowed:
                 fp = str(j.get("dataset_fingerprint") or "").strip().lower()
@@ -937,6 +1127,9 @@ class CLPQueue:
                 JobState.RUNNING.value,
                 JobState.WAITING_FOR_GPU.value,
                 JobState.COMPLETED.value,
+                JobState.FAILED_RETRYABLE.value,
+                JobState.REJECTED.value,
+                JobState.SUPERSEDED.value,
             }
             for raw in doc["jobs"]:
                 if (
@@ -946,6 +1139,8 @@ class CLPQueue:
                     return CLPJob.from_dict(raw), False
 
             now = utc_now_iso()
+            norm_sids = sorted({str(s).strip() for s in specimen_ids if str(s).strip()})
+            new_sid_set = set(norm_sids)
             job = CLPJob(
                 run_id=run_id or make_run_id(norm_fp, staging=self.staging),
                 state=initial_state,
@@ -963,9 +1158,30 @@ class CLPQueue:
                 max_retries=max_retries,
                 escalation_required=bool(escalation_required),
                 staging=self.staging,
-                specimen_ids=sorted({str(s).strip() for s in specimen_ids if str(s).strip()}),
+                specimen_ids=norm_sids,
                 trigger_summary=dict(trigger_summary or {}),
             )
+
+            # Prevent unbounded queue growth: if a newer superset fingerprint arrives while
+            # older PENDING / WAITING_FOR_GPU jobs are still queued, supersede them cleanly.
+            if new_sid_set:
+                for raw in doc["jobs"]:
+                    if str(raw.get("state")) not in (
+                        JobState.PENDING.value,
+                        JobState.WAITING_FOR_GPU.value,
+                    ):
+                        continue
+                    old_sids = {
+                        str(s).strip() for s in (raw.get("specimen_ids") or []) if str(s).strip()
+                    }
+                    if old_sids and old_sids.issubset(new_sid_set):
+                        raw["state"] = JobState.SUPERSEDED.value
+                        raw["completed_at"] = now
+                        raw["updated_at"] = now
+                        raw["escalation_required"] = False
+                        raw["worker_pid"] = None
+                        raw["last_error"] = f"superseded_by:{job.run_id}"
+
             doc["jobs"].append(job.to_dict())
             self._write_unlocked(doc)
             return job, True
@@ -1103,22 +1319,35 @@ class CLPQueue:
                     reason_parts.append(f"dead_worker_pid_{job.worker_pid}")
                 recovery_reason = "recovered_from_running:" + ",".join(reason_parts)
 
-                # Deterministic target recovery state preserving run_id and checkpoint_path
-                if job.compute_target == ComputeTarget.COLAB_GPU.value:
-                    target_state = JobState.WAITING_FOR_GPU.value
-                    esc = True if (compute_decision and compute_decision.escalation_required) else False
-                elif compute_decision is not None and compute_decision.job_state_hint == JobState.WAITING_FOR_GPU.value:
-                    target_state = JobState.WAITING_FOR_GPU.value
-                    esc = bool(compute_decision.escalation_required)
-                else:
-                    target_state = JobState.PENDING.value
-                    esc = False
-
-                job.state = target_state
                 job.retry_count += 1
-                job.last_error = recovery_reason
+                exhausted = job.retry_count >= job.max_retries
+                if exhausted:
+                    job.state = JobState.REJECTED.value
+                    job.completed_at = now_iso
+                    job.last_error = (
+                        f"{recovery_reason};max_retries_exhausted({job.retry_count}/{job.max_retries})"
+                    )
+                    job.escalation_required = False
+                    doc["consecutive_failures"] = int(doc.get("consecutive_failures", 0)) + 1
+                else:
+                    # Deterministic target recovery state preserving run_id and checkpoint_path
+                    if job.compute_target == ComputeTarget.COLAB_GPU.value:
+                        target_state = JobState.WAITING_FOR_GPU.value
+                        esc = True if (compute_decision and compute_decision.escalation_required) else False
+                    elif (
+                        compute_decision is not None
+                        and compute_decision.job_state_hint == JobState.WAITING_FOR_GPU.value
+                    ):
+                        target_state = JobState.WAITING_FOR_GPU.value
+                        esc = bool(compute_decision.escalation_required)
+                    else:
+                        target_state = JobState.PENDING.value
+                        esc = False
+                    job.state = target_state
+                    job.last_error = recovery_reason
+                    job.escalation_required = esc
+
                 job.worker_pid = None
-                job.escalation_required = esc
                 job.updated_at = now_iso
                 status = dict(job.gpu_runtime_status or {})
                 status["last_recovery_reason"] = recovery_reason
@@ -1162,20 +1391,36 @@ class CLPQueue:
             if any(j.state == JobState.RUNNING.value for j in jobs):
                 return None
 
+            now = utc_now_iso()
+            exhausted_changed = False
             candidate_idx: Optional[int] = None
             for idx, job in enumerate(jobs):
-                if job.state in (JobState.PENDING.value, JobState.WAITING_FOR_GPU.value):
-                    candidate_idx = idx
-                    break
-                if job.state == JobState.FAILED_RETRYABLE.value and job.retry_count < job.max_retries:
+                if job.state in (
+                    JobState.PENDING.value,
+                    JobState.WAITING_FOR_GPU.value,
+                    JobState.FAILED_RETRYABLE.value,
+                ):
+                    if job.retry_count >= job.max_retries:
+                        job.state = JobState.REJECTED.value
+                        job.completed_at = job.completed_at or now
+                        job.worker_pid = None
+                        job.escalation_required = False
+                        job.updated_at = now
+                        if not job.last_error:
+                            job.last_error = f"max_retries_exhausted({job.retry_count}/{job.max_retries})"
+                        doc["jobs"][idx] = job.to_dict()
+                        doc["consecutive_failures"] = int(doc.get("consecutive_failures", 0)) + 1
+                        exhausted_changed = True
+                        continue
                     candidate_idx = idx
                     break
 
             if candidate_idx is None:
+                if exhausted_changed:
+                    self._write_unlocked(doc)
                 return None
 
             job = jobs[candidate_idx]
-            now = utc_now_iso()
 
             if routing.job_state_hint == JobState.WAITING_FOR_GPU.value:
                 job.state = JobState.WAITING_FOR_GPU.value
