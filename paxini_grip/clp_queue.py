@@ -977,6 +977,7 @@ class CLPJob:
     train_dev_val_fingerprint: Optional[str] = None
     prospective_archives: List[str] = field(default_factory=list)
     archive_sha256s: Dict[str, str] = field(default_factory=dict)
+    archive_hf_paths: Dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.state not in VALID_JOB_STATES:
@@ -1027,6 +1028,7 @@ class CLPJob:
             ),
             prospective_archives=[str(a) for a in (data.get("prospective_archives") or [])],
             archive_sha256s={str(k): str(v) for k, v in (data.get("archive_sha256s") or {}).items()},
+            archive_hf_paths={str(k): str(v) for k, v in (data.get("archive_hf_paths") or {}).items()},
         )
 
 
@@ -1193,6 +1195,7 @@ class CLPQueue:
         train_dev_val_fingerprint: Optional[str] = None,
         prospective_archives: Sequence[str] = (),
         archive_sha256s: Optional[Mapping[str, str]] = None,
+        archive_hf_paths: Optional[Mapping[str, str]] = None,
     ) -> Tuple[CLPJob, bool]:
         """Atomically enqueue a new job unless an active/completed job already owns `dataset_fingerprint`.
 
@@ -1263,6 +1266,11 @@ class CLPQueue:
                 archive_sha256s={
                     str(k): str(v).strip().lower()
                     for k, v in (archive_sha256s or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
+                archive_hf_paths={
+                    str(k): str(v).strip().replace("\\", "/")
+                    for k, v in (archive_hf_paths or {}).items()
                     if str(k).strip() and str(v).strip()
                 },
             )

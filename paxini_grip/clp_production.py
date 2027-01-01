@@ -16,6 +16,9 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 
 from paxini_grip.clp_evaluator import (
@@ -33,6 +36,7 @@ from paxini_grip.clp_queue import (
     EXCLUDED_EVAL_SPLITS,
     EligibleSpecimenRecord,
     JobState,
+    TERMINAL_STATES,
     TriggerConfig,
     TriggerEvaluation,
     atomic_write_json,
@@ -141,6 +145,336 @@ _LEGACY_BASELINE_FILENAMES: frozenset[str] = frozenset(
         "baseline.zip",
     }
 )
+
+_FORBIDDEN_HIST_EVAL_CACHE: Dict[str, Tuple[frozenset[str], frozenset[str], frozenset[str]]] = {}
+
+
+class HFArchiveResolutionError(RuntimeError):
+    """Raised when a job's archive cannot be resolved on Hugging Face at the frozen revision
+    by matching BOTH basename and SHA-256, or maps to a forbidden holdout/eval path.
+    """
+
+    def __init__(self, reason_code: str, detail: str = "") -> None:
+        self.reason_code = str(reason_code)
+        self.detail = str(detail)
+        msg = f"{self.reason_code}:{self.detail}" if self.detail else self.reason_code
+        super().__init__(msg)
+
+
+def load_forbidden_historical_eval_sets(
+    historical_splits: Optional[Path | str] = DEFAULT_HISTORICAL_SPLITS_PATH,
+) -> Tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return ``(specimen_ids_lower, raw_sha256s_lower, active_sha256s_lower)`` for
+    historical ``independent_val`` and ``untouched_final_holdout`` splits.
+
+    Staging and production dispatch jobs must NEVER reference these specimens or archives.
+    """
+    if historical_splits is None:
+        return frozenset(), frozenset(), frozenset()
+    p = Path(historical_splits)
+    if not p.exists() or not p.is_file():
+        return frozenset(), frozenset(), frozenset()
+    key = str(p.resolve())
+    cached = _FORBIDDEN_HIST_EVAL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    sids: Set[str] = set()
+    raw_shas: Set[str] = set()
+    act_shas: Set[str] = set()
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        splits = doc.get("splits") if isinstance(doc, Mapping) else None
+        if isinstance(splits, Mapping):
+            for split_name in ("independent_val", "untouched_final_holdout"):
+                rows = splits.get(split_name) or ()
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    sid = str(row.get("physical_specimen_id") or "").strip().lower()
+                    if sid:
+                        sids.add(sid)
+                    rsha = str(row.get("raw_tactile_sha256") or "").strip().lower()
+                    if rsha:
+                        raw_shas.add(rsha)
+                    asha = str(row.get("active_contact_tactile_sha256") or "").strip().lower()
+                    if asha:
+                        act_shas.add(asha)
+    except Exception:
+        return frozenset(), frozenset(), frozenset()
+
+    res = (frozenset(sids), frozenset(raw_shas), frozenset(act_shas))
+    _FORBIDDEN_HIST_EVAL_CACHE[key] = res
+    return res
+
+
+def _extract_next_link_url(link_header: Optional[str]) -> Optional[str]:
+    """Parse RFC 5988 ``Link: <url>; rel="next"`` pagination header from HF tree API."""
+    if not link_header:
+        return None
+    for part in str(link_header).split(","):
+        segs = [s.strip() for s in part.split(";")]
+        if len(segs) >= 2 and any(s.lower() == 'rel="next"' for s in segs[1:]):
+            url_part = segs[0]
+            if url_part.startswith("<") and url_part.endswith(">"):
+                return url_part[1:-1].strip()
+    return None
+
+
+def list_hf_dataset_tree(
+    hf_dataset: str,
+    hf_revision: str,
+    *,
+    hf_local_mirror: Optional[Path | str] = None,
+    hf_tree_lister: Optional[Callable[[str, str], Sequence[Mapping[str, Any]]]] = None,
+    timeout_s: int = 30,
+) -> List[Dict[str, Any]]:
+    """List files in a public Hugging Face dataset tree at an exact frozen 40-char revision.
+
+    Uses anonymous public API (NO token) at:
+      ``https://huggingface.co/api/datasets/<hf_dataset>/tree/<hf_revision>?recursive=true``
+    Supports ``hf_tree_lister`` injection and ``hf_local_mirror`` for offline/test runs.
+    """
+    frozen_rev = validate_hf_revision(hf_revision)
+    dataset_clean = str(hf_dataset or "").strip()
+    if not dataset_clean:
+        raise ValueError("hf_dataset cannot be empty")
+
+    if hf_tree_lister is not None:
+        raw_entries = list(hf_tree_lister(dataset_clean, frozen_rev))
+        out: List[Dict[str, Any]] = []
+        for item in raw_entries:
+            if not isinstance(item, Mapping):
+                continue
+            item_type = str(item.get("type") or "file").strip().lower()
+            if item_type not in ("file", "blob", ""):
+                continue
+            rel_p = str(item.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            if not rel_p:
+                continue
+            lfs = item.get("lfs") if isinstance(item.get("lfs"), Mapping) else {}
+            sha = str(item.get("sha256") or lfs.get("oid") or "").strip().lower()
+            if sha and not _SHA256_HEX_RE.match(sha):
+                sha = ""
+            out.append(
+                {
+                    "type": "file",
+                    "path": rel_p,
+                    "sha256": sha,
+                    "size": int(lfs.get("size") or item.get("size") or 0),
+                }
+            )
+        return out
+
+    mirror_root: Optional[Path] = None
+    if hf_local_mirror is not None:
+        mirror_root = Path(hf_local_mirror)
+    else:
+        env_mirror = os.environ.get("PAXINI_HF_LOCAL_MIRROR", "").strip()
+        if env_mirror:
+            mirror_root = Path(env_mirror)
+
+    if mirror_root is not None:
+        rev_dir = mirror_root / frozen_rev
+        scan_root = rev_dir if rev_dir.is_dir() else mirror_root
+        if not scan_root.exists():
+            return []
+        entries: List[Dict[str, Any]] = []
+        for fp in sorted(scan_root.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(scan_root).as_posix()
+            sha = _sha256_file(fp).lower()
+            size = fp.stat().st_size
+            entries.append({"type": "file", "path": rel, "sha256": sha, "size": int(size)})
+        return entries
+
+    # Public Hugging Face Hub dataset tree API (anonymous — no Authorization header / no token)
+    base_url = (
+        f"https://huggingface.co/api/datasets/{dataset_clean}/tree/{frozen_rev}"
+        "?recursive=true&expand=false"
+    )
+    entries = []
+    next_url: Optional[str] = base_url
+    visited: Set[str] = set()
+    max_pages = 50
+    while next_url and next_url not in visited and len(visited) < max_pages:
+        visited.add(next_url)
+        req = urllib.request.Request(
+            next_url,
+            headers={
+                "User-Agent": "paxini-clp-dispatch/1.0",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw_body = resp.read().decode("utf-8")
+                link_hdr = resp.headers.get("Link")
+        except urllib.error.HTTPError as exc:
+            raise HFArchiveResolutionError(
+                "hf_tree_api_http_error",
+                f"status={exc.code};dataset={dataset_clean};revision={frozen_rev[:12]}",
+            ) from exc
+        except Exception as exc:
+            raise HFArchiveResolutionError(
+                "hf_tree_api_error",
+                f"{type(exc).__name__}:{exc};dataset={dataset_clean};revision={frozen_rev[:12]}",
+            ) from exc
+
+        parsed = json.loads(raw_body or "[]")
+        if not isinstance(parsed, list):
+            raise HFArchiveResolutionError(
+                "hf_tree_api_unexpected_response",
+                f"dataset={dataset_clean};revision={frozen_rev[:12]}",
+            )
+        for item in parsed:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("type") or "").strip().lower() != "file":
+                continue
+            rel_p = str(item.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            if not rel_p:
+                continue
+            lfs = item.get("lfs") if isinstance(item.get("lfs"), Mapping) else {}
+            sha = str(item.get("sha256") or lfs.get("oid") or "").strip().lower()
+            if sha and not _SHA256_HEX_RE.match(sha):
+                sha = ""
+            entries.append(
+                {
+                    "type": "file",
+                    "path": rel_p,
+                    "sha256": sha,
+                    "size": int(lfs.get("size") or item.get("size") or 0),
+                }
+            )
+        next_url = _extract_next_link_url(link_hdr)
+    return entries
+
+
+def resolve_hf_archive_paths(
+    prospective_archives: Sequence[str],
+    archive_sha256s: Mapping[str, str],
+    *,
+    hf_dataset: str,
+    hf_revision: str,
+    hf_local_mirror: Optional[Path | str] = None,
+    hf_tree_lister: Optional[Callable[[str, str], Sequence[Mapping[str, Any]]]] = None,
+    tree_entries: Optional[Sequence[Mapping[str, Any]]] = None,
+    timeout_s: int = 30,
+) -> Dict[str, Any]:
+    """Resolve flat/local inbox archive paths to exact Hugging Face dataset paths at ``hf_revision``.
+
+    Matches EVERY archive by **both basename AND SHA-256** against the HF dataset tree at the
+    frozen 40-char revision (public API, no token). Refuses forbidden holdout/independent_val
+    paths fail-closed. Raises ``HFArchiveResolutionError`` with a clear reason if any archive
+    is absent from HF at that revision or its SHA-256 does not match.
+    """
+    frozen_rev = validate_hf_revision(hf_revision)
+    clean_archives = sorted(
+        {str(a).strip().replace("\\", "/") for a in prospective_archives if str(a).strip()}
+    )
+    if not clean_archives:
+        raise HFArchiveResolutionError("hf_no_archives_listed", f"revision={frozen_rev[:12]}")
+
+    # Validate every requested archive path & sha upfront
+    norm_shas: Dict[str, str] = {}
+    for rel_arch in clean_archives:
+        if is_forbidden_archive_rel_path(rel_arch):
+            raise HFArchiveResolutionError("hf_archive_forbidden_path", rel_arch)
+        exp_sha = str(archive_sha256s.get(rel_arch) or "").strip().lower()
+        if not exp_sha or not _SHA256_HEX_RE.match(exp_sha):
+            raise HFArchiveResolutionError("hf_archive_missing_expected_sha256", rel_arch)
+        norm_shas[rel_arch] = exp_sha
+
+    if tree_entries is None:
+        raw_tree = list_hf_dataset_tree(
+            hf_dataset,
+            frozen_rev,
+            hf_local_mirror=hf_local_mirror,
+            hf_tree_lister=hf_tree_lister,
+            timeout_s=timeout_s,
+        )
+    else:
+        raw_tree = []
+        for item in tree_entries:
+            if not isinstance(item, Mapping):
+                continue
+            item_type = str(item.get("type") or "file").strip().lower()
+            if item_type not in ("file", "blob", ""):
+                continue
+            rel_p = str(item.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            if not rel_p:
+                continue
+            lfs = item.get("lfs") if isinstance(item.get("lfs"), Mapping) else {}
+            sha = str(item.get("sha256") or lfs.get("oid") or "").strip().lower()
+            if sha and not _SHA256_HEX_RE.match(sha):
+                sha = ""
+            raw_tree.append({"type": "file", "path": rel_p, "sha256": sha})
+
+    # Index tree entries by basename (case-sensitive exact basename)
+    by_basename: Dict[str, List[Tuple[str, str]]] = {}
+    for entry in raw_tree:
+        epath = str(entry.get("path") or "").strip().replace("\\", "/").lstrip("/")
+        if not epath:
+            continue
+        bname = Path(epath).name
+        esha = str(entry.get("sha256") or "").strip().lower()
+        by_basename.setdefault(bname, []).append((epath, esha))
+
+    archive_hf_paths: Dict[str, str] = {}
+    hf_archives: List[Dict[str, str]] = []
+
+    for rel_arch in clean_archives:
+        exp_sha = norm_shas[rel_arch]
+        bname = Path(rel_arch).name
+        candidates = by_basename.get(bname) or []
+        if not candidates:
+            raise HFArchiveResolutionError(
+                "hf_archive_not_found_at_revision",
+                f"archive={rel_arch};basename={bname};revision={frozen_rev[:12]};dataset={hf_dataset}",
+            )
+
+        # Filter out forbidden holdout / independent_val / quarantine paths first
+        allowed_cands = [(p, s) for (p, s) in candidates if not is_forbidden_archive_rel_path(p)]
+        if not allowed_cands:
+            raise HFArchiveResolutionError(
+                "hf_archive_forbidden_path",
+                f"archive={rel_arch};only_matched_forbidden={[p for p, _ in candidates][:3]}",
+            )
+
+        exact_matches = sorted(p for (p, s) in allowed_cands if s and s == exp_sha)
+        if not exact_matches:
+            seen_shas = sorted({s[:16] for _, s in allowed_cands if s})
+            if seen_shas:
+                raise HFArchiveResolutionError(
+                    "hf_archive_sha256_mismatch",
+                    f"archive={rel_arch};expected={exp_sha[:16]};hf_shas={','.join(seen_shas[:3])};"
+                    f"revision={frozen_rev[:12]}",
+                )
+            raise HFArchiveResolutionError(
+                "hf_archive_missing_hf_sha256",
+                f"archive={rel_arch};candidates={[p for p, _ in allowed_cands][:3]};revision={frozen_rev[:12]}",
+            )
+
+        # Prefer exact rel_arch path if among SHA matches, otherwise deterministic sorted match
+        resolved = rel_arch if rel_arch in exact_matches else exact_matches[0]
+        archive_hf_paths[rel_arch] = resolved
+        hf_archives.append(
+            {
+                "inbox_path": rel_arch,
+                "hf_path": resolved,
+                "sha256": exp_sha,
+            }
+        )
+
+    return {
+        "hf_dataset": hf_dataset,
+        "hf_revision": frozen_rev,
+        "archive_hf_paths": archive_hf_paths,
+        "hf_archives": hf_archives,
+        "hf_path": hf_archives[0]["hf_path"] if len(hf_archives) == 1 else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1012,10 +1346,25 @@ def sanitize_public_dispatch_job(
     if overlap:
         raise ValueError(f"Refusing job {run_id}: train/dev_val specimen overlap {sorted(overlap)[:5]}")
 
+    # Never allow staging or production dispatch jobs to reference historical independent_val or frozen holdout
+    forb_hist_sids, _, _ = load_forbidden_historical_eval_sets()
+    if forb_hist_sids:
+        leaked_sids = sorted(
+            s for s in (*train_sids, *dev_val_sids) if s.strip().lower() in forb_hist_sids
+        )
+        if leaked_sids:
+            raise ValueError(
+                f"Refusing job {run_id}: references forbidden historical independent_val/untouched_final_holdout "
+                f"specimen(s) {leaked_sids[:5]}"
+            )
+
     raw_archives = list(job_doc.get("prospective_archives") or ())
     raw_shas = dict(job_doc.get("archive_sha256s") or {})
+    raw_hf_paths = dict(job_doc.get("archive_hf_paths") or {})
     clean_archives: List[str] = []
     clean_shas: Dict[str, str] = {}
+    clean_hf_paths: Dict[str, str] = {}
+    clean_hf_archives: List[Dict[str, str]] = []
     for rel_p in sorted({str(p).strip().replace("\\", "/") for p in raw_archives if str(p).strip()}):
         if is_forbidden_archive_rel_path(rel_p):
             raise ValueError(f"Refusing forbidden archive path {rel_p!r} in public dispatch job {run_id}")
@@ -1025,16 +1374,41 @@ def sanitize_public_dispatch_job(
             if not _SHA256_HEX_RE.match(sha):
                 raise ValueError(f"Invalid sha256 {sha!r} for archive {rel_p!r} in job {run_id}")
             clean_shas[rel_p] = sha
+        hfp = str(raw_hf_paths.get(rel_p) or "").strip().replace("\\", "/").lstrip("/")
+        if hfp:
+            if is_forbidden_archive_rel_path(hfp):
+                raise ValueError(f"Refusing forbidden hf_path {hfp!r} in public dispatch job {run_id}")
+            clean_hf_paths[rel_p] = hfp
+            entry = {"inbox_path": rel_p, "hf_path": hfp}
+            if sha:
+                entry["sha256"] = sha
+            clean_hf_archives.append(entry)
+
+    # Also allow explicit single top-level hf_path if passed
+    top_hf_path: Optional[str] = None
+    if len(clean_hf_archives) == 1:
+        top_hf_path = clean_hf_archives[0]["hf_path"]
+    elif job_doc.get("hf_path"):
+        cand_hfp = str(job_doc.get("hf_path") or "").strip().replace("\\", "/").lstrip("/")
+        if cand_hfp:
+            if is_forbidden_archive_rel_path(cand_hfp):
+                raise ValueError(f"Refusing forbidden hf_path {cand_hfp!r} in public dispatch job {run_id}")
+            top_hf_path = cand_hfp
 
     ckpt_id = str(job_doc.get("checkpoint_id") or f"{run_id}/checkpoint.pt").strip()
     if ckpt_id.startswith("/") or ".." in ckpt_id:
         ckpt_id = f"{run_id}/checkpoint.pt"
 
+    state_str = str(job_doc.get("state") or JobState.PENDING.value).strip().upper()
+    is_terminal = state_str in TERMINAL_STATES
+
     sanitized: Dict[str, Any] = {
         "schema": DISPATCH_JOB_SCHEMA,
         "run_id": run_id,
         "instance": inst,
-        "state": str(job_doc.get("state") or JobState.PENDING.value),
+        "state": state_str,
+        "terminal": is_terminal,
+        "consumed": bool(job_doc.get("consumed", is_terminal)),
         "staging": bool(job_doc.get("staging", inst == "staging")),
         "hf_dataset": hf_dataset,
         "hf_revision": hf_rev,
@@ -1044,15 +1418,25 @@ def sanitize_public_dispatch_job(
         "manifest_sha256": str(job_doc.get("manifest_sha256") or "").strip().lower(),
         "prospective_archives": clean_archives,
         "archive_sha256s": clean_shas,
+        "archive_hf_paths": clean_hf_paths,
+        "hf_archives": clean_hf_archives,
         "train_specimen_ids": train_sids,
         "dev_val_specimen_ids": dev_val_sids,
         "excluded_splits": sorted(EXCLUDED_EVAL_SPLITS),
         "checkpoint_id": ckpt_id,
+        "retry_count": int(job_doc.get("retry_count", 0)),
+        "max_retries": int(job_doc.get("max_retries", 3)),
         "candidate_only": True,
         "allow_auto_promote": False,
         "created_at_utc": str(job_doc.get("created_at_utc") or utc_now_iso()),
         "updated_at_utc": str(job_doc.get("updated_at_utc") or utc_now_iso()),
     }
+    if top_hf_path:
+        sanitized["hf_path"] = top_hf_path
+    if job_doc.get("hf_resolution_error"):
+        sanitized["hf_resolution_error"] = str(job_doc.get("hf_resolution_error"))[:500]
+    if job_doc.get("last_error"):
+        sanitized["last_error"] = str(job_doc.get("last_error"))[:500]
     _scan_payload_for_forbidden_content(sanitized, context=f"job:{run_id}")
     return sanitized
 
@@ -1092,6 +1476,10 @@ def sanitize_public_dispatch_result(
         "metrics",
         "eval_summary",
         "champion_promoted",
+        "consumed",
+        "consumed_at_utc",
+        "local_failure_count",
+        "terminal_local",
         "completed_at_utc",
         "updated_at_utc",
     }
@@ -1398,6 +1786,7 @@ def write_dispatch_job_bundle(
     hf_dataset: str,
     results_inbox_dir: Path,
     archive_sha256s: Optional[Mapping[str, str]] = None,
+    archive_hf_paths: Optional[Mapping[str, str]] = None,
 ) -> Path:
     """Atomically write an idempotent dispatch bundle ``<outbox_dir>/<run_id>/job.json``.
 
@@ -1440,12 +1829,34 @@ def write_dispatch_job_bundle(
                 sha_map[rel] = _sha256_file(p_res).lower()
         rel_archives = sorted(set(rel_archives))
 
+    hf_path_map: Dict[str, str] = {
+        str(k).strip().replace("\\", "/"): str(v).strip().replace("\\", "/").lstrip("/")
+        for k, v in (job.archive_hf_paths or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    if archive_hf_paths:
+        for k, v in archive_hf_paths.items():
+            rk = str(k).strip().replace("\\", "/")
+            rv = str(v).strip().replace("\\", "/").lstrip("/")
+            if rk and rv and rk not in hf_path_map:
+                hf_path_map[rk] = rv
+    hf_archives_list: List[Dict[str, str]] = []
+    for rel in rel_archives:
+        if rel in hf_path_map and not is_forbidden_archive_rel_path(hf_path_map[rel]):
+            entry = {"inbox_path": rel, "hf_path": hf_path_map[rel]}
+            if rel in sha_map:
+                entry["sha256"] = sha_map[rel]
+            hf_archives_list.append(entry)
+
+    is_terminal = str(job.state).upper() in TERMINAL_STATES
     instance = "staging" if job.staging else "production"
     payload: Dict[str, Any] = {
         "schema": DISPATCH_JOB_SCHEMA,
         "run_id": job.run_id,
         "instance": instance,
         "state": job.state,
+        "terminal": is_terminal,
+        "consumed": is_terminal,
         "staging": bool(job.staging),
         "hf_dataset": str(hf_dataset),
         "hf_revision": job.hf_revision,
@@ -1457,17 +1868,25 @@ def write_dispatch_job_bundle(
         "shifts_dir": str(shifts_resolved),
         "prospective_archives": rel_archives,
         "archive_sha256s": sha_map,
+        "archive_hf_paths": {k: v for k, v in hf_path_map.items() if k in rel_archives},
+        "hf_archives": hf_archives_list,
         "train_specimen_ids": list(job.train_specimen_ids),
         "dev_val_specimen_ids": list(job.dev_val_specimen_ids),
         "excluded_splits": sorted(EXCLUDED_EVAL_SPLITS),
         "checkpoint_id": f"{job.run_id}/checkpoint.pt",
         "checkpoint_path": job.checkpoint_path,
+        "retry_count": int(job.retry_count),
+        "max_retries": int(job.max_retries),
         "expected_result_dir": str((Path(results_inbox_dir) / job.run_id).resolve()),
         "candidate_only": True,
         "allow_auto_promote": False,
         "created_at_utc": job.created_at,
         "updated_at_utc": utc_now_iso(),
     }
+    if len(hf_archives_list) == 1:
+        payload["hf_path"] = hf_archives_list[0]["hf_path"]
+    if job.last_error:
+        payload["last_error"] = str(job.last_error)[:500]
 
     # Avoid rewriting identical job.json on every tick (preserve idempotency when only updated_at_utc differs)
     if job_json_path.exists():
@@ -1877,6 +2296,27 @@ def ingest_dispatch_results(
             ingested.append({"run_id": run_id, "action": "parked_waiting_for_gpu", "reason": reason})
             continue
 
+        if status == JobState.REJECTED.value:
+            err_msg = str(res_doc.get("error") or res_doc.get("reason") or "worker_rejected_job")
+            queue.update_job(
+                run_id,
+                state=JobState.REJECTED.value,
+                compute_target=target,
+                checkpoint_path=ckpt_path,
+                last_error=err_msg,
+                escalation_required=False,
+                clear_worker_pid=True,
+            )
+            mark_result_consumed(
+                res_file,
+                run_id=run_id,
+                result_sha256=res_sha,
+                status=status,
+                action="rejected_by_worker",
+            )
+            ingested.append({"run_id": run_id, "action": "rejected", "error": err_msg})
+            continue
+
         if status in (JobState.FAILED_RETRYABLE.value, "FAILED", "ERROR"):
             next_retry = job.retry_count + 1
             final_state = (
@@ -2200,6 +2640,8 @@ def run_production_clp_tick(
     compute_probe: Optional[ComputeProbeResult] = None,
     colab_probe: Optional[Callable[[], Tuple[bool, str]]] = None,
     hf_repo_info_fn: Optional[Callable[[str], Any]] = None,
+    hf_local_mirror: Optional[Path] = None,
+    hf_tree_lister: Optional[Callable[[str, str], Sequence[Mapping[str, Any]]]] = None,
     trainer_runner: Optional[Callable[[CLPJob, Path, Path], Tuple[int, Dict[str, Any], str]]] = None,
     eval_runner: Optional[Callable[..., Dict[str, Any]]] = None,
     now: Optional[datetime] = None,
@@ -2409,6 +2851,20 @@ def run_production_clp_tick(
                     dev_val_specimen_ids=trigger_eval.dev_val_specimen_ids,
                     fallback_archives=scoping.prospective_paths,
                 )
+                job_archive_hf_paths: Dict[str, str] = {}
+                if (hf_local_mirror is not None or hf_tree_lister is not None) and job_rel_archives:
+                    try:
+                        resolved_hf = resolve_hf_archive_paths(
+                            job_rel_archives,
+                            job_archive_shas,
+                            hf_dataset=hf_dataset,
+                            hf_revision=frozen_rev,
+                            hf_local_mirror=hf_local_mirror,
+                            hf_tree_lister=hf_tree_lister,
+                        )
+                        job_archive_hf_paths = dict(resolved_hf.get("archive_hf_paths") or {})
+                    except HFArchiveResolutionError:
+                        job_archive_hf_paths = {}
                 bound_tdv_fp = (
                     compute_train_dev_val_fingerprint(
                         manifest_doc.get("admitted_episodes") or [],
@@ -2436,6 +2892,7 @@ def run_production_clp_tick(
                     train_dev_val_fingerprint=bound_tdv_fp or None,
                     prospective_archives=job_rel_archives,
                     archive_sha256s=job_archive_shas,
+                    archive_hf_paths=job_archive_hf_paths,
                 )
                 if created:
                     ckpt_path = eff_state / "candidates" / cand_job.run_id / "checkpoint.pt"
@@ -2455,7 +2912,27 @@ def run_production_clp_tick(
             if not dry_run and dispatch_mode == "outbox" and not has_inline_executor:
                 # Write/refresh atomic job.json bundles for all dispatchable jobs using ONLY
                 # each job's frozen manifest & archive binding (never rebinding to a later manifest).
+                # Also update already-dispatched outbox job.json when a job reaches a TERMINAL state
+                # (COMPLETED / REJECTED / SUPERSEDED) so clp-dispatch propagates terminal state.
                 for job in queue.list_jobs():
+                    if job.state in TERMINAL_STATES:
+                        existing_outbox = eff_outbox / job.run_id / "job.json"
+                        if existing_outbox.exists():
+                            bound_mp = Path(job.manifest_path) if job.manifest_path else manifest_path
+                            bound_msha = job.manifest_sha256 or manifest_sha256
+                            write_dispatch_job_bundle(
+                                eff_outbox,
+                                job=job,
+                                manifest_path=bound_mp,
+                                manifest_sha256=bound_msha,
+                                shifts_dir=Path(shifts_dir),
+                                prospective_archives=scoping.prospective_paths,
+                                hf_dataset=hf_dataset,
+                                results_inbox_dir=eff_inbox,
+                                archive_sha256s=job.archive_sha256s or None,
+                                archive_hf_paths=job.archive_hf_paths or None,
+                            )
+                        continue
                     if job.state in (
                         JobState.PENDING.value,
                         JobState.WAITING_FOR_GPU.value,
@@ -2496,6 +2973,7 @@ def run_production_clp_tick(
                             hf_dataset=hf_dataset,
                             results_inbox_dir=eff_inbox,
                             archive_sha256s=job.archive_sha256s or None,
+                            archive_hf_paths=job.archive_hf_paths or None,
                         )
                         dispatched_bundles.append(str(bundle_p))
             elif not dry_run and has_inline_executor:

@@ -30,11 +30,15 @@ from paxini_grip.clp_production import (
     DEFAULT_PROSPECTIVE_CUTOFF_UTC,
     DISPATCH_BRANCH_DEFAULT,
     DISPATCH_RESULT_SCHEMA,
+    HFArchiveResolutionError,
     RESULT_CONSUMED_MARKER,
     _extract_path_date,
     build_outbox_compute_probe,
+    mark_result_consumed,
     read_studio_heartbeat,
+    resolve_hf_archive_paths,
     run_production_clp_tick,
+    sanitize_public_dispatch_job,
     scope_inbox_archives,
     validate_git_dispatch_tree,
 )
@@ -61,7 +65,13 @@ from paxini_grip.prospective_admission import (
     HISTORICAL_HF_REVISION,
     HISTORICAL_SPLIT_SHA256,
 )
-from scripts.clp_dispatch_git_sync import run_git_dispatch_sync
+from scripts.clp_dispatch_git_sync import (
+    _SUDO_LIST_OUTBOX_SCRIPT,
+    _SUDO_READ_FILE_META_SCRIPT,
+    _list_outbox_job_files,
+    _read_local_file_meta,
+    run_git_dispatch_sync,
+)
 from scripts.clp_eval import ROUND2_REFERENCE_MODELS, resolve_round2_reference_models
 from scripts.clp_loop import main as clp_loop_main, resolve_instance_paths
 from scripts.clp_production_tick import main as clp_production_tick_main
@@ -75,6 +85,8 @@ from scripts.clp_studio_worker import (
     LocalBridge,
     build_studio_heartbeat_payload,
     ensure_verified_archive,
+    main as clp_studio_worker_main,
+    resolve_studio_instance_work_dirs,
     run_studio_worker_poll,
 )
 
@@ -722,6 +734,11 @@ def test_staging_isolation_end_to_end_and_deploy_unit_contracts(tmp_path):
     assert prog_args[prog_args.index("--bridge-mode") + 1] == "git"
     assert "--git-branch" in prog_args
     assert prog_args[prog_args.index("--git-branch") + 1] == DISPATCH_BRANCH_DEFAULT
+    plist_instances = [
+        prog_args[i + 1] for i, tok in enumerate(prog_args[:-1]) if tok == "--instance"
+    ]
+    assert "production" in plist_instances
+    assert "staging" in plist_instances
 
     sync_svc = (REPO_ROOT / "deploy" / "paxini-clp-dispatch-sync.service").read_text(encoding="utf-8")
     sync_tmr = (REPO_ROOT / "deploy" / "paxini-clp-dispatch-sync.timer").read_text(encoding="utf-8")
@@ -1008,14 +1025,16 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
     studio_clone = tmp_path / "studio_git_clone"
     hf_mirror = tmp_path / "hf_mirror"
 
-    # Create post-cutoff shift archive in Lightsail inbox AND mirror it into public HF mirror at POST_CUTOFF_SHA
-    rel_shift = "shifts/2027-01-02/shift_git_e2e.zip"
+    # Create post-cutoff shift archive in Lightsail FLAT inbox layout (`shifts/<filename>.zip`)
+    # AND mirror it into HF in the DATED layout (`shifts/YYYY-MM-DD/<filename>.zip`) at POST_CUTOFF_SHA
+    flat_rel_shift = "shifts/shift_git_e2e.zip"
+    dated_hf_rel_shift = "shifts/2027-01-02/shift_git_e2e.zip"
     shift_zip = _build_post_cutoff_prospective_shift_zip(
-        lightsail_inbox / rel_shift,
+        lightsail_inbox / flat_rel_shift,
         recorded_at_utc="2027-01-02T10:00:00Z",
         seed=20270109,
     )
-    mirror_dst = hf_mirror / POST_CUTOFF_SHA / rel_shift
+    mirror_dst = hf_mirror / POST_CUTOFF_SHA / dated_hf_rel_shift
     mirror_dst.parent.mkdir(parents=True, exist_ok=True)
     import shutil
 
@@ -1047,11 +1066,12 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
         branch=DISPATCH_BRANCH_DEFAULT,
         instances={"production": lightsail_state},
         use_sudo=False,
+        hf_local_mirror=hf_mirror,
     )
     assert sync0["status"] == "ok"
     assert "production/studio_worker.json" in sync0["installed_heartbeats"]
 
-    # Step 3: Lightsail Tick 1 admits shift, enqueues job, writes local outbox job.json
+    # Step 3: Lightsail Tick 1 admits shift from FLAT inbox, enqueues job, writes local outbox job.json
     tick1 = run_production_clp_tick(
         state_dir=lightsail_state,
         shifts_dir=lightsail_inbox,
@@ -1064,17 +1084,28 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
     run_id = tick1["enqueued_run_id"]
     assert run_id is not None
 
-    # Step 4: Lightsail git sync publishes ONLY sanitized control job.json to clp-dispatch
+    # Step 4: Lightsail git sync resolves flat inbox -> dated HF path (basename + sha256)
+    # and publishes ONLY sanitized control job.json (with hf_path) to clp-dispatch
     sync1 = run_git_dispatch_sync(
         repo_url=str(bare_remote),
         clone_dir=lightsail_clone,
         branch=DISPATCH_BRANCH_DEFAULT,
         instances={"production": lightsail_state},
         use_sudo=False,
+        hf_local_mirror=hf_mirror,
     )
     assert sync1["status"] == "ok"
     assert sync1["pushed"] is True
     assert f"production/{run_id}" in sync1["published_jobs"]
+
+    # Verify resolved dated hf_path is stored in job.json control metadata on clp-dispatch
+    published_job = json.loads(
+        (lightsail_clone / "production" / "outbox" / run_id / "job.json").read_text(encoding="utf-8")
+    )
+    assert published_job["prospective_archives"] == [flat_rel_shift]
+    assert published_job["hf_path"] == dated_hf_rel_shift
+    assert published_job["archive_hf_paths"] == {flat_rel_shift: dated_hf_rel_shift}
+    assert published_job["hf_archives"][0]["hf_path"] == dated_hf_rel_shift
 
     # Idempotency: immediate re-run makes no duplicate commit
     sync1_again = run_git_dispatch_sync(
@@ -1083,6 +1114,7 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
         branch=DISPATCH_BRANCH_DEFAULT,
         instances={"production": lightsail_state},
         use_sudo=False,
+        hf_local_mirror=hf_mirror,
     )
     assert sync1_again["pushed"] is False
 
@@ -1179,6 +1211,7 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
         branch=DISPATCH_BRANCH_DEFAULT,
         instances={"production": lightsail_state},
         use_sudo=False,
+        hf_local_mirror=hf_mirror,
     )
     assert f"production/{run_id}" in sync2["installed_results"]
     assert not (lightsail_state / "dispatch" / "inbox" / run_id / "candidate.npz").exists()
@@ -1511,3 +1544,538 @@ def test_g6_archive_transfer_restart_safety_redownloads_on_sha_mismatch(tmp_path
             fetch_to_part=lambda p: p.write_bytes(b"still_wrong"),
         )
     assert not dst2.exists()
+
+
+# ---------------------------------------------------------------------------
+# 8. G6 Re-Review Blockers: HF Flat-to-Dated Path Resolution & Staging Guards,
+#    --use-sudo Script Execution, Git-Mode Head-of-Line + Bounded Retries +
+#    Terminal State Propagation, and Studio Production+Staging Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_g6_r2_hf_path_resolution_flat_inbox_dated_hf_missing_sha_mismatch_and_staging_guard(tmp_path):
+    """Verify Blocker 1 end-to-end:
+    - Flat Lightsail inbox (`shifts/<file>.zip`) resolves to dated HF path (`shifts/YYYY-MM-DD/<file>.zip`)
+      by matching BOTH basename AND sha256 against the HF dataset tree at the frozen revision.
+    - Missing archive on HF or SHA-256 mismatch fails that job cleanly with terminal REJECTED reason,
+      never uploads archive bytes to git, and continues processing later valid jobs.
+    - Staging: historical TRAIN copies on HF at f5e872b4 resolve cleanly; independent_val / frozen holdout
+      are strictly forbidden; synthetic staging archives absent from HF fail clearly rather than uploading.
+    """
+    import shutil
+    import subprocess
+
+    good_sha = "a" * 64
+    wrong_sha = "b" * 64
+    tree_calls: list[tuple[str, str]] = []
+
+    def _mock_hf_tree(dataset: str, rev: str):
+        tree_calls.append((dataset, rev))
+        if rev == HISTORICAL_HF_REVISION:
+            return [
+                {
+                    "type": "file",
+                    "path": "shifts/2026-12-29/20261229_hist_train.zip",
+                    "lfs": {"oid": good_sha, "size": 1024},
+                },
+                {
+                    "type": "file",
+                    "path": "independent_val/20261230_eval.zip",
+                    "lfs": {"oid": "c" * 64, "size": 1024},
+                },
+            ]
+        return [
+            {
+                "type": "file",
+                "path": "shifts/2027-01-02/20270102_shift_a.zip",
+                "lfs": {"oid": good_sha, "size": 2048},
+            },
+            {
+                "type": "file",
+                "path": "shifts/2027-01-03/20270103_wrong_sha.zip",
+                "lfs": {"oid": wrong_sha, "size": 2048},
+            },
+        ]
+
+    # 1. Flat inbox path resolves to dated HF path when BOTH basename and sha256 match
+    resolved = resolve_hf_archive_paths(
+        ["shifts/20270102_shift_a.zip"],
+        {"shifts/20270102_shift_a.zip": good_sha},
+        hf_dataset="YiChuLau/paxini-paper-bag-tactile-91hz",
+        hf_revision=POST_CUTOFF_SHA,
+        hf_tree_lister=_mock_hf_tree,
+    )
+    assert resolved["hf_path"] == "shifts/2027-01-02/20270102_shift_a.zip"
+    assert resolved["archive_hf_paths"] == {"shifts/20270102_shift_a.zip": "shifts/2027-01-02/20270102_shift_a.zip"}
+
+    # 2. Missing archive at frozen revision -> clear HFArchiveResolutionError
+    with pytest.raises(HFArchiveResolutionError, match="hf_archive_not_found_at_revision"):
+        resolve_hf_archive_paths(
+            ["shifts/synthetic_not_on_hf.zip"],
+            {"shifts/synthetic_not_on_hf.zip": good_sha},
+            hf_dataset="YiChuLau/paxini-paper-bag-tactile-91hz",
+            hf_revision=POST_CUTOFF_SHA,
+            hf_tree_lister=_mock_hf_tree,
+        )
+
+    # 3. Basename matches but SHA-256 mismatches -> clear HFArchiveResolutionError
+    with pytest.raises(HFArchiveResolutionError, match="hf_archive_sha256_mismatch"):
+        resolve_hf_archive_paths(
+            ["shifts/20270103_wrong_sha.zip"],
+            {"shifts/20270103_wrong_sha.zip": good_sha},
+            hf_dataset="YiChuLau/paxini-paper-bag-tactile-91hz",
+            hf_revision=POST_CUTOFF_SHA,
+            hf_tree_lister=_mock_hf_tree,
+        )
+
+    # 4. Staging: historical TRAIN copy on HF at f5e872b4 resolves cleanly
+    stg_res = resolve_hf_archive_paths(
+        ["shifts/20261229_hist_train.zip"],
+        {"shifts/20261229_hist_train.zip": good_sha},
+        hf_dataset="YiChuLau/paxini-paper-bag-tactile-91hz",
+        hf_revision=HISTORICAL_HF_REVISION,
+        hf_tree_lister=_mock_hf_tree,
+    )
+    assert stg_res["hf_path"] == "shifts/2026-12-29/20261229_hist_train.zip"
+
+    # 5. Never allow referencing independent_val or frozen holdout (path OR canonical specimen IDs)
+    with pytest.raises(HFArchiveResolutionError, match="hf_archive_forbidden_path"):
+        resolve_hf_archive_paths(
+            ["shifts/20261230_eval.zip"],
+            {"shifts/20261230_eval.zip": "c" * 64},
+            hf_dataset="YiChuLau/paxini-paper-bag-tactile-91hz",
+            hf_revision=HISTORICAL_HF_REVISION,
+            hf_tree_lister=_mock_hf_tree,
+        )
+
+    hist_doc = json.loads(DEFAULT_HISTORICAL_SPLITS_PATH.read_text(encoding="utf-8"))
+    val_sid = hist_doc["splits"]["independent_val"][0]["physical_specimen_id"]
+    ho_sid = hist_doc["splits"]["untouched_final_holdout"][0]["physical_specimen_id"]
+    for forbidden_sid in (val_sid, ho_sid):
+        with pytest.raises(ValueError, match="independent_val/untouched_final_holdout"):
+            sanitize_public_dispatch_job(
+                {
+                    "run_id": "stg_bad_eval_ref",
+                    "hf_revision": HISTORICAL_HF_REVISION,
+                    "train_specimen_ids": [forbidden_sid],
+                    "dev_val_specimen_ids": [],
+                    "prospective_archives": ["shifts/20261229_hist_train.zip"],
+                    "archive_sha256s": {"shifts/20261229_hist_train.zip": good_sha},
+                },
+                instance="staging",
+            )
+
+    # 6. End-to-end sync + Studio poll: synthetic staging archive absent from HF fails clearly
+    #    (NO zip uploaded to git), while a second valid job with flat inbox -> dated HF succeeds!
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    stg_state = tmp_path / "clp-staging"
+    ls_clone = tmp_path / "ls_clone"
+    st_clone = tmp_path / "st_clone"
+    hf_mirror = tmp_path / "hf_mirror"
+
+    # Build a valid archive in flat Lightsail inbox and place it in dated layout in HF mirror
+    flat_dir = tmp_path / "flat_inbox"
+    valid_zip = _build_post_cutoff_prospective_shift_zip(
+        flat_dir / "shifts" / "valid_shift.zip",
+        recorded_at_utc="2027-01-02T11:00:00Z",
+        seed=20270121,
+    )
+    valid_sha = _sha256_file(valid_zip).lower()
+    dated_hf = hf_mirror / POST_CUTOFF_SHA / "shifts" / "2027-01-02" / "valid_shift.zip"
+    dated_hf.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(valid_zip, dated_hf)
+
+    # Job 1: synthetic staging archive NOT present on HF
+    atomic_write_json(
+        stg_state / "dispatch" / "outbox" / "stg_01_missing_hf" / "job.json",
+        {
+            "run_id": "stg_01_missing_hf",
+            "state": "PENDING",
+            "staging": True,
+            "hf_revision": POST_CUTOFF_SHA,
+            "dataset_fingerprint": "1" * 64,
+            "prospective_archives": ["shifts/synthetic_only_local.zip"],
+            "archive_sha256s": {"shifts/synthetic_only_local.zip": "d" * 64},
+            "train_specimen_ids": ["STG_S1"],
+            "dev_val_specimen_ids": ["STG_S2"],
+        },
+    )
+    # Job 2: valid archive in flat layout matching dated HF layout
+    atomic_write_json(
+        stg_state / "dispatch" / "outbox" / "stg_02_valid_hf" / "job.json",
+        {
+            "run_id": "stg_02_valid_hf",
+            "state": "PENDING",
+            "staging": True,
+            "hf_revision": POST_CUTOFF_SHA,
+            "dataset_fingerprint": "2" * 64,
+            "prospective_archives": ["shifts/valid_shift.zip"],
+            "archive_sha256s": {"shifts/valid_shift.zip": valid_sha},
+            "train_specimen_ids": ["PROSP_BK1-BKG01-L01-P01F"],
+            "dev_val_specimen_ids": ["PROSP_BK1-BKG02-L01-P01S"],
+        },
+    )
+
+    sync = run_git_dispatch_sync(
+        repo_url=str(bare),
+        clone_dir=ls_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instances={"staging": stg_state},
+        use_sudo=False,
+        hf_local_mirror=hf_mirror,
+    )
+    assert sync["status"] == "ok"
+    assert sync["pushed"] is True
+    assert "staging/stg_02_valid_hf" in sync["published_jobs"]
+    assert any(f["run_id"] == "stg_01_missing_hf" and "hf_archive_not_found_at_revision" in f["error"] for f in sync["failed_hf_resolution_jobs"])
+
+    # Verify stg_01_missing_hf was marked REJECTED with clear reason and ZERO zip bytes exist on git
+    rej_res = json.loads((ls_clone / "staging" / "inbox" / "stg_01_missing_hf" / "result.json").read_text())
+    assert rej_res["status"] == JobState.REJECTED.value
+    assert "hf_archive_not_found_at_revision" in rej_res["error"]
+
+    ok_job = json.loads((ls_clone / "staging" / "outbox" / "stg_02_valid_hf" / "job.json").read_text())
+    assert ok_job["hf_path"] == "shifts/2027-01-02/valid_shift.zip"
+
+    tree_files = subprocess.check_output(
+        ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", DISPATCH_BRANCH_DEFAULT],
+        text=True,
+    ).splitlines()
+    assert all(f.endswith(".json") for f in tree_files)
+
+    # Studio bridge sees only stg_02_valid_hf as pending (stg_01_missing_hf already REJECTED)
+    st_bridge = GitDispatchBridge(
+        repo_url=str(bare),
+        clone_dir=st_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instance="staging",
+        hf_local_mirror=hf_mirror,
+    )
+    assert st_bridge.list_pending_run_ids() == ["stg_02_valid_hf"]
+
+
+def test_g6_r2_git_sync_use_sudo_executes_listing_and_metadata_without_syntax_errors(tmp_path, monkeypatch):
+    """Verify Blocker 2: --use-sudo python3 -c helpers compile cleanly and execute real
+    outbox listing and file metadata/consumed checks via mocked sudo."""
+    import subprocess
+    import sys
+
+    # Confirm scripts parse cleanly as valid Python AST
+    ast.parse(_SUDO_LIST_OUTBOX_SCRIPT)
+    ast.parse(_SUDO_READ_FILE_META_SCRIPT)
+
+    state_dir = tmp_path / "clp"
+    j1_path = state_dir / "dispatch" / "outbox" / "run_sudo_01" / "job.json"
+    j2_path = state_dir / "dispatch" / "outbox" / "run_sudo_02" / "job.json"
+    atomic_write_json(j1_path, {"run_id": "run_sudo_01", "state": "PENDING"})
+    atomic_write_json(j2_path, {"run_id": "run_sudo_02", "state": "COMPLETED"})
+
+    res_path = state_dir / "dispatch" / "inbox" / "run_sudo_01" / "result.json"
+    atomic_write_json(res_path, {"run_id": "run_sudo_01", "status": "COMPLETED"})
+    res_sha = _sha256_file(res_path).lower()
+
+    real_run = subprocess.run
+    seen_sudo_cmds: list[list[str]] = []
+
+    def _mock_sudo_run(cmd, *args, **kwargs):
+        cmd_list = [str(c) for c in cmd]
+        if cmd_list[:4] == ["sudo", "-n", "-u", "paxini"] and cmd_list[4] == "python3":
+            seen_sudo_cmds.append(cmd_list)
+            # Execute the exact python -c script and args in a real Python subprocess!
+            return real_run([sys.executable, *cmd_list[5:]], *args, **kwargs)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _mock_sudo_run)
+
+    # 1. Listing outbox jobs through --use-sudo path
+    listed = _list_outbox_job_files(state_dir, use_sudo=True, owner_user="paxini")
+    assert [rid for rid, _ in listed] == ["run_sudo_01", "run_sudo_02"]
+    assert json.loads(listed[0][1])["run_id"] == "run_sudo_01"
+    assert json.loads(listed[1][1])["state"] == "COMPLETED"
+
+    # 2. Reading file metadata through --use-sudo path: missing, unconsumed, consumed, mutated
+    missing_meta = _read_local_file_meta(
+        state_dir / "dispatch" / "inbox" / "missing" / "result.json",
+        use_sudo=True,
+        owner_user="paxini",
+    )
+    assert missing_meta == (False, "", False)
+
+    unconsumed_meta = _read_local_file_meta(res_path, use_sudo=True, owner_user="paxini")
+    assert unconsumed_meta == (True, res_sha, False)
+
+    mark_result_consumed(
+        res_path,
+        run_id="run_sudo_01",
+        result_sha256=res_sha,
+        status="COMPLETED",
+        action="completed_and_evaluated",
+    )
+    consumed_meta = _read_local_file_meta(res_path, use_sudo=True, owner_user="paxini")
+    assert consumed_meta == (True, res_sha, True)
+
+    # Mutate result.json -> consumed must become False because sha256 changed
+    atomic_write_json(res_path, {"run_id": "run_sudo_01", "status": "REJECTED"})
+    new_sha = _sha256_file(res_path).lower()
+    mutated_meta = _read_local_file_meta(res_path, use_sudo=True, owner_user="paxini")
+    assert mutated_meta == (True, new_sha, False)
+    assert len(seen_sudo_cmds) == 5
+
+
+def test_g6_r2_git_mode_head_of_line_terminal_state_and_bounded_retries_no_commit_spam(tmp_path):
+    """Verify Blocker 3:
+    - A job that fails training does NOT block a later valid job in git mode.
+    - Bounded local retry count prevents infinite retries and does NOT push a new failure commit
+      on every poll when the same failure repeats.
+    - Terminal job state (REJECTED/COMPLETED/consumed) is published to clp-dispatch and skipped
+      even by a fresh Studio worker with no local failure ledger.
+    """
+    import shutil
+    import subprocess
+
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    ls_state = tmp_path / "ls_state"
+    ls_clone = tmp_path / "ls_clone"
+    st_clone = tmp_path / "st_clone"
+    st_work = tmp_path / "st_work"
+    hf_mirror = tmp_path / "hf_mirror"
+
+    # Build a flat archive + dated HF mirror copy
+    flat_inbox = tmp_path / "flat_inbox"
+    z = _build_post_cutoff_prospective_shift_zip(
+        flat_inbox / "shifts" / "hol_shift.zip",
+        recorded_at_utc="2027-01-02T12:00:00Z",
+        seed=20270130,
+    )
+    z_sha = _sha256_file(z).lower()
+    dated_hf = hf_mirror / POST_CUTOFF_SHA / "shifts" / "2027-01-02" / "hol_shift.zip"
+    dated_hf.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(z, dated_hf)
+
+    # Create two pending jobs on Lightsail outbox: job_01 will fail training, job_02 will succeed
+    for rid, fp in (("run_01_fail_train", "1" * 64), ("run_02_good_train", "2" * 64)):
+        atomic_write_json(
+            ls_state / "dispatch" / "outbox" / rid / "job.json",
+            {
+                "run_id": rid,
+                "state": "PENDING",
+                "hf_revision": POST_CUTOFF_SHA,
+                "dataset_fingerprint": fp,
+                "prospective_archives": ["shifts/hol_shift.zip"],
+                "archive_sha256s": {"shifts/hol_shift.zip": z_sha},
+                "train_specimen_ids": ["PROSP_BK1-BKG01-L01-P01F"],
+                "dev_val_specimen_ids": ["PROSP_BK1-BKG02-L01-P01S"],
+                "max_retries": 3,
+            },
+        )
+
+    sync1 = run_git_dispatch_sync(
+        repo_url=str(bare),
+        clone_dir=ls_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instances={"production": ls_state},
+        use_sudo=False,
+        hf_local_mirror=hf_mirror,
+    )
+    assert sorted(sync1["published_jobs"]) == ["production/run_01_fail_train", "production/run_02_good_train"]
+
+    mps_probe = ComputeProbeResult(
+        colab_available=False,
+        torch_available=True,
+        mps_available=True,
+        cpu_available=True,
+        load_avg_1m=1.0,
+        cpu_count=16,
+        available_ram_gb=48.0,
+    )
+    bridge = GitDispatchBridge(
+        repo_url=str(bare),
+        clone_dir=st_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instance="production",
+        hf_local_mirror=hf_mirror,
+    )
+
+    train_calls: list[str] = []
+
+    def _selective_trainer(**kwargs):
+        rid = kwargs["run_id"]
+        train_calls.append(rid)
+        if rid == "run_01_fail_train":
+            raise RuntimeError("deterministic_train_oom")
+        out_npz = Path(kwargs["out_npz"])
+        out_npz.write_bytes(b"good_candidate_bytes")
+        return {
+            "candidate_path": str(out_npz),
+            "candidate_sha256": _sha256_file(out_npz),
+            "compute_target": kwargs["compute_target"],
+            "champion_promoted": False,
+        }
+
+    def _stub_eval(**_kwargs):
+        return {
+            "report_path": None,
+            "worker_tasks_path": None,
+            "registry_path": None,
+            "report": {
+                "split_role": "DEVELOPMENT_VALIDATION",
+                "holdout_leakage_checked": True,
+                "eval_set_fingerprint": "ef" * 32,
+                "evaluations": {},
+                "comparisons": [],
+            },
+            "worker_tasks": {"bahasa_indonesia_instructions": ["Ambil sampel baru"]},
+        }
+
+    def _count_failure_commits() -> int:
+        log_lines = subprocess.check_output(
+            ["git", "--git-dir", str(bare), "log", "--format=%s", DISPATCH_BRANCH_DEFAULT],
+            text=True,
+        ).splitlines()
+        return sum(1 for line in log_lines if "run_01_fail_train" in line and ("FAILED_RETRYABLE" in line or "REJECTED" in line))
+
+    # Poll 1: run_01_fail_train fails training -> MUST NOT block run_02_good_train!
+    p1 = run_studio_worker_poll(
+        bridge=bridge,
+        work_dir=st_work,
+        max_local_retries=3,
+        compute_probe=mps_probe,
+        local_trainer=_selective_trainer,
+        eval_runner=_stub_eval,
+    )
+    assert p1["status"] == "completed"
+    assert p1["processed_run_id"] == "run_02_good_train"
+    assert any(e["run_id"] == "run_01_fail_train" for e in p1["skipped_errors"])
+    assert _count_failure_commits() == 1
+
+    # Poll 2: run_01_fail_train retries (attempt 2/3) with SAME error -> NO duplicate failure commit pushed!
+    p2 = run_studio_worker_poll(
+        bridge=bridge,
+        work_dir=st_work,
+        max_local_retries=3,
+        compute_probe=mps_probe,
+        local_trainer=_selective_trainer,
+        eval_runner=_stub_eval,
+    )
+    assert p2["status"] == "failed_retryable"
+    assert _count_failure_commits() == 1, "Repeated identical failure must NOT push a new failure commit!"
+
+    # Poll 3: run_01_fail_train hits max_local_retries=3 -> transitions ONCE to terminal REJECTED!
+    p3 = run_studio_worker_poll(
+        bridge=bridge,
+        work_dir=st_work,
+        max_local_retries=3,
+        compute_probe=mps_probe,
+        local_trainer=_selective_trainer,
+        eval_runner=_stub_eval,
+    )
+    assert p3["status"] == "rejected"
+    assert p3["result"]["status"] == JobState.REJECTED.value
+    assert _count_failure_commits() == 2  # 1 FAILED_RETRYABLE + 1 terminal REJECTED
+
+    # Poll 4: skipped completely (idle) with ZERO additional commits or trainer invocations!
+    calls_before_p4 = len(train_calls)
+    p4 = run_studio_worker_poll(
+        bridge=bridge,
+        work_dir=st_work,
+        max_local_retries=3,
+        compute_probe=mps_probe,
+        local_trainer=_selective_trainer,
+        eval_runner=_stub_eval,
+    )
+    assert p4["status"] == "idle"
+    assert len(train_calls) == calls_before_p4
+    assert _count_failure_commits() == 2
+
+    # Lightsail propagates terminal REJECTED state to outbox/run_01_fail_train/job.json on clp-dispatch
+    atomic_write_json(
+        ls_state / "dispatch" / "outbox" / "run_01_fail_train" / "job.json",
+        {
+            "run_id": "run_01_fail_train",
+            "state": JobState.REJECTED.value,
+            "consumed": True,
+            "hf_revision": POST_CUTOFF_SHA,
+            "dataset_fingerprint": "1" * 64,
+            "prospective_archives": ["shifts/hol_shift.zip"],
+            "archive_sha256s": {"shifts/hol_shift.zip": z_sha},
+            "train_specimen_ids": ["PROSP_BK1-BKG01-L01-P01F"],
+            "dev_val_specimen_ids": ["PROSP_BK1-BKG02-L01-P01S"],
+        },
+    )
+    sync_term = run_git_dispatch_sync(
+        repo_url=str(bare),
+        clone_dir=ls_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instances={"production": ls_state},
+        use_sudo=False,
+        hf_local_mirror=hf_mirror,
+    )
+    assert "production/run_01_fail_train:REJECTED" in sync_term["published_terminal_jobs"]
+    git_job_term = json.loads(
+        (ls_clone / "production" / "outbox" / "run_01_fail_train" / "job.json").read_text()
+    )
+    assert git_job_term["state"] == JobState.REJECTED.value
+    assert git_job_term["terminal"] is True
+    assert git_job_term["consumed"] is True
+
+    # Even a BRAND-NEW Studio worker (empty local failure ledger) skips both terminal jobs!
+    fresh_bridge = GitDispatchBridge(
+        repo_url=str(bare),
+        clone_dir=tmp_path / "fresh_clone",
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instance="production",
+        hf_local_mirror=hf_mirror,
+    )
+    assert fresh_bridge.list_pending_run_ids() == []
+
+
+def test_g6_r2_studio_worker_polls_both_production_and_staging_with_isolated_dirs(tmp_path):
+    """Verify Studio worker CLI polls BOTH production and staging instances on clp-dispatch
+    while keeping their working directories and git clones strictly separate."""
+    import subprocess
+
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    work_root = tmp_path / "studio_root"
+
+    resolved = resolve_studio_instance_work_dirs(work_root, ["production", "staging"])
+    prod_work, prod_clone = resolved["production"]
+    stg_work, stg_clone = resolved["staging"]
+    assert prod_work != stg_work
+    assert prod_clone != stg_clone
+    assert prod_work.name == "production"
+    assert stg_work.name == "staging"
+
+    rc = clp_studio_worker_main(
+        [
+            "--bridge-mode",
+            "git",
+            "--git-repo-url",
+            str(bare),
+            "--git-branch",
+            DISPATCH_BRANCH_DEFAULT,
+            "--work-dir",
+            str(work_root),
+            "--instance",
+            "production",
+            "--instance",
+            "staging",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    assert (work_root / "production").is_dir()
+    assert (work_root / "staging").is_dir()
+    assert (work_root / "production" / "dispatch_repo").is_dir()
+    assert (work_root / "staging" / "dispatch_repo").is_dir()
+
+    tree_files = set(
+        subprocess.check_output(
+            ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", DISPATCH_BRANCH_DEFAULT],
+            text=True,
+        ).splitlines()
+    )
+    assert "production/heartbeats/studio_worker.json" in tree_files
+    assert "staging/heartbeats/studio_worker.json" in tree_files

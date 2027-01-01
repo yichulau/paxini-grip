@@ -32,7 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -40,14 +40,20 @@ if str(REPO_ROOT) not in sys.path:
 
 from paxini_grip.clp_production import (
     DISPATCH_BRANCH_DEFAULT,
+    DISPATCH_RESULT_SCHEMA,
+    HFArchiveResolutionError,
     RESULT_CONSUMED_MARKER,
     is_result_consumed,
+    list_hf_dataset_tree,
+    resolve_hf_archive_paths,
     sanitize_public_dispatch_job,
     sanitize_public_dispatch_result,
     validate_dispatch_branch_name,
     validate_git_dispatch_tree,
 )
 from paxini_grip.clp_queue import (
+    ComputeTarget,
+    JobState,
     TERMINAL_STATES,
     atomic_write_json,
     file_lock,
@@ -56,6 +62,49 @@ from paxini_grip.clp_queue import (
 
 DEFAULT_REPO_URL = "https://github.com/yichulau/paxini-grip.git"
 DEFAULT_CLONE_DIR = Path.home() / ".paxini" / "clp-dispatch-git"
+
+_DETERMINISTIC_HF_RESOLUTION_ERRORS: frozenset[str] = frozenset(
+    {
+        "hf_archive_not_found_at_revision",
+        "hf_archive_sha256_mismatch",
+        "hf_archive_forbidden_path",
+        "hf_archive_missing_expected_sha256",
+        "hf_archive_missing_hf_sha256",
+        "hf_no_archives_listed",
+    }
+)
+
+# Valid multiline Python snippets executed via `sudo -n -u <owner> python3 -c <script> <args...>`
+# (never uses semicolons before compound `for`/`if`/`try` statements, and passes paths via sys.argv).
+_SUDO_LIST_OUTBOX_SCRIPT = (
+    "import json, pathlib, sys\n"
+    "ob = pathlib.Path(sys.argv[1])\n"
+    "res = []\n"
+    "if ob.exists():\n"
+    "    for jf in sorted(ob.glob('*/job.json')):\n"
+    "        if jf.is_file():\n"
+    "            try:\n"
+    "                res.append([jf.parent.name, jf.read_text(encoding='utf-8')])\n"
+    "            except OSError:\n"
+    "                continue\n"
+    "print(json.dumps(res))\n"
+)
+
+_SUDO_READ_FILE_META_SCRIPT = (
+    "import hashlib, json, pathlib, sys\n"
+    "p = pathlib.Path(sys.argv[1])\n"
+    "marker_name = sys.argv[2]\n"
+    "exists = p.exists() and p.is_file()\n"
+    "sha = hashlib.sha256(p.read_bytes()).hexdigest().lower() if exists else ''\n"
+    "m = p.with_name(marker_name)\n"
+    "cons = False\n"
+    "if exists and m.exists():\n"
+    "    try:\n"
+    "        cons = str(json.loads(m.read_text(encoding='utf-8')).get('result_sha256', '')).lower() == sha\n"
+    "    except Exception:\n"
+    "        cons = False\n"
+    "print(json.dumps([exists, sha, cons]))\n"
+)
 
 
 def _run_git(
@@ -193,16 +242,8 @@ def _list_outbox_job_files(state_dir: Path, *, use_sudo: bool, owner_user: str) 
                     continue
         return items
 
-    py_snippet = (
-        "import json, pathlib; "
-        f"ob = pathlib.Path({str(outbox)!r}); "
-        "res = []; "
-        "for jf in (sorted(ob.glob('*/job.json')) if ob.exists() else []): "
-        "  if jf.is_file(): res.append([jf.parent.name, jf.read_text(encoding='utf-8')]); "
-        "print(json.dumps(res))"
-    )
     proc = subprocess.run(
-        ["sudo", "-n", "-u", owner_user, "python3", "-c", py_snippet],
+        ["sudo", "-n", "-u", owner_user, "python3", "-c", _SUDO_LIST_OUTBOX_SCRIPT, str(outbox)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -229,20 +270,18 @@ def _read_local_file_meta(
         consumed = is_result_consumed(target_path, result_sha256=sha)
         return True, sha, consumed
 
-    py_snippet = (
-        "import hashlib, json, pathlib; "
-        f"p = pathlib.Path({str(target_path)!r}); "
-        "exists = p.exists() and p.is_file(); "
-        "sha = hashlib.sha256(p.read_bytes()).hexdigest().lower() if exists else ''; "
-        f"m = p.with_name({RESULT_CONSUMED_MARKER!r}); "
-        "cons = False; "
-        "if exists and m.exists(): "
-        "  try: cons = str(json.loads(m.read_text(encoding='utf-8')).get('result_sha256','')).lower() == sha\n"
-        "  except Exception: cons = False\n"
-        "print(json.dumps([exists, sha, cons]))"
-    )
     proc = subprocess.run(
-        ["sudo", "-n", "-u", owner_user, "python3", "-c", py_snippet],
+        [
+            "sudo",
+            "-n",
+            "-u",
+            owner_user,
+            "python3",
+            "-c",
+            _SUDO_READ_FILE_META_SCRIPT,
+            str(target_path),
+            RESULT_CONSUMED_MARKER,
+        ],
         capture_output=True,
         text=True,
         timeout=20,
@@ -389,10 +428,10 @@ def _sync_inbound_from_clone(
                 exists, local_sha, consumed = _read_local_file_meta(
                     local_res, use_sudo=use_sudo, owner_user=owner_user
                 )
-                if exists and (local_sha == res_sha or consumed):
-                    # Already installed identically (or already consumed for this exact sha)
-                    if local_sha == res_sha:
-                        continue
+                if exists and local_sha == res_sha:
+                    continue
+                if bool(sanitized.get("consumed", False)) and exists and consumed:
+                    continue
                 _install_file_atomic(
                     local_res,
                     res_bytes,
@@ -417,15 +456,22 @@ def run_git_dispatch_sync(
     use_sudo: bool = False,
     owner_user: str = "paxini",
     owner_group: str = "paxini",
+    hf_local_mirror: Optional[Path | str] = None,
+    hf_tree_lister: Optional[Callable[[str, str], Sequence[Mapping[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Execute one idempotent Lightsail <-> Git ``clp-dispatch`` control-plane sync tick.
 
     1. Fetch ``origin/<branch>`` (never ``master``/``main``).
-    2. Install worker heartbeats & ``result.json`` from ``<instance>/...`` into Lightsail dirs.
-    3. Publish pending Lightsail outbox ``job.json`` control metadata (NEVER ``.zip``, ``.npz``,
-       ``.pt``, manifests, or locked-eval IDs) into ``<instance>/outbox/<run_id>/job.json``.
-    4. Run fail-closed ``validate_git_dispatch_tree`` on the entire working tree.
-    5. If staged changes exist, commit and normal-push with rebase retry (never ``--force``).
+    2. Install worker results & heartbeats from ``<instance>/...`` into Lightsail dirs.
+    3. Publish pending Lightsail outbox ``job.json`` control metadata with resolved HF archive
+       paths (matched by basename AND sha256 against the HF dataset tree at the frozen revision;
+       NEVER commits ``.zip``, ``.npz``, ``.pt``, manifests, or locked-eval IDs).
+       If an archive is absent on HF at that revision or sha mismatches, fail that job cleanly
+       as terminal ``REJECTED`` with a clear reason and continue.
+    4. Propagate terminal job states (``COMPLETED`` / ``REJECTED`` / ``SUPERSEDED``) and
+       ``consumed`` control metadata back onto ``clp-dispatch`` so Studio never retries terminal jobs.
+    5. Run fail-closed ``validate_git_dispatch_tree`` on the entire working tree.
+    6. If staged changes exist, commit and normal-push with rebase retry (never ``--force``).
     """
     safe_branch = validate_dispatch_branch_name(branch)
     clone_root = Path(clone_dir).resolve()
@@ -445,8 +491,13 @@ def run_git_dispatch_sync(
                 owner_group=owner_group,
             )
 
-            # 2. Publish pending Lightsail outbox job.json metadata (control metadata ONLY!)
+            # Cache HF dataset tree listings per (hf_dataset, hf_revision) within this tick
+            hf_tree_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+
+            # 2. Publish Lightsail outbox job.json metadata (pending + terminal state propagation)
             published_jobs: List[str] = []
+            published_terminal_jobs: List[str] = []
+            failed_hf_resolution_jobs: List[Dict[str, str]] = []
             for inst_name, state_dir in sorted(instances.items()):
                 if inst_name not in ("production", "staging"):
                     raise ValueError(f"Unsupported instance name {inst_name!r}; expected 'production' or 'staging'")
@@ -459,11 +510,44 @@ def run_git_dispatch_sync(
                         continue
                     if not isinstance(job_doc, Mapping):
                         continue
-                    if str(job_doc.get("state") or "").upper() in TERMINAL_STATES:
+
+                    dst_job = clone_root / inst_name / "outbox" / run_id / "job.json"
+                    remote_res = clone_root / inst_name / "inbox" / run_id / "result.json"
+                    job_state = str(job_doc.get("state") or "").strip().upper()
+
+                    # Propagate terminal state (COMPLETED / REJECTED / SUPERSEDED) onto clp-dispatch
+                    # for any job already present on the branch so Studio skips it cleanly.
+                    if job_state in TERMINAL_STATES:
+                        if dst_job.exists():
+                            try:
+                                sanitized_term = sanitize_public_dispatch_job(
+                                    {**dict(job_doc), "state": job_state, "consumed": True},
+                                    instance=inst_name,
+                                )
+                                prev_doc = json.loads(dst_job.read_text(encoding="utf-8"))
+                                if not (
+                                    isinstance(prev_doc, Mapping)
+                                    and _json_equal_ignoring_updated_at(prev_doc, sanitized_term)
+                                ):
+                                    atomic_write_json(dst_job, sanitized_term)
+                                    published_terminal_jobs.append(f"{inst_name}/{run_id}:{job_state}")
+                            except Exception:
+                                pass
+                        # Also mark remote result.json consumed if present and not yet marked
+                        if remote_res.exists():
+                            try:
+                                rdoc = json.loads(remote_res.read_text(encoding="utf-8"))
+                                if isinstance(rdoc, Mapping) and not bool(rdoc.get("consumed", False)):
+                                    rdoc_upd = sanitize_public_dispatch_result(
+                                        {**dict(rdoc), "consumed": True, "consumed_at_utc": utc_now_iso()},
+                                        instance=inst_name,
+                                    )
+                                    atomic_write_json(remote_res, rdoc_upd)
+                            except Exception:
+                                pass
                         continue
 
                     # Skip republishing if remote inbox already has a terminal result for this run_id
-                    remote_res = clone_root / inst_name / "inbox" / run_id / "result.json"
                     if remote_res.exists():
                         try:
                             rdoc = json.loads(remote_res.read_text(encoding="utf-8"))
@@ -472,8 +556,118 @@ def run_git_dispatch_sync(
                         except Exception:
                             pass
 
-                    sanitized = sanitize_public_dispatch_job(job_doc, instance=inst_name)
-                    dst_job = clone_root / inst_name / "outbox" / run_id / "job.json"
+                    # Resolve flat Lightsail archive paths -> exact HF dataset paths (basename + sha256)
+                    enriched_job = dict(job_doc)
+                    prosp_archives = list(enriched_job.get("prospective_archives") or ())
+                    arch_shas = dict(enriched_job.get("archive_sha256s") or {})
+                    existing_hf_paths = dict(enriched_job.get("archive_hf_paths") or {})
+                    needs_hf_resolve = bool(prosp_archives) and any(
+                        str(a).strip().replace("\\", "/") not in existing_hf_paths for a in prosp_archives
+                    )
+                    if needs_hf_resolve:
+                        hf_dataset = str(
+                            enriched_job.get("hf_dataset") or "YiChuLau/paxini-paper-bag-tactile-91hz"
+                        ).strip()
+                        hf_rev = str(enriched_job.get("hf_revision") or "").strip().lower()
+                        cache_key = (hf_dataset, hf_rev)
+                        try:
+                            if cache_key not in hf_tree_cache:
+                                hf_tree_cache[cache_key] = list_hf_dataset_tree(
+                                    hf_dataset,
+                                    hf_rev,
+                                    hf_local_mirror=hf_local_mirror,
+                                    hf_tree_lister=hf_tree_lister,
+                                )
+                            resolved = resolve_hf_archive_paths(
+                                prosp_archives,
+                                arch_shas,
+                                hf_dataset=hf_dataset,
+                                hf_revision=hf_rev,
+                                tree_entries=hf_tree_cache[cache_key],
+                            )
+                            enriched_job["archive_hf_paths"] = resolved["archive_hf_paths"]
+                            enriched_job["hf_archives"] = resolved["hf_archives"]
+                            if resolved.get("hf_path"):
+                                enriched_job["hf_path"] = resolved["hf_path"]
+                        except HFArchiveResolutionError as hf_exc:
+                            err_str = str(hf_exc)
+                            failed_hf_resolution_jobs.append(
+                                {"instance": inst_name, "run_id": run_id, "error": err_str}
+                            )
+                            if hf_exc.reason_code in _DETERMINISTIC_HF_RESOLUTION_ERRORS:
+                                # Deterministic failure on immutable frozen revision: mark job REJECTED
+                                # clearly without uploading any archive bytes to git, and continue.
+                                enriched_job["state"] = JobState.REJECTED.value
+                                enriched_job["consumed"] = True
+                                enriched_job["hf_resolution_error"] = err_str
+                                enriched_job["last_error"] = err_str
+                                sanitized_rej = sanitize_public_dispatch_job(enriched_job, instance=inst_name)
+                                prev_same = False
+                                if dst_job.exists():
+                                    try:
+                                        prev_doc = json.loads(dst_job.read_text(encoding="utf-8"))
+                                        prev_same = isinstance(prev_doc, Mapping) and _json_equal_ignoring_updated_at(
+                                            prev_doc, sanitized_rej
+                                        )
+                                    except Exception:
+                                        prev_same = False
+                                if not prev_same:
+                                    atomic_write_json(dst_job, sanitized_rej)
+                                    published_terminal_jobs.append(f"{inst_name}/{run_id}:REJECTED")
+                                rej_res = sanitize_public_dispatch_result(
+                                    {
+                                        "schema": DISPATCH_RESULT_SCHEMA,
+                                        "run_id": run_id,
+                                        "instance": inst_name,
+                                        "status": JobState.REJECTED.value,
+                                        "compute_target": ComputeTarget.NONE.value,
+                                        "hf_revision": hf_rev,
+                                        "error": err_str,
+                                        "champion_promoted": False,
+                                        "updated_at_utc": utc_now_iso(),
+                                    },
+                                    instance=inst_name,
+                                )
+                                res_same = False
+                                if remote_res.exists():
+                                    try:
+                                        prev_r = json.loads(remote_res.read_text(encoding="utf-8"))
+                                        res_same = isinstance(prev_r, Mapping) and _json_equal_ignoring_updated_at(
+                                            prev_r, rej_res
+                                        )
+                                    except Exception:
+                                        res_same = False
+                                if not res_same:
+                                    atomic_write_json(remote_res, rej_res)
+                                # Also deliver REJECTED result to local Lightsail inbox so CLPQueue closes the job
+                                local_res = Path(state_dir) / "dispatch" / "inbox" / run_id / "result.json"
+                                res_bytes = (json.dumps(rej_res, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                                res_sha = hashlib.sha256(res_bytes).hexdigest().lower()
+                                exists, local_sha, consumed = _read_local_file_meta(
+                                    local_res, use_sudo=use_sudo, owner_user=owner_user
+                                )
+                                if not (exists and (local_sha == res_sha or consumed)):
+                                    _install_file_atomic(
+                                        local_res,
+                                        res_bytes,
+                                        use_sudo=use_sudo,
+                                        owner_user=owner_user,
+                                        owner_group=owner_group,
+                                    )
+                                    inbound["installed_results"].append(f"{inst_name}/{run_id}")
+                                continue
+                            # Transient HF API error: record hint and let next tick / Studio retry
+                            enriched_job["hf_resolution_error"] = err_str
+
+                    try:
+                        sanitized = sanitize_public_dispatch_job(enriched_job, instance=inst_name)
+                    except ValueError as val_exc:
+                        # Fail closed on forbidden specimens/paths without crashing other jobs
+                        failed_hf_resolution_jobs.append(
+                            {"instance": inst_name, "run_id": run_id, "error": str(val_exc)}
+                        )
+                        continue
+
                     if dst_job.exists():
                         try:
                             prev_doc = json.loads(dst_job.read_text(encoding="utf-8"))
@@ -498,7 +692,8 @@ def run_git_dispatch_sync(
                     [
                         "commit",
                         "-m",
-                        f"clp-dispatch(lightsail): publish {len(published_jobs)} job(s) [{utc_now_iso()}]",
+                        f"clp-dispatch(lightsail): publish {len(published_jobs)} job(s), "
+                        f"{len(published_terminal_jobs)} terminal [{utc_now_iso()}]",
                     ],
                 )
                 pushed = _push_with_rebase_retry(clone_root, branch=safe_branch)
@@ -518,6 +713,8 @@ def run_git_dispatch_sync(
                 "locked_out": False,
                 "branch": safe_branch,
                 "published_jobs": published_jobs,
+                "published_terminal_jobs": published_terminal_jobs,
+                "failed_hf_resolution_jobs": failed_hf_resolution_jobs,
                 "installed_heartbeats": inbound["installed_heartbeats"],
                 "installed_results": inbound["installed_results"],
                 "pushed": pushed,
@@ -596,6 +793,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--owner-user", type=str, default="paxini", help="Target owner user when --use-sudo (default: paxini).")
     p.add_argument("--owner-group", type=str, default="paxini", help="Target owner group when --use-sudo (default: paxini).")
+    p.add_argument(
+        "--hf-local-mirror",
+        type=Path,
+        default=None,
+        help="Optional local HF mirror directory for offline/test archive path resolution.",
+    )
     return p
 
 
@@ -612,6 +815,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             use_sudo=bool(args.use_sudo),
             owner_user=str(args.owner_user),
             owner_group=str(args.owner_group),
+            hf_local_mirror=args.hf_local_mirror,
         )
     except Exception as exc:
         print(f"[clp-dispatch-git-sync] ERROR: {exc}", file=sys.stderr)

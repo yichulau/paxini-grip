@@ -25,6 +25,8 @@
     <string>clp-dispatch</string>
     <string>--instance</string>
     <string>production</string>
+    <string>--instance</string>
+    <string>staging</string>
     <string>--max-threads</string>
     <string>4</string>
   </array>

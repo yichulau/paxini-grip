@@ -61,6 +61,7 @@ from paxini_grip.clp_evaluator import (
 from paxini_grip.clp_production import (
     DISPATCH_BRANCH_DEFAULT,
     DISPATCH_RESULT_SCHEMA,
+    HFArchiveResolutionError,
     RESULT_CONSUMED_MARKER,
     STUDIO_HEARTBEAT_SCHEMA,
     _run_default_clp_eval,
@@ -68,6 +69,8 @@ from paxini_grip.clp_production import (
     compute_train_dev_val_fingerprint,
     is_forbidden_archive_rel_path,
     is_result_consumed,
+    load_forbidden_historical_eval_sets,
+    resolve_hf_archive_paths,
     sanitize_public_dispatch_result,
     validate_dispatch_branch_name,
     validate_git_dispatch_tree,
@@ -325,6 +328,17 @@ def build_local_working_manifest_from_archives(
     if not train_sid_map:
         raise ValueError(f"Job {job_doc.get('run_id')} has empty train_specimen_ids")
 
+    forb_hist_sids, forb_hist_raw_shas, forb_hist_act_shas = load_forbidden_historical_eval_sets()
+    if forb_hist_sids:
+        leaked_job_sids = sorted(
+            s for s in (*train_sid_map.keys(), *dev_val_sid_map.keys()) if s in forb_hist_sids
+        )
+        if leaked_job_sids:
+            raise ValueError(
+                f"Refusing job {job_doc.get('run_id')}: references forbidden historical "
+                f"independent_val/untouched_final_holdout specimen(s) {leaked_job_sids[:5]}"
+            )
+
     admitted_episodes: List[Dict[str, Any]] = []
     seen_keys: Set[Tuple[str, str]] = set()
     shifts_root = Path(local_shifts_dir).resolve()
@@ -395,6 +409,11 @@ def build_local_working_manifest_from_archives(
                     or ""
                 ).strip().lower()
                 act_sha = str(meta.get("active_contact_tactile_sha256") or "").strip().lower()
+                if (raw_sha and raw_sha in forb_hist_raw_shas) or (act_sha and act_sha in forb_hist_act_shas):
+                    raise ValueError(
+                        f"Refusing archive {rel_arch!r}: episode {ep_id!r} matches forbidden historical "
+                        "independent_val/untouched_final_holdout content hash"
+                    )
                 lbl = str(
                     meta.get("canonical_label")
                     or meta.get("ground_truth_label")
@@ -520,7 +539,11 @@ class LocalBridge:
             try:
                 jdoc = json.loads(jf.read_text(encoding="utf-8"))
                 if isinstance(jdoc, Mapping):
-                    if str(jdoc.get("state") or "").upper() in TERMINAL_STATES:
+                    if (
+                        str(jdoc.get("state") or "").upper() in TERMINAL_STATES
+                        or bool(jdoc.get("terminal", False))
+                        or bool(jdoc.get("consumed", False))
+                    ):
                         continue
                     job_updated = str(jdoc.get("updated_at_utc") or "") or None
             except Exception:
@@ -597,6 +620,7 @@ class GitDispatchBridge:
         instance: str = "production",
         hf_local_mirror: Optional[Path | str] = None,
         archive_downloader: Optional[Callable[[str, str, str, Path], None]] = None,
+        hf_tree_lister: Optional[Callable[[str, str], Sequence[Mapping[str, Any]]]] = None,
     ) -> None:
         self.repo_url = str(repo_url).strip()
         self.clone_dir = Path(clone_dir).resolve()
@@ -607,6 +631,7 @@ class GitDispatchBridge:
         self.instance = inst
         self.hf_local_mirror = Path(hf_local_mirror).resolve() if hf_local_mirror is not None else None
         self.archive_downloader = archive_downloader
+        self.hf_tree_lister = hf_tree_lister
 
     def _run_git(self, args: Sequence[str], *, check: bool = True, timeout_s: int = 90) -> subprocess.CompletedProcess[str]:
         cmd = ["git", "-C", str(self.clone_dir), *args]
@@ -657,9 +682,27 @@ class GitDispatchBridge:
         active = self._run_git(["symbolic-ref", "--short", "HEAD"]).stdout.strip()
         validate_dispatch_branch_name(active)
 
-    def _commit_and_push_json(self, rel_path: str, payload: Mapping[str, Any], *, commit_msg: str) -> Path:
+    def _commit_and_push_json(
+        self,
+        rel_path: str,
+        payload: Mapping[str, Any],
+        *,
+        commit_msg: str,
+        ignore_keys_for_noop: Sequence[str] = (),
+    ) -> Path:
         self._sync_clone()
         target = self.clone_dir / rel_path
+        if ignore_keys_for_noop and target.exists() and target.is_file():
+            try:
+                prev = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(prev, Mapping):
+                    skip_k = set(ignore_keys_for_noop)
+                    prev_cmp = {k: v for k, v in prev.items() if k not in skip_k}
+                    new_cmp = {k: v for k, v in payload.items() if k not in skip_k}
+                    if prev_cmp == new_cmp:
+                        return target
+            except Exception:
+                pass
         atomic_write_json(target, payload)
         # Fail-closed validation: NEVER allow .zip/.npz/.pt/manifests/locked-eval/secrets on public branch
         validate_git_dispatch_tree(self.clone_dir)
@@ -715,7 +758,11 @@ class GitDispatchBridge:
             try:
                 jdoc = json.loads(jf.read_text(encoding="utf-8"))
                 if isinstance(jdoc, Mapping):
-                    if str(jdoc.get("state") or "").upper() in TERMINAL_STATES:
+                    if (
+                        str(jdoc.get("state") or "").upper() in TERMINAL_STATES
+                        or bool(jdoc.get("terminal", False))
+                        or bool(jdoc.get("consumed", False))
+                    ):
                         continue
                     job_updated = str(jdoc.get("updated_at_utc") or "") or None
             except Exception:
@@ -741,29 +788,72 @@ class GitDispatchBridge:
 
         hf_rev = validate_hf_revision(str(job_doc.get("hf_revision") or ""))
         hf_dataset = str(job_doc.get("hf_dataset") or "YiChuLau/paxini-paper-bag-tactile-91hz").strip()
-        archives = list(job_doc.get("prospective_archives") or ())
-        arch_shas = dict(job_doc.get("archive_sha256s") or {})
+        archives = [str(a).strip().replace("\\", "/") for a in (job_doc.get("prospective_archives") or ()) if str(a).strip()]
+        arch_shas = {
+            str(k).strip().replace("\\", "/"): str(v).strip().lower()
+            for k, v in (job_doc.get("archive_sha256s") or {}).items()
+            if str(k).strip()
+        }
         if not archives:
-            raise ValueError(f"Job {run_id} lists no prospective_archives for reference download")
+            raise HFArchiveResolutionError("hf_no_archives_listed", f"run_id={run_id}")
+
+        # Build resolved HF path map from job.json control metadata (archive_hf_paths / hf_archives / hf_path)
+        hf_path_map: Dict[str, str] = {
+            str(k).strip().replace("\\", "/"): str(v).strip().replace("\\", "/").lstrip("/")
+            for k, v in (job_doc.get("archive_hf_paths") or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        for item in job_doc.get("hf_archives") or ():
+            if isinstance(item, Mapping):
+                ip = str(item.get("inbox_path") or "").strip().replace("\\", "/")
+                hp = str(item.get("hf_path") or "").strip().replace("\\", "/").lstrip("/")
+                if ip and hp and ip not in hf_path_map:
+                    hf_path_map[ip] = hp
+        if len(archives) == 1 and archives[0] not in hf_path_map and job_doc.get("hf_path"):
+            hf_path_map[archives[0]] = str(job_doc.get("hf_path") or "").strip().replace("\\", "/").lstrip("/")
+
+        # Resolve any missing HF paths by listing the HF dataset tree at the frozen revision
+        # and matching BOTH basename AND sha256 (never blind-downloading flat inbox paths).
+        missing_hf = [a for a in archives if a not in hf_path_map]
+        if missing_hf:
+            resolved = resolve_hf_archive_paths(
+                archives,
+                arch_shas,
+                hf_dataset=hf_dataset,
+                hf_revision=hf_rev,
+                hf_local_mirror=self.hf_local_mirror,
+                hf_tree_lister=self.hf_tree_lister,
+            )
+            hf_path_map.update(resolved["archive_hf_paths"])
 
         local_shifts_dir = local_job_dir / "shifts"
         local_shifts_dir.mkdir(parents=True, exist_ok=True)
 
-        for raw_rel in archives:
-            rel_clean = str(raw_rel).strip().replace("\\", "/")
+        for rel_clean in archives:
             if is_forbidden_archive_rel_path(rel_clean):
-                raise ValueError(f"Refusing forbidden archive path {rel_clean!r} in job {run_id}")
+                raise HFArchiveResolutionError("hf_archive_forbidden_path", f"archive={rel_clean};run_id={run_id}")
             exp_sha = str(arch_shas.get(rel_clean) or "").strip().lower()
             if not exp_sha:
-                raise ValueError(f"Missing required sha256 for archive {rel_clean!r} in git dispatch job {run_id}")
+                raise HFArchiveResolutionError(
+                    "hf_archive_missing_expected_sha256", f"archive={rel_clean};run_id={run_id}"
+                )
+            resolved_hf_path = str(hf_path_map.get(rel_clean) or "").strip().replace("\\", "/").lstrip("/")
+            if not resolved_hf_path:
+                raise HFArchiveResolutionError(
+                    "hf_archive_not_found_at_revision", f"archive={rel_clean};revision={hf_rev[:12]}"
+                )
+            if is_forbidden_archive_rel_path(resolved_hf_path):
+                raise HFArchiveResolutionError(
+                    "hf_archive_forbidden_path", f"hf_path={resolved_hf_path};run_id={run_id}"
+                )
             dst_arch = local_shifts_dir / rel_clean
             ensure_verified_archive(
                 dst_path=dst_arch,
                 expected_sha256=exp_sha,
-                fetch_to_part=lambda part_p, _rel=rel_clean: _download_hf_archive_to_part(
+                fetch_to_part=lambda part_p, _hfp=resolved_hf_path: _download_hf_archive_to_part(
                     hf_dataset=hf_dataset,
                     hf_revision=hf_rev,
-                    rel_path=_rel,
+                    rel_path=_hfp,
                     part_path=part_p,
                     hf_local_mirror=self.hf_local_mirror,
                     archive_downloader=self.archive_downloader,
@@ -787,6 +877,7 @@ class GitDispatchBridge:
             rel,
             sanitized,
             commit_msg=f"clp-dispatch(studio:{self.instance}): {run_id} {sanitized.get('status', '')}",
+            ignore_keys_for_noop=("updated_at_utc",),
         )
 
 
@@ -842,28 +933,43 @@ class SSHLightsailBridge:
         outbox = f"{self.remote_state_dir}/dispatch/outbox"
         inbox = f"{self.remote_state_dir}/dispatch/inbox"
         py_snippet = (
-            "import hashlib, json, pathlib; "
-            f"ob = pathlib.Path({outbox!r}); ib = pathlib.Path({inbox!r}); "
-            "out = []; "
-            "for jf in sorted(ob.glob('*/job.json')) if ob.exists() else []: "
-            "  rid = jf.parent.name; rf = ib / rid / 'result.json'; "
-            "  done = False; "
-            "  try: "
-            "    if str(json.loads(jf.read_text()).get('state','')).upper() in ('COMPLETED','REJECTED','SUPERSEDED'): done = True\n"
-            "  except Exception: pass\n"
-            "  if not done and rf.exists(): "
-            "    try: "
-            "      rd = json.loads(rf.read_text()); "
-            "      if str(rd.get('status','')).upper() in ('COMPLETED','REJECTED','SUPERSEDED') or rd.get('consumed'): done = True\n"
-            f"      cm = rf.with_name({RESULT_CONSUMED_MARKER!r}); "
-            "      if not done and cm.exists(): "
-            "        rsha = hashlib.sha256(rf.read_bytes()).hexdigest().lower(); "
-            "        if str(json.loads(cm.read_text()).get('result_sha256','')).lower() == rsha: done = True\n"
-            "    except Exception: done = False\n"
-            "  if not done: out.append(rid)\n"
-            "print(json.dumps(out))"
+            "import hashlib, json, pathlib, sys\n"
+            "ob = pathlib.Path(sys.argv[1])\n"
+            "ib = pathlib.Path(sys.argv[2])\n"
+            "marker = sys.argv[3]\n"
+            "out = []\n"
+            "if ob.exists():\n"
+            "    for jf in sorted(ob.glob('*/job.json')):\n"
+            "        rid = jf.parent.name\n"
+            "        rf = ib / rid / 'result.json'\n"
+            "        done = False\n"
+            "        try:\n"
+            "            jd = json.loads(jf.read_text(encoding='utf-8'))\n"
+            "            if str(jd.get('state', '')).upper() in ('COMPLETED', 'REJECTED', 'SUPERSEDED') or jd.get('terminal') or jd.get('consumed'):\n"
+            "                done = True\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        if not done and rf.exists():\n"
+            "            try:\n"
+            "                rd = json.loads(rf.read_text(encoding='utf-8'))\n"
+            "                if str(rd.get('status', '')).upper() in ('COMPLETED', 'REJECTED', 'SUPERSEDED') or rd.get('consumed'):\n"
+            "                    done = True\n"
+            "                cm = rf.with_name(marker)\n"
+            "                if not done and cm.exists():\n"
+            "                    rsha = hashlib.sha256(rf.read_bytes()).hexdigest().lower()\n"
+            "                    if str(json.loads(cm.read_text(encoding='utf-8')).get('result_sha256', '')).lower() == rsha:\n"
+            "                        done = True\n"
+            "            except Exception:\n"
+            "                done = False\n"
+            "        if not done:\n"
+            "            out.append(rid)\n"
+            "print(json.dumps(out))\n"
         )
-        proc = self._run_ssh(f"python3 -c {shlex.quote(py_snippet)}", timeout_s=30)
+        remote_cmd = (
+            f"python3 -c {shlex.quote(py_snippet)} "
+            f"{shlex.quote(outbox)} {shlex.quote(inbox)} {shlex.quote(RESULT_CONSUMED_MARKER)}"
+        )
+        proc = self._run_ssh(remote_cmd, timeout_s=30)
         if proc.returncode != 0:
             raise RuntimeError(f"ssh list_pending_run_ids failed ({proc.returncode}): {proc.stderr.strip()[:300]}")
         parsed = json.loads(proc.stdout.strip() or "[]")
@@ -1366,11 +1472,156 @@ def _write_filtered_eval_manifest(
     return out_path
 
 
+LOCAL_FAILURE_LEDGER_FILENAME = "local_job_failures.json"
+DEFAULT_MAX_LOCAL_RETRIES = 2
+
+_NON_RETRYABLE_HF_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "hf_archive_not_found_at_revision",
+        "hf_archive_sha256_mismatch",
+        "hf_archive_forbidden_path",
+        "hf_archive_missing_expected_sha256",
+        "hf_archive_missing_hf_sha256",
+        "hf_no_archives_listed",
+    }
+)
+
+
+def _load_local_failure_ledger(work_root: Path) -> Dict[str, Dict[str, Any]]:
+    ledger_p = work_root / LOCAL_FAILURE_LEDGER_FILENAME
+    if not ledger_p.exists() or not ledger_p.is_file():
+        return {}
+    try:
+        doc = json.loads(ledger_p.read_text(encoding="utf-8"))
+        if isinstance(doc, Mapping):
+            return {str(k): dict(v) for k, v in doc.items() if isinstance(v, Mapping)}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_local_failure_ledger(work_root: Path, ledger: Mapping[str, Mapping[str, Any]]) -> None:
+    atomic_write_json(work_root / LOCAL_FAILURE_LEDGER_FILENAME, dict(ledger))
+
+
+def _record_local_job_failure(
+    *,
+    work_root: Path,
+    ledger: Dict[str, Dict[str, Any]],
+    bridge: Any,
+    run_id: str,
+    error_msg: str,
+    compute_target: str,
+    checkpoint_id: str,
+    checkpoint_path: Optional[str],
+    max_local_retries: int,
+    force_terminal: bool = False,
+) -> Tuple[Dict[str, Any], bool]:
+    """Record a local job failure with bounded retries and idempotent result publishing.
+
+    NEVER pushes a duplicate failure commit when the same ``(status, error)`` was already
+    published for ``run_id``. Transitions to terminal ``REJECTED`` once ``failure_count``
+    reaches ``max_local_retries`` or ``force_terminal`` is True.
+    Returns ``(res_doc, pushed_new_result)``.
+    """
+    prev = dict(ledger.get(run_id) or {})
+    fail_count = int(prev.get("failure_count", 0)) + 1
+    eff_limit = max(1, int(max_local_retries))
+    is_terminal = bool(force_terminal) or (fail_count >= eff_limit)
+    status = JobState.REJECTED.value if is_terminal else JobState.FAILED_RETRYABLE.value
+
+    res_doc: Dict[str, Any] = {
+        "schema": DISPATCH_RESULT_SCHEMA,
+        "run_id": run_id,
+        "status": status,
+        "compute_target": compute_target,
+        "checkpoint_id": checkpoint_id,
+        "error": error_msg,
+        "local_failure_count": fail_count,
+        "terminal_local": is_terminal,
+        "updated_at_utc": utc_now_iso(),
+        "champion_promoted": False,
+    }
+    if checkpoint_path:
+        res_doc["checkpoint_path"] = checkpoint_path
+
+    same_as_published = (
+        str(prev.get("last_published_status") or "") == status
+        and str(prev.get("last_published_error") or "") == error_msg
+    )
+    pushed_new = False
+    if not same_as_published:
+        try:
+            bridge.push_result(run_id, {}, res_doc)
+            pushed_new = True
+        except Exception:
+            pushed_new = False
+
+    ledger[run_id] = {
+        "failure_count": fail_count,
+        "max_local_retries": eff_limit,
+        "terminal_local": is_terminal,
+        "last_error": error_msg,
+        "last_failed_at_utc": utc_now_iso(),
+        "last_published_status": status if (pushed_new or same_as_published) else prev.get("last_published_status"),
+        "last_published_error": error_msg if (pushed_new or same_as_published) else prev.get("last_published_error"),
+    }
+    _save_local_failure_ledger(work_root, ledger)
+    return res_doc, pushed_new
+
+
+def resolve_studio_instance_work_dirs(
+    work_dir: Path,
+    instances: Sequence[str],
+    *,
+    git_clone_dir: Optional[Path] = None,
+) -> Dict[str, Tuple[Path, Path]]:
+    """Return strictly isolated ``(instance_work_dir, instance_clone_dir)`` per instance.
+
+    Keeps production and staging working directories and git clones completely separate.
+    """
+    ordered: List[str] = []
+    for raw in instances:
+        for part in str(raw).split(","):
+            inst = part.strip().lower()
+            if not inst:
+                continue
+            if inst not in ("production", "staging"):
+                raise ValueError(f"Unsupported studio instance {inst!r}; expected 'production' or 'staging'")
+            if inst not in ordered:
+                ordered.append(inst)
+    if not ordered:
+        ordered = ["production"]
+
+    base_work = Path(work_dir).resolve()
+    base_clone = Path(git_clone_dir).resolve() if git_clone_dir is not None else None
+
+    out: Dict[str, Tuple[Path, Path]] = {}
+    multi = len(ordered) > 1
+    for inst in ordered:
+        if multi:
+            inst_work = base_work / inst
+            inst_clone = (base_clone / inst) if base_clone is not None else (inst_work / "dispatch_repo")
+        elif inst == "staging":
+            inst_work = base_work if base_work.name == "staging" else (base_work / "staging")
+            inst_clone = (
+                (base_clone if base_clone.name == "staging" else (base_clone / "staging"))
+                if base_clone is not None
+                else (inst_work / "dispatch_repo")
+            )
+        else:
+            inst_work = base_work
+            inst_clone = base_clone if base_clone is not None else (inst_work / "dispatch_repo")
+        out[inst] = (inst_work, inst_clone)
+    return out
+
+
 def run_studio_worker_poll(
     *,
     bridge: Any,
     work_dir: Path,
     max_threads: int = 4,
+    max_local_retries: int = DEFAULT_MAX_LOCAL_RETRIES,
     colab_probe_cmd: Optional[str] = None,
     colab_driver_cmd: Optional[str] = None,
     compute_probe: Optional[ComputeProbeResult] = None,
@@ -1386,12 +1637,17 @@ def run_studio_worker_poll(
 ) -> Dict[str, Any]:
     """Execute one single-flight Mac Studio poll tick: heartbeat -> pull -> route -> train -> eval -> push.
 
-    Prevents head-of-line starvation: skips terminal/consumed jobs and skips jobs whose bundle
-    pull or verification fails (recording the error and continuing to the next pending job).
+    Prevents head-of-line starvation:
+    - Skips terminal/consumed jobs and jobs that already exceeded ``max_local_retries`` locally.
+    - Runs untried jobs before previously-failed jobs.
+    - If a job fails pull/verify/HF-resolution/training/eval, records the failure in the local
+      bounded retry ledger without pushing duplicate failure commits every poll, and continues
+      to the next pending job so later jobs are never blocked.
     """
     work_root = Path(work_dir).resolve()
     work_root.mkdir(parents=True, exist_ok=True)
     lock_path = work_root / "studio_worker.lock"
+    eff_max_retries = max(1, int(max_local_retries))
 
     try:
         with file_lock(lock_path, blocking=False):
@@ -1420,13 +1676,35 @@ def run_studio_worker_poll(
             hb_payload = build_studio_heartbeat_payload(probe, max_threads=max_threads, torch_info=torch_info)
             bridge.push_heartbeat(hb_payload)
 
-            pending_runs = list(bridge.list_pending_run_ids())
+            raw_pending_runs = list(bridge.list_pending_run_ids())
+            failure_ledger = _load_local_failure_ledger(work_root)
+
+            # Filter out jobs that already exhausted local retries or failed deterministically
+            skipped_local_terminal: List[str] = []
+            eligible_runs: List[str] = []
+            for rid in raw_pending_runs:
+                entry = failure_ledger.get(rid)
+                if entry and (
+                    bool(entry.get("terminal_local", False))
+                    or int(entry.get("failure_count", 0)) >= eff_max_retries
+                ):
+                    skipped_local_terminal.append(rid)
+                    continue
+                eligible_runs.append(rid)
+
+            # Prioritize untried jobs ahead of previously-failed jobs to prevent head-of-line blocking
+            pending_runs = sorted(
+                eligible_runs,
+                key=lambda rid: (int((failure_ledger.get(rid) or {}).get("failure_count", 0)), rid),
+            )
+
             if not pending_runs or dry_run:
                 return {
                     "status": "idle" if not pending_runs else "dry_run",
                     "locked_out": False,
                     "routing": routing.to_runtime_status(),
                     "pending_run_ids": pending_runs,
+                    "skipped_local_terminal": skipped_local_terminal,
                     "processed_run_id": None,
                     "skipped_errors": [],
                 }
@@ -1436,65 +1714,78 @@ def run_studio_worker_poll(
             eval_fn = eval_runner or _run_default_clp_eval
 
             skipped_errors: List[Dict[str, Any]] = []
-            selected: Optional[Tuple[str, Path, Dict[str, Any], Path, Path, str]] = None
+            last_failure_return: Optional[Dict[str, Any]] = None
 
-            # Avoid head-of-line starvation: iterate pending jobs, skipping any whose pull/verify fails
-            for cand_run_id in pending_runs:
-                job_dir = work_root / "jobs" / cand_run_id
+            # Iterate pending jobs: any pull, verify, HF-resolution, training, or eval failure
+            # is recorded with bounded retries and skipped so later jobs are NEVER starved.
+            for idx, run_id in enumerate(pending_runs):
+                has_later_jobs = idx < (len(pending_runs) - 1)
+                job_dir = work_root / "jobs" / run_id
+                prior_failures = int((failure_ledger.get(run_id) or {}).get("failure_count", 0))
+
                 try:
-                    job_doc, local_manifest, local_shifts = bridge.pull_job_bundle(cand_run_id, job_dir)
+                    job_doc, local_manifest, local_shifts = bridge.pull_job_bundle(run_id, job_dir)
                 except Exception as pull_exc:
                     err_msg = f"pull_failed:{type(pull_exc).__name__}:{pull_exc}"
-                    skipped_errors.append({"run_id": cand_run_id, "error": err_msg})
-                    try:
-                        bridge.push_result(
-                            cand_run_id,
-                            {},
-                            {
-                                "schema": DISPATCH_RESULT_SCHEMA,
-                                "run_id": cand_run_id,
-                                "status": JobState.FAILED_RETRYABLE.value,
-                                "compute_target": ComputeTarget.NONE.value,
-                                "checkpoint_id": f"{cand_run_id}/checkpoint.pt",
-                                "error": err_msg,
-                                "updated_at_utc": utc_now_iso(),
-                                "champion_promoted": False,
-                            },
-                        )
-                    except Exception:
-                        pass
+                    is_non_retryable = isinstance(pull_exc, HFArchiveResolutionError) and (
+                        pull_exc.reason_code in _NON_RETRYABLE_HF_ERROR_CODES
+                    )
+                    res_doc, _ = _record_local_job_failure(
+                        work_root=work_root,
+                        ledger=failure_ledger,
+                        bridge=bridge,
+                        run_id=run_id,
+                        error_msg=err_msg,
+                        compute_target=ComputeTarget.NONE.value,
+                        checkpoint_id=f"{run_id}/checkpoint.pt",
+                        checkpoint_path=None,
+                        max_local_retries=eff_max_retries,
+                        force_terminal=is_non_retryable,
+                    )
+                    skipped_errors.append({"run_id": run_id, "error": err_msg, "status": res_doc["status"]})
+                    last_failure_return = {
+                        "status": "rejected" if res_doc["status"] == JobState.REJECTED.value else "pull_errors",
+                        "locked_out": False,
+                        "routing": routing.to_runtime_status(),
+                        "pending_run_ids": pending_runs,
+                        "skipped_local_terminal": skipped_local_terminal,
+                        "processed_run_id": run_id if is_non_retryable else None,
+                        "result": res_doc,
+                        "skipped_errors": skipped_errors,
+                    }
                     continue
+
+                job_max_retries = min(eff_max_retries, max(1, int(job_doc.get("max_retries", eff_max_retries))))
+                ckpt_path = job_dir / "checkpoint.pt"
+                ckpt_id = str(job_doc.get("checkpoint_id") or f"{run_id}/checkpoint.pt")
 
                 # Fail-closed verification of frozen manifest SHA-256 (when manifest file is transported)
                 actual_msha = _sha256_file(local_manifest).lower()
                 expected_msha = str(job_doc.get("manifest_sha256") or "").strip().lower()
                 if (not weights_stay_local) and expected_msha and actual_msha != expected_msha:
                     err_msg = f"manifest_sha256_mismatch:actual={actual_msha[:16]}!=expected={expected_msha[:16]}"
-                    skipped_errors.append({"run_id": cand_run_id, "error": err_msg})
-                    res_doc = {
-                        "schema": DISPATCH_RESULT_SCHEMA,
-                        "run_id": cand_run_id,
-                        "status": JobState.FAILED_RETRYABLE.value,
-                        "compute_target": ComputeTarget.NONE.value,
-                        "checkpoint_id": str(job_doc.get("checkpoint_id") or f"{cand_run_id}/checkpoint.pt"),
-                        "checkpoint_path": job_doc.get("checkpoint_path"),
-                        "error": err_msg,
-                        "updated_at_utc": utc_now_iso(),
-                        "champion_promoted": False,
+                    res_doc, _ = _record_local_job_failure(
+                        work_root=work_root,
+                        ledger=failure_ledger,
+                        bridge=bridge,
+                        run_id=run_id,
+                        error_msg=err_msg,
+                        compute_target=ComputeTarget.NONE.value,
+                        checkpoint_id=ckpt_id,
+                        checkpoint_path=job_doc.get("checkpoint_path"),
+                        max_local_retries=job_max_retries,
+                    )
+                    skipped_errors.append({"run_id": run_id, "error": err_msg, "status": res_doc["status"]})
+                    last_failure_return = {
+                        "status": "manifest_mismatch",
+                        "locked_out": False,
+                        "routing": routing.to_runtime_status(),
+                        "processed_run_id": run_id,
+                        "result": res_doc,
+                        "skipped_errors": skipped_errors,
                     }
-                    try:
-                        bridge.push_result(cand_run_id, {}, res_doc)
-                    except Exception:
-                        pass
-                    if len(pending_runs) == 1:
-                        return {
-                            "status": "manifest_mismatch",
-                            "locked_out": False,
-                            "routing": routing.to_runtime_status(),
-                            "processed_run_id": cand_run_id,
-                            "result": res_doc,
-                            "skipped_errors": skipped_errors,
-                        }
+                    if not has_later_jobs:
+                        return last_failure_return
                     continue
 
                 # Fail-closed verification of dataset_fingerprint and train_dev_val_fingerprint
@@ -1520,159 +1811,167 @@ def run_studio_worker_poll(
                                 )
                 except Exception as fp_exc:
                     err_msg = f"fingerprint_verify_failed:{fp_exc}"
-                    skipped_errors.append({"run_id": cand_run_id, "error": err_msg})
-                    try:
-                        bridge.push_result(
-                            cand_run_id,
-                            {},
-                            {
-                                "schema": DISPATCH_RESULT_SCHEMA,
-                                "run_id": cand_run_id,
-                                "status": JobState.FAILED_RETRYABLE.value,
-                                "compute_target": ComputeTarget.NONE.value,
-                                "checkpoint_id": str(job_doc.get("checkpoint_id") or f"{cand_run_id}/checkpoint.pt"),
-                                "error": err_msg,
-                                "updated_at_utc": utc_now_iso(),
-                                "champion_promoted": False,
-                            },
-                        )
-                    except Exception:
-                        pass
+                    res_doc, _ = _record_local_job_failure(
+                        work_root=work_root,
+                        ledger=failure_ledger,
+                        bridge=bridge,
+                        run_id=run_id,
+                        error_msg=err_msg,
+                        compute_target=ComputeTarget.NONE.value,
+                        checkpoint_id=ckpt_id,
+                        checkpoint_path=str(ckpt_path),
+                        max_local_retries=job_max_retries,
+                    )
+                    skipped_errors.append({"run_id": run_id, "error": err_msg, "status": res_doc["status"]})
+                    last_failure_return = {
+                        "status": "pull_errors",
+                        "locked_out": False,
+                        "routing": routing.to_runtime_status(),
+                        "pending_run_ids": pending_runs,
+                        "skipped_local_terminal": skipped_local_terminal,
+                        "processed_run_id": run_id,
+                        "result": res_doc,
+                        "skipped_errors": skipped_errors,
+                    }
                     continue
 
-                selected = (cand_run_id, job_dir, job_doc, local_manifest, local_shifts, expected_msha or actual_msha)
-                break
+                reported_msha = expected_msha or actual_msha
+                out_npz = job_dir / "candidate.npz"
+                out_meta = job_dir / "candidate_meta.json"
+                metrics_path = job_dir / "metrics.json"
+                train_sids = list(job_doc.get("train_specimen_ids") or ())
+                dev_val_sids = list(job_doc.get("dev_val_specimen_ids") or ())
+                tdv_fp = str(job_doc.get("train_dev_val_fingerprint") or "")
 
-            if selected is None:
-                return {
-                    "status": "pull_errors",
-                    "locked_out": False,
-                    "routing": routing.to_runtime_status(),
-                    "pending_run_ids": pending_runs,
-                    "processed_run_id": None,
-                    "skipped_errors": skipped_errors,
-                }
+                # Escalate to WAITING_FOR_GPU ONLY when BOTH Colab and Studio (MPS/CPU) are unavailable
+                if routing.job_state_hint == JobState.WAITING_FOR_GPU.value:
+                    res_doc = {
+                        "schema": DISPATCH_RESULT_SCHEMA,
+                        "run_id": run_id,
+                        "status": JobState.WAITING_FOR_GPU.value,
+                        "compute_target": ComputeTarget.NONE.value,
+                        "checkpoint_id": ckpt_id,
+                        "checkpoint_path": str(ckpt_path),
+                        "escalation_required": bool(routing.escalation_required),
+                        "reason": (
+                            f"{routing.reason};{torch_info.get('torch_detail')}"
+                            if not probe.torch_available
+                            else routing.reason
+                        ),
+                        "updated_at_utc": utc_now_iso(),
+                        "champion_promoted": False,
+                    }
+                    bridge.push_result(run_id, {}, res_doc)
+                    return {
+                        "status": "waiting_for_gpu",
+                        "locked_out": False,
+                        "routing": routing.to_runtime_status(),
+                        "processed_run_id": run_id,
+                        "result": res_doc,
+                        "skipped_errors": skipped_errors,
+                    }
 
-            run_id, job_dir, job_doc, local_manifest, local_shifts, reported_msha = selected
-            ckpt_path = job_dir / "checkpoint.pt"
-            ckpt_id = str(job_doc.get("checkpoint_id") or f"{run_id}/checkpoint.pt")
-            out_npz = job_dir / "candidate.npz"
-            out_meta = job_dir / "candidate_meta.json"
-            metrics_path = job_dir / "metrics.json"
-            train_sids = list(job_doc.get("train_specimen_ids") or ())
-            dev_val_sids = list(job_doc.get("dev_val_specimen_ids") or ())
-            tdv_fp = str(job_doc.get("train_dev_val_fingerprint") or "")
-
-            # Escalate to WAITING_FOR_GPU ONLY when BOTH Colab and Studio (MPS/CPU) are unavailable
-            if routing.job_state_hint == JobState.WAITING_FOR_GPU.value:
-                res_doc = {
-                    "schema": DISPATCH_RESULT_SCHEMA,
-                    "run_id": run_id,
-                    "status": JobState.WAITING_FOR_GPU.value,
-                    "compute_target": ComputeTarget.NONE.value,
-                    "checkpoint_id": ckpt_id,
-                    "checkpoint_path": str(ckpt_path),
-                    "escalation_required": bool(routing.escalation_required),
-                    "reason": (
-                        f"{routing.reason};{torch_info.get('torch_detail')}"
-                        if not probe.torch_available
-                        else routing.reason
-                    ),
-                    "updated_at_utc": utc_now_iso(),
-                    "champion_promoted": False,
-                }
-                bridge.push_result(run_id, {}, res_doc)
-                return {
-                    "status": "waiting_for_gpu",
-                    "locked_out": False,
-                    "routing": routing.to_runtime_status(),
-                    "processed_run_id": run_id,
-                    "result": res_doc,
-                    "skipped_errors": skipped_errors,
-                }
-
-            # Publish RUNNING heartbeat before starting training
-            bridge.push_heartbeat(
-                build_studio_heartbeat_payload(
-                    probe, active_run_id=run_id, max_threads=max_threads, torch_info=torch_info
-                )
-            )
-            bridge.push_result(
-                run_id,
-                {},
-                {
-                    "schema": DISPATCH_RESULT_SCHEMA,
-                    "run_id": run_id,
-                    "status": JobState.RUNNING.value,
-                    "compute_target": routing.compute_target,
-                    "checkpoint_id": ckpt_id,
-                    "checkpoint_path": str(ckpt_path),
-                    "updated_at_utc": utc_now_iso(),
-                    "champion_promoted": False,
-                },
-            )
-
-            actual_target = routing.compute_target
-            train_metrics: Dict[str, Any] = {}
-            try:
-                if actual_target == ComputeTarget.COLAB_GPU.value:
-                    try:
-                        if colab_runner is not None:
-                            train_metrics = colab_runner(
-                                job_doc=job_doc,
-                                manifest_path=local_manifest,
-                                shifts_dir=local_shifts,
-                                out_npz=out_npz,
-                                checkpoint_path=ckpt_path,
-                            )
-                        else:
-                            drv = (colab_driver_cmd or os.environ.get("PAXINI_COLAB_DRIVER_CMD") or "").strip()
-                            if not drv:
-                                raise RuntimeError("colab_noninteractive_driver_unavailable")
-                            train_metrics = _invoke_colab_driver(
-                                drv,
-                                job_doc=job_doc,
-                                manifest_path=local_manifest,
-                                shifts_dir=local_shifts,
-                                out_npz=out_npz,
-                                checkpoint_path=ckpt_path,
-                            )
-                    except Exception as colab_exc:
-                        # Automatic fallback from Colab -> Studio MPS -> Studio CPU -> WAITING_FOR_GPU
-                        fallback_probe = ComputeProbeResult(
-                            colab_available=False,
-                            torch_available=probe.torch_available,
-                            mps_available=probe.mps_available,
-                            cpu_available=probe.cpu_available,
-                            load_avg_1m=probe.load_avg_1m,
-                            cpu_count=probe.cpu_count,
-                            available_ram_gb=probe.available_ram_gb,
-                            colab_detail=f"colab_failed:{colab_exc}",
+                # Publish RUNNING status on first attempt only (avoid spamming RUNNING commits on retries)
+                if prior_failures == 0:
+                    bridge.push_heartbeat(
+                        build_studio_heartbeat_payload(
+                            probe, active_run_id=run_id, max_threads=max_threads, torch_info=torch_info
                         )
-                        fb_routing = select_compute_target(fallback_probe, allow_local_fallback=True)
-                        if fb_routing.job_state_hint == JobState.WAITING_FOR_GPU.value:
-                            res_doc = {
-                                "schema": DISPATCH_RESULT_SCHEMA,
-                                "run_id": run_id,
-                                "status": JobState.WAITING_FOR_GPU.value,
-                                "compute_target": ComputeTarget.NONE.value,
-                                "checkpoint_id": ckpt_id,
-                                "checkpoint_path": str(ckpt_path),
-                                "escalation_required": True,
-                                "reason": f"colab_failed_and_studio_unavailable:{colab_exc};{fb_routing.reason}",
-                                "updated_at_utc": utc_now_iso(),
-                                "champion_promoted": False,
-                            }
-                            bridge.push_result(run_id, {}, res_doc)
-                            return {
-                                "status": "waiting_for_gpu",
-                                "locked_out": False,
-                                "routing": fb_routing.to_runtime_status(),
-                                "processed_run_id": run_id,
-                                "result": res_doc,
-                                "skipped_errors": skipped_errors,
-                            }
-                        actual_target = fb_routing.compute_target
+                    )
+                    bridge.push_result(
+                        run_id,
+                        {},
+                        {
+                            "schema": DISPATCH_RESULT_SCHEMA,
+                            "run_id": run_id,
+                            "status": JobState.RUNNING.value,
+                            "compute_target": routing.compute_target,
+                            "checkpoint_id": ckpt_id,
+                            "checkpoint_path": str(ckpt_path),
+                            "updated_at_utc": utc_now_iso(),
+                            "champion_promoted": False,
+                        },
+                    )
+
+                actual_target = routing.compute_target
+                train_metrics: Dict[str, Any] = {}
+                try:
+                    if actual_target == ComputeTarget.COLAB_GPU.value:
+                        try:
+                            if colab_runner is not None:
+                                train_metrics = colab_runner(
+                                    job_doc=job_doc,
+                                    manifest_path=local_manifest,
+                                    shifts_dir=local_shifts,
+                                    out_npz=out_npz,
+                                    checkpoint_path=ckpt_path,
+                                )
+                            else:
+                                drv = (colab_driver_cmd or os.environ.get("PAXINI_COLAB_DRIVER_CMD") or "").strip()
+                                if not drv:
+                                    raise RuntimeError("colab_noninteractive_driver_unavailable")
+                                train_metrics = _invoke_colab_driver(
+                                    drv,
+                                    job_doc=job_doc,
+                                    manifest_path=local_manifest,
+                                    shifts_dir=local_shifts,
+                                    out_npz=out_npz,
+                                    checkpoint_path=ckpt_path,
+                                )
+                        except Exception as colab_exc:
+                            # Automatic fallback from Colab -> Studio MPS -> Studio CPU -> WAITING_FOR_GPU
+                            fallback_probe = ComputeProbeResult(
+                                colab_available=False,
+                                torch_available=probe.torch_available,
+                                mps_available=probe.mps_available,
+                                cpu_available=probe.cpu_available,
+                                load_avg_1m=probe.load_avg_1m,
+                                cpu_count=probe.cpu_count,
+                                available_ram_gb=probe.available_ram_gb,
+                                colab_detail=f"colab_failed:{colab_exc}",
+                            )
+                            fb_routing = select_compute_target(fallback_probe, allow_local_fallback=True)
+                            if fb_routing.job_state_hint == JobState.WAITING_FOR_GPU.value:
+                                res_doc = {
+                                    "schema": DISPATCH_RESULT_SCHEMA,
+                                    "run_id": run_id,
+                                    "status": JobState.WAITING_FOR_GPU.value,
+                                    "compute_target": ComputeTarget.NONE.value,
+                                    "checkpoint_id": ckpt_id,
+                                    "checkpoint_path": str(ckpt_path),
+                                    "escalation_required": True,
+                                    "reason": f"colab_failed_and_studio_unavailable:{colab_exc};{fb_routing.reason}",
+                                    "updated_at_utc": utc_now_iso(),
+                                    "champion_promoted": False,
+                                }
+                                bridge.push_result(run_id, {}, res_doc)
+                                return {
+                                    "status": "waiting_for_gpu",
+                                    "locked_out": False,
+                                    "routing": fb_routing.to_runtime_status(),
+                                    "processed_run_id": run_id,
+                                    "result": res_doc,
+                                    "skipped_errors": skipped_errors,
+                                }
+                            actual_target = fb_routing.compute_target
+                            train_fn = local_trainer or train_tacnet_v2_on_device
+                            train_metrics = _call_local_trainer(
+                                train_fn,
+                                manifest_path=local_manifest,
+                                shifts_dir=local_shifts,
+                                out_npz=out_npz,
+                                checkpoint_path=ckpt_path,
+                                run_id=run_id,
+                                dataset_fingerprint=str(job_doc["dataset_fingerprint"]),
+                                compute_target=actual_target,
+                                epochs=epochs,
+                                max_threads=max_threads,
+                                train_specimen_ids=train_sids,
+                                dev_val_specimen_ids=dev_val_sids,
+                                train_dev_val_fingerprint=tdv_fp,
+                            )
+                            train_metrics["fallback_from_colab_reason"] = str(colab_exc)
+                    else:
                         train_fn = local_trainer or train_tacnet_v2_on_device
                         train_metrics = _call_local_trainer(
                             train_fn,
@@ -1689,148 +1988,153 @@ def run_studio_worker_poll(
                             dev_val_specimen_ids=dev_val_sids,
                             train_dev_val_fingerprint=tdv_fp,
                         )
-                        train_metrics["fallback_from_colab_reason"] = str(colab_exc)
-                else:
-                    train_fn = local_trainer or train_tacnet_v2_on_device
-                    train_metrics = _call_local_trainer(
-                        train_fn,
-                        manifest_path=local_manifest,
-                        shifts_dir=local_shifts,
-                        out_npz=out_npz,
-                        checkpoint_path=ckpt_path,
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}:{exc}"
+                    res_doc, _ = _record_local_job_failure(
+                        work_root=work_root,
+                        ledger=failure_ledger,
+                        bridge=bridge,
                         run_id=run_id,
-                        dataset_fingerprint=str(job_doc["dataset_fingerprint"]),
+                        error_msg=err_msg,
                         compute_target=actual_target,
-                        epochs=epochs,
-                        max_threads=max_threads,
-                        train_specimen_ids=train_sids,
-                        dev_val_specimen_ids=dev_val_sids,
-                        train_dev_val_fingerprint=tdv_fp,
+                        checkpoint_id=ckpt_id,
+                        checkpoint_path=str(ckpt_path),
+                        max_local_retries=job_max_retries,
                     )
-            except Exception as exc:
-                res_doc = {
-                    "schema": DISPATCH_RESULT_SCHEMA,
-                    "run_id": run_id,
-                    "status": JobState.FAILED_RETRYABLE.value,
-                    "compute_target": actual_target,
-                    "checkpoint_id": ckpt_id,
-                    "checkpoint_path": str(ckpt_path),
-                    "error": f"{type(exc).__name__}:{exc}",
-                    "updated_at_utc": utc_now_iso(),
-                    "champion_promoted": False,
-                }
-                bridge.push_result(run_id, {}, res_doc)
-                return {
-                    "status": "failed_retryable",
-                    "locked_out": False,
-                    "routing": routing.to_runtime_status(),
-                    "processed_run_id": run_id,
-                    "result": res_doc,
-                    "skipped_errors": skipped_errors,
-                }
-
-            cand_sha = str(train_metrics.get("candidate_sha256") or _sha256_file(out_npz))
-            atomic_write_json(metrics_path, train_metrics)
-
-            # In git control-plane mode, candidate weights stay on Studio: run clp_eval locally on
-            # Studio strictly on DEVELOPMENT_VALIDATION (job's dev_val_specimen_ids) + Gen5/B'/C'/E'/Mech
-            # + Bahasa Indonesia active-learning tasks, returning ONLY the small summary in result.json.
-            eval_summary: Optional[Dict[str, Any]] = None
-            if should_eval_locally:
-                eval_dir = job_dir / "eval"
-                eval_dir.mkdir(parents=True, exist_ok=True)
-                eval_manifest = _write_filtered_eval_manifest(
-                    source_manifest_path=local_manifest,
-                    train_specimen_ids=train_sids,
-                    dev_val_specimen_ids=dev_val_sids,
-                    out_path=eval_dir / "_eval_manifest.json",
-                )
-                cand_name = f"candidate_{run_id}"
-                try:
-                    eval_bundle = eval_fn(
-                        manifest_path=eval_manifest,
-                        shifts_dir=local_shifts,
-                        registry_path=eval_dir / "studio_model_registry.json",
-                        candidate_path=out_npz,
-                        candidate_name=cand_name,
-                        mechanical_out=eval_dir / f"mechanical_baseline_{run_id}.npz",
-                        out_report=eval_dir / f"eval_{run_id}.json",
-                        out_worker_tasks=eval_dir / f"worker_tasks_id_{run_id}.json",
-                        gen5_path=gen5_path,
-                        compare_round2_refs=compare_round2_refs,
-                        n_bootstrap=n_bootstrap,
-                    )
-                    eval_summary = _summarize_eval_for_dashboard(eval_bundle, candidate_name=cand_name)
-                except Exception as eval_exc:
-                    res_doc = {
-                        "schema": DISPATCH_RESULT_SCHEMA,
-                        "run_id": run_id,
-                        "status": JobState.FAILED_RETRYABLE.value,
-                        "compute_target": actual_target,
-                        "checkpoint_id": ckpt_id,
-                        "error": f"studio_eval_error:{type(eval_exc).__name__}:{eval_exc}",
-                        "updated_at_utc": utc_now_iso(),
-                        "champion_promoted": False,
-                    }
-                    bridge.push_result(run_id, {}, res_doc)
-                    return {
-                        "status": "eval_failed",
+                    skipped_errors.append({"run_id": run_id, "error": err_msg, "status": res_doc["status"]})
+                    last_failure_return = {
+                        "status": "rejected" if res_doc["status"] == JobState.REJECTED.value else "failed_retryable",
                         "locked_out": False,
                         "routing": routing.to_runtime_status(),
                         "processed_run_id": run_id,
                         "result": res_doc,
                         "skipped_errors": skipped_errors,
                     }
+                    # Continue to later pending jobs so a failing job NEVER blocks later jobs
+                    continue
 
-            artifacts: Dict[str, Path] = {}
-            if not weights_stay_local:
-                artifacts = {
-                    "candidate.npz": out_npz,
-                    "metrics.json": metrics_path,
+                cand_sha = str(train_metrics.get("candidate_sha256") or _sha256_file(out_npz))
+                atomic_write_json(metrics_path, train_metrics)
+
+                # In git control-plane mode, candidate weights stay on Studio: run clp_eval locally on
+                # Studio strictly on DEVELOPMENT_VALIDATION (job's dev_val_specimen_ids) + Gen5/B'/C'/E'/Mech
+                # + Bahasa Indonesia active-learning tasks, returning ONLY the small summary in result.json.
+                eval_summary: Optional[Dict[str, Any]] = None
+                if should_eval_locally:
+                    eval_dir = job_dir / "eval"
+                    eval_dir.mkdir(parents=True, exist_ok=True)
+                    eval_manifest = _write_filtered_eval_manifest(
+                        source_manifest_path=local_manifest,
+                        train_specimen_ids=train_sids,
+                        dev_val_specimen_ids=dev_val_sids,
+                        out_path=eval_dir / "_eval_manifest.json",
+                    )
+                    cand_name = f"candidate_{run_id}"
+                    try:
+                        eval_bundle = eval_fn(
+                            manifest_path=eval_manifest,
+                            shifts_dir=local_shifts,
+                            registry_path=eval_dir / "studio_model_registry.json",
+                            candidate_path=out_npz,
+                            candidate_name=cand_name,
+                            mechanical_out=eval_dir / f"mechanical_baseline_{run_id}.npz",
+                            out_report=eval_dir / f"eval_{run_id}.json",
+                            out_worker_tasks=eval_dir / f"worker_tasks_id_{run_id}.json",
+                            gen5_path=gen5_path,
+                            compare_round2_refs=compare_round2_refs,
+                            n_bootstrap=n_bootstrap,
+                        )
+                        eval_summary = _summarize_eval_for_dashboard(eval_bundle, candidate_name=cand_name)
+                    except Exception as eval_exc:
+                        err_msg = f"studio_eval_error:{type(eval_exc).__name__}:{eval_exc}"
+                        res_doc, _ = _record_local_job_failure(
+                            work_root=work_root,
+                            ledger=failure_ledger,
+                            bridge=bridge,
+                            run_id=run_id,
+                            error_msg=err_msg,
+                            compute_target=actual_target,
+                            checkpoint_id=ckpt_id,
+                            checkpoint_path=str(ckpt_path),
+                            max_local_retries=job_max_retries,
+                        )
+                        skipped_errors.append({"run_id": run_id, "error": err_msg, "status": res_doc["status"]})
+                        last_failure_return = {
+                            "status": "rejected" if res_doc["status"] == JobState.REJECTED.value else "eval_failed",
+                            "locked_out": False,
+                            "routing": routing.to_runtime_status(),
+                            "processed_run_id": run_id,
+                            "result": res_doc,
+                            "skipped_errors": skipped_errors,
+                        }
+                        continue
+
+                # Clear local failure ledger entry on successful completion
+                if run_id in failure_ledger:
+                    failure_ledger.pop(run_id, None)
+                    _save_local_failure_ledger(work_root, failure_ledger)
+
+                artifacts: Dict[str, Path] = {}
+                if not weights_stay_local:
+                    artifacts = {
+                        "candidate.npz": out_npz,
+                        "metrics.json": metrics_path,
+                    }
+                    if out_meta.exists():
+                        artifacts["candidate_meta.json"] = out_meta
+
+                result_doc: Dict[str, Any] = {
+                    "schema": DISPATCH_RESULT_SCHEMA,
+                    "run_id": run_id,
+                    "status": JobState.COMPLETED.value,
+                    "compute_target": actual_target,
+                    "hf_revision": job_doc.get("hf_revision"),
+                    "dataset_fingerprint": job_doc.get("dataset_fingerprint"),
+                    "train_dev_val_fingerprint": tdv_fp,
+                    "manifest_sha256": reported_msha,
+                    "candidate_name": f"candidate_{run_id}",
+                    "candidate_sha256": cand_sha,
+                    "checkpoint_id": ckpt_id,
+                    "metrics": {**train_metrics, "champion_promoted": False},
+                    "champion_promoted": False,
+                    "completed_at_utc": utc_now_iso(),
+                    "updated_at_utc": utc_now_iso(),
                 }
-                if out_meta.exists():
-                    artifacts["candidate_meta.json"] = out_meta
+                if not weights_stay_local:
+                    result_doc["manifest_path"] = job_doc.get("manifest_path")
+                    result_doc["candidate_path"] = "candidate.npz"
+                    result_doc["checkpoint_path"] = str(ckpt_path)
+                if eval_summary is not None:
+                    result_doc["eval_summary"] = eval_summary
 
-            result_doc: Dict[str, Any] = {
-                "schema": DISPATCH_RESULT_SCHEMA,
-                "run_id": run_id,
-                "status": JobState.COMPLETED.value,
-                "compute_target": actual_target,
-                "hf_revision": job_doc.get("hf_revision"),
-                "dataset_fingerprint": job_doc.get("dataset_fingerprint"),
-                "train_dev_val_fingerprint": tdv_fp,
-                "manifest_sha256": reported_msha,
-                "candidate_name": f"candidate_{run_id}",
-                "candidate_sha256": cand_sha,
-                "checkpoint_id": ckpt_id,
-                "metrics": {**train_metrics, "champion_promoted": False},
-                "champion_promoted": False,
-                "completed_at_utc": utc_now_iso(),
-                "updated_at_utc": utc_now_iso(),
-            }
-            if not weights_stay_local:
-                result_doc["manifest_path"] = job_doc.get("manifest_path")
-                result_doc["candidate_path"] = "candidate.npz"
-                result_doc["checkpoint_path"] = str(ckpt_path)
-            if eval_summary is not None:
-                result_doc["eval_summary"] = eval_summary
-
-            bridge.push_result(run_id, artifacts, result_doc)
-            bridge.push_heartbeat(
-                build_studio_heartbeat_payload(
-                    probe, active_run_id=None, max_threads=max_threads, torch_info=torch_info
+                bridge.push_result(run_id, artifacts, result_doc)
+                bridge.push_heartbeat(
+                    build_studio_heartbeat_payload(
+                        probe, active_run_id=None, max_threads=max_threads, torch_info=torch_info
+                    )
                 )
-            )
 
+                return {
+                    "status": "completed",
+                    "locked_out": False,
+                    "routing": routing.to_runtime_status(),
+                    "compute_target": actual_target,
+                    "processed_run_id": run_id,
+                    "candidate_sha256": cand_sha,
+                    "eval_summary": eval_summary,
+                    "result": result_doc,
+                    "skipped_errors": skipped_errors,
+                }
+
+            if last_failure_return is not None:
+                return last_failure_return
             return {
-                "status": "completed",
+                "status": "pull_errors",
                 "locked_out": False,
                 "routing": routing.to_runtime_status(),
-                "compute_target": actual_target,
-                "processed_run_id": run_id,
-                "candidate_sha256": cand_sha,
-                "eval_summary": eval_summary,
-                "result": result_doc,
+                "pending_run_ids": pending_runs,
+                "skipped_local_terminal": skipped_local_terminal,
+                "processed_run_id": None,
                 "skipped_errors": skipped_errors,
             }
     except BlockingIOError:
@@ -1876,9 +2180,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--instance",
-        choices=("production", "staging"),
-        default="production",
-        help="Dispatch instance namespace on clp-dispatch branch (default: production).",
+        action="append",
+        default=None,
+        help=(
+            "Dispatch instance namespace(s) on clp-dispatch branch: 'production' and/or 'staging' "
+            "(repeatable or comma-separated; default: production). Multiple instances use strictly "
+            "separate working and clone directories."
+        ),
+    )
+    p.add_argument(
+        "--max-local-retries",
+        type=int,
+        default=DEFAULT_MAX_LOCAL_RETRIES,
+        help="Maximum local retries per failing job before marking locally terminal (default: 2).",
     )
     p.add_argument(
         "--hf-local-mirror",
@@ -1925,49 +2239,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.bridge_mode == "local":
-        if args.local_state_dir is None:
-            parser.error("--local-state-dir is required when --bridge-mode local")
-        bridge: Any = LocalBridge(args.local_state_dir)
-    elif args.bridge_mode == "git":
-        clone_dir = args.git_clone_dir or (args.work_dir / "dispatch_repo")
-        bridge = GitDispatchBridge(
-            repo_url=args.git_repo_url,
-            clone_dir=clone_dir,
-            branch=args.git_branch,
-            instance=args.instance,
-            hf_local_mirror=args.hf_local_mirror,
-        )
-    else:
-        bridge = SSHLightsailBridge(
-            remote_host=args.remote_host,
-            remote_state_dir=args.remote_state_dir,
-        )
-
+    raw_instances = args.instance if args.instance else ["production"]
     try:
-        res = run_studio_worker_poll(
-            bridge=bridge,
-            work_dir=args.work_dir,
-            max_threads=int(args.max_threads),
-            colab_probe_cmd=args.colab_probe_cmd,
-            colab_driver_cmd=args.colab_driver_cmd,
-            gen5_path=args.gen5_path,
-            compare_round2_refs=not bool(args.no_round2_refs),
-            n_bootstrap=int(args.eval_bootstrap),
-            epochs=int(args.epochs),
-            dry_run=bool(args.dry_run),
+        instance_dirs = resolve_studio_instance_work_dirs(
+            args.work_dir,
+            raw_instances,
+            git_clone_dir=args.git_clone_dir,
         )
-    except Exception as exc:
-        print(f"[clp-studio-worker] ERROR: {exc}", file=sys.stderr)
-        return 1
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    print(
-        f"[clp-studio-worker] status={res.get('status')} "
-        f"run_id={res.get('processed_run_id') or 'none'} "
-        f"target={res.get('compute_target') or (res.get('routing') or {}).get('selected_target', '-')} "
-        f"skipped={len(res.get('skipped_errors') or ())}"
-    )
-    return 0
+    had_error = False
+    for inst_name, (inst_work_dir, inst_clone_dir) in instance_dirs.items():
+        if args.bridge_mode == "local":
+            if args.local_state_dir is None:
+                parser.error("--local-state-dir is required when --bridge-mode local")
+            bridge: Any = LocalBridge(args.local_state_dir)
+        elif args.bridge_mode == "git":
+            bridge = GitDispatchBridge(
+                repo_url=args.git_repo_url,
+                clone_dir=inst_clone_dir,
+                branch=args.git_branch,
+                instance=inst_name,
+                hf_local_mirror=args.hf_local_mirror,
+            )
+        else:
+            bridge = SSHLightsailBridge(
+                remote_host=args.remote_host,
+                remote_state_dir=args.remote_state_dir,
+            )
+
+        try:
+            res = run_studio_worker_poll(
+                bridge=bridge,
+                work_dir=inst_work_dir,
+                max_threads=int(args.max_threads),
+                max_local_retries=int(args.max_local_retries),
+                colab_probe_cmd=args.colab_probe_cmd,
+                colab_driver_cmd=args.colab_driver_cmd,
+                gen5_path=args.gen5_path,
+                compare_round2_refs=not bool(args.no_round2_refs),
+                n_bootstrap=int(args.eval_bootstrap),
+                epochs=int(args.epochs),
+                dry_run=bool(args.dry_run),
+            )
+        except Exception as exc:
+            print(f"[clp-studio-worker:{inst_name}] ERROR: {exc}", file=sys.stderr)
+            had_error = True
+            continue
+
+        print(
+            f"[clp-studio-worker:{inst_name}] status={res.get('status')} "
+            f"run_id={res.get('processed_run_id') or 'none'} "
+            f"target={res.get('compute_target') or (res.get('routing') or {}).get('selected_target', '-')} "
+            f"skipped={len(res.get('skipped_errors') or ())}"
+        )
+    return 1 if had_error else 0
 
 
 if __name__ == "__main__":

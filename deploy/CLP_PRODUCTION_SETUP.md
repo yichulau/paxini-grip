@@ -68,11 +68,14 @@ outcomes, credentials, or model weights (`.npz`/`.pt`).
      no force push) and atomically installs fetched `result.json` and `studio_worker.json` owned by `paxini:paxini`.
 
 3. **Mac Studio Poller (`com.paxini.clp-studio-worker.plist`, `launchd`, every 5m):**
-   - Runs `scripts/clp_studio_worker.py --bridge-mode git --git-branch clp-dispatch --instance production`
-     using plain `git` CLI (no `gh` CLI required).
+   - Runs `scripts/clp_studio_worker.py --bridge-mode git --git-branch clp-dispatch --instance production --instance staging`
+     using plain `git` CLI (no `gh` CLI required), keeping production (`~/.paxini_clp_studio_worker/production`)
+     and staging (`~/.paxini_clp_studio_worker/staging`) working directories strictly separate.
    - Routes `colab_gpu` -> `mac_studio_mps` (bounded 4 threads) -> `mac_studio_cpu` -> `WAITING_FOR_GPU`.
-   - Skips terminal/consumed jobs and skips any job whose pull/SHA-256/fingerprint check fails
-     (recording the error and continuing so head-of-line failures never starve later jobs).
+   - Resolves dated Hugging Face archive paths (`shifts/YYYY-MM-DD/<filename>.zip`) from flat Lightsail
+     inbox names by matching basename AND SHA-256 against the public HF dataset tree at the frozen revision.
+   - Skips terminal/consumed jobs, bounds local failure retries without pushing duplicate failure commits
+     every poll, and continues past failing jobs so head-of-line failures never starve later jobs.
 
 ## Lightsail Install Commands (Controller + Git Sync Timer)
 
