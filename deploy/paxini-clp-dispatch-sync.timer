@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Paxini CLP Git Control-Plane Dispatch Sync every 5 minutes ($0)
+
+[Timer]
+OnCalendar=*-*-* *:00/05:00
+Persistent=true
+AccuracySec=30s
+Unit=paxini-clp-dispatch-sync.service
+
+[Install]
+WantedBy=timers.target

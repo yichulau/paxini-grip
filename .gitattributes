@@ -3,3 +3,6 @@
 scripts/aevo-verify text eol=lf
 scripts/aevo_verify_core.py text eol=lf
 scripts/validate_artifacts.py text eol=lf
+# Ensure canonical historical split manifests keep exact LF bytes across Windows/macOS/Linux
+# so the pinned historical lock SHA-256 (2570726190c51a53...) matches identically on Windows CI.
+reports/ws_b/manifests/*.json text eol=lf

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -27,12 +28,18 @@ from paxini_grip.clp_production import (
     DECISION_PROSPECTIVE_CANDIDATE,
     DEFAULT_HISTORICAL_SPLITS_PATH,
     DEFAULT_PROSPECTIVE_CUTOFF_UTC,
+    DISPATCH_BRANCH_DEFAULT,
+    DISPATCH_RESULT_SCHEMA,
+    RESULT_CONSUMED_MARKER,
+    _extract_path_date,
     build_outbox_compute_probe,
     read_studio_heartbeat,
     run_production_clp_tick,
     scope_inbox_archives,
+    validate_git_dispatch_tree,
 )
 from paxini_grip.clp_queue import (
+    CLPQueue,
     ComputeProbeResult,
     ComputeTarget,
     JobState,
@@ -54,6 +61,7 @@ from paxini_grip.prospective_admission import (
     HISTORICAL_HF_REVISION,
     HISTORICAL_SPLIT_SHA256,
 )
+from scripts.clp_dispatch_git_sync import run_git_dispatch_sync
 from scripts.clp_eval import ROUND2_REFERENCE_MODELS, resolve_round2_reference_models
 from scripts.clp_loop import main as clp_loop_main, resolve_instance_paths
 from scripts.clp_production_tick import main as clp_production_tick_main
@@ -63,8 +71,10 @@ from scripts.clp_staging_fixture import (
     synthesize_tactile_episode,
 )
 from scripts.clp_studio_worker import (
+    GitDispatchBridge,
     LocalBridge,
     build_studio_heartbeat_payload,
+    ensure_verified_archive,
     run_studio_worker_poll,
 )
 
@@ -707,8 +717,23 @@ def test_staging_isolation_end_to_end_and_deploy_unit_contracts(tmp_path):
     assert plist["EnvironmentVariables"]["PAXINI_ALLOW_AUTO_PROMOTE"] == "0"
     assert plist["EnvironmentVariables"]["PAXINI_CLP_CANDIDATE_ONLY"] == "1"
     assert int(plist["EnvironmentVariables"]["OMP_NUM_THREADS"]) <= 8
+    prog_args = plist["ProgramArguments"]
+    assert "--bridge-mode" in prog_args
+    assert prog_args[prog_args.index("--bridge-mode") + 1] == "git"
+    assert "--git-branch" in prog_args
+    assert prog_args[prog_args.index("--git-branch") + 1] == DISPATCH_BRANCH_DEFAULT
 
-    # 5b. Staging instance refuses production inbox
+    sync_svc = (REPO_ROOT / "deploy" / "paxini-clp-dispatch-sync.service").read_text(encoding="utf-8")
+    sync_tmr = (REPO_ROOT / "deploy" / "paxini-clp-dispatch-sync.timer").read_text(encoding="utf-8")
+    assert "User=ubuntu" in sync_svc
+    assert "clp_dispatch_git_sync.py" in sync_svc
+    assert "--branch clp-dispatch" in sync_svc
+    assert "--use-sudo" in sync_svc
+    assert "production=/var/lib/paxini/clp" in sync_svc
+    assert "staging=/var/lib/paxini/clp-staging" in sync_svc
+    assert "Unit=paxini-clp-dispatch-sync.service" in sync_tmr
+
+    # 5b. Staging instance refuses production inbox, subdirectories, AND symlinks to production inbox
     with pytest.raises(ValueError, match="Staging instance refused"):
         resolve_instance_paths(
             instance="staging",
@@ -717,6 +742,32 @@ def test_staging_isolation_end_to_end_and_deploy_unit_contracts(tmp_path):
             dashboard_out=None,
             staging=False,
         )
+    with pytest.raises(ValueError, match="Staging instance refused"):
+        resolve_instance_paths(
+            instance="staging",
+            state_dir=tmp_path / "clp-staging",
+            shifts_dir=Path("/var/lib/paxini/data/inbox/shifts/2027-01-02"),
+            dashboard_out=None,
+            staging=False,
+        )
+    fake_prod_inbox = tmp_path / "prod_inbox"
+    (fake_prod_inbox / "shifts" / "2027-01-02").mkdir(parents=True)
+    symlink_to_prod = tmp_path / "sneaky_link"
+    symlink_to_prod.symlink_to(fake_prod_inbox / "shifts" / "2027-01-02")
+    with pytest.raises(ValueError, match="Staging instance refused"):
+        resolve_instance_paths(
+            instance="staging",
+            state_dir=tmp_path / "clp-staging",
+            shifts_dir=symlink_to_prod,
+            dashboard_out=None,
+            staging=False,
+            production_shifts_dir=fake_prod_inbox,
+        )
+
+    # 5b-ii. Verify .gitattributes locks historical manifests to LF without changing expected SHA-256
+    gitattrs = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "reports/ws_b/manifests/*.json text eol=lf" in gitattrs
+    assert _sha256_file(DEFAULT_HISTORICAL_SPLITS_PATH) == HISTORICAL_SPLIT_SHA256
 
     # 5c. Run real synthetic staging fixture (>=30 TRAIN specimens) through --instance staging
     prod_state = tmp_path / "prod_clp"
@@ -781,6 +832,7 @@ def test_clp_production_modules_have_no_unconditional_posix_only_imports():
         REPO_ROOT / "paxini_grip" / "clp_production.py",
         REPO_ROOT / "paxini_grip" / "clp_queue.py",
         REPO_ROOT / "paxini_grip" / "clp_evaluator.py",
+        REPO_ROOT / "scripts" / "clp_dispatch_git_sync.py",
         REPO_ROOT / "scripts" / "clp_loop.py",
         REPO_ROOT / "scripts" / "clp_production_tick.py",
         REPO_ROOT / "scripts" / "clp_studio_worker.py",
@@ -800,3 +852,662 @@ def test_clp_production_modules_have_no_unconditional_posix_only_imports():
                 assert root_mod not in posix_only_modules, (
                     f"Unconditional POSIX-only import {root_mod!r} in {path}:{node.lineno}"
                 )
+
+
+# ---------------------------------------------------------------------------
+# 7. G6 Repair Regressions: Real-Writer Legacy Scoping, Public-Safe Git
+#    Control-Plane Bridge, Idempotent Ingestion, Head-of-Line Starvation,
+#    Frozen Job-to-Manifest Binding & Restart-Safe Archive Verification
+# ---------------------------------------------------------------------------
+
+
+def _write_real_writer_shift_zip(
+    zip_path: Path,
+    *,
+    packed_at_utc: str | None = None,
+    updated_at_utc: str | None = None,
+    hf_revision_stamp: str | None = None,
+    episode_raw_shas: list[str] | None = None,
+) -> Path:
+    """Create a shift zip using the REAL writer layout: packed_at_utc in shift_meta.json,
+    updated_at_utc in manifest.json, object_label/ground_truth_label keys, NO recorded_at_utc.
+    """
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_shas = episode_raw_shas if episode_raw_shas is not None else ["a" * 64, "b" * 64]
+    episodes = []
+    for i, rsha in enumerate(raw_shas):
+        ep: dict = {
+            "episode_id": f"ep_{i + 1:04d}",
+            "object_label": "baguette|verified_fresh",
+            "ground_truth_label": "baguette|verified_fresh",
+            "npz_file": f"episodes/ep_{i + 1:04d}.npz",
+            "meta_file": f"episodes/ep_{i + 1:04d}_meta.json",
+        }
+        if rsha:
+            ep["raw_tactile_sha256"] = rsha
+        episodes.append(ep)
+
+    shift_meta: dict = {
+        "schema": "paxini_factory_shift_v2",
+        "shift_id": zip_path.stem,
+        "worker_id": "glove_win_02",
+    }
+    if packed_at_utc is not None:
+        shift_meta["packed_at_utc"] = packed_at_utc
+    if hf_revision_stamp is not None:
+        shift_meta["hf_revision"] = hf_revision_stamp
+
+    manifest: dict = {
+        "schema": "paxini_shift_manifest_v1",
+        "episodes": episodes,
+    }
+    if updated_at_utc is not None:
+        manifest["updated_at_utc"] = updated_at_utc
+    if hf_revision_stamp is not None:
+        manifest["hf_revision"] = hf_revision_stamp
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("shift_meta.json", json.dumps(shift_meta, indent=2))
+        zf.writestr("4f/manifest.json", json.dumps(manifest, indent=2))
+    return zip_path
+
+
+def test_g6_legacy_scoping_real_writer_layout_never_hides_post_cutoff_shifts(tmp_path):
+    inbox = tmp_path / "inbox"
+    reg_dir = tmp_path / "registry"
+
+    # Compact date extraction must NEVER match hex inside content-addressed filenames
+    assert _extract_path_date("shifts/sid_ab20261105cd.zip") is None
+    assert _extract_path_date("shifts/20261231_glove_win_02.zip") == datetime(2026, 12, 31, tzinfo=timezone.utc)
+    assert _extract_path_date("shifts/2027-01-02/shift_x.zip") == datetime(2027, 1, 2, tzinfo=timezone.utc)
+
+    # Case 1: Undated post-cutoff archive packed 2027-01-02 (no recorded_at_utc) under frozen f5e872b4 inbox rev
+    _write_real_writer_shift_zip(
+        inbox / "shifts" / "undated_shift_post_cutoff.zip",
+        packed_at_utc="2027-01-02T04:10:00.123+00:00",
+        updated_at_utc="2027-01-02T04:09:50Z",
+    )
+
+    # Case 2: Post-cutoff dir with per-archive hf_revision=f5e872b4 stamp -> MUST still be prospective
+    _write_real_writer_shift_zip(
+        inbox / "shifts" / "2027-01-02" / "stamped_f5e872b4.zip",
+        packed_at_utc="2027-01-02T05:00:00Z",
+        updated_at_utc="2027-01-02T05:00:00Z",
+        hf_revision_stamp=HISTORICAL_HF_REVISION,
+    )
+
+    # Case 3: Hex filename containing 20261105 with post-cutoff packed time -> MUST be prospective
+    _write_real_writer_shift_zip(
+        inbox / "shifts" / "sid_ab20261105cd.zip",
+        packed_at_utc="2027-01-02T06:00:00Z",
+        updated_at_utc="2027-01-02T06:00:00Z",
+    )
+
+    # Case 4: Real legacy archive naming 20261231_glove_win_02.zip -> MUST remain HISTORICAL_NOT_PROSPECTIVE
+    _write_real_writer_shift_zip(
+        inbox / "shifts" / "20261231_glove_win_02.zip",
+        packed_at_utc="2026-12-31T23:55:00Z",
+        updated_at_utc="2026-12-31T23:50:00Z",
+    )
+
+    # Case 5: Undated archive with NO timestamps where EVERY episode matches canonical historical split -> historical
+    hist_doc = json.loads(DEFAULT_HISTORICAL_SPLITS_PATH.read_text(encoding="utf-8"))
+    hist_shas = [
+        hist_doc["splits"]["train"][0]["raw_tactile_sha256"],
+        hist_doc["splits"]["train"][1]["raw_tactile_sha256"],
+    ]
+    _write_real_writer_shift_zip(
+        inbox / "shifts" / "undated_all_historical.zip",
+        packed_at_utc=None,
+        updated_at_utc=None,
+        episode_raw_shas=hist_shas,
+    )
+
+    # Case 6: Undated archive with NO date evidence and non-historical episodes -> fail toward PROSPECTIVE_CANDIDATE
+    _write_real_writer_shift_zip(
+        inbox / "shifts" / "undated_no_dates_new.zip",
+        packed_at_utc=None,
+        updated_at_utc=None,
+        episode_raw_shas=["f" * 64],
+    )
+
+    res = scope_inbox_archives(
+        inbox,
+        registry_dir=reg_dir,
+        hf_revision=HISTORICAL_HF_REVISION,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        cutoff_utc=DEFAULT_PROSPECTIVE_CUTOFF_UTC,
+        is_staging=False,
+    )
+    by_rel = {d.archive_rel_path: d.decision for d in res.decisions}
+    assert res.integrity_failures == 0
+    assert by_rel["shifts/undated_shift_post_cutoff.zip"] == DECISION_PROSPECTIVE_CANDIDATE
+    assert by_rel["shifts/2027-01-02/stamped_f5e872b4.zip"] == DECISION_PROSPECTIVE_CANDIDATE
+    assert by_rel["shifts/sid_ab20261105cd.zip"] == DECISION_PROSPECTIVE_CANDIDATE
+    assert by_rel["shifts/20261231_glove_win_02.zip"] == DECISION_HISTORICAL_NOT_PROSPECTIVE
+    assert by_rel["shifts/undated_all_historical.zip"] == DECISION_HISTORICAL_NOT_PROSPECTIVE
+    assert by_rel["shifts/undated_no_dates_new.zip"] == DECISION_PROSPECTIVE_CANDIDATE
+
+
+def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(tmp_path):
+    """End-to-end test using a local bare git repo + HF local mirror:
+    Lightsail tick -> clp_dispatch_git_sync publishes ONLY control job.json ->
+    Studio worker git mode downloads referenced archive by SHA-256, trains & evaluates locally ->
+    pushes ONLY small result.json + heartbeat -> sync installs -> Lightsail tick 2 ingests & updates dashboard.
+    Verifies ZERO .zip, .npz, .pt, manifests, or locked-eval IDs exist anywhere in the git tree/history.
+    """
+    import subprocess
+
+    bare_remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
+
+    lightsail_inbox = tmp_path / "lightsail_inbox"
+    lightsail_state = tmp_path / "lightsail_clp"
+    lightsail_clone = tmp_path / "lightsail_git_clone"
+    studio_work = tmp_path / "studio_work"
+    studio_clone = tmp_path / "studio_git_clone"
+    hf_mirror = tmp_path / "hf_mirror"
+
+    # Create post-cutoff shift archive in Lightsail inbox AND mirror it into public HF mirror at POST_CUTOFF_SHA
+    rel_shift = "shifts/2027-01-02/shift_git_e2e.zip"
+    shift_zip = _build_post_cutoff_prospective_shift_zip(
+        lightsail_inbox / rel_shift,
+        recorded_at_utc="2027-01-02T10:00:00Z",
+        seed=20270109,
+    )
+    mirror_dst = hf_mirror / POST_CUTOFF_SHA / rel_shift
+    mirror_dst.parent.mkdir(parents=True, exist_ok=True)
+    import shutil
+
+    shutil.copy2(shift_zip, mirror_dst)
+
+    # Step 1: Studio publishes fresh heartbeat over git clp-dispatch branch
+    mps_probe = ComputeProbeResult(
+        colab_available=False,
+        torch_available=True,
+        mps_available=True,
+        cpu_available=True,
+        load_avg_1m=1.0,
+        cpu_count=16,
+        available_ram_gb=48.0,
+    )
+    git_bridge = GitDispatchBridge(
+        repo_url=str(bare_remote),
+        clone_dir=studio_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instance="production",
+        hf_local_mirror=hf_mirror,
+    )
+    git_bridge.push_heartbeat(build_studio_heartbeat_payload(mps_probe, worker_host="mac-studio-git"))
+
+    # Step 2: Lightsail git sync pulls heartbeat into Lightsail dispatch/heartbeats
+    sync0 = run_git_dispatch_sync(
+        repo_url=str(bare_remote),
+        clone_dir=lightsail_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instances={"production": lightsail_state},
+        use_sudo=False,
+    )
+    assert sync0["status"] == "ok"
+    assert "production/studio_worker.json" in sync0["installed_heartbeats"]
+
+    # Step 3: Lightsail Tick 1 admits shift, enqueues job, writes local outbox job.json
+    tick1 = run_production_clp_tick(
+        state_dir=lightsail_state,
+        shifts_dir=lightsail_inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+        trigger_config=TriggerConfig(min_new_specimens=30, min_classes=6, min_domains=2, min_dev_val_specimens=6),
+    )
+    run_id = tick1["enqueued_run_id"]
+    assert run_id is not None
+
+    # Step 4: Lightsail git sync publishes ONLY sanitized control job.json to clp-dispatch
+    sync1 = run_git_dispatch_sync(
+        repo_url=str(bare_remote),
+        clone_dir=lightsail_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instances={"production": lightsail_state},
+        use_sudo=False,
+    )
+    assert sync1["status"] == "ok"
+    assert sync1["pushed"] is True
+    assert f"production/{run_id}" in sync1["published_jobs"]
+
+    # Idempotency: immediate re-run makes no duplicate commit
+    sync1_again = run_git_dispatch_sync(
+        repo_url=str(bare_remote),
+        clone_dir=lightsail_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instances={"production": lightsail_state},
+        use_sudo=False,
+    )
+    assert sync1_again["pushed"] is False
+
+    # Step 5: Studio worker polls in git mode -> downloads archive from HF mirror -> verifies SHA ->
+    # trains locally -> runs real clp_eval locally on Studio -> pushes ONLY result.json (no weights!)
+    def _fast_studio_trainer(
+        *,
+        manifest_path: Path,
+        shifts_dir: Path,
+        out_npz: Path,
+        checkpoint_path: Path,
+        run_id: str,
+        dataset_fingerprint: str,
+        compute_target: str,
+        epochs: int,
+        max_threads: int,
+        train_specimen_ids: list[str],
+        dev_val_specimen_ids: list[str],
+        train_dev_val_fingerprint: str,
+    ) -> dict:
+        assert len(train_specimen_ids) == 30
+        assert len(dev_val_specimen_ids) == 6
+        assert set(train_specimen_ids).isdisjoint(set(dev_val_specimen_ids))
+        assert train_dev_val_fingerprint
+        loaded = load_prospective_manifest(manifest_path, shifts_dirs=[shifts_dir])
+        train_bread, _neg, _audit = select_eligible_train_episodes(
+            loaded["episodes"], forbidden_sha256s=loaded.get("forbidden_holdout_sha256s")
+        )
+        # Verify zero LOCKED_FINAL_EVALUATION specimens ever entered Studio's local working manifest
+        all_parts = {str(ep.get("partition") or "") for ep in loaded["episodes"]}
+        assert "LOCKED_FINAL_EVALUATION" not in all_parts
+        model = MechanicalFeatureBaseline.fit_from_episodes(train_bread, class_names=CANONICAL_6_CLASSES)
+        model.save(out_npz)
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_path.write_text("ckpt_git_ok", encoding="utf-8")
+        return {
+            "candidate_path": str(out_npz),
+            "candidate_sha256": _sha256_file(out_npz),
+            "checkpoint_path": str(checkpoint_path),
+            "compute_target": compute_target,
+            "n_train_episodes": len(train_bread),
+            "champion_promoted": False,
+        }
+
+    poll = run_studio_worker_poll(
+        bridge=git_bridge,
+        work_dir=studio_work,
+        max_threads=4,
+        compute_probe=mps_probe,
+        local_trainer=_fast_studio_trainer,
+        gen5_path=REPO_ROOT / GEN5_DEFAULT_MODEL_PATH,
+        compare_round2_refs=True,
+        n_bootstrap=30,
+    )
+    assert poll["status"] == "completed"
+    assert poll["processed_run_id"] == run_id
+    assert poll["eval_summary"] is not None
+    assert poll["eval_summary"]["split_role"] == "DEVELOPMENT_VALIDATION"
+    assert poll["eval_summary"]["holdout_leakage_checked"] is True
+    assert poll["eval_summary"]["champion_promoted"] is False
+    # Candidate weights remain strictly local on Studio
+    assert (studio_work / "jobs" / run_id / "candidate.npz").exists()
+
+    # CRITICAL PUBLIC-REPO SAFETY CHECK: inspect EVERY object ever committed to bare remote
+    branches = subprocess.check_output(
+        ["git", "--git-dir", str(bare_remote), "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        text=True,
+    ).splitlines()
+    assert branches == [DISPATCH_BRANCH_DEFAULT], f"Expected only clp-dispatch branch, got {branches}"
+
+    tree_files = subprocess.check_output(
+        ["git", "--git-dir", str(bare_remote), "ls-tree", "-r", "--name-only", DISPATCH_BRANCH_DEFAULT],
+        text=True,
+    ).splitlines()
+    assert tree_files, "Expected control metadata JSON files on clp-dispatch"
+    for fpath in tree_files:
+        low = fpath.lower()
+        assert not low.endswith((".zip", ".npz", ".pt", ".pth", ".npy")), f"Forbidden artifact in git tree: {fpath}"
+        assert "manifest" not in low, f"Forbidden manifest in git tree: {fpath}"
+        assert low.endswith(".json"), f"Unexpected non-JSON file in git tree: {fpath}"
+
+    # Verify validate_git_dispatch_tree FAILS CLOSED if forbidden files appear in the tree
+    for bad_name in ("evil.zip", "candidate.npz", "checkpoint.pt", "prospective_manifest_abc.json"):
+        bad_dir = tmp_path / f"bad_tree_{bad_name}"
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        (bad_dir / bad_name).write_bytes(b"bad")
+        with pytest.raises(ValueError):
+            validate_git_dispatch_tree(bad_dir)
+
+    # Step 6: Lightsail git sync fetches result.json into Lightsail dispatch/inbox
+    sync2 = run_git_dispatch_sync(
+        repo_url=str(bare_remote),
+        clone_dir=lightsail_clone,
+        branch=DISPATCH_BRANCH_DEFAULT,
+        instances={"production": lightsail_state},
+        use_sudo=False,
+    )
+    assert f"production/{run_id}" in sync2["installed_results"]
+    assert not (lightsail_state / "dispatch" / "inbox" / run_id / "candidate.npz").exists()
+
+    # Step 7: Lightsail Tick 2 ingests Studio eval summary, marks job COMPLETED, writes dashboard.json
+    tick2 = run_production_clp_tick(
+        state_dir=lightsail_state,
+        shifts_dir=lightsail_inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+    )
+    assert len(tick2["ingested_results"]) == 1
+    assert tick2["ingested_results"][0]["action"] == "completed_and_evaluated"
+    dash2 = tick2["dashboard"]
+    assert dash2["training"]["total_completed_runs"] == 1
+    assert dash2["performance"]["champion_promoted"] is False
+    ev_dash = dash2["performance"]["latest_eval_summary"]
+    assert ev_dash["split_role"] == "DEVELOPMENT_VALIDATION"
+    assert "gen5_frozen" in ev_dash["models_evaluated"]
+    assert "mechanical_baseline" in ev_dash["models_evaluated"]
+    assert ev_dash["active_learning_instructions_id_count"] >= 1
+
+
+def test_g6_result_ingestion_idempotent_no_retry_burn_and_stale_running_recovers(tmp_path):
+    inbox = tmp_path / "inbox"
+    state_dir = tmp_path / "clp"
+    _build_post_cutoff_prospective_shift_zip(
+        inbox / "shifts" / "2027-01-02" / "shift_idem.zip",
+        recorded_at_utc="2027-01-02T08:00:00Z",
+        seed=20270110,
+    )
+    hb_path = state_dir / "dispatch" / "heartbeats" / "studio_worker.json"
+    atomic_write_json(
+        hb_path,
+        build_studio_heartbeat_payload(
+            ComputeProbeResult(
+                colab_available=False,
+                torch_available=True,
+                mps_available=True,
+                cpu_available=True,
+                load_avg_1m=1.0,
+                cpu_count=16,
+                available_ram_gb=32.0,
+            )
+        ),
+    )
+
+    t1 = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+    )
+    run_id = t1["enqueued_run_id"]
+    assert run_id is not None
+
+    # 1. Single FAILED_RETRYABLE result.json must increment retry_count ONCE (not burn retries across ticks)
+    res_path = state_dir / "dispatch" / "inbox" / run_id / "result.json"
+    atomic_write_json(
+        res_path,
+        {
+            "schema": DISPATCH_RESULT_SCHEMA,
+            "run_id": run_id,
+            "status": JobState.FAILED_RETRYABLE.value,
+            "compute_target": ComputeTarget.MAC_STUDIO_MPS.value,
+            "error": "transient_oom",
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "champion_promoted": False,
+        },
+    )
+    t2 = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+    )
+    assert len(t2["ingested_results"]) == 1
+    assert res_path.with_name(RESULT_CONSUMED_MARKER).exists()
+    q = CLPQueue(state_dir, staging=False)
+    assert q.get_job(run_id).retry_count == 1
+    assert q.get_job(run_id).state == JobState.FAILED_RETRYABLE.value
+
+    # Re-running tick with the SAME result.json MUST NOT reprocess or burn retry #2
+    t3 = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+    )
+    assert t3["ingested_results"] == []
+    assert q.get_job(run_id).retry_count == 1
+
+    # 2. Stale RUNNING result.json must NOT keep refreshing heartbeat on later ticks -> recover_stale_jobs recovers it
+    stale_time = datetime.now(timezone.utc) - timedelta(hours=2)
+    atomic_write_json(
+        res_path,
+        {
+            "schema": DISPATCH_RESULT_SCHEMA,
+            "run_id": run_id,
+            "status": JobState.RUNNING.value,
+            "compute_target": ComputeTarget.MAC_STUDIO_MPS.value,
+            "updated_at_utc": stale_time.isoformat(timespec="seconds"),
+            "champion_promoted": False,
+        },
+    )
+    # First tick ingests RUNNING (anchored to stale_time) and stale recovery triggers cleanly
+    t4 = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+        stale_timeout_s=1800.0,
+    )
+    assert run_id in t4["recovered_run_ids"]
+    # Next tick with same RUNNING result.json does NOT re-ingest or re-enter RUNNING
+    t5 = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+        stale_timeout_s=1800.0,
+    )
+    assert t5["ingested_results"] == []
+    assert q.get_job(run_id).state != JobState.RUNNING.value
+
+
+def test_g6_studio_worker_avoids_head_of_line_starvation(tmp_path):
+    state_dir = tmp_path / "clp"
+    work_dir = tmp_path / "studio_work"
+    bridge = LocalBridge(state_dir)
+
+    # Job 1: already COMPLETED in inbox -> must be skipped
+    atomic_write_json(
+        state_dir / "dispatch" / "outbox" / "run_01_done" / "job.json",
+        {"run_id": "run_01_done", "state": "PENDING"},
+    )
+    atomic_write_json(
+        state_dir / "dispatch" / "inbox" / "run_01_done" / "result.json",
+        {"run_id": "run_01_done", "status": "COMPLETED"},
+    )
+
+    # Job 2: broken pull (missing manifest file) -> must fail gracefully, record error, and continue
+    atomic_write_json(
+        state_dir / "dispatch" / "outbox" / "run_02_bad_pull" / "job.json",
+        {
+            "run_id": "run_02_bad_pull",
+            "state": "PENDING",
+            "manifest_path": str(tmp_path / "does_not_exist.json"),
+            "shifts_dir": str(tmp_path / "shifts"),
+        },
+    )
+
+    # Job 3: valid job -> MUST be processed in the same poll tick despite Job 1 & Job 2 ahead of it
+    good_man = tmp_path / "good_manifest.json"
+    atomic_write_json(
+        good_man,
+        {
+            "dataset_fingerprint": "aa" * 32,
+            "admitted_episodes": [],
+        },
+    )
+    good_shifts = tmp_path / "good_shifts"
+    good_shifts.mkdir()
+    atomic_write_json(
+        state_dir / "dispatch" / "outbox" / "run_03_good" / "job.json",
+        {
+            "run_id": "run_03_good",
+            "state": "PENDING",
+            "hf_revision": POST_CUTOFF_SHA,
+            "dataset_fingerprint": "aa" * 32,
+            "manifest_path": str(good_man),
+            "manifest_sha256": _sha256_file(good_man),
+            "shifts_dir": str(good_shifts),
+            "train_specimen_ids": ["S1"],
+            "dev_val_specimen_ids": ["S2"],
+        },
+    )
+
+    mps_probe = ComputeProbeResult(
+        colab_available=False,
+        torch_available=True,
+        mps_available=True,
+        cpu_available=True,
+        load_avg_1m=1.0,
+        cpu_count=16,
+        available_ram_gb=32.0,
+    )
+
+    def _stub_trainer(**kwargs):
+        out_npz = Path(kwargs["out_npz"])
+        out_npz.write_bytes(b"ok_candidate")
+        return {
+            "candidate_path": str(out_npz),
+            "candidate_sha256": _sha256_file(out_npz),
+            "compute_target": kwargs["compute_target"],
+            "champion_promoted": False,
+        }
+
+    poll = run_studio_worker_poll(
+        bridge=bridge,
+        work_dir=work_dir,
+        compute_probe=mps_probe,
+        local_trainer=_stub_trainer,
+    )
+    assert poll["status"] == "completed"
+    assert poll["processed_run_id"] == "run_03_good"
+    assert any(e["run_id"] == "run_02_bad_pull" for e in poll["skipped_errors"])
+    bad_res = json.loads((state_dir / "dispatch" / "inbox" / "run_02_bad_pull" / "result.json").read_text())
+    assert bad_res["status"] == JobState.FAILED_RETRYABLE.value
+
+
+def test_g6_frozen_job_manifest_binding_and_content_stable_snapshot(tmp_path):
+    inbox = tmp_path / "inbox"
+    state_dir = tmp_path / "clp"
+    _build_post_cutoff_prospective_shift_zip(
+        inbox / "shifts" / "2027-01-02" / "shift_a.zip",
+        recorded_at_utc="2027-01-02T08:00:00Z",
+        seed=20270111,
+    )
+    hb_path = state_dir / "dispatch" / "heartbeats" / "studio_worker.json"
+    atomic_write_json(
+        hb_path,
+        build_studio_heartbeat_payload(
+            ComputeProbeResult(
+                colab_available=False,
+                torch_available=True,
+                mps_available=True,
+                cpu_available=True,
+                load_avg_1m=1.0,
+                cpu_count=16,
+                available_ram_gb=32.0,
+            )
+        ),
+    )
+
+    t1 = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+    )
+    run_id_1 = t1["enqueued_run_id"]
+    assert run_id_1 is not None
+    man_path_1 = t1["admission"]["manifest_path"]
+    man_sha_1 = t1["admission"]["manifest_sha256"]
+    assert man_path_1 and man_sha_1
+
+    # Tick 2 on unchanged inbox -> content-stable snapshot SHA MUST be byte-identical
+    t2 = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+    )
+    assert t2["admission"]["manifest_sha256"] == man_sha_1
+    assert t2["admission"]["manifest_path"] == man_path_1
+
+    # Now a second shift arrives -> produces a NEW manifest (different SHA), while Job 1 stays
+    # bound to its original manifest_path & manifest_sha256 (NEVER rebound!)
+    _build_post_cutoff_prospective_shift_zip(
+        inbox / "shifts" / "2027-01-03" / "shift_b.zip",
+        recorded_at_utc="2027-01-03T08:00:00Z",
+        seed=20270112,
+    )
+    # Use a high trigger threshold so Job 1 isn't superseded, verifying Job 1 is never rebound
+    t3 = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=inbox,
+        hf_revision=POST_CUTOFF_SHA,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        staging=False,
+        dispatch_mode="outbox",
+        trigger_config=TriggerConfig(min_new_specimens=999),
+    )
+    assert t3["admission"]["manifest_sha256"] != man_sha_1
+    job1_bundle = json.loads((state_dir / "dispatch" / "outbox" / run_id_1 / "job.json").read_text())
+    assert job1_bundle["manifest_path"] == man_path_1
+    assert job1_bundle["manifest_sha256"] == man_sha_1
+    q = CLPQueue(state_dir, staging=False)
+    j1 = q.get_job(run_id_1)
+    assert j1.manifest_path == man_path_1
+    assert j1.manifest_sha256 == man_sha_1
+
+
+def test_g6_archive_transfer_restart_safety_redownloads_on_sha_mismatch(tmp_path):
+    good_bytes = b"valid_shift_archive_payload_12345"
+    good_sha = hashlib.sha256(good_bytes).hexdigest()
+    dst = tmp_path / "shifts" / "2027-01-02" / "shift.zip"
+    dst.parent.mkdir(parents=True)
+    # Pre-seed truncated/corrupted archive from interrupted previous transfer
+    dst.write_bytes(b"corrupted_partial")
+
+    downloads = []
+
+    def _fetch_good(part_p: Path) -> None:
+        downloads.append(str(part_p))
+        part_p.write_bytes(good_bytes)
+
+    out = ensure_verified_archive(dst_path=dst, expected_sha256=good_sha, fetch_to_part=_fetch_good)
+    assert out == dst
+    assert len(downloads) == 1
+    assert dst.read_bytes() == good_bytes
+
+    # Second call with valid cached file -> zero re-downloads
+    ensure_verified_archive(dst_path=dst, expected_sha256=good_sha, fetch_to_part=_fetch_good)
+    assert len(downloads) == 1
+
+    # Remote serving mismatched bytes -> fail closed!
+    dst2 = tmp_path / "shifts" / "2027-01-02" / "bad.zip"
+    with pytest.raises(RuntimeError, match="archive_sha256_mismatch"):
+        ensure_verified_archive(
+            dst_path=dst2,
+            expected_sha256=good_sha,
+            fetch_to_part=lambda p: p.write_bytes(b"still_wrong"),
+        )
+    assert not dst2.exists()

@@ -795,12 +795,13 @@ def resolve_instance_paths(
     shifts_dir: Optional[Path],
     dashboard_out: Optional[Path],
     staging: bool,
+    production_shifts_dir: Path = DEFAULT_SHIFTS_DIR,
 ) -> Tuple[Path, Path, Optional[Path], bool]:
     """Resolve template-unit ``--instance`` overrides while guaranteeing strict staging isolation.
 
-    When ``--instance staging`` is supplied (e.g. from ``paxini-clp-loop@staging.service``),
-    automatically enables ``staging=True`` and refuses to read or write production
-    ``/var/lib/paxini/clp`` or ``/var/lib/paxini/data/inbox``.
+    When ``--instance staging`` or ``--staging`` is supplied, automatically enables
+    ``staging=True`` and refuses any ``shifts_dir`` whose resolved path equals OR is a
+    subdirectory/symlink inside the production inbox (``/var/lib/paxini/data/inbox``).
     """
     inst = str(instance or "").strip().lower()
     eff_staging = bool(staging or inst == "staging")
@@ -814,14 +815,18 @@ def resolve_instance_paths(
             eff_dash = eff_state / "dashboard.json"
 
     if shifts_dir is None:
-        eff_shifts = (eff_state / "shifts") if inst == "staging" else DEFAULT_SHIFTS_DIR
+        eff_shifts = (eff_state / "shifts") if eff_staging else production_shifts_dir
     else:
         eff_shifts = Path(shifts_dir)
-        if inst == "staging" and eff_shifts.as_posix().rstrip("/") == DEFAULT_SHIFTS_DIR.as_posix().rstrip("/"):
-            raise ValueError(
-                f"Staging instance refused production shifts_dir {eff_shifts}; "
-                "use an isolated staging shifts directory (e.g. /var/lib/paxini/clp-staging/shifts)."
-            )
+        if eff_staging:
+            resolved_shifts = eff_shifts.resolve()
+            resolved_prod = Path(production_shifts_dir).resolve()
+            if resolved_shifts == resolved_prod or resolved_prod in resolved_shifts.parents:
+                raise ValueError(
+                    f"Staging instance refused production shifts_dir {eff_shifts} "
+                    f"(resolved={resolved_shifts}, production_inbox={resolved_prod}); "
+                    "use an isolated staging shifts directory (e.g. /var/lib/paxini/clp-staging/shifts)."
+                )
 
     return eff_state, eff_shifts, eff_dash, eff_staging
 

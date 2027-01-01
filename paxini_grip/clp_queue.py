@@ -971,6 +971,12 @@ class CLPJob:
     heartbeat_at: Optional[str] = None
     worker_pid: Optional[int] = None
     trigger_summary: Dict[str, Any] = field(default_factory=dict)
+    # Frozen job-to-manifest binding (set at enqueue, never rebound to a later manifest)
+    manifest_path: Optional[str] = None
+    manifest_sha256: Optional[str] = None
+    train_dev_val_fingerprint: Optional[str] = None
+    prospective_archives: List[str] = field(default_factory=list)
+    archive_sha256s: Dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.state not in VALID_JOB_STATES:
@@ -1014,6 +1020,13 @@ class CLPJob:
             heartbeat_at=str(data["heartbeat_at"]) if data.get("heartbeat_at") else None,
             worker_pid=int(data["worker_pid"]) if data.get("worker_pid") is not None else None,
             trigger_summary=dict(data.get("trigger_summary") or {}),
+            manifest_path=str(data["manifest_path"]) if data.get("manifest_path") else None,
+            manifest_sha256=str(data["manifest_sha256"]) if data.get("manifest_sha256") else None,
+            train_dev_val_fingerprint=(
+                str(data["train_dev_val_fingerprint"]) if data.get("train_dev_val_fingerprint") else None
+            ),
+            prospective_archives=[str(a) for a in (data.get("prospective_archives") or [])],
+            archive_sha256s={str(k): str(v) for k, v in (data.get("archive_sha256s") or {}).items()},
         )
 
 
@@ -1175,6 +1188,11 @@ class CLPQueue:
         max_retries: int = 3,
         escalation_required: bool = False,
         run_id: Optional[str] = None,
+        manifest_path: Optional[str] = None,
+        manifest_sha256: Optional[str] = None,
+        train_dev_val_fingerprint: Optional[str] = None,
+        prospective_archives: Sequence[str] = (),
+        archive_sha256s: Optional[Mapping[str, str]] = None,
     ) -> Tuple[CLPJob, bool]:
         """Atomically enqueue a new job unless an active/completed job already owns `dataset_fingerprint`.
 
@@ -1236,6 +1254,17 @@ class CLPQueue:
                 train_specimen_ids=norm_train_sids,
                 dev_val_specimen_ids=norm_dev_val_sids,
                 trigger_summary=dict(trigger_summary or {}),
+                manifest_path=str(manifest_path) if manifest_path else None,
+                manifest_sha256=str(manifest_sha256).strip().lower() if manifest_sha256 else None,
+                train_dev_val_fingerprint=(
+                    str(train_dev_val_fingerprint).strip().lower() if train_dev_val_fingerprint else None
+                ),
+                prospective_archives=sorted({str(a) for a in prospective_archives if str(a).strip()}),
+                archive_sha256s={
+                    str(k): str(v).strip().lower()
+                    for k, v in (archive_sha256s or {}).items()
+                    if str(k).strip() and str(v).strip()
+                },
             )
 
             # Prevent unbounded queue growth: if a newer superset fingerprint arrives while
@@ -1288,6 +1317,7 @@ class CLPQueue:
         worker_pid: Optional[int] = None,
         clear_worker_pid: bool = False,
         heartbeat: bool = False,
+        heartbeat_at_override: Optional[str] = None,
         mark_trained_specimens: bool = False,
     ) -> CLPJob:
         """Atomically update an existing job by `run_id`."""
@@ -1332,7 +1362,9 @@ class CLPQueue:
                     job.worker_pid = None
                 elif worker_pid is not None:
                     job.worker_pid = int(worker_pid)
-                if heartbeat or job.state == JobState.RUNNING.value:
+                if heartbeat_at_override is not None:
+                    job.heartbeat_at = str(heartbeat_at_override)
+                elif heartbeat or job.state == JobState.RUNNING.value:
                     job.heartbeat_at = now
                 job.updated_at = now
 
