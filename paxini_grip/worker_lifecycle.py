@@ -34,6 +34,7 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.request
+from uuid import uuid4
 
 import numpy as np
 
@@ -560,10 +561,9 @@ def _secure_delete_file(path: Path) -> None:
 
 
 def _default_auto_device_id() -> str:
-    host = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "01"
-    safe_host = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in host).strip("_-")
+    """Generate a privacy-preserving opaque device ID (never embeds COMPUTERNAME / HOSTNAME)."""
     prefix = "glove_win_" if (sys.platform == "win32" or os.name == "nt") else "glove_"
-    return f"{prefix}{safe_host or '01'}"
+    return f"{prefix}{uuid4().hex[:8]}"
 
 
 def import_one_time_provisioning_file(

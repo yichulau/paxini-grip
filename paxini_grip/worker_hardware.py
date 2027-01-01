@@ -1188,9 +1188,11 @@ class SafeCalibrationManager:
         self._cal_buffer: List[HardwareFrameSample] = []
         self._drift_steady_streak: Dict[str, int] = {}
         self._drift_clear_streak: Dict[str, int] = {}
+        self._drift_window_fz: Dict[str, List[float]] = {}
         self._last_raw_fz: Dict[str, float] = {}
         self._drift_flags: Dict[str, bool] = {}
         self._drift_max_n: Dict[str, float] = {}
+        self._drift_current_n: Dict[str, float] = {}
 
     def prompt(self, key: str) -> str:
         return get_prompt(key, overrides=self._prompt_overrides)
@@ -1512,8 +1514,13 @@ class SafeCalibrationManager:
         self._tare.clear()
         self._drift_steady_streak.clear()
         self._drift_clear_streak.clear()
+        self._drift_window_fz.clear()
         self._drift_flags = {name: bool(meta.drift_flags.get(name, False)) for name in meta.fingers}
         self._drift_max_n = {name: float(meta.drift_max_n.get(name, 0.0)) for name in meta.fingers}
+        self._drift_current_n = {
+            name: (float(meta.drift_max_n.get(name, 0.0)) if meta.drift_flags.get(name, False) else 0.0)
+            for name in meta.fingers
+        }
         for name in meta.fingers:
             res = meta.baseline_forces_n[name]
             dist = np.asarray(meta.baseline_taxels_lsb[name], dtype=np.float32) * 0.1
@@ -1616,7 +1623,7 @@ class SafeCalibrationManager:
                 else:
                     cal_dist[name] = pts
 
-                # Baseline drift monitoring (only when finger is unloaded & steady — never during a pinch!)
+                # Baseline drift monitoring (STRICTLY only when unloaded & steady — never during a pinch!)
                 finger_contact = (
                     bool(in_contact)
                     if in_contact is not None
@@ -1635,35 +1642,54 @@ class SafeCalibrationManager:
                 delta_base = abs(fz - bz)
 
                 # Monitor drift on steady unloaded frames, including resting force at or above 1.5 N.
-                if (not finger_contact) and steady and delta_base >= self.drift_threshold_n:
+                # Never accumulate drift while in_contact is True, and compute live drift from the
+                # current resting window rather than latching a monotonic historical maximum.
+                clear_window = max(3, min(5, self.drift_window_samples))
+                if finger_contact:
+                    self._drift_steady_streak[name] = 0
+                    self._drift_clear_streak[name] = 0
+                    self._drift_window_fz.pop(name, None)
+                elif steady and delta_base >= self.drift_threshold_n:
                     self._drift_clear_streak[name] = 0
                     streak = self._drift_steady_streak.get(name, 0) + 1
                     self._drift_steady_streak[name] = streak
-                    self._drift_max_n[name] = max(self._drift_max_n.get(name, 0.0), delta_base)
+                    win = self._drift_window_fz.setdefault(name, [])
+                    win.append(float(fz))
+                    if len(win) > self.drift_window_samples:
+                        del win[:-self.drift_window_samples]
                     if streak >= self.drift_window_samples:
+                        live_drift = abs(float(np.median(win)) - bz)
                         self._drift_flags[name] = True
+                        self._drift_current_n[name] = live_drift
+                        self._drift_max_n[name] = max(self._drift_max_n.get(name, 0.0), live_drift)
                         cal.drift_flags[name] = True
                         cal.drift_max_n[name] = round(self._drift_max_n[name], 4)
-                elif (not finger_contact) and steady and delta_base < self.drift_threshold_n * 0.5:
+                elif steady and delta_base < self.drift_threshold_n * 0.5:
                     self._drift_steady_streak[name] = 0
+                    self._drift_window_fz.pop(name, None)
                     if self._drift_flags.get(name, False):
                         c_streak = self._drift_clear_streak.get(name, 0) + 1
                         self._drift_clear_streak[name] = c_streak
-                        if c_streak >= self.drift_window_samples:
+                        if c_streak >= clear_window:
                             self._drift_flags[name] = False
-                            self._drift_max_n[name] = 0.0
+                            self._drift_current_n[name] = 0.0
                 elif delta_base < self.drift_threshold_n * 0.5:
                     self._drift_steady_streak[name] = 0
+                    self._drift_window_fz.pop(name, None)
+                else:
+                    # Unsteady unloaded transition — reset streak so ramp frames don't accumulate drift.
+                    self._drift_steady_streak[name] = 0
+                    self._drift_window_fz.pop(name, None)
             else:
                 cal_forces[name] = (fx, fy, fz)
                 cal_dist[name] = pts
 
         drift_fingers = tuple(sorted(k for k, flagged in self._drift_flags.items() if flagged))
         drift_detected = bool(drift_fingers)
-        drift_max = max((float(self._drift_max_n.get(k, 0.0)) for k in drift_fingers), default=0.0)
+        drift_live_max = max((float(self._drift_current_n.get(k, 0.0)) for k in drift_fingers), default=0.0)
         drift_sev = (
             classify_drift_severity(
-                drift_max,
+                drift_live_max,
                 minor_threshold_n=self.drift_threshold_n,
                 moderate_threshold_n=self.moderate_drift_threshold_n,
                 severe_threshold_n=self.severe_drift_threshold_n,
@@ -1684,7 +1710,7 @@ class SafeCalibrationManager:
             recalibration_recommended=drift_detected,
             guidance_prompt_key="baseline_drift" if drift_detected else None,
             drift_severity=drift_sev,
-            drift_max_n=round(drift_max, 4),
+            drift_max_n=round(drift_live_max, 4),
             severe_drift_detected=(drift_sev == DRIFT_SEVERITY_SEVERE),
         )
 

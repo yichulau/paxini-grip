@@ -266,3 +266,41 @@ def test_windows_iss_handles_post_install_one_file_provisioning():
     assert "CurStepChanged(CurStep: TSetupStep)" in iss
     assert "paxini_provision.json" in iss
     assert "worker-sync" in iss
+
+
+def test_auto_device_id_never_uses_raw_computername_or_hostname(tmp_path: Path, monkeypatch):
+    """D2 privacy blocker: auto-generated device_id must be opaque random hex, never raw COMPUTERNAME/HOSTNAME."""
+    import re
+    from paxini_grip.worker_lifecycle import _default_auto_device_id
+
+    monkeypatch.setenv("COMPUTERNAME", "SECRET-BAKERY-LAPTOP-99")
+    monkeypatch.setenv("HOSTNAME", "SECRET-HOST-99")
+
+    dev1 = _default_auto_device_id()
+    dev2 = _default_auto_device_id()
+    assert re.match(r"^glove_(?:win_)?[0-9a-f]{8}$", dev1), dev1
+    assert dev1 != dev2
+    for forbidden in ("SECRET", "BAKERY", "LAPTOP", "HOST", "99"):
+        assert forbidden not in dev1.upper()
+
+    paths = WorkerPaths.resolve(tmp_path / "fresh_home")
+    paths.ensure_dirs()
+    drop_file = paths.root / ONE_TIME_PROVISION_FILENAME
+    drop_file.write_text(
+        json.dumps(
+            {
+                "hf_token": FAKE_WORKER_TOKEN,
+                "hf_dataset_repo": DEFAULT_PUBLIC_DATASET_REPO,
+                "device_id": "__AUTO_COMPUTERNAME__",
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = import_one_time_provisioning_file(paths, search_dirs=[paths.root])
+    assert res["imported"] is True
+    cfg = load_worker_config(paths)
+    assert cfg is not None
+    assert re.match(r"^glove_(?:win_)?[0-9a-f]{8}$", cfg.device_id), cfg.device_id
+    for forbidden in ("SECRET", "BAKERY", "LAPTOP", "HOST", "99"):
+        assert forbidden not in cfg.device_id.upper()
+

@@ -660,6 +660,12 @@ class WorkerQualityConfig:
     # Unloaded pre-contact ring buffer prepended before contact onset (~130 ms @ 91 Hz)
     # so downstream QC has genuine unloaded baseline frames before frame-of-first-contact.
     pre_contact_buffer_frames: int = 12
+    # Stationary post-release creep timeout: if no finger is in canonical contact and all
+    # fingers sit steady below stationary_release_max_fz_n (drifting/creeping glove) for this
+    # long, clear _awaiting_full_release so subsequent real pinches are never deadlocked.
+    stationary_release_timeout_s: float = 1.2
+    stationary_release_max_fz_n: float = 0.70
+    stationary_release_delta_n: float = 0.05
 
 
 LIVE_GUIDED_HOLD_S = 1.5
@@ -784,11 +790,34 @@ def assess_pinch_quality(pinch: CapturedPinch, cfg: WorkerQualityConfig) -> Tupl
     soft_reason = ""
 
     # Blocking hardware/saturation/severe-drift protections (Requirement 1)
-    if pinch.sensor_faults:
+    # Detect per-pinch zero-stuck dead channel on 3/4-finger gloves when >=2 peer fingers load >=0.80 N
+    zero_stuck_fingers: List[str] = []
+    if len(pinch.finger_names) >= 3 and len(pinch.contact_fingers) >= 2 and len(pinch.raw_forces) >= 10:
+        any_peer_loaded = any(v >= 0.80 for v in per_peak.values())
+        if any_peer_loaded:
+            for fname in pinch.finger_names:
+                all_zero = True
+                for ti in range(len(pinch.raw_forces)):
+                    fx, fy, fz_r = pinch.raw_forces[ti].get(fname, (0.0, 0.0, 0.0))
+                    if abs(float(fx)) > 1e-6 or abs(float(fy)) > 1e-6 or abs(float(fz_r)) > 1e-6:
+                        all_zero = False
+                        break
+                    if ti < len(pinch.raw_taxels):
+                        pts_r = pinch.raw_taxels[ti].get(fname, ())
+                        if any(int(p[0]) != 0 or int(p[1]) != 0 or int(p[2]) != 0 for p in pts_r):
+                            all_zero = False
+                            break
+                if all_zero:
+                    zero_stuck_fingers.append(fname)
+
+    if pinch.sensor_faults or zero_stuck_fingers:
         blocking_fault = True
         blocking_reason = "quality_sensor_fault"
         qc_flags.append("hardware_fault")
         eligibility_reasons.append("hardware_fault")
+        if zero_stuck_fingers:
+            qc_flags.append("zero_stuck")
+            eligibility_reasons.append("zero_stuck")
     if peak_fz > cfg.max_peak_n:
         blocking_fault = True
         if not blocking_reason:
@@ -1172,6 +1201,9 @@ class WorkerModeController:
         self._drift_fingers: Tuple[str, ...] = ()
         self._awaiting_full_release: bool = False
         self._full_release_since: Optional[float] = None
+        self._stationary_release_since: Optional[float] = None
+        self._stationary_release_last_fz: Dict[str, float] = {}
+        self._last_unloaded_fz_n: Dict[str, float] = {}
         self._last_attempt_fingers: Set[str] = set()
         self._last_attempt_release_ceiling_n: Dict[str, float] = {}
         self._z_hist: Dict[str, Deque[float]] = {}
@@ -1410,6 +1442,9 @@ class WorkerModeController:
         self._drift_fingers = ()
         self._awaiting_full_release = False
         self._full_release_since = None
+        self._stationary_release_since = None
+        self._stationary_release_last_fz.clear()
+        self._last_unloaded_fz_n.clear()
         self._last_attempt_fingers.clear()
         self._last_attempt_release_ceiling_n.clear()
         self.pre_shift_gate = None
@@ -1489,6 +1524,9 @@ class WorkerModeController:
         self._drift_fingers = ()
         self._awaiting_full_release = False
         self._full_release_since = None
+        self._stationary_release_since = None
+        self._stationary_release_last_fz.clear()
+        self._last_unloaded_fz_n.clear()
         self._last_attempt_fingers.clear()
         self._last_attempt_release_ceiling_n.clear()
         self.pre_shift_blocked = False
@@ -1502,21 +1540,30 @@ class WorkerModeController:
             self._event("glove disconnected")
 
     def _is_fully_released(self, reading: CalibratedReading) -> bool:
-        """Return True iff every fingertip is truly unloaded (prevents repeated events during one contact)."""
+        """Return True iff every participating fingertip is truly unloaded.
+
+        Uses canonical ``is_fingertip_contact`` (``self._contact``) plus a force-above-ceiling
+        check anchored to each finger's pre-contact resting baseline (no single-taxel trap on
+        drifting/creeping gloves, and no mid-hold ``_drift_fingers`` bypass).
+        """
         if any(self._contact.values()):
             return False
         check_fingers = self._last_attempt_fingers or set(self.fingers)
-        drift_set = set(self._drift_fingers)
         for name in check_fingers:
             fz = float(reading.calibrated_forces_n.get(name, (0.0, 0.0, 0.0))[2])
-            pts = reading.calibrated_distributed_lsb.get(name, ())
             ceiling = float(self._last_attempt_release_ceiling_n.get(name, self.cfg.contact_threshold_n))
-            has_active_taxel = any(int(p[2]) >= self.cfg.contact_threshold_lsb for p in pts)
-            if has_active_taxel and fz >= ceiling:
-                return False
-            if (name not in drift_set) and fz >= (max(ceiling, self.cfg.contact_threshold_n) + 0.15):
+            if fz >= (max(ceiling, self.cfg.contact_threshold_n) + 0.15):
                 return False
         return True
+
+    def _clear_full_release_lock(self) -> None:
+        self._awaiting_full_release = False
+        self._full_release_since = None
+        self._stationary_release_since = None
+        self._stationary_release_last_fz.clear()
+        self._last_unloaded_fz_n.clear()
+        self._last_attempt_fingers.clear()
+        self._last_attempt_release_ceiling_n.clear()
 
     # ---- frame processing ---------------------------------------------------
     def process_frame(self, frame: HardwareFrameSample, now: Optional[float] = None) -> Optional[CalibratedReading]:
@@ -1537,13 +1584,20 @@ class WorkerModeController:
             self._step_calibration(frame, t_now)
             return self.calibration.apply(frame)
 
-        reading = self.calibration.apply(frame)
+        # Never classify mid-pinch or unbroken-hold bread force as resting baseline drift (C1 & C2).
+        in_active_interaction = (
+            (self.phase == WorkerPhase.PINCHING)
+            or self._awaiting_full_release
+            or any(self._contact.values())
+        )
+        reading = self.calibration.apply(frame, in_contact=(True if in_active_interaction else None))
         health_report = self.sensor_health.update(
             raw_forces_n=reading.raw_forces_n,
             raw_taxels_lsb=reading.raw_distributed_lsb,
             calibrated_forces_n=reading.calibrated_forces_n,
             calibrated_taxels_lsb=reading.calibrated_distributed_lsb,
             faulted_fingers=frame.faulted_fingers,
+            in_contact=(True if in_active_interaction else None),
         )
         self.sensor_health_status = health_report.status.value
         for h_key in ("alert_stuck_baseline", "alert_dead_taxel"):
@@ -1552,29 +1606,41 @@ class WorkerModeController:
             else:
                 self.alerts.discard(h_key)
         self._update_diagnostics(frame, reading)
-        cur_sev = reading.drift_severity
-        cur_max = float(reading.drift_max_n)
-        if _DRIFT_SEVERITY_RANK.get(health_report.drift_severity, 0) > _DRIFT_SEVERITY_RANK.get(cur_sev, 0):
-            cur_sev = health_report.drift_severity
-            cur_max = max(cur_max, float(health_report.max_drift_n))
-        elif health_report.has_drift:
-            cur_max = max(cur_max, float(health_report.max_drift_n))
-        self._drift_severity = cur_sev
-        self._drift_max_n = cur_max
-        drift_fset = set(reading.drift_fingers) | {
-            fn for fn, fr in health_report.per_finger.items() if fr.drift_detected
-        }
-        self._drift_fingers = tuple(sorted(drift_fset))
-        if (reading.drift_detected or health_report.has_drift) and not self._drift:
-            self._drift = True
-            self.alerts.add("alert_baseline_drift")
-            self._set_guidance("baseline_drift")
-            self._event(f"baseline drift ({cur_sev}, {cur_max:.2f}N) on {list(self._drift_fingers)}")
-        elif (not reading.drift_detected) and (not health_report.has_drift) and self._drift:
-            self._drift = False
-            self.alerts.discard("alert_baseline_drift")
+        if not in_active_interaction:
+            cur_sev = reading.drift_severity
+            cur_max = float(reading.drift_max_n)
+            if _DRIFT_SEVERITY_RANK.get(health_report.drift_severity, 0) > _DRIFT_SEVERITY_RANK.get(cur_sev, 0):
+                cur_sev = health_report.drift_severity
+                cur_max = max(cur_max, float(health_report.max_drift_n))
+            elif health_report.has_drift:
+                cur_max = max(cur_max, float(health_report.max_drift_n))
+            self._drift_severity = cur_sev
+            self._drift_max_n = cur_max
+            drift_fset = set(reading.drift_fingers) | {
+                fn for fn, fr in health_report.per_finger.items() if fr.drift_detected
+            }
+            self._drift_fingers = tuple(sorted(drift_fset))
+            if (reading.drift_detected or health_report.has_drift) and not self._drift:
+                self._drift = True
+                self.alerts.add("alert_baseline_drift")
+                self._set_guidance("baseline_drift")
+                self._event(f"baseline drift ({cur_sev}, {cur_max:.2f}N) on {list(self._drift_fingers)}")
+            elif (not reading.drift_detected) and (not health_report.has_drift) and self._drift:
+                self._drift = False
+                self.alerts.discard("alert_baseline_drift")
 
+        # Merge single-frame health faults with multi-frame SensorHealthMonitor channel faults
+        # (zero_stuck on 3/4-finger gloves, missing, non-finite) (C3).
+        # Note: saturation is already enforced by reading.sensor_health (25.4 N) + max_peak_n (24.0 N),
+        # and dead_taxels_critical is tracked as a sensor-health alert rather than blocking healthy
+        # localized bread-tip pinches.
         faults = {n for n, h in reading.sensor_health.items() if not h.ok}
+        for fname, f_rep in health_report.per_finger.items():
+            if f_rep.missing or ("non_finite_reading" in f_rep.issues):
+                faults.add(fname)
+            elif f_rep.zero_stuck and len(self.fingers) >= 3:
+                faults.add(fname)
+
         any_contact = False
         for name in self.fingers:
             force = reading.calibrated_forces_n.get(name, (0.0, 0.0, 0.0))
@@ -1590,18 +1656,47 @@ class WorkerModeController:
             self._contact[name] = touching
             any_contact = any_contact or touching
 
-        # Enforce full-release latch before starting another attempt (Requirement 5 & 6)
+        # Enforce full-release latch before starting another attempt (Requirement 5 & 6; D1 & C2).
         if self._awaiting_full_release:
             if self._is_fully_released(reading):
+                self._stationary_release_since = None
+                self._stationary_release_last_fz.clear()
                 if self._full_release_since is None:
                     self._full_release_since = t_now
                 elif t_now - self._full_release_since >= self.cfg.release_debounce_s:
-                    self._awaiting_full_release = False
-                    self._full_release_since = None
-                    self._last_attempt_fingers.clear()
-                    self._last_attempt_release_ceiling_n.clear()
+                    self._clear_full_release_lock()
             else:
                 self._full_release_since = None
+                # Stationary low-force post-release creep timeout (D1): when canonical contact is
+                # absent and every participating finger sits steady below stationary_release_max_fz_n
+                # (e.g. 0.45-0.65 N elastomer creep, never an >=0.80 N unbroken hold) for
+                # stationary_release_timeout_s, clear the lock so later real pinches are never dropped.
+                check_f = self._last_attempt_fingers or set(self.fingers)
+                cur_fzs = {
+                    fn: float(reading.calibrated_forces_n.get(fn, (0.0, 0.0, 0.0))[2])
+                    for fn in check_f
+                }
+                below_creep_cap = (not any_contact) and all(
+                    fz < float(self.cfg.stationary_release_max_fz_n) for fz in cur_fzs.values()
+                )
+                is_stationary = bool(self._stationary_release_last_fz) and all(
+                    abs(cur_fzs[fn] - self._stationary_release_last_fz.get(fn, cur_fzs[fn]))
+                    <= float(self.cfg.stationary_release_delta_n)
+                    for fn in check_f
+                )
+                self._stationary_release_last_fz = cur_fzs
+                if below_creep_cap and is_stationary:
+                    if self._stationary_release_since is None:
+                        self._stationary_release_since = t_now
+                    elif t_now - self._stationary_release_since >= float(self.cfg.stationary_release_timeout_s):
+                        self._clear_full_release_lock()
+                        self._event("full-release lock cleared after stationary post-release baseline")
+                elif below_creep_cap:
+                    self._stationary_release_since = t_now
+                else:
+                    self._stationary_release_since = None
+                    if t_now >= self._feedback_until and self.instruction_key != "release_bread":
+                        self._set_instruction("release_bread", "warning")
 
         if self.phase == WorkerPhase.PAUSED:
             return reading
@@ -1692,6 +1787,10 @@ class WorkerModeController:
                     self._set_instruction("hold_pinch", "action")
                 self._event("pinch started")
             elif (not any_contact) and (not self._awaiting_full_release) and int(self.cfg.pre_contact_buffer_frames) > 0:
+                for fname in self.fingers:
+                    fz_u = max(0.0, float(reading.calibrated_forces_n.get(fname, (0.0, 0.0, 0.0))[2]))
+                    if fz_u < float(self.cfg.stationary_release_max_fz_n):
+                        self._last_unloaded_fz_n[fname] = fz_u
                 self._pre_contact_ring.append(
                     (
                         t_now,
@@ -1720,12 +1819,6 @@ class WorkerModeController:
                 p.source_provenance = frame_prov
             if not p.source_specimen_id and getattr(frame, "source_specimen_id", None):
                 p.source_specimen_id = getattr(frame, "source_specimen_id", None)
-            if _DRIFT_SEVERITY_RANK.get(self._drift_severity, 0) > _DRIFT_SEVERITY_RANK.get(p.drift_severity, 0):
-                p.drift_severity = self._drift_severity
-            if self._drift_max_n > p.drift_max_n:
-                p.drift_max_n = self._drift_max_n
-            if self._drift_fingers:
-                p.drift_fingers = tuple(sorted(set(p.drift_fingers) | set(self._drift_fingers)))
             p.timestamps_s.append(t_now)
             p.raw_forces.append(dict(reading.raw_forces_n))
             p.raw_taxels.append(dict(reading.raw_distributed_lsb))
@@ -1931,28 +2024,28 @@ class WorkerModeController:
         self._last_attempt_release_ceiling_n = {
             fname: max(
                 self.cfg.contact_threshold_n,
-                float(pinch.pre_contact_baseline_fz_n.get(fname, 0.0)) + 0.15,
+                max(
+                    float(pinch.pre_contact_baseline_fz_n.get(fname, 0.0)),
+                    float(self._last_unloaded_fz_n.get(fname, 0.0)),
+                )
+                + 0.15,
             )
             for fname in self.fingers
         }
-        drift_set = set(self._drift_fingers)
         still_loaded = any(self._contact.values())
         if not still_loaded and pinch.cal_forces:
             last_cal = pinch.cal_forces[-1]
-            last_tax = pinch.cal_taxels[-1] if pinch.cal_taxels else {}
             for fname in self._last_attempt_fingers:
                 fz_tail = float(last_cal.get(fname, (0.0, 0.0, 0.0))[2])
                 ceiling = self._last_attempt_release_ceiling_n.get(fname, self.cfg.contact_threshold_n)
-                pts_tail = last_tax.get(fname, ())
-                if any(int(p[2]) >= self.cfg.contact_threshold_lsb for p in pts_tail) and fz_tail >= ceiling:
-                    still_loaded = True
-                    break
-                if (fname not in drift_set) and fz_tail >= (max(ceiling, self.cfg.contact_threshold_n) + 0.15):
+                if fz_tail >= (max(ceiling, self.cfg.contact_threshold_n) + 0.15):
                     still_loaded = True
                     break
         if still_loaded:
             self._awaiting_full_release = True
             self._full_release_since = None
+            self._stationary_release_since = None
+            self._stationary_release_last_fz.clear()
         if self.pre_shift_blocked:
             self.audio.play("error")
             self._event("pinch refused (pre-shift named-sensor gate blocked)")
@@ -2874,6 +2967,9 @@ class WorkerModeController:
         self._drift_fingers = ()
         self._awaiting_full_release = False
         self._full_release_since = None
+        self._stationary_release_since = None
+        self._stationary_release_last_fz.clear()
+        self._last_unloaded_fz_n.clear()
         self._last_attempt_fingers.clear()
         self._last_attempt_release_ceiling_n.clear()
         self._contact = {n: False for n in self.fingers}

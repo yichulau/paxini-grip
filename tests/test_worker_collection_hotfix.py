@@ -723,3 +723,185 @@ def test_backward_compatibility_with_legacy_recordings_settings_pending_uploads_
     assert upgraded_v21["finger_count"] == 3
     assert validate_worker_collection_record(upgraded_v21) == []
     assert all(not v["eligible"] for v in upgraded_v21["training_eligibility_by_task"].values())
+
+
+# ---------------------------------------------------------------------------
+# Review & Replay Blockers (D1, C1, C2, C3)
+# ---------------------------------------------------------------------------
+
+
+def test_d1_post_release_creep_with_one_hot_taxel_clears_lock_and_saves_later_pinches(tmp_path: Path):
+    """D1: Post-release creep (~0.45-0.60 N with 1 hot taxel >=3 LSB) must clear the full-release lock
+    so subsequent real 2.0-2.6 N pinches are never dropped."""
+    fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    ctrl, session, _sink, t = _setup_controller(tmp_path, fingers=fingers)
+    # Use realistic feedback hold and shorter stationary timeout for fast deterministic test
+    ctrl.cfg = WorkerQualityConfig(
+        min_pinch_s=0.25,
+        release_debounce_s=0.10,
+        feedback_hold_s=0.20,
+        pre_contact_buffer_frames=10,
+        stationary_release_timeout_s=0.50,
+    )
+
+    # Initial clean pinch (2.5 N), then release leaves Ring-Tip creeping at 0.56 N with 1 hot taxel (z=4)
+    creep_fz = {f: (0.56 if f == "Ring-Tip" else 0.02) for f in fingers}
+    creep_tx = {f: (_pts(4, 1) if f == "Ring-Tip" else _pts(0, 0)) for f in fingers}
+    for _ in range(10):
+        ctrl.process_frame(_mk_frame(t, fingers, {f: 0.01 for f in fingers}), now=t)
+        t += DT
+    for _ in range(35):
+        ctrl.process_frame(_mk_frame(t, fingers, {f: 2.5 for f in fingers}, hot_lsb=12, n_hot=10), now=t)
+        t += DT
+    # Release to creeping baseline (0.56 N, 1 hot taxel >= 3 LSB) and rest stationary for ~0.8 s
+    for _ in range(75):
+        ctrl.process_frame(_mk_frame(t, fingers, creep_fz, per_finger_taxels=creep_tx), now=t)
+        t += DT
+    assert session.progress().saved == 1
+    assert ctrl._awaiting_full_release is False
+    assert ctrl.phase == WorkerPhase.READY
+
+    # Perform 3 subsequent real 2.0-2.6 N pinches returning to the same creeping baseline -> ALL 3 MUST SAVE!
+    for peak in (2.0, 2.3, 2.6):
+        for _ in range(35):
+            ctrl.process_frame(
+                _mk_frame(t, fingers, {f: peak for f in fingers}, hot_lsb=12, n_hot=10),
+                now=t,
+            )
+            t += DT
+        for _ in range(40):
+            ctrl.process_frame(_mk_frame(t, fingers, creep_fz, per_finger_taxels=creep_tx), now=t)
+            t += DT
+        ctrl.tick(t + 0.3)
+        t += 0.35
+
+    prog = session.progress()
+    assert prog.saved == 4
+    assert prog.accepted == 4
+    assert len(session.episodes()) == 4
+    for ep in session.episodes():
+        assert ep.data_ref is not None and Path(ep.data_ref).is_file()
+
+
+def test_c1_mid_pinch_bread_force_never_classified_as_resting_drift_or_permanently_latched(tmp_path: Path):
+    """C1: Mid-pinch bread force on a finger (e.g. steady 0.90 N, z=2 during PINCHING) must NEVER be
+    classified as resting baseline drift or permanently latch drift_severity across clean pinches."""
+    fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    ctrl, session, _sink, t = _setup_controller(tmp_path, fingers=fingers)
+
+    for peak in (2.1, 2.4, 2.7):
+        # Clean unloaded pre-contact frames
+        for _ in range(12):
+            ctrl.process_frame(_mk_frame(t, fingers, {f: 0.01 for f in fingers}), now=t)
+            t += DT
+        # Pinch where Thumb/Index/Middle press bread cleanly while Ring-Tip holds steady 0.90 N, z=2 for 30 frames
+        for _ in range(30):
+            fz_map = {f: (0.90 if f == "Ring-Tip" else peak) for f in fingers}
+            tx_map = {f: (_pts(2, 10) if f == "Ring-Tip" else _pts(12, 10)) for f in fingers}
+            ctrl.process_frame(_mk_frame(t, fingers, fz_map, per_finger_taxels=tx_map), now=t)
+            t += DT
+        # Clean release
+        for _ in range(18):
+            ctrl.process_frame(_mk_frame(t, fingers, {f: 0.01 for f in fingers}), now=t)
+            t += DT
+        ctrl.tick(t + 0.2)
+        t += 0.25
+
+    assert ctrl._drift is False
+    assert ctrl._drift_severity == DRIFT_SEVERITY_NONE
+    prog = session.progress()
+    assert prog.accepted == 3
+    assert prog.training_eligible == 3
+    for ep in session.episodes():
+        assert ep.training_eligible is True
+        assert ep.quality_grade == QUALITY_GRADE_GOLD
+        assert "drift_minor" not in ep.qc_flags and "drift_moderate" not in ep.qc_flags
+
+
+def test_c2_unbroken_hold_at_0p8n_z2_for_15_frames_with_repeated_pulses_emits_only_one_event(tmp_path: Path):
+    """C2: Holding unbroken at 0.80 N, z=2 for 15+ frames must NOT classify as drift or bypass
+    _awaiting_full_release; repeated pulses during one continuous hold emit strictly 1 event."""
+    fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    ctrl, session, _sink, t = _setup_controller(tmp_path, fingers=fingers)
+
+    for _ in range(10):
+        ctrl.process_frame(_mk_frame(t, fingers, {f: 0.01 for f in fingers}), now=t)
+        t += DT
+
+    # Initial short contact pulse (12 frames ~ 0.12 s -> quality_too_short rejected), then
+    # unbroken hold at 0.80 N, z=2 for 20 frames
+    for _ in range(12):
+        ctrl.process_frame(_mk_frame(t, fingers, {f: 0.52 for f in fingers}, hot_lsb=6, n_hot=4), now=t)
+        t += DT
+    for _ in range(20):
+        ctrl.process_frame(_mk_frame(t, fingers, {f: 0.80 for f in fingers}, hot_lsb=2, n_hot=10), now=t)
+        t += DT
+
+    assert session.progress().rejected == 1
+    assert ctrl._awaiting_full_release is True
+    assert ctrl._drift_fingers == ()
+    assert ctrl.instruction_key == "release_bread"
+
+    # 3 more pulses inside the same unbroken 0.80 N, z=2 hold -> MUST remain strictly 1 event!
+    for _ in range(3):
+        for _ in range(12):
+            ctrl.process_frame(_mk_frame(t, fingers, {f: 0.55 for f in fingers}, hot_lsb=6, n_hot=4), now=t)
+            t += DT
+        for _ in range(20):
+            ctrl.process_frame(_mk_frame(t, fingers, {f: 0.80 for f in fingers}, hot_lsb=2, n_hot=10), now=t)
+            t += DT
+
+    assert session.progress().rejected == 1
+    assert len(session.episodes()) == 1
+    assert ctrl._awaiting_full_release is True
+
+    # Full release to 0.01 N clears the lock; next real pinch records cleanly as training-eligible!
+    for _ in range(20):
+        ctrl.process_frame(_mk_frame(t, fingers, {f: 0.01 for f in fingers}), now=t)
+        t += DT
+    ctrl.tick(t + 0.2)
+    t += 0.25
+    assert ctrl._awaiting_full_release is False
+
+    t = _do_pinch(ctrl, fingers, t, peak_fz=2.4)
+    assert session.progress().accepted == 1
+    assert session.progress().training_eligible == 1
+    assert session.progress().rejected == 1
+
+
+def test_c3_zero_stuck_dead_channel_on_4f_glove_blocked_and_not_training_eligible(tmp_path: Path):
+    """C3: A dead/zero-stuck fingertip channel on a 4-finger glove while peers load must be flagged
+    as hardware_fault/zero_stuck and NEVER marked training_eligible=True."""
+    fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    ctrl, session, sink, t = _setup_controller(tmp_path, fingers=fingers)
+
+    # Pre-contact unloaded frames where Ring-Tip is already dead (exact 0)
+    for _ in range(10):
+        fz_map = {f: (0.0 if f == "Ring-Tip" else 0.01) for f in fingers}
+        ctrl.process_frame(_mk_frame(t, fingers, fz_map), now=t)
+        t += DT
+    # Active 4-finger pinch where 3 fingers load to 2.2 N while Ring-Tip stays exact (0,0,0) for 35 frames
+    for _ in range(35):
+        fz_map = {f: (0.0 if f == "Ring-Tip" else 2.2) for f in fingers}
+        tx_map = {f: (_pts(0, 0) if f == "Ring-Tip" else _pts(12, 10)) for f in fingers}
+        ctrl.process_frame(_mk_frame(t, fingers, fz_map, per_finger_taxels=tx_map), now=t)
+        t += DT
+    for _ in range(18):
+        fz_map = {f: (0.0 if f == "Ring-Tip" else 0.01) for f in fingers}
+        ctrl.process_frame(_mk_frame(t, fingers, fz_map), now=t)
+        t += DT
+    ctrl.tick(t + 0.2)
+
+    prog = session.progress()
+    assert prog.accepted == 0
+    assert prog.rejected == 1
+    assert prog.training_eligible == 0
+    ep = session.episodes()[-1]
+    assert ep.training_eligible is False
+    assert ep.quality_grade == QUALITY_GRADE_BLOCKED
+    assert "hardware_fault" in ep.qc_flags
+    assert "zero_stuck" in ep.qc_flags
+    assert sink.last_saved_meta is not None
+    assert sink.last_saved_meta["training_eligible"] is False
+    assert sink.last_saved_meta["excluded_from_training"] is True
+

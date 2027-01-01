@@ -673,6 +673,7 @@ class SensorHealthMonitor:
         calibrated_forces_n: Optional[Mapping[str, Tuple[float, float, float]]] = None,
         calibrated_taxels_lsb: Optional[Mapping[str, Sequence[Tuple[int, int, int]]]] = None,
         faulted_fingers: Sequence[str] = (),
+        in_contact: Optional[bool] = None,
     ) -> GloveSensorHealthReport:
         """Ingest one multi-finger frame and return the updated glove sensor-health report."""
         self._frames_observed += 1
@@ -807,13 +808,27 @@ class SensorHealthMonitor:
                 acc.peer_loaded_zero_streak = 0
                 acc.zero_stuck = False
 
-            # 5. Resting baseline drift & stuck-baseline detection (only when NOT in local taxel contact)
-            if not in_local_contact and finite_ok and not acc.saturated:
+            # 5. Resting baseline drift & stuck-baseline detection (STRICTLY only when unloaded —
+            # never classify mid-pinch bread force as resting drift when in_contact is True!)
+            suppress_resting_drift = bool(in_contact) or in_local_contact
+            if (not suppress_resting_drift) and finite_ok and not acc.saturated:
                 if acc.steady_raw_fz and abs(rfz - acc.steady_raw_fz[-1]) > self.cfg.steady_delta_n:
                     acc.steady_raw_fz.clear()
                     acc.steady_cal_fz.clear()
                 acc.steady_raw_fz.append(float(rfz))
                 acc.steady_cal_fz.append(float(cfz))
+
+                # Fast clean-recovery clear once unloaded force returns cleanly near baseline
+                clear_win = max(3, min(5, self.cfg.steady_window_frames))
+                if len(acc.steady_raw_fz) >= clear_win and (acc.drift_detected or acc.stuck_baseline):
+                    recent_raw_med = float(np.median(list(acc.steady_raw_fz)[-clear_win:]))
+                    recent_cal_med = float(np.median(list(acc.steady_cal_fz)[-clear_win:]))
+                    if abs(recent_raw_med - acc.baseline_fz_n) < self.cfg.drift_threshold_n * 0.5:
+                        acc.drift_detected = False
+                        acc.drift_n = recent_raw_med - acc.baseline_fz_n
+                    if recent_cal_med < self.cfg.stuck_baseline_fz_n * 0.5:
+                        acc.stuck_baseline = False
+                        acc.stuck_baseline_fz_n = 0.0
 
                 if len(acc.steady_raw_fz) >= self.cfg.steady_window_frames:
                     raw_med = float(np.median(acc.steady_raw_fz))
