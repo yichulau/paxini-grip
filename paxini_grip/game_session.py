@@ -55,13 +55,22 @@ class GameSession:
                 self.message = ""
         return self.phase == "playing"
 
-    def reveal(self, pred, eid, touches, elapsed, retry, uncertain):
+    def reveal(self, pred, eid, touches, elapsed, retry, uncertain, is_not_bread=False):
         if self.phase != "playing" or self.dev:
             return
-        self.pending = dict(exploration_id=eid, predicted_label=pred.predicted_class,
+        is_ood_eff = bool(pred.is_ood or is_not_bread)
+        is_unc_eff = bool(uncertain) and not is_ood_eff
+        if is_ood_eff:
+            pred_label = "not_bread"
+        elif is_unc_eff:
+            pred_label = "uncertain"
+        else:
+            pred_label = pred.predicted_class
+        self.pending = dict(exploration_id=eid, predicted_label=pred_label,
                             confidence=float(pred.confidence), n_touches=int(touches),
                             recognition_time_s=float(elapsed), used_retry=bool(retry),
-                            is_uncertain=bool(uncertain), is_ood=bool(pred.is_ood))
+                            is_uncertain=is_unc_eff, is_ood=is_ood_eff,
+                            is_not_bread=is_ood_eff)
         self.touch_count = touches
         self.phase = "result"
 
@@ -77,7 +86,8 @@ class GameSession:
         if self.phase == "choose":
             return ["pick_"+str(i) for i in range(len(self.classes))] + ["back"]
         if self.phase == "result":
-            return (["choose", "skip"] if self.pending["is_ood"] else ["yes", "no", "skip"])
+            abstained = bool(self.pending["is_ood"] or self.pending["is_uncertain"])
+            return (["choose", "skip"] if abstained else ["yes", "no", "skip"])
         return {"confirm": ["submit", "back"],
                 "scored": ["next"]}[self.phase]
 
@@ -96,12 +106,13 @@ class GameSession:
         row.update(round=self.round, status=status, true_label=label,
                    utc=datetime.now(timezone.utc).isoformat(), n_touches=self.touch_count)
         if label is not None:
-            row["correct"] = label == row["predicted_label"] and not row["is_ood"]
+            row["correct"] = label == row["predicted_label"] and not row["is_ood"] and not row["is_uncertain"]
         rows = self.records + [row]
         self._write(rows, stopped)
         self.records = rows
         if label is not None:
-            self.tracker.record(true_label=label, **self.pending)
+            tracker_kwargs = {k: v for k, v in (self.pending or {}).items() if k != "is_not_bread"}
+            self.tracker.record(true_label=label, **tracker_kwargs)
         self.choice = label
         self.phase = "scored"
 

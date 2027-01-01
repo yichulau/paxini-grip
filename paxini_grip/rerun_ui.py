@@ -418,31 +418,101 @@ def log_finger_frame(
             )
 
 
+def _rerun_executable_names() -> Tuple[str, ...]:
+    """Return platform-appropriate Rerun executable filenames in search priority order."""
+    if sys.platform == "win32":
+        return ("rerun.exe", "rerun.cmd", "rerun.bat", "rerun")
+    return ("rerun",)
+
+
+def _is_executable_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if sys.platform == "win32":
+        return True
+    return os.access(str(path), os.X_OK)
+
+
+def _rerun_candidate_dirs(
+    *,
+    executable: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    include_rerun_cli: Optional[bool] = None,
+) -> List[Path]:
+    """Collect candidate directories containing the ``rerun`` viewer binary, preserving symlinked venv paths."""
+    target_env = os.environ if env is None else env
+    use_rerun_cli = (executable is None) if include_rerun_cli is None else bool(include_rerun_cli)
+
+    base_dirs: List[Path] = []
+    override = str(target_env.get("RERUN_CLI_PATH") or "").strip()
+    if override:
+        ov_path = Path(override).expanduser()
+        if ov_path.is_file():
+            base_dirs.append(ov_path.parent)
+        elif ov_path.is_dir():
+            base_dirs.append(ov_path)
+
+    raw_exe = Path(os.path.abspath(str(executable or sys.executable)))
+    venv_exe_dir = raw_exe.parent
+    resolved_exe_dir = raw_exe.resolve().parent
+
+    for d in (venv_exe_dir, venv_exe_dir.resolve(), resolved_exe_dir):
+        if d.is_dir():
+            base_dirs.append(d)
+    if executable is None:
+        prefix = Path(os.path.abspath(sys.prefix))
+        for sub in ("bin", "Scripts"):
+            sub_dir = prefix / sub
+            if sub_dir.is_dir():
+                base_dirs.append(sub_dir)
+                base_dirs.append(sub_dir.resolve())
+
+    candidate_dirs: List[Path] = []
+    for d in base_dirs:
+        candidate_dirs.append(d)
+        for sub in ("Scripts", "bin"):
+            sub_dir = d / sub
+            if sub_dir.is_dir():
+                candidate_dirs.append(sub_dir)
+
+    if use_rerun_cli:
+        try:
+            import rerun_cli  # type: ignore[import-not-found]
+
+            cli_file = getattr(rerun_cli, "__file__", None)
+            if cli_file:
+                cli_dir = Path(cli_file).resolve().parent
+                if cli_dir.is_dir():
+                    candidate_dirs.append(cli_dir)
+                    macos_dir = cli_dir / "Rerun.app" / "Contents" / "MacOS"
+                    if macos_dir.is_dir():
+                        candidate_dirs.append(macos_dir)
+        except Exception:
+            pass
+
+    deduped: List[Path] = []
+    seen: set[str] = set()
+    for d in candidate_dirs:
+        key = os.path.normcase(str(d))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(d)
+    return deduped
+
+
 def ensure_rerun_on_path(
     *,
     executable: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> List[str]:
-    """Prepend bundled Python bin/Scripts and ``rerun_cli`` dirs to PATH so ``rerun`` / ``rerun.exe`` resolves."""
-    target_env = os.environ if env is None else env
-    exe_dir = Path(executable or sys.executable).resolve().parent
-    candidate_dirs: List[Path] = [exe_dir]
-    scripts_dir = exe_dir / "Scripts"
-    if scripts_dir.is_dir():
-        candidate_dirs.append(scripts_dir)
-    bin_dir = exe_dir / "bin"
-    if bin_dir.is_dir():
-        candidate_dirs.append(bin_dir)
-    try:
-        import rerun_cli  # type: ignore[import-not-found]
+    """Prepend bundled/venv Python bin/Scripts and ``rerun_cli`` dirs to PATH so ``rerun`` / ``rerun.exe`` resolves.
 
-        cli_file = getattr(rerun_cli, "__file__", None)
-        if cli_file:
-            cli_dir = Path(cli_file).resolve().parent
-            if cli_dir.is_dir():
-                candidate_dirs.append(cli_dir)
-    except Exception:
-        pass
+    Preserves symlinked virtual-environment paths (e.g. ``.venv/bin/python -> /opt/homebrew/.../python3.14``)
+    by inspecting ``abspath(executable).parent`` and ``sys.prefix/{bin,Scripts}`` before dereferencing the
+    Python binary symlink, so ``.venv/bin/rerun`` is found even when the venv is not activated or PATH is minimal.
+    """
+    target_env = os.environ if env is None else env
+    candidate_dirs = _rerun_candidate_dirs(executable=executable, env=target_env, include_rerun_cli=True)
 
     existing = [p for p in target_env.get("PATH", "").split(os.pathsep) if p]
     existing_norm = {os.path.normcase(p) for p in existing}
@@ -456,6 +526,108 @@ def ensure_rerun_on_path(
     if prepended:
         target_env["PATH"] = os.pathsep.join(prepended + existing)
     return prepended
+
+
+def resolve_rerun_executable(
+    *,
+    executable: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    include_rerun_cli: Optional[bool] = None,
+) -> Optional[Path]:
+    """Resolve the exact path to the Rerun viewer executable across activated, unactivated, and minimal-PATH shells.
+
+    Search priority:
+      1. ``RERUN_CLI_PATH`` environment variable override (when pointing to an executable file).
+      2. Unresolved Python venv / executable directory (``<venv>/bin/rerun`` or ``Scripts/rerun.exe``)
+         and ``sys.prefix/{bin,Scripts}`` before following Python symlinks.
+      3. Bundled ``rerun_cli`` native binary (``Rerun.app/Contents/MacOS/Rerun`` on macOS, ``rerun(.exe)`` elsewhere).
+      4. Resolved Python executable directory and ``PATH`` lookup.
+    """
+    import shutil
+
+    target_env = os.environ if env is None else env
+    use_rerun_cli = (executable is None) if include_rerun_cli is None else bool(include_rerun_cli)
+
+    override = str(target_env.get("RERUN_CLI_PATH") or "").strip()
+    if override:
+        ov_path = Path(override).expanduser()
+        if _is_executable_file(ov_path):
+            return ov_path
+
+    exe_names = _rerun_executable_names()
+    for d in _rerun_candidate_dirs(executable=executable, env=target_env, include_rerun_cli=False):
+        for name in exe_names:
+            cand = d / name
+            if _is_executable_file(cand):
+                return cand
+
+    if use_rerun_cli:
+        try:
+            import rerun_cli  # type: ignore[import-not-found]
+
+            cli_file = getattr(rerun_cli, "__file__", None)
+            if cli_file:
+                cli_dir = Path(cli_file).resolve().parent
+                bundled_candidates: List[Path] = []
+                if sys.platform == "darwin":
+                    bundled_candidates.extend(
+                        [
+                            cli_dir / "Rerun.app" / "Contents" / "MacOS" / "Rerun",
+                            cli_dir / "rerun",
+                        ]
+                    )
+                elif sys.platform == "win32":
+                    bundled_candidates.extend(cli_dir / name for name in exe_names)
+                else:
+                    bundled_candidates.append(cli_dir / "rerun")
+                for cand in bundled_candidates:
+                    if _is_executable_file(cand):
+                        return cand
+        except Exception:
+            pass
+
+    path_str = target_env.get("PATH", "")
+    for name in exe_names:
+        found = shutil.which(name, path=path_str)
+        if found:
+            found_p = Path(found)
+            if _is_executable_file(found_p):
+                return found_p
+    return None
+
+
+def _require_rerun_executable(
+    *,
+    executable: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    include_rerun_cli: Optional[bool] = None,
+) -> Path:
+    """Resolve the Rerun viewer executable or raise an actionable ``FileNotFoundError``."""
+    exe = resolve_rerun_executable(
+        executable=executable,
+        env=env,
+        include_rerun_cli=include_rerun_cli,
+    )
+    if exe is not None:
+        return exe
+    target_env = os.environ if env is None else env
+    searched = [
+        str(d)
+        for d in _rerun_candidate_dirs(
+            executable=executable,
+            env=target_env,
+            include_rerun_cli=include_rerun_cli,
+        )
+    ]
+    path_val = target_env.get("PATH", "")
+    raise FileNotFoundError(
+        "Could not locate the Rerun viewer executable ('rerun').\n"
+        f"  Python executable : {executable or sys.executable}\n"
+        f"  Searched dirs     : {searched or ['<none>']}\n"
+        f"  PATH              : {path_val or '<empty>'}\n"
+        "Fix: install rerun-sdk into your virtual environment (`pip install rerun-sdk`) "
+        "or set RERUN_CLI_PATH=/path/to/rerun."
+    )
 
 
 def detect_low_ram_windows(*, threshold_gib: float = 9.0) -> bool:
@@ -520,14 +692,22 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
         rr.connect_grpc()
     else:
         ensure_rerun_on_path()
+        rerun_exe = _require_rerun_executable()
         rr.init(app_id, spawn=False)
         mem_limit = "256MiB" if sys.platform == "win32" else "512MiB"
         srv_limit = "64MiB" if sys.platform == "win32" else "128MiB"
         try:
             # Cap Rerun RAM so 10-hour continuous factory shifts never OOM-crash rerun.exe.
-            rr.spawn(memory_limit=mem_limit, server_memory_limit=srv_limit)
+            rr.spawn(
+                memory_limit=mem_limit,
+                server_memory_limit=srv_limit,
+                executable_path=str(rerun_exe),
+            )
         except TypeError:
-            rr.spawn()
+            try:
+                rr.spawn(memory_limit=mem_limit, server_memory_limit=srv_limit)
+            except TypeError:
+                rr.spawn()
 
 
 def _init_rerun_session(
@@ -844,6 +1024,100 @@ def _game_button(label, width, color, dark=False):
     return image
 
 
+def _game_card_content(game, explorer, pred, names, faults=()):
+    """Build structured text fields for the game-mode Rerun card.
+
+    Guarantees abstaining states (NOT BREAD / OOD / UNCERTAIN) never expose a predicted
+    bread class name or confidence percentage, while accepted bread reveals clearly
+    distinguish STALE BREAD (QA REJECT) from FRESH BREAD (QA PASS).
+    """
+    phase = game.phase
+    reveal = phase in ("result", "choose", "confirm", "scored")
+    out = {
+        "phase": phase,
+        "reveal": reveal,
+        "abstained": False,
+        "is_not_bread": False,
+        "is_uncertain": False,
+        "intro": "",
+        "title": "",
+        "bars": [],
+        "abstain_lines": [],
+        "metrics": [],
+        "hint": "",
+    }
+    if reveal:
+        pending = game.pending or {}
+        is_not_bread = bool(pending.get("is_not_bread") or pending.get("is_ood"))
+        is_uncertain = bool(pending.get("is_uncertain")) and not is_not_bread
+        abstained = is_not_bread or is_uncertain
+        out["abstained"] = abstained
+        out["is_not_bread"] = is_not_bread
+        out["is_uncertain"] = is_uncertain
+        if is_not_bread:
+            title = "NOT BREAD"
+            intro = "ABSTENTION   /   NO BREAD DETECTED"
+            out["abstain_lines"] = [
+                "Contact outside bread tactile envelope.",
+                "Not a bakery loaf QA verdict — no class revealed.",
+            ]
+        elif is_uncertain:
+            title = "UNCERTAIN"
+            intro = "ABSTENTION   /   AMBIGUOUS TOUCH"
+            out["abstain_lines"] = [
+                "Ambiguous touch — squeeze once more.",
+                "No bread class or confidence revealed.",
+            ]
+        else:
+            qa = str(getattr(pred, "qa_status", "") or "").upper()
+            title = names.get(pred.predicted_class, pred.predicted_class)
+            if qa == "REJECT":
+                intro = "STALE BREAD   /   QA REJECT"
+            elif qa == "PASS":
+                intro = "FRESH BREAD   /   QA PASS"
+            else:
+                intro = "AI PREDICTION"
+            for key, p in sorted(pred.probabilities.items(), key=lambda kv: -kv[1])[:3]:
+                out["bars"].append((names.get(key, key), float(p)))
+        if phase == "choose":
+            title, intro = "Select the actual object", "LABEL ACTUAL OBJECT"
+        elif phase == "confirm":
+            title, intro = names.get(game.choice, str(game.choice)), "CONFIRM ACTUAL OBJECT"
+        elif phase == "scored":
+            title = names.get(game.choice, str(game.choice)) if game.choice else "Round skipped"
+            intro = (
+                ("RECORDED   /   CORRECT" if game.records[-1].get("correct") else "RECORDED   /   MISSED")
+                if game.choice
+                else "NOT SCORED"
+            )
+        out["title"] = title
+        out["intro"] = intro
+        s = getattr(pred, "summary", None) or {}
+        rebound_val = (
+            f"{float(s.get('springback_pct', 0)) / 100.0:.2f}"
+            if abstained
+            else f"{float(s.get('springback_pct', 0)):.0f}%"
+        )
+        out["metrics"] = [
+            (38, "TOUCHES", str(game.touch_count)),
+            (224, "REBOUND INDEX" if abstained else "REBOUND", rebound_val),
+            (407, "SHEAR RATIO", f"{float(s.get('shear_ratio_mu', 0)):.2f}"),
+            (621, "AREA / FORCE", f"{float(s.get('compliance_mm2_per_n', 0)):.1f} mm²/N"),
+        ]
+        result_hint = (
+            "Non-bread touch — choose actual object or skip."
+            if is_not_bread
+            else ("Ambiguous touch — choose actual object or skip." if is_uncertain else "Is the prediction correct?")
+        )
+        out["hint"] = {
+            "result": result_hint,
+            "choose": "Choose a class below. You can review before saving.",
+            "confirm": "Submit this label to score the round.",
+            "scored": "Saved locally. Model unchanged. Ready for another object.",
+        }[phase]
+    return out
+
+
 def _game_card(game, explorer, pred, names, faults=()):
     image, d, text = _tile(816, 590, _GAME_INK)
     mint, muted, amber = _GAME_MINT, _GAME_MUTED, _GAME_AMBER
@@ -853,38 +1127,28 @@ def _game_card(game, explorer, pred, names, faults=()):
     text(775, 43, "FROZEN EVAL    /    CAMERA OFF", 19, muted, True, anchor="rm")
     d.line((38, 78, 777, 78), fill="#355157", width=2)
     if reveal:
-        pending = game.pending
-        uncertain = pending["is_uncertain"] or pending["is_ood"]
-        title = "Unknown material" if pending["is_ood"] else names[pred.predicted_class]
-        intro = "LOW CONFIDENCE   /   BEST MATCH" if uncertain else "AI PREDICTION"
-        if phase == "choose":
-            title, intro = "Select the actual object", "CORRECT THE PREDICTION"
-        if phase == "confirm":
-            title, intro = names[game.choice], "CONFIRM ACTUAL OBJECT"
-        if phase == "scored":
-            title = names[game.choice] if game.choice else "Round skipped"
-            intro = ("RECORDED   /   CORRECT" if game.records[-1].get("correct")
-                     else "RECORDED   /   MISSED") if game.choice else "NOT SCORED"
-        text(38, 115, intro, 22, amber if uncertain else mint, True)
-        text(38, 176, title, 53, bold=True, width=740)
-        for j, (key, p) in enumerate(sorted(pred.probabilities.items(), key=lambda kv: -kv[1])[:3]):
-            y = 245 + j*50
-            text(38, y, names.get(key, key), 24, width=269)
-            d.rounded_rectangle((321, y-7, 670, y+7), 7, fill="#29464A")
-            d.rounded_rectangle((321, y-7, 321+max(2, int(349*p)), y+7), 7,
-                                fill=mint if j == 0 else "#95B4B8")
-            text(777, y, f"{100*p:.1f}%", 24, bold=True, anchor="rm")
-        s = pred.summary
-        for x, lab, val in [(38, "TOUCHES", str(game.touch_count)),
-                            (224, "REBOUND", f"{s.get('springback_pct',0):.0f}%"),
-                            (407, "SHEAR RATIO", f"{s.get('shear_ratio_mu',0):.2f}"),
-                            (621, "AREA / FORCE", f"{s.get('compliance_mm2_per_n',0):.1f} mm²/N")]:
+        content = _game_card_content(game, explorer, pred, names, faults)
+        abstained = content["abstained"]
+        text(38, 115, content["intro"], 22, amber if abstained else mint, True)
+        text(38, 176, content["title"], 53, bold=True, width=740)
+        if abstained:
+            for j, line in enumerate(content["abstain_lines"]):
+                text(38, 255 + j * 48, line, 27, muted if j else "white", width=732)
+        else:
+            for j, (label_txt, p) in enumerate(content["bars"]):
+                y = 245 + j * 50
+                text(38, y, label_txt, 24, width=269)
+                d.rounded_rectangle((321, y - 7, 670, y + 7), 7, fill="#29464A")
+                d.rounded_rectangle(
+                    (321, y - 7, 321 + max(2, int(349 * p)), y + 7),
+                    7,
+                    fill=mint if j == 0 else "#95B4B8",
+                )
+                text(777, y, f"{100 * p:.1f}%", 24, bold=True, anchor="rm")
+        for x, lab, val in content["metrics"]:
             text(x, 416, lab, 18, muted, True)
             text(x, 455, val, 27, bold=True)
-        hint = {"result": "Is the prediction correct?" if not pending['is_ood'] else "Label this object or skip it.",
-                "choose": "Choose a class below. You can review before saving.",
-                "confirm": "Submit this label to score the round.",
-                "scored": "Saved locally. Model unchanged. Ready for another object."}[phase]
+        hint = content["hint"]
     else:
         index = len(explorer.observations)
         region, action, prompt = explorer.planned_step()
@@ -944,11 +1208,28 @@ class GameViewer:
         self.visible = ()
         self.last_meter = 0.
         self.last_readings = None
+        ensure_rerun_on_path()
+        rerun_exe = _require_rerun_executable()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        self.viewer = rr.Viewer.spawn(port=port, memory_limit="700MiB", server_memory_limit="100MiB",
-                                      hide_welcome_screen=True, detach_process=False)
+        try:
+            self.viewer = rr.Viewer.spawn(
+                port=port,
+                memory_limit="700MiB",
+                server_memory_limit="100MiB",
+                hide_welcome_screen=True,
+                detach_process=False,
+                executable_path=str(rerun_exe),
+            )
+        except TypeError:
+            self.viewer = rr.Viewer.spawn(
+                port=port,
+                memory_limit="700MiB",
+                server_memory_limit="100MiB",
+                hide_welcome_screen=True,
+                detach_process=False,
+            )
         rr.init("PaXini Blind Challenge")
         rr.connect_grpc(self.viewer.url)
         print(f"[GAME] Rerun {self.viewer.url} | Scores: {game.path}", flush=True)
