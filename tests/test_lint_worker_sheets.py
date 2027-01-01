@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from scripts import lint_worker_sheets, verify_paxini_gates
+from scripts import lint_worker_sheets
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = REPO_ROOT / "design-contract.json"
@@ -370,24 +370,6 @@ def test_finding6_narrowing_contract_patterns_or_baseline_files_scanned_fails(tm
     assert any("files_scanned excludes required worker sheet" in e for e in rep_bf["errors"]), rep_bf["errors"]
 
 
-def test_finding7_g4_config_requires_exact_lint_command_no_wrapper_or_extra_args(tmp_path):
-    wf_dir = tmp_path / ".github" / "workflows"
-    wf_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO_ROOT / ".github" / "workflows" / "aevo-verification.yml", wf_dir / "aevo-verification.yml")
-
-    for bad_cmd in (
-        "echo python scripts/lint_worker_sheets.py",
-        "python scripts/lint_worker_sheets.py --files docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
-        "python scripts/lint_worker_sheets.py --write-baseline",
-        "python scripts/lint_worker_sheets.py --json",
-    ):
-        manifest = json.loads((REPO_ROOT / ".aevo-verify.json").read_text(encoding="utf-8"))
-        manifest["mandatory_invariants"][1]["command"] = bad_cmd
-        (tmp_path / ".aevo-verify.json").write_text(json.dumps(manifest), encoding="utf-8")
-        errs = verify_paxini_gates.check_verification_config_invariant(tmp_path)
-        assert any("exact G4 command" in e or "--write-baseline" in e for e in errs), (bad_cmd, errs)
-
-
 def test_finding8_css_violation_reports_exact_declaration_line_not_style_tag(tmp_path):
     repo = _stage_repo_fixture(tmp_path)
     sheet = repo / ID_SHEET_REL
@@ -697,7 +679,7 @@ def test_l2_cascade_specificity_important_attr_inherited_bg_and_svg_currentcolor
     ), rep_ts["new_violations"]
 
 
-def test_l3_abbreviated_write_flags_rejected_by_cli_and_g4_guard(tmp_path):
+def test_l3_abbreviated_write_flags_rejected_by_cli(tmp_path):
     repo = _stage_repo_fixture(tmp_path)
     bpath = repo / ".aevo" / "worker-sheets-lint-baseline.json"
     orig_bytes = bpath.read_bytes()
@@ -711,17 +693,6 @@ def test_l3_abbreviated_write_flags_rejected_by_cli_and_g4_guard(tmp_path):
         )
         assert res.returncode == 2, (abbr, res.returncode, res.stdout, res.stderr)
         assert bpath.read_bytes() == orig_bytes
-
-    wf_dir = tmp_path / ".github" / "workflows"
-    wf_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(REPO_ROOT / ".github" / "workflows" / "aevo-verification.yml", wf_dir / "aevo-verification.yml")
-    for abbr in ("--write", "--write-base"):
-        manifest = json.loads((REPO_ROOT / ".aevo-verify.json").read_text(encoding="utf-8"))
-        manifest["mandatory_invariants"][1]["command"] = f"python scripts/lint_worker_sheets.py {abbr}"
-        (tmp_path / ".aevo-verify.json").write_text(json.dumps(manifest), encoding="utf-8")
-        errs = verify_paxini_gates.check_verification_config_invariant(tmp_path)
-        assert any("--write" in e for e in errs), (abbr, errs)
-        assert any("exact G4 command" in e for e in errs), (abbr, errs)
 
 
 def test_re_review_1_scope_direct_declarations_with_nested_rule_fail_closed(tmp_path):

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://aevo.internal/schemas/frontend-design-contract.schema.json",
-  "title": "Aevo Frontend Design Contract",
+  "$id": "https://paxini-grip.local/schemas/frontend-design-contract.schema.json",
+  "title": "Paxini Grip Frontend Design Contract",
   "description": "Repo-agnostic machine-readable design contract schema that each consuming frontend repository populates with its own design tokens, canonical component contracts, rendered geometry expectations, and baseline-backed linting policy.",
   "type": "object",
   "additionalProperties": false,
