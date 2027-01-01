@@ -652,6 +652,9 @@ class WorkerQualityConfig:
     # 0 keeps the legacy prompt timing (release prompt after min_pinch_s). The live runner
     # uses LIVE_GUIDED_HOLD_S.
     guided_hold_s: float = 0.0
+    # Unloaded pre-contact ring buffer prepended before contact onset (~130 ms @ 91 Hz)
+    # so downstream QC has genuine unloaded baseline frames before frame-of-first-contact.
+    pre_contact_buffer_frames: int = 12
 
 
 LIVE_GUIDED_HOLD_S = 1.5
@@ -673,17 +676,26 @@ class CapturedPinch:
     contact_fingers: Set[str] = field(default_factory=set)
     sensor_faults: Set[str] = field(default_factory=set)
     last_contact_s: Optional[float] = None
+    contact_start_s: Optional[float] = None
+    pre_contact_frames: int = 0
+    pre_contact_baseline_fz_n: Dict[str, float] = field(default_factory=dict)
+    post_release_recovery_fz_n: Dict[str, float] = field(default_factory=dict)
     is_replay: bool = False
     source_provenance: Optional[str] = None
     source_specimen_id: Optional[str] = None
 
     @property
     def duration_s(self) -> float:
-        """Contact duration (onset -> last in-contact frame); excludes the release-debounce tail."""
+        """Contact duration (onset -> last in-contact frame); excludes pre-contact buffer and release-debounce tail."""
         if not self.timestamps_s:
             return 0.0
+        if self.contact_start_s is not None:
+            start = float(self.contact_start_s)
+        else:
+            start_idx = min(max(0, int(self.pre_contact_frames)), len(self.timestamps_s) - 1)
+            start = float(self.timestamps_s[start_idx])
         end = self.last_contact_s if self.last_contact_s is not None else self.timestamps_s[-1]
-        return float(end - self.timestamps_s[0])
+        return float(max(0.0, end - start))
 
     def fz_matrix(self) -> np.ndarray:
         """(T, F) calibrated normal force."""
@@ -1011,6 +1023,16 @@ class WorkerModeController:
         self._pinch: Optional[CapturedPinch] = None
         self._pinch_start_t = 0.0
         self._release_t: Optional[float] = None
+        self._pre_contact_ring: Deque[
+            Tuple[
+                float,
+                Dict[str, Tuple[float, float, float]],
+                Dict[str, Tuple[Tuple[int, int, int], ...]],
+                Dict[str, Tuple[float, float, float]],
+                Dict[str, Tuple[Tuple[int, int, int], ...]],
+                Dict[str, Tuple[float, float, float]],
+            ]
+        ] = deque(maxlen=max(0, int(self.cfg.pre_contact_buffer_frames)))
         self._feedback_until = 0.0
         self._cal_retry_after = 0.0
         self._last_frame: Optional[HardwareFrameSample] = None
@@ -1219,6 +1241,7 @@ class WorkerModeController:
         self.sensor_health_status = SensorHealthLevel.HEALTHY.value
         self.glove_status = "connected"
         self._contact = {n: False for n in self.fingers}
+        self._pre_contact_ring.clear()
         self.alerts.discard("alert_baseline_drift")
         self.alerts.discard("alert_missing_finger")
         self.alerts.discard("alert_stuck_baseline")
@@ -1317,6 +1340,7 @@ class WorkerModeController:
         was_connected = self.glove_status == "connected"
         self.calibration.on_disconnected()
         self._pinch = None
+        self._pre_contact_ring.clear()
         self._recent_fz_history.clear()
         self.pre_shift_blocked = False
         self.glove_status = "reconnecting" if reconnecting else "disconnected"
@@ -1399,9 +1423,51 @@ class WorkerModeController:
                     or getattr(frame, "is_replay", False)
                     or frame_prov == SourceProvenance.RECORDED_REPLAY.value
                 )
+                # Keep only contiguous recent unloaded frames so synthetic timestamp jumps
+                # never introduce artificial abnormal_sampling_gaps (> 0.08 s).
+                contiguous_pre: List[
+                    Tuple[
+                        float,
+                        Dict[str, Tuple[float, float, float]],
+                        Dict[str, Tuple[Tuple[int, int, int], ...]],
+                        Dict[str, Tuple[float, float, float]],
+                        Dict[str, Tuple[Tuple[int, int, int], ...]],
+                        Dict[str, Tuple[float, float, float]],
+                    ]
+                ] = []
+                if self._pre_contact_ring and int(self.cfg.pre_contact_buffer_frames) > 0:
+                    next_t = t_now
+                    for item in reversed(self._pre_contact_ring):
+                        dt = next_t - float(item[0])
+                        if 0.0 <= dt <= 0.075:
+                            contiguous_pre.append(item)
+                            next_t = float(item[0])
+                        else:
+                            break
+                    contiguous_pre.reverse()
+                self._pre_contact_ring.clear()
+
+                pre_baseline: Dict[str, float] = {}
+                if contiguous_pre:
+                    for fname in self.fingers:
+                        vals = [
+                            max(0.0, float(item[3].get(fname, (0.0, 0.0, 0.0))[2]))
+                            for item in contiguous_pre
+                        ]
+                        pre_baseline[fname] = round(float(np.median(vals)), 4)
+
                 self._pinch = CapturedPinch(
                     finger_names=self.fingers,
                     calibration_id=reading.calibration_id,
+                    timestamps_s=[item[0] for item in contiguous_pre],
+                    raw_forces=[item[1] for item in contiguous_pre],
+                    raw_taxels=[item[2] for item in contiguous_pre],
+                    cal_forces=[item[3] for item in contiguous_pre],
+                    cal_taxels=[item[4] for item in contiguous_pre],
+                    metrics=[item[5] for item in contiguous_pre],
+                    contact_start_s=t_now,
+                    pre_contact_frames=len(contiguous_pre),
+                    pre_contact_baseline_fz_n=pre_baseline,
                     is_replay=frame_is_replay,
                     source_provenance=(
                         SourceProvenance.RECORDED_REPLAY.value
@@ -1417,6 +1483,24 @@ class WorkerModeController:
                 if self.cfg.guided_hold_s > 0:
                     self._set_instruction("hold_pinch", "action")
                 self._event("pinch started")
+            elif int(self.cfg.pre_contact_buffer_frames) > 0:
+                self._pre_contact_ring.append(
+                    (
+                        t_now,
+                        dict(reading.raw_forces_n),
+                        {n: tuple(pts) for n, pts in reading.raw_distributed_lsb.items()},
+                        dict(reading.calibrated_forces_n),
+                        {n: tuple(pts) for n, pts in reading.calibrated_distributed_lsb.items()},
+                        {
+                            n: self.metrics_fn(
+                                n,
+                                reading.calibrated_forces_n.get(n, (0.0, 0.0, 0.0)),
+                                reading.calibrated_distributed_lsb.get(n, ()),
+                            )
+                            for n in self.fingers
+                        },
+                    )
+                )
 
         if self.phase == WorkerPhase.PINCHING and self._pinch is not None:
             p = self._pinch
@@ -1481,6 +1565,7 @@ class WorkerModeController:
         out = cal.feed_calibration_sample(frame)
         if out.completed:
             self._drift = False
+            self._pre_contact_ring.clear()
             self.alerts.discard("alert_baseline_drift")
             self.alerts.discard("alert_stuck_baseline")
             self.alerts.discard("alert_recalibration_refused_under_load")
@@ -1601,6 +1686,23 @@ class WorkerModeController:
         self._pinch = None
         self._release_t = None
         assert pinch is not None
+        # Compute post-release unloaded recovery baseline across the release-debounce tail
+        if pinch.cal_forces and pinch.finger_names:
+            tail_k = max(1, min(3, len(pinch.cal_forces)))
+            pinch.post_release_recovery_fz_n = {
+                fname: round(
+                    float(
+                        np.mean(
+                            [
+                                max(0.0, float(fr.get(fname, (0.0, 0.0, 0.0))[2]))
+                                for fr in pinch.cal_forces[-tail_k:]
+                            ]
+                        )
+                    ),
+                    4,
+                )
+                for fname in pinch.finger_names
+            }
         if self.pre_shift_blocked:
             self.audio.play("error")
             self._event("pinch refused (pre-shift named-sensor gate blocked)")
@@ -1767,6 +1869,15 @@ class WorkerModeController:
                 if active_ident is not None
                 else progress.next_specimen_id
             )
+            cal_obj = self.calibration.active_calibration
+            tare_offset_meta: Dict[str, Any] = (
+                {
+                    fname: [round(float(v), 4) for v in vec]
+                    for fname, vec in cal_obj.baseline_forces_n.items()
+                }
+                if cal_obj is not None and getattr(cal_obj, "baseline_forces_n", None)
+                else {}
+            )
             meta = {
                 **task.to_dict(),
                 "specimen_id": base_spec_id,
@@ -1775,6 +1886,10 @@ class WorkerModeController:
                 "quality": summary,
                 "model_prediction_before_update": prediction,
                 "calibration_id": pinch.calibration_id,
+                "tare_offset": tare_offset_meta,
+                "pre_contact_frames": int(pinch.pre_contact_frames),
+                "pre_contact_baseline_fz_n": dict(pinch.pre_contact_baseline_fz_n),
+                "post_release_recovery_fz_n": dict(pinch.post_release_recovery_fz_n),
                 "worker_id": self.session.worker_id,
                 "exploration_action": eff_action,
                 "action_type": eff_action,
@@ -2012,6 +2127,7 @@ class WorkerModeController:
         if self.phase == WorkerPhase.PINCHING:
             self._pinch = None
             self.phase = self._idle_phase()
+        self._pre_contact_ring.clear()
         try:
             toko, bungkus, loaf, _potong = parse_physical_bag_id(physical_bag_id)
         except SpecimenIdentityError as exc:

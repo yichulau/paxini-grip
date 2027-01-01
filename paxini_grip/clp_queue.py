@@ -444,9 +444,21 @@ def compute_dataset_fingerprint(
     return h.hexdigest()
 
 
+DOMAIN_COVERAGE_PASS: str = "PASS"
+DOMAIN_COVERAGE_FAIL: str = "FAIL"
+DOMAIN_COVERAGE_NOT_APPLICABLE_STAGING_REPACK: str = "NOT_APPLICABLE_STAGING_HISTORICAL_REPACK"
+STAGING_SOURCE_MODE_HISTORICAL_REPACK: str = "hf_historical_train_repack"
+
+
 @dataclass(frozen=True)
 class TriggerConfig:
-    """Deterministic gating thresholds for CLP candidate training."""
+    """Deterministic gating thresholds for CLP candidate training.
+
+    Production unconditionally enforces ``min_domains >= 2``. In isolated staging with
+    ``staging_source_mode == "hf_historical_train_repack"``, domain coverage is marked
+    ``NOT_APPLICABLE_STAGING_HISTORICAL_REPACK`` rather than faking ``bakery_id`` or
+    weakening production thresholds.
+    """
 
     min_new_specimens: int = 30
     min_classes: int = 2
@@ -476,6 +488,8 @@ class TriggerEvaluation:
     thresholds: Dict[str, Any]
     train_specimen_ids: Tuple[str, ...] = ()
     dev_val_specimen_ids: Tuple[str, ...] = ()
+    domain_coverage_status: str = DOMAIN_COVERAGE_PASS
+    applicability_notes: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -490,6 +504,8 @@ class TriggerEvaluation:
             "dev_val_specimen_ids": list(self.dev_val_specimen_ids),
             "class_counts": dict(self.class_counts),
             "domain_counts": dict(self.domain_counts),
+            "domain_coverage_status": self.domain_coverage_status,
+            "applicability_notes": list(self.applicability_notes),
             "dev_val_specimens": self.dev_val_specimens,
             "integrity_failures": self.integrity_failures,
             "duplicate_fingerprint": self.duplicate_fingerprint,
@@ -507,6 +523,8 @@ def evaluate_training_trigger(
     config: Optional[TriggerConfig] = None,
     dataset_fingerprint: Optional[str] = None,
     allow_staging_synthetic: bool = False,
+    staging: bool = False,
+    staging_source_mode: Optional[str] = None,
 ) -> TriggerEvaluation:
     """Deterministically decide whether a new CLP training job should be enqueued.
 
@@ -660,8 +678,24 @@ def evaluate_training_trigger(
                 f"missing_required_class:{rc}({class_counts.get(rc, 0)}<{int(cfg.min_specimens_per_class)})"
             )
 
-    if len(domain_counts) < int(cfg.min_domains):
+    applicability_notes: List[str] = []
+    norm_staging_mode = str(staging_source_mode or "").strip()
+    is_staging_repack_domain_na = bool(
+        staging and norm_staging_mode == STAGING_SOURCE_MODE_HISTORICAL_REPACK
+    )
+    if is_staging_repack_domain_na:
+        # Explicit reviewed staging applicability rule: historical TRAIN episodes lack bakery_id
+        # (domain="bakery_unknown", 1 domain). Mark NOT_APPLICABLE transparently instead of faking
+        # bakery_id or weakening production min_domains=2.
+        domain_coverage_status = DOMAIN_COVERAGE_NOT_APPLICABLE_STAGING_REPACK
+        applicability_notes.append(
+            f"domain_coverage:{DOMAIN_COVERAGE_NOT_APPLICABLE_STAGING_REPACK}"
+        )
+    elif len(domain_counts) < int(cfg.min_domains):
+        domain_coverage_status = DOMAIN_COVERAGE_FAIL
         reasons.append(f"insufficient_domain_coverage:{len(domain_counts)}<{int(cfg.min_domains)}")
+    else:
+        domain_coverage_status = DOMAIN_COVERAGE_PASS
 
     if eff_dev_val < int(cfg.min_dev_val_specimens):
         reasons.append(f"insufficient_dev_val_specimens:{eff_dev_val}<{int(cfg.min_dev_val_specimens)}")
@@ -681,6 +715,8 @@ def evaluate_training_trigger(
         dev_val_specimens=eff_dev_val,
         integrity_failures=eff_integrity_failures,
         duplicate_fingerprint=is_duplicate,
+        domain_coverage_status=domain_coverage_status,
+        applicability_notes=tuple(applicability_notes),
         thresholds={
             "min_new_specimens": int(cfg.min_new_specimens),
             "min_classes": int(cfg.min_classes),
@@ -688,6 +724,7 @@ def evaluate_training_trigger(
             "min_domains": int(cfg.min_domains),
             "min_dev_val_specimens": int(cfg.min_dev_val_specimens),
             "required_classes": list(cfg.required_classes),
+            "domain_coverage_status": domain_coverage_status,
         },
     )
 
@@ -978,6 +1015,8 @@ class CLPJob:
     prospective_archives: List[str] = field(default_factory=list)
     archive_sha256s: Dict[str, str] = field(default_factory=dict)
     archive_hf_paths: Dict[str, str] = field(default_factory=dict)
+    staging_source_mode: Optional[str] = None
+    whitelisted_raw_tactile_sha256s: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.state not in VALID_JOB_STATES:
@@ -1029,6 +1068,14 @@ class CLPJob:
             prospective_archives=[str(a) for a in (data.get("prospective_archives") or [])],
             archive_sha256s={str(k): str(v) for k, v in (data.get("archive_sha256s") or {}).items()},
             archive_hf_paths={str(k): str(v) for k, v in (data.get("archive_hf_paths") or {}).items()},
+            staging_source_mode=(
+                str(data["staging_source_mode"]).strip() if data.get("staging_source_mode") else None
+            ),
+            whitelisted_raw_tactile_sha256s=[
+                str(s).strip().lower()
+                for s in (data.get("whitelisted_raw_tactile_sha256s") or [])
+                if str(s).strip()
+            ],
         )
 
 
@@ -1196,6 +1243,8 @@ class CLPQueue:
         prospective_archives: Sequence[str] = (),
         archive_sha256s: Optional[Mapping[str, str]] = None,
         archive_hf_paths: Optional[Mapping[str, str]] = None,
+        staging_source_mode: Optional[str] = None,
+        whitelisted_raw_tactile_sha256s: Sequence[str] = (),
     ) -> Tuple[CLPJob, bool]:
         """Atomically enqueue a new job unless an active/completed job already owns `dataset_fingerprint`.
 
@@ -1273,6 +1322,14 @@ class CLPQueue:
                     for k, v in (archive_hf_paths or {}).items()
                     if str(k).strip() and str(v).strip()
                 },
+                staging_source_mode=(
+                    str(staging_source_mode).strip()
+                    if self.staging and staging_source_mode and str(staging_source_mode).strip()
+                    else None
+                ),
+                whitelisted_raw_tactile_sha256s=sorted(
+                    {str(s).strip().lower() for s in whitelisted_raw_tactile_sha256s if str(s).strip()}
+                ),
             )
 
             # Prevent unbounded queue growth: if a newer superset fingerprint arrives while
@@ -1636,11 +1693,13 @@ def build_dashboard_payload(
             "specimens_remaining_to_trigger": max(0, min_req - trigger_eval.new_eligible_specimens),
             "class_counts": dict(trigger_eval.class_counts),
             "domain_counts": dict(trigger_eval.domain_counts),
+            "domain_coverage_status": trigger_eval.domain_coverage_status,
+            "staging_applicability_notes": list(trigger_eval.applicability_notes),
             "dev_val_specimens": trigger_eval.dev_val_specimens,
             "integrity_failures": trigger_eval.integrity_failures,
             "duplicate_fingerprint": trigger_eval.duplicate_fingerprint,
             "trigger_ready": trigger_eval.should_trigger,
-            "trigger_reasons": list(trigger_eval.reasons),
+            "trigger_reasons": list(trigger_eval.reasons) + list(trigger_eval.applicability_notes),
         }
     else:
         data_section = {

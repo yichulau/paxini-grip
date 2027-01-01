@@ -2079,3 +2079,568 @@ def test_g6_r2_studio_worker_polls_both_production_and_staging_with_isolated_dir
     )
     assert "production/heartbeats/studio_worker.json" in tree_files
     assert "staging/heartbeats/studio_worker.json" in tree_files
+
+
+# ---------------------------------------------------------------------------
+# P0-B Tests: Isolated Staging Mode, Historical Guard, Domain Applicability & Git E2E
+# ---------------------------------------------------------------------------
+
+
+def test_p0b_production_hard_refuses_staging_marked_archives(tmp_path: Path):
+    """P0-B: Production (is_staging=False) MUST hard-refuse any archive marked is_staging=True
+    or staging_source_mode (across scoping, admission, and public dispatch sanitization).
+    """
+    from paxini_grip.clp_production import sanitize_public_dispatch_job, scope_inbox_archives
+    from paxini_grip.prospective_admission import (
+        HISTORICAL_HF_REVISION,
+        STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+        StagingIsolationError,
+        admit_prospective_cohort,
+    )
+    from scripts.clp_staging_fixture import synthesize_tactile_episode
+
+    shifts = tmp_path / "prod_shifts"
+    shifts.mkdir(parents=True, exist_ok=True)
+    reg_dir = tmp_path / "prod_reg"
+
+    # Build a zip archive marked ONLY with staging_source_mode (even if is_staging omitted on ep)
+    ts, tax, wr, met = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9201)
+    stg_zip = shifts / "20270102_repack.zip"
+    import io as _io
+
+    buf = _io.BytesIO()
+    np.savez_compressed(buf, timestamps_s=ts, tactile_taxels=tax, resultant_wrench=wr, contact_metrics=met)
+    ep_meta = {
+        "episode_id": "ep_stg_0001",
+        "physical_specimen_id": "BAG=BK1-BKG01-L01-P01F|AGE_H=0",
+        "product_identity": "croissant",
+        "freshness": "verified_fresh",
+        "ground_truth_label": "croissant|verified_fresh",
+        "ground_truth_source": "independent_batch_verification",
+        "source_provenance": "original_physical",
+        "original_source_provenance": "original_physical",
+        "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+        "staging_source_mode": STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+    }
+    with zipfile.ZipFile(stg_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("episodes/ep_stg_0001.npz", buf.getvalue())
+        zf.writestr("episodes/ep_stg_0001_meta.json", json.dumps(ep_meta))
+        zf.writestr(
+            "shift_meta.json",
+            json.dumps(
+                {
+                    "shift_id": "staging-repack-test",
+                    "is_staging": True,
+                    "staging_source_mode": STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+                }
+            ),
+        )
+
+    # 1. Production inbox scoping MUST hard-refuse
+    with pytest.raises(StagingIsolationError):
+        scope_inbox_archives(
+            shifts,
+            registry_dir=reg_dir,
+            hf_revision=HISTORICAL_HF_REVISION,
+            historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+            is_staging=False,
+        )
+
+    # 2. Production prospective admission MUST hard-refuse
+    with pytest.raises(StagingIsolationError):
+        admit_prospective_cohort(
+            shifts_dir=shifts,
+            hf_revision=HISTORICAL_HF_REVISION,
+            registry_dir=reg_dir,
+            historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+            is_staging=False,
+        )
+
+    # 3. Public dispatch job sanitizer MUST hard-refuse staging_source_mode on production
+    with pytest.raises(ValueError, match="staging_source_mode"):
+        sanitize_public_dispatch_job(
+            {
+                "run_id": "clp_prod_bad",
+                "hf_revision": HISTORICAL_HF_REVISION,
+                "staging": False,
+                "staging_source_mode": STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+                "train_specimen_ids": ["S1"],
+                "dev_val_specimen_ids": ["S2"],
+            },
+            instance="production",
+        )
+
+
+def test_p0b_staging_historical_guard_active_blocks_non_train_splits(tmp_path: Path):
+    """P0-B: In staging mode, historical_guard_active=True (staging_train_only_lock) MUST block
+    independent_val, untouched_final_holdout, embargo_buffer, and quarantined_* episodes even
+    when marked is_staging=True + staging_source_mode='hf_historical_train_repack'.
+    """
+    from paxini_grip.clp_production import run_production_clp_tick
+    from paxini_grip.prospective_admission import (
+        EligibilityDecision,
+        HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY,
+        HISTORICAL_HF_REVISION,
+        STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+        admit_prospective_cohort,
+    )
+    from scripts.clp_staging_fixture import synthesize_tactile_episode
+
+    splits_doc = json.loads(DEFAULT_HISTORICAL_SPLITS_PATH.read_text(encoding="utf-8"))
+    val_spec = splits_doc["splits"]["independent_val"][0]["physical_specimen_id"]
+    holdout_spec = splits_doc["splits"]["untouched_final_holdout"][0]["physical_specimen_id"]
+    embargo_spec = splits_doc["splits"]["embargo_buffer"][0]["physical_specimen_id"]
+    dec28_spec = splits_doc["splits"]["quarantined_dec28_disputed"][0]["physical_specimen_id"]
+    three_f_spec = splits_doc["splits"]["quarantined_3f_hardware_confound"][0]["physical_specimen_id"]
+    train_spec = splits_doc["splits"]["train"][0]["physical_specimen_id"]
+
+    shifts = tmp_path / "stg_shifts"
+    shifts.mkdir(parents=True, exist_ok=True)
+    stg_zip = shifts / "staging_repack_mixed.zip"
+
+    import io as _io
+
+    cases = [
+        ("ep_val_leak", val_spec, 9210),
+        ("ep_holdout_leak", holdout_spec, 9211),
+        ("ep_embargo_leak", embargo_spec, 9212),
+        ("ep_dec28_leak", dec28_spec, 9213),
+        ("ep_3f_leak", three_f_spec, 9214),
+        ("ep_train_allowed", train_spec, 9215),
+    ]
+    with zipfile.ZipFile(stg_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for ep_id, phys_id, seed in cases:
+            ts, tax, wr, met = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=seed)
+            buf = _io.BytesIO()
+            np.savez_compressed(buf, timestamps_s=ts, tactile_taxels=tax, resultant_wrench=wr, contact_metrics=met)
+            zf.writestr(f"episodes/{ep_id}.npz", buf.getvalue())
+            zf.writestr(
+                f"episodes/{ep_id}_meta.json",
+                json.dumps(
+                    {
+                        "episode_id": ep_id,
+                        "physical_specimen_id": phys_id,
+                        "product_identity": "croissant",
+                        "freshness": "verified_fresh",
+                        "ground_truth_label": "croissant|verified_fresh",
+                        "ground_truth_source": "independent_batch_verification",
+                        "source_provenance": "original_physical",
+                        "original_source_provenance": "original_physical",
+                        "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+                        "is_staging": True,
+                        "staging_source_mode": STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+                    }
+                ),
+            )
+        zf.writestr(
+            "shift_meta.json",
+            json.dumps(
+                {
+                    "shift_id": "staging-guard-check",
+                    "is_staging": True,
+                    "staging_source_mode": STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+                }
+            ),
+        )
+
+    reg_dir = tmp_path / "stg_reg"
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision="staging-guard-check",
+        registry_dir=reg_dir,
+        historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
+        is_staging=True,
+    )
+    assert res.manifest["historical_guard"]["historical_guard_active"] is True
+    assert res.manifest["historical_guard"]["historical_guard_mode"] == HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY
+
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+    for blocked_id in ("ep_val_leak", "ep_holdout_leak", "ep_embargo_leak", "ep_dec28_leak", "ep_3f_leak"):
+        assert by_ep[blocked_id]["decision"] == EligibilityDecision.QUARANTINED.value
+        assert any(r.startswith("historical_") for r in by_ep[blocked_id]["reason_codes"])
+
+    assert by_ep["ep_train_allowed"]["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    )
+
+    # Also verify run_production_clp_tick(staging=True) reports historical_guard_active=True on dashboard
+    state_dir = tmp_path / "stg_state"
+    tick = run_production_clp_tick(
+        state_dir=state_dir,
+        shifts_dir=shifts,
+        hf_revision=HISTORICAL_HF_REVISION,
+        staging=True,
+        dispatch_mode="outbox",
+        dry_run=True,
+    )
+    assert tick["dashboard"]["health"]["historical_guard_active"] is True
+    assert tick["dashboard"]["health"]["historical_guard_mode"] == HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY
+
+
+def test_p0b_staging_domain_coverage_applicability_rule_vs_production_strict():
+    """P0-B: Single-domain ('bakery_unknown') fails production min_domains=2 unconditionally,
+    while staging hf_historical_train_repack marks domain_coverage_status='NOT_APPLICABLE_STAGING_HISTORICAL_REPACK'.
+    """
+    from paxini_grip.clp_queue import (
+        DOMAIN_COVERAGE_FAIL,
+        DOMAIN_COVERAGE_NOT_APPLICABLE_STAGING_REPACK,
+        EligibleSpecimenRecord,
+        TriggerConfig,
+        evaluate_training_trigger,
+    )
+    from paxini_grip.prospective_admission import STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK
+
+    classes = (
+        "croissant|verified_fresh",
+        "croissant|verified_stale",
+        "soft_bun|verified_fresh",
+        "soft_bun|verified_stale",
+        "white_sandwich_bread|verified_fresh",
+        "white_sandwich_bread|verified_stale",
+    )
+    recs = [
+        EligibleSpecimenRecord(
+            specimen_id=f"S_TR_{i:03d}",
+            class_label=classes[i % 6],
+            domain="bakery_unknown",
+            content_hashes=(f"{i:064x}",),
+            split="train",
+        )
+        for i in range(36)
+    ] + [
+        EligibleSpecimenRecord(
+            specimen_id=f"S_DV_{i:03d}",
+            class_label=classes[i % 6],
+            domain="bakery_unknown",
+            content_hashes=(f"{1000 + i:064x}",),
+            split="dev_val",
+        )
+        for i in range(12)
+    ]
+
+    # 1. Production MUST fail min_domains=2
+    ev_prod = evaluate_training_trigger(recs, config=TriggerConfig(), staging=False)
+    assert ev_prod.should_trigger is False
+    assert ev_prod.domain_coverage_status == DOMAIN_COVERAGE_FAIL
+    assert any("insufficient_domain_coverage:1<2" in r for r in ev_prod.reasons)
+
+    # 2. Production MUST ignore staging_source_mode even if erroneously passed with staging=False
+    ev_prod_spoof = evaluate_training_trigger(
+        recs,
+        config=TriggerConfig(),
+        staging=False,
+        staging_source_mode=STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+    )
+    assert ev_prod_spoof.should_trigger is False
+    assert ev_prod_spoof.domain_coverage_status == DOMAIN_COVERAGE_FAIL
+
+    # 3. Staging WITHOUT hf_historical_train_repack still requires min_domains=2
+    ev_stg_other = evaluate_training_trigger(recs, config=TriggerConfig(), staging=True)
+    assert ev_stg_other.should_trigger is False
+    assert ev_stg_other.domain_coverage_status == DOMAIN_COVERAGE_FAIL
+
+    # 4. Staging WITH hf_historical_train_repack marks NOT_APPLICABLE (NOT fake PASS) and allows trigger
+    ev_stg_repack = evaluate_training_trigger(
+        recs,
+        config=TriggerConfig(),
+        staging=True,
+        staging_source_mode=STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+    )
+    assert ev_stg_repack.should_trigger is True
+    assert ev_stg_repack.domain_coverage_status == DOMAIN_COVERAGE_NOT_APPLICABLE_STAGING_REPACK
+    assert any(
+        DOMAIN_COVERAGE_NOT_APPLICABLE_STAGING_REPACK in note
+        for note in ev_stg_repack.applicability_notes
+    )
+
+
+def test_p0b_bare_repo_git_e2e_hf_historical_train_repack(tmp_path: Path, monkeypatch):
+    """P0-B: Full offline bare-repo git clp-dispatch E2E for staging hf_historical_train_repack:
+    prepare repack -> Lightsail staging tick -> git dispatch sync (control JSON only!) ->
+    Studio worker git poll (downloads original HF archive from mirror, verifies ZERO non-train,
+    runs clp_eval with episode+specimen metrics + staging_not_generalization_claim=True + ID tasks) ->
+    git dispatch sync -> Lightsail staging ingest COMPLETED.
+    """
+    import io as _io
+    import shutil
+    import subprocess
+    from paxini_grip.clp_evaluator import _sha256_file
+    from paxini_grip.clp_production import (
+        run_production_clp_tick,
+        validate_git_dispatch_tree,
+    )
+    from paxini_grip.clp_queue import ComputeProbeResult
+    from paxini_grip.episode_qc import compute_active_contact_tactile_sha256, compute_raw_tactile_sha256
+    from paxini_grip.prospective_admission import (
+        BREAD_CLASSES_6,
+        HISTORICAL_HF_REVISION,
+        STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+        load_historical_split_index,
+    )
+    from scripts.clp_dispatch_git_sync import run_git_dispatch_sync
+    from scripts.clp_staging_fixture import synthesize_tactile_episode
+    from scripts.clp_staging_prepare import prepare_staging_historical_train_repack
+    from scripts.clp_studio_worker import GitDispatchBridge, run_studio_worker_poll
+
+    # 1. Build a realistic local HF f5e872b4 mirror containing 60 TRAIN + 6 VAL episodes
+    hf_mirror = tmp_path / "hf_mirror"
+    hf_arch_rel = "shifts/2026-12-29/20261229_glove_win_02_testrepack.zip"
+    hf_arch_path = hf_mirror / HISTORICAL_HF_REVISION / hf_arch_rel
+    hf_arch_path.parent.mkdir(parents=True, exist_ok=True)
+
+    train_rows = []
+    val_rows = []
+    ep_idx = 0
+    with zipfile.ZipFile(hf_arch_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for cls_i, cls_key in enumerate(BREAD_CLASSES_6):
+            prod, fresh = cls_key.split("|")
+            for k in range(10):
+                ep_idx += 1
+                ts, tax, wr, met = synthesize_tactile_episode(class_key=cls_key, seed=9300 + ep_idx)
+                buf = _io.BytesIO()
+                np.savez_compressed(buf, timestamps_s=ts, tactile_taxels=tax, resultant_wrench=wr, contact_metrics=met)
+                rsha = compute_raw_tactile_sha256(tax, wr).lower()
+                asha = compute_active_contact_tactile_sha256(tax, wr).lower()
+                ep_id = f"ep_{ep_idx:04d}"
+                spec_id = f"B20261229-STGTEST-C{cls_i}-R1-S{k + 1:04d}"
+                zf.writestr(f"episodes/{ep_id}.npz", buf.getvalue())
+                zf.writestr(
+                    f"episodes/{ep_id}_meta.json",
+                    json.dumps(
+                        {
+                            "episode_id": ep_id,
+                            "physical_specimen_id": spec_id,
+                            "product_identity": prod,
+                            "freshness": fresh,
+                            "ground_truth_label": cls_key,
+                            "ground_truth_source": "independent_batch_verification",
+                            "source_provenance": "original_physical",
+                            "original_source_provenance": "original_physical",
+                            "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+                            "raw_tactile_sha256": rsha,
+                            "active_contact_tactile_sha256": asha,
+                            "calibrated_wrench_n": wr.tolist(),
+                        }
+                    ),
+                )
+                train_rows.append(
+                    {
+                        "raw_tactile_sha256": rsha,
+                        "active_contact_tactile_sha256": asha,
+                        "episode_id": ep_id,
+                        "physical_specimen_id": spec_id,
+                        "joint_class": cls_key,
+                        "product_identity": prod,
+                        "freshness": fresh,
+                        "batch_id": f"B20261229-STGTEST-C{cls_i}-R1",
+                        "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+                    }
+                )
+            # Also embed 1 independent_val episode per class in the same HF archive to prove it NEVER leaks
+            ep_idx += 1
+            ts_v, tax_v, wr_v, met_v = synthesize_tactile_episode(class_key=cls_key, seed=9600 + ep_idx)
+            buf_v = _io.BytesIO()
+            np.savez_compressed(
+                buf_v, timestamps_s=ts_v, tactile_taxels=tax_v, resultant_wrench=wr_v, contact_metrics=met_v
+            )
+            rsha_v = compute_raw_tactile_sha256(tax_v, wr_v).lower()
+            asha_v = compute_active_contact_tactile_sha256(tax_v, wr_v).lower()
+            ep_id_v = f"ep_val_{ep_idx:04d}"
+            spec_id_v = f"B20261229-STGTEST-C{cls_i}-VAL-S0001"
+            zf.writestr(f"episodes/{ep_id_v}.npz", buf_v.getvalue())
+            zf.writestr(
+                f"episodes/{ep_id_v}_meta.json",
+                json.dumps(
+                    {
+                        "episode_id": ep_id_v,
+                        "physical_specimen_id": spec_id_v,
+                        "product_identity": prod,
+                        "freshness": fresh,
+                        "ground_truth_label": cls_key,
+                        "ground_truth_source": "independent_batch_verification",
+                        "source_provenance": "original_physical",
+                        "original_source_provenance": "original_physical",
+                        "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+                        "raw_tactile_sha256": rsha_v,
+                        "active_contact_tactile_sha256": asha_v,
+                        "calibrated_wrench_n": wr_v.tolist(),
+                    }
+                ),
+            )
+            val_rows.append(
+                {
+                    "raw_tactile_sha256": rsha_v,
+                    "active_contact_tactile_sha256": asha_v,
+                    "episode_id": ep_id_v,
+                    "physical_specimen_id": spec_id_v,
+                    "joint_class": cls_key,
+                }
+            )
+
+    synth_splits = tmp_path / "synth_historical_splits.json"
+    synth_splits.write_text(
+        json.dumps(
+            {
+                "hf_revision": HISTORICAL_HF_REVISION,
+                "splits": {
+                    "train": train_rows,
+                    "independent_val": val_rows,
+                    "untouched_final_holdout": [],
+                    "embargo_buffer": [],
+                    "quarantined_dec28_disputed": [],
+                    "quarantined_3f_hardware_confound": [],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    real_hf_zip_sha = _sha256_file(hf_arch_path).lower()
+
+    # Point canonical splits check in this isolated offline test to synth_splits
+    import paxini_grip.clp_production as _clp_prod
+    import paxini_grip.prospective_admission as _prosp
+    import scripts.clp_staging_prepare as _stg_prep
+    import scripts.clp_studio_worker as _studio_w
+
+    from dataclasses import replace as _dc_replace
+
+    orig_loader = load_historical_split_index
+
+    def _test_load_hist(path, *, require_canonical=True):
+        if path is None:
+            return orig_loader(None, require_canonical=False)
+        idx = orig_loader(path, require_canonical=False)
+        return _dc_replace(idx, matches_canonical_sha256=True, matches_expected_counts=True)
+
+    monkeypatch.setattr(_prosp, "load_historical_split_index", _test_load_hist)
+    monkeypatch.setattr(_clp_prod, "load_historical_split_index", _test_load_hist)
+    monkeypatch.setattr(_stg_prep, "load_historical_split_index", _test_load_hist)
+    monkeypatch.setattr(_studio_w, "load_historical_split_index", _test_load_hist)
+    monkeypatch.setattr(_clp_prod, "DEFAULT_HISTORICAL_SPLITS_PATH", synth_splits)
+    monkeypatch.setattr(_studio_w, "DEFAULT_HISTORICAL_SPLITS_PATH", synth_splits)
+
+    # 2. Prepare staging repack (ONLY TRAIN episodes; 6 independent_val episodes MUST be excluded!)
+    staging_root = tmp_path / "clp-staging"
+    repack_summary = prepare_staging_historical_train_repack(
+        source_archives=[hf_arch_path],
+        source_root=hf_mirror / HISTORICAL_HF_REVISION,
+        out_dir=staging_root,
+        historical_splits=synth_splits,
+    )
+    assert repack_summary["counts"]["selected_episodes"] == 60
+    assert repack_summary["counts"]["skipped_non_train_episodes"] == 6
+    assert repack_summary["local_staging_archive"]["matches_hf_archive_sha256"] is False
+    assert repack_summary["hf_source_archives"] == [{"hf_path": hf_arch_rel, "sha256": real_hf_zip_sha}]
+
+    # 3. Bare git remote for clp-dispatch
+    bare_repo = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, capture_output=True)
+    ls_clone = tmp_path / "ls_clone"
+    st_clone = tmp_path / "st_clone"
+    st_work = tmp_path / "st_work"
+
+    # 4. Lightsail staging tick -> scopes repack, admits with historical_guard_active=True, triggers, writes job.json
+    probe_mps = ComputeProbeResult(
+        colab_available=False,
+        torch_available=True,
+        mps_available=True,
+        cpu_available=True,
+        load_avg_1m=0.5,
+        cpu_count=8,
+        available_ram_gb=32.0,
+    )
+    tick1 = run_production_clp_tick(
+        state_dir=staging_root,
+        shifts_dir=staging_root / "shifts",
+        hf_revision=HISTORICAL_HF_REVISION,
+        historical_splits=synth_splits,
+        staging=True,
+        dispatch_mode="outbox",
+        compute_probe=probe_mps,
+    )
+    assert tick1["enqueued_run_id"] is not None
+    assert tick1["dashboard"]["health"]["historical_guard_active"] is True
+    assert tick1["dashboard"]["health"]["historical_guard_mode"] == "staging_train_only_lock"
+    assert tick1["trigger"]["domain_coverage_status"] == "NOT_APPLICABLE_STAGING_HISTORICAL_REPACK"
+
+    # 5. Lightsail git sync -> pushes control-JSON-only job.json referencing REAL HF archive + sha256
+    sync1 = run_git_dispatch_sync(
+        repo_url=str(bare_repo),
+        clone_dir=ls_clone,
+        instances={"staging": staging_root},
+        hf_local_mirror=hf_mirror,
+    )
+    assert sync1["pushed"] is True
+    tree_files = validate_git_dispatch_tree(ls_clone)
+    assert len(tree_files) == 1
+    pub_job = json.loads((ls_clone / tree_files[0]).read_text(encoding="utf-8"))
+    assert pub_job["staging_source_mode"] == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK
+    assert pub_job["hf_revision"] == HISTORICAL_HF_REVISION
+    assert pub_job["hf_archives"] == [{"inbox_path": hf_arch_rel, "hf_path": hf_arch_rel, "sha256": real_hf_zip_sha}]
+    val_sha_set = {r["raw_tactile_sha256"] for r in val_rows}
+    assert set(pub_job["whitelisted_raw_tactile_sha256s"]).isdisjoint(val_sha_set)
+
+    # 6. Mac Studio worker in git mode -> downloads original HF archive from mirror, verifies ZERO non-train,
+    #    trains candidate, evaluates vs Gen 5 + Mechanical Baseline on staging DEV_VAL, emits ID tasks, pushes result.json
+    def _stub_trainer(*, out_npz, compute_target, **kw):
+        gen5 = Path(__file__).resolve().parents[1] / "models" / "bakery_tacnet_v2.npz"
+        out_npz.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(gen5, out_npz)
+        return {
+            "candidate_path": str(out_npz),
+            "candidate_sha256": _sha256_file(out_npz),
+            "compute_target": compute_target,
+            "champion_promoted": False,
+        }
+
+    bridge = GitDispatchBridge(
+        repo_url=str(bare_repo),
+        clone_dir=st_clone,
+        instance="staging",
+        hf_local_mirror=hf_mirror,
+    )
+    poll = run_studio_worker_poll(
+        bridge=bridge,
+        work_dir=st_work,
+        compute_probe=probe_mps,
+        local_trainer=_stub_trainer,
+        compare_round2_refs=False,
+        n_bootstrap=10,
+    )
+    assert poll["status"] == "completed", f"Studio staging poll failed: {poll}"
+    assert poll["result"]["staging_not_generalization_claim"] is True
+    assert poll["result"]["staging_source_mode"] == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK
+    ev_sum = poll["eval_summary"]
+    assert ev_sum["staging_not_generalization_claim"] is True
+    assert ev_sum["active_learning_instructions_id_count"] > 0
+    for m_scores in ev_sum["model_scores"].values():
+        assert m_scores["episode_6class_acc"] is not None
+        assert m_scores["specimen_6class_acc"] is not None
+        assert m_scores["episode_macro_f1"] is not None
+        assert m_scores["specimen_macro_f1"] is not None
+
+    # Verify clp-dispatch branch STILL contains ONLY control JSON (zero zips/npz/pt/manifests)
+    validate_git_dispatch_tree(st_clone)
+
+    # 7. Lightsail sync2 + tick2 -> ingests result.json, marks job COMPLETED (never auto-promotes)
+    sync2 = run_git_dispatch_sync(
+        repo_url=str(bare_repo),
+        clone_dir=ls_clone,
+        instances={"staging": staging_root},
+        hf_local_mirror=hf_mirror,
+    )
+    assert len(sync2["installed_results"]) == 1
+    tick2 = run_production_clp_tick(
+        state_dir=staging_root,
+        shifts_dir=staging_root / "shifts",
+        hf_revision=HISTORICAL_HF_REVISION,
+        historical_splits=synth_splits,
+        staging=True,
+        dispatch_mode="outbox",
+        compute_probe=probe_mps,
+    )
+    assert tick2["dashboard"]["training"]["total_completed_runs"] == 1
+    assert tick2["dashboard"]["performance"]["champion_promoted"] is False
+

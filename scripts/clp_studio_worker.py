@@ -59,6 +59,7 @@ from paxini_grip.clp_evaluator import (
     select_eligible_train_episodes,
 )
 from paxini_grip.clp_production import (
+    DEFAULT_HISTORICAL_SPLITS_PATH,
     DISPATCH_BRANCH_DEFAULT,
     DISPATCH_RESULT_SCHEMA,
     HFArchiveResolutionError,
@@ -69,12 +70,20 @@ from paxini_grip.clp_production import (
     compute_train_dev_val_fingerprint,
     is_forbidden_archive_rel_path,
     is_result_consumed,
+    load_canonical_historical_train_sets,
     load_forbidden_historical_eval_sets,
+    load_forbidden_historical_non_train_sets,
     resolve_hf_archive_paths,
     sanitize_public_dispatch_result,
     validate_dispatch_branch_name,
     validate_git_dispatch_tree,
 )
+from paxini_grip.prospective_admission import (
+    STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
+    _resolve_domain_and_label,
+    load_historical_split_index,
+)
+from paxini_grip.episode_qc import compute_raw_tactile_sha256
 from paxini_grip.clp_queue import (
     ComputeProbeResult,
     ComputeRoutingDecision,
@@ -328,16 +337,41 @@ def build_local_working_manifest_from_archives(
     if not train_sid_map:
         raise ValueError(f"Job {job_doc.get('run_id')} has empty train_specimen_ids")
 
-    forb_hist_sids, forb_hist_raw_shas, forb_hist_act_shas = load_forbidden_historical_eval_sets()
+    staging_source_mode = str(job_doc.get("staging_source_mode") or "").strip()
+    is_staging_repack = staging_source_mode == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK
+    if is_staging_repack and not bool(job_doc.get("staging", False)):
+        raise ValueError(
+            f"Refusing job {job_doc.get('run_id')}: staging_source_mode={staging_source_mode!r} "
+            "is strictly forbidden when staging=False"
+        )
+
+    forb_hist_sids, forb_hist_raw_shas, forb_hist_act_shas = load_forbidden_historical_non_train_sets()
     if forb_hist_sids:
         leaked_job_sids = sorted(
             s for s in (*train_sid_map.keys(), *dev_val_sid_map.keys()) if s in forb_hist_sids
         )
         if leaked_job_sids:
             raise ValueError(
-                f"Refusing job {job_doc.get('run_id')}: references forbidden historical "
-                f"independent_val/untouched_final_holdout specimen(s) {leaked_job_sids[:5]}"
+                f"Refusing job {job_doc.get('run_id')}: references forbidden historical non-train "
+                f"(independent_val/untouched_final_holdout/embargo/quarantine) specimen(s) {leaked_job_sids[:5]}"
             )
+
+    whitelist_shas: Optional[Set[str]] = None
+    canon_train_raw_shas: frozenset[str] = frozenset()
+    if is_staging_repack:
+        # Verify canonical historical splits integrity before loading any episode
+        load_historical_split_index(DEFAULT_HISTORICAL_SPLITS_PATH, require_canonical=True)
+        _, canon_train_raw_shas, _ = load_canonical_historical_train_sets(DEFAULT_HISTORICAL_SPLITS_PATH)
+        raw_wl = job_doc.get("whitelisted_raw_tactile_sha256s") or ()
+        wl_norm = {str(s).strip().lower() for s in raw_wl if str(s).strip()}
+        if wl_norm:
+            leaked_wl = sorted(s for s in wl_norm if s in forb_hist_raw_shas or (canon_train_raw_shas and s not in canon_train_raw_shas))
+            if leaked_wl:
+                raise ValueError(
+                    f"Refusing staging repack job {job_doc.get('run_id')}: whitelisted hash(es) not in "
+                    f"canonical historical TRAIN: {leaked_wl[:3]}"
+                )
+            whitelist_shas = wl_norm
 
     admitted_episodes: List[Dict[str, Any]] = []
     seen_keys: Set[Tuple[str, str]] = set()
@@ -408,20 +442,38 @@ def build_local_working_manifest_from_archives(
                     or man_row.get("raw_tactile_sha256")
                     or ""
                 ).strip().lower()
+                if not raw_sha and npz_member in names:
+                    import io as _io
+
+                    with np.load(_io.BytesIO(zf.read(npz_member)), allow_pickle=False) as d_npz:
+                        if "tactile_taxels" in d_npz.files and "resultant_wrench" in d_npz.files:
+                            raw_sha = compute_raw_tactile_sha256(
+                                d_npz["tactile_taxels"], d_npz["resultant_wrench"]
+                            ).lower()
                 act_sha = str(meta.get("active_contact_tactile_sha256") or "").strip().lower()
                 if (raw_sha and raw_sha in forb_hist_raw_shas) or (act_sha and act_sha in forb_hist_act_shas):
                     raise ValueError(
                         f"Refusing archive {rel_arch!r}: episode {ep_id!r} matches forbidden historical "
-                        "independent_val/untouched_final_holdout content hash"
+                        "non-train (independent_val/untouched_final_holdout/embargo/quarantine) content hash"
                     )
+                if is_staging_repack:
+                    if whitelist_shas is not None and raw_sha not in whitelist_shas:
+                        continue
+                    if canon_train_raw_shas and raw_sha not in canon_train_raw_shas:
+                        raise ValueError(
+                            f"Refusing archive {rel_arch!r}: staging repack episode {ep_id!r} "
+                            f"({raw_sha[:16]}) is NOT in canonical historical TRAIN"
+                        )
+                resolved_dom, resolved_lbl, _lbl_errs = _resolve_domain_and_label(meta)
                 lbl = str(
-                    meta.get("canonical_label")
+                    resolved_lbl
+                    or meta.get("canonical_label")
                     or meta.get("ground_truth_label")
                     or meta.get("label")
                     or meta.get("object_label")
                     or ""
                 ).strip().lower()
-                is_neg = bool(meta.get("is_negative_control", False)) or (
+                is_neg = (resolved_dom == "negative_object") or bool(meta.get("is_negative_control", False)) or (
                     str(meta.get("recording_domain") or "").strip().lower() == "negative_object"
                 )
                 rec_domain = "negative_object" if is_neg else "bread"
@@ -473,6 +525,14 @@ def build_local_working_manifest_from_archives(
         "run_id": str(job_doc.get("run_id") or ""),
         "hf_revision": str(job_doc.get("hf_revision") or ""),
         "is_staging": bool(job_doc.get("staging", False)),
+        **(
+            {
+                "staging_source_mode": staging_source_mode,
+                "staging_not_generalization_claim": True,
+            }
+            if is_staging_repack
+            else {}
+        ),
         "dataset_fingerprint": str(job_doc.get("dataset_fingerprint") or ""),
         "train_dev_val_fingerprint": computed_tdv_fp,
         "admitted_episodes": admitted_episodes,
@@ -785,6 +845,12 @@ class GitDispatchBridge:
         job_doc = json.loads(dst_job.read_text(encoding="utf-8"))
         if not isinstance(job_doc, Mapping):
             raise ValueError(f"Corrupt job.json for {run_id}")
+
+        if job_doc.get("staging_source_mode") and self.instance != "staging":
+            raise ValueError(
+                f"Refusing job {run_id}: staging_source_mode={job_doc.get('staging_source_mode')!r} "
+                f"is forbidden on instance={self.instance!r}"
+            )
 
         hf_rev = validate_hf_revision(str(job_doc.get("hf_revision") or ""))
         hf_dataset = str(job_doc.get("hf_dataset") or "YiChuLau/paxini-paper-bag-tactile-91hz").strip()
@@ -2045,6 +2111,10 @@ def run_studio_worker_poll(
                             n_bootstrap=n_bootstrap,
                         )
                         eval_summary = _summarize_eval_for_dashboard(eval_bundle, candidate_name=cand_name)
+                        if bool(job_doc.get("staging", False)) or bool(job_doc.get("staging_source_mode")):
+                            eval_summary["staging_not_generalization_claim"] = True
+                            if job_doc.get("staging_source_mode"):
+                                eval_summary["staging_source_mode"] = str(job_doc["staging_source_mode"])
                     except Exception as eval_exc:
                         err_msg = f"studio_eval_error:{type(eval_exc).__name__}:{eval_exc}"
                         res_doc, _ = _record_local_job_failure(
@@ -2106,6 +2176,10 @@ def run_studio_worker_poll(
                     result_doc["checkpoint_path"] = str(ckpt_path)
                 if eval_summary is not None:
                     result_doc["eval_summary"] = eval_summary
+                if bool(job_doc.get("staging", False)) or bool(job_doc.get("staging_source_mode")):
+                    result_doc["staging_not_generalization_claim"] = True
+                    if job_doc.get("staging_source_mode"):
+                        result_doc["staging_source_mode"] = str(job_doc["staging_source_mode"])
 
                 bridge.push_result(run_id, artifacts, result_doc)
                 bridge.push_heartbeat(

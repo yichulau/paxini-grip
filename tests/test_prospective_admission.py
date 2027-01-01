@@ -2193,3 +2193,959 @@ def test_scoped_episode_id_content_conflict_quarantined_after_folder_reset(
     assert r4.manifest["quarantined_episodes_this_run"] == 0
     assert r4.manifest["total_quarantined_episodes"] == 1
     assert r4.manifest["dataset_fingerprint"] == r1.manifest["dataset_fingerprint"]
+
+
+# ---------------------------------------------------------------------------
+# P0-A Regression Tests: Pre-Contact Buffer & Calibrated-Wrench Ingestion QC
+# ---------------------------------------------------------------------------
+
+
+def _trim_to_strong_contact_onset(
+    ts: np.ndarray,
+    tax: np.ndarray,
+    wr: np.ndarray,
+    met: np.ndarray,
+    *,
+    min_onset_fz: float = 0.85,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Slice a synthesized episode so frame 0 starts directly in strong contact (>= min_onset_fz),
+    matching 43191c8f / f5e872b4 unbuffered worker_mode recordings (pre_contact_frames == 0).
+    """
+    fz_max = np.max(np.clip(wr[:, :, 2], 0.0, None), axis=1)
+    hits = np.flatnonzero(fz_max >= min_onset_fz)
+    assert hits.size > 0
+    s = int(hits[0])
+    ts_sub = (ts[s:] - ts[s]).astype(np.float64)
+    return ts_sub, tax[s:].copy(), wr[s:].copy(), met[s:].copy()
+
+
+def test_p0a_strong_initial_contact_without_pre_contact_buffer_admitted(tmp_path: Path):
+    """P0-A: Valid strong initial contact (head_fz > 0.45 N) without pre-contact buffer + clean release -> ADMITTED."""
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+
+    ts, tax, wr, met = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9101)
+    ts_c, tax_c, wr_c, met_c = _trim_to_strong_contact_onset(ts, tax, wr, met, min_onset_fz=0.90)
+    assert float(np.mean(np.max(wr_c[:3, :, 2], axis=1))) > 0.85
+    assert float(np.mean(np.max(wr_c[-3:, :, 2], axis=1))) < 0.25
+
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_unbuffered_strong_onset",
+        physical_specimen_id="BAG=BK1-BKG01-L01-P01F|AGE_H=0",
+        custom_arrays=(ts_c, tax_c, wr_c, met_c),
+        extra_meta={"calibrated_wrench_n": wr_c.tolist()},
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    dec = res.decisions_this_run[0]
+    assert dec["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    ), f"Valid unbuffered strong onset should be ADMITTED, got {dec}"
+
+
+def test_p0a_strong_initial_contact_with_pre_contact_buffer_and_drift_detection(tmp_path: Path):
+    """P0-A: Buffered recording with clean pre_contact_frames -> ADMITTED; elevated pre_contact_frames -> QUARANTINED."""
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+
+    # Build a 12-frame unloaded pre-contact prefix followed by immediate strong contact (> 1.0 N)
+    ts, tax, wr, met = synthesize_tactile_episode(class_key="soft_bun|verified_fresh", seed=9102)
+    ts_c, tax_c, wr_c, met_c = _trim_to_strong_contact_onset(ts, tax, wr, met, min_onset_fz=0.90)
+    n_pre = 12
+    dt = 1.0 / 91.0
+    pre_ts = np.arange(n_pre, dtype=np.float64) * dt
+    full_ts = np.concatenate([pre_ts, ts_c + n_pre * dt])
+    pre_tax = np.zeros((n_pre, tax_c.shape[1], tax_c.shape[2], tax_c.shape[3]), dtype=tax_c.dtype)
+    pre_wr = np.full((n_pre, wr_c.shape[1], 3), 0.02, dtype=np.float32)
+    pre_met = np.zeros((n_pre, met_c.shape[1], 3), dtype=np.float32)
+
+    good_tax = np.concatenate([pre_tax, tax_c], axis=0)
+    good_wr = np.concatenate([pre_wr, wr_c], axis=0)
+    good_met = np.concatenate([pre_met, met_c], axis=0)
+
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_buffered_clean",
+        physical_specimen_id="BAG=BK1-BKG01-L02-P01F|AGE_H=0",
+        custom_arrays=(full_ts, good_tax, good_wr, good_met),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": good_wr.tolist(),
+        },
+    )
+
+    # Genuinely elevated unloaded baseline (> 0.45 N) on pre_contact_frames -> QUARANTINED as drift
+    # Use a distinct recording seed so active_contact_tactile_sha256 does not deduplicate against good_wr.
+    ts2, tax2, wr2, met2 = synthesize_tactile_episode(class_key="soft_bun|verified_fresh", seed=9103)
+    ts2_c, tax2_c, wr2_c, met2_c = _trim_to_strong_contact_onset(ts2, tax2, wr2, met2, min_onset_fz=0.90)
+    full_ts2 = np.concatenate([pre_ts, ts2_c + n_pre * dt])
+    bad_tax = np.concatenate([pre_tax, tax2_c], axis=0)
+    bad_wr = np.concatenate([pre_wr, wr2_c], axis=0)
+    bad_met = np.concatenate([pre_met, met2_c], axis=0)
+    bad_wr[:n_pre, 0, 2] = 0.80
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_buffered_elevated_pre_drift",
+        physical_specimen_id="BAG=BK1-BKG01-L03-P01F|AGE_H=0",
+        custom_arrays=(full_ts2, bad_tax, bad_wr, bad_met),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": bad_wr.tolist(),
+        },
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+    assert by_ep["ep_p0a_buffered_clean"]["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    )
+    assert by_ep["ep_p0a_buffered_elevated_pre_drift"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "sensor_drift_elevated_baseline:Index-Tip" in by_ep["ep_p0a_buffered_elevated_pre_drift"]["reason_codes"]
+
+
+def test_p0a_preserves_post_release_drift_incomplete_release_dead_and_saturation_and_uses_calibrated_wrench(
+    tmp_path: Path,
+):
+    """P0-A: Genuine post-release drift, incomplete release, dead channel, and raw saturation STILL quarantine;
+    valid tared calibrated_wrench_n matching live worker QC is ADMITTED.
+    """
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+
+    # 1. Raw wrench has a valid 0.30 N untared resting offset (<= DEFAULT_UNLOADED_FORCE_THRESHOLD_N=0.35 N),
+    # lifting raw post-release tail above 0.45 N, while calibrated_wrench_n cleanly tares it via
+    # SoftwareTare.apply -> ADMITTED
+    ts0, tax0, wr0, met0 = synthesize_tactile_episode(class_key="croissant|verified_stale", seed=9110)
+    ts0, tax0, wr0, met0 = _trim_to_strong_contact_onset(ts0, tax0, wr0, met0, min_onset_fz=0.90)
+    wr0[-5:, 1, 2] = 0.20  # clean calibrated tail (0.20 N), whereas untared raw tail is 0.50 N (> 0.45 N!)
+    raw_offset_wr = wr0.copy()
+    raw_offset_wr[:, 1, 2] += 0.30
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_calibrated_tared_ok",
+        physical_specimen_id="BAG=BK1-BKG02-L01-P01F|AGE_H=0",
+        custom_arrays=(ts0, tax0, raw_offset_wr, met0),
+        extra_meta={"calibrated_wrench_n": wr0.tolist()},
+    )
+
+    # 2. Genuinely elevated post-release baseline on unbuffered recording (tail_fz > 0.45 N) -> QUARANTINED
+    ts1, tax1, wr1, met1 = synthesize_tactile_episode(class_key="soft_bun|verified_stale", seed=9111)
+    ts1, tax1, wr1, met1 = _trim_to_strong_contact_onset(ts1, tax1, wr1, met1, min_onset_fz=0.80)
+    wr1[-5:, 2, 2] = 0.78
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_elevated_post_release",
+        physical_specimen_id="BAG=BK1-BKG02-L02-P01F|AGE_H=0",
+        custom_arrays=(ts1, tax1, wr1, met1),
+        extra_meta={"calibrated_wrench_n": wr1.tolist()},
+    )
+
+    # 3. Incomplete release -> QUARANTINED
+    ts2, tax2, wr2, met2 = synthesize_tactile_episode(class_key="white_sandwich_bread|verified_fresh", seed=9112)
+    wr2[-12:, :, 2] = np.maximum(wr2[-12:, :, 2], 1.4)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_incomplete_release",
+        physical_specimen_id="BAG=BK1-BKG02-L03-P01F|AGE_H=0",
+        custom_arrays=(ts2, tax2, wr2, met2),
+        extra_meta={"calibrated_wrench_n": wr2.tolist()},
+    )
+
+    # 4. Dead sensor channel -> QUARANTINED
+    ts3, tax3, wr3, met3 = synthesize_tactile_episode(class_key="white_sandwich_bread|verified_stale", seed=9113)
+    wr3[:, 3, :] = 0.0
+    tax3[:, 3, :, :] = 0
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_dead_channel",
+        physical_specimen_id="BAG=BK1-BKG02-L04-P01F|AGE_H=0",
+        custom_arrays=(ts3, tax3, wr3, met3),
+        extra_meta={"calibrated_wrench_n": wr3.tolist()},
+    )
+
+    # 5. Hardware saturation rail on raw wrench (even with a valid 0.30 N tare offset that pulls
+    #    calibrated Fz below 24.5 N) -> QUARANTINED
+    ts4, tax4, wr4, met4 = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9114)
+    raw_sat = wr4.copy()
+    raw_sat[20:40, 0, 2] = 24.7
+    cal_sat = raw_sat.copy()
+    cal_sat[:, 0, 2] = np.maximum(0.0, raw_sat[:, 0, 2] - 0.30)  # 24.4 N < 24.5 N after valid tare!
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_p0a_raw_saturation",
+        physical_specimen_id="BAG=BK1-BKG02-L05-P01F|AGE_H=0",
+        custom_arrays=(ts4, tax4, raw_sat, met4),
+        extra_meta={"calibrated_wrench_n": cal_sat.tolist()},
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+
+    assert by_ep["ep_p0a_calibrated_tared_ok"]["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    )
+    assert by_ep["ep_p0a_elevated_post_release"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "sensor_drift_elevated_baseline:Ring-Tip" in by_ep["ep_p0a_elevated_post_release"]["reason_codes"]
+
+    assert by_ep["ep_p0a_incomplete_release"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "qc:incomplete_release" in by_ep["ep_p0a_incomplete_release"]["reason_codes"]
+
+    assert by_ep["ep_p0a_dead_channel"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "dead_channel_zero_stuck:Little-Tip" in by_ep["ep_p0a_dead_channel"]["reason_codes"]
+
+    assert by_ep["ep_p0a_raw_saturation"]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert any(
+        r in ("saturated_channel:Index-Tip", "qc:excessive_sensor_saturation")
+        for r in by_ep["ep_p0a_raw_saturation"]["reason_codes"]
+    )
+
+
+def test_p0a_worker_mode_pre_contact_buffer_metadata_and_duration(tmp_path: Path):
+    """P0-A: WorkerModeController prepends unloaded pre-contact frames and persists metadata."""
+    from paxini_grip.batch_collection import BatchCollectionSession
+    from paxini_grip.worker_hardware import HardwareFrameSample
+    from paxini_grip.worker_mode import (
+        AudioFeedback,
+        WorkerDatasetSink,
+        WorkerModeController,
+        WorkerQualityConfig,
+    )
+
+    fingers = ("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
+    dt = 1.0 / 91.0
+    sink = WorkerDatasetSink(tmp_path / "shift")
+    session = BatchCollectionSession(tmp_path / "batch", worker_id="glove_01")
+    ctrl = WorkerModeController(
+        session,
+        audio=AudioFeedback(enabled=False),
+        episode_sink=sink,
+        quality=WorkerQualityConfig(pre_contact_buffer_frames=10),
+    )
+    ctrl.on_glove_connected(fingers, ports=["/dev/cu.usbmodemTEST"], now=0.0)
+
+    t = 0.0
+    rest_pts = [(0, 0, 0)] * 85
+    for _ in range(int(2.4 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.05) for n in fingers},
+                distributed_lsb={n: list(rest_pts) for n in fingers},
+            ),
+            t,
+        )
+    assert ctrl.calibration_status == "ready"
+    ctrl.handle_scan("PROD=croissant|BATCH=B20270101-01|COND=verified_fresh|TARGET=2", now=t)
+    # Idle frames before contact (populates the 10-frame pre-contact ring buffer)
+    for _ in range(int(2.0 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.06) for n in fingers},
+                distributed_lsb={n: list(rest_pts) for n in fingers},
+            ),
+            t,
+        )
+
+    pinch_pts = [(0, 0, 14)] * 16 + [(0, 0, 0)] * 69
+    for _ in range(int(0.55 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.2, 0.0, 2.2) for n in fingers},
+                distributed_lsb={n: list(pinch_pts) for n in fingers},
+            ),
+            t,
+        )
+    for _ in range(int(0.35 / dt)):
+        t += dt
+        ctrl.process_frame(
+            HardwareFrameSample(
+                timestamp_s=t,
+                forces_n={n: (0.0, 0.0, 0.05) for n in fingers},
+                distributed_lsb={n: list(rest_pts) for n in fingers},
+            ),
+            t,
+        )
+
+    eps = session.episodes()
+    assert len(eps) == 1 and eps[0].accepted is True
+    meta_path = Path(eps[0].data_ref).with_name(f"{Path(eps[0].data_ref).stem}_meta.json")
+    saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert saved_meta["pre_contact_frames"] == 10
+    assert set(saved_meta["pre_contact_baseline_fz_n"].keys()) == set(fingers)
+    assert all(v <= 0.1 for v in saved_meta["pre_contact_baseline_fz_n"].values())
+    assert set(saved_meta["post_release_recovery_fz_n"].keys()) == set(fingers)
+    assert all(v <= 0.1 for v in saved_meta["post_release_recovery_fz_n"].values())
+
+
+def test_p0a_calibrated_wrench_consistency_blocks_spoofing_and_accepts_valid_tare(tmp_path: Path):
+    """PR #37 guard: spoofed calibrated_wrench_n cannot mask raw incomplete release or drift;
+    legitimate constant SoftwareTare (<= 0.35 N) with matching tare_offset ADMITS cleanly.
+    """
+    from paxini_grip.tare import SoftwareTare
+
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+    fingers = ("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
+
+    # 1. Spoofed clean calibrated_wrench_n over dirty raw incomplete release (raw tail 1.4 N)
+    #    -> QUARANTINED with calibrated_wrench_inconsistent AND qc:incomplete_release
+    ts1, tax1, wr1_clean, met1 = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9201)
+    ts1, tax1, wr1_clean, met1 = _trim_to_strong_contact_onset(ts1, tax1, wr1_clean, met1, min_onset_fz=0.90)
+    wr1_dirty_raw = wr1_clean.copy()
+    wr1_dirty_raw[-12:, :, 2] = np.maximum(wr1_dirty_raw[-12:, :, 2], 1.4)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_spoof_incomplete_release",
+        physical_specimen_id="BAG=BK2-BKG01-L01-P01F|AGE_H=0",
+        custom_arrays=(ts1, tax1, wr1_dirty_raw, met1),
+        extra_meta={"calibrated_wrench_n": wr1_clean.tolist()},
+    )
+
+    # 2. Spoofed clean calibrated_wrench_n over dirty raw post-release drift (raw tail 0.78 N)
+    #    -> QUARANTINED with calibrated_wrench_inconsistent AND sensor_drift_elevated_baseline
+    ts2, tax2, wr2_clean, met2 = synthesize_tactile_episode(class_key="soft_bun|verified_stale", seed=9202)
+    ts2, tax2, wr2_clean, met2 = _trim_to_strong_contact_onset(ts2, tax2, wr2_clean, met2, min_onset_fz=0.90)
+    wr2_dirty_raw = wr2_clean.copy()
+    wr2_dirty_raw[-5:, 2, 2] = 0.78
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_spoof_post_release_drift",
+        physical_specimen_id="BAG=BK2-BKG01-L02-P01F|AGE_H=0",
+        custom_arrays=(ts2, tax2, wr2_dirty_raw, met2),
+        extra_meta={"calibrated_wrench_n": wr2_clean.tolist()},
+    )
+
+    # 3. Spoofed excessive constant offset (0.65 N > 0.35 + 0.05 N) -> QUARANTINED with calibrated_wrench_inconsistent
+    ts3, tax3, wr3_clean, met3 = synthesize_tactile_episode(class_key="croissant|verified_stale", seed=9203)
+    ts3, tax3, wr3_clean, met3 = _trim_to_strong_contact_onset(ts3, tax3, wr3_clean, met3, min_onset_fz=0.90)
+    wr3_raw_excess = wr3_clean.copy()
+    wr3_raw_excess[:, 1, 2] += 0.65
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_spoof_excess_constant_offset",
+        physical_specimen_id="BAG=BK2-BKG01-L03-P01F|AGE_H=0",
+        custom_arrays=(ts3, tax3, wr3_raw_excess, met3),
+        extra_meta={"calibrated_wrench_n": wr3_clean.tolist()},
+    )
+
+    # 4. Mismatched calibration_and_sensor_health.tare_offset -> QUARANTINED with calibrated_wrench_inconsistent
+    ts4, tax4, wr4_clean, met4 = synthesize_tactile_episode(class_key="white_sandwich_bread|verified_fresh", seed=9204)
+    ts4, tax4, wr4_clean, met4 = _trim_to_strong_contact_onset(ts4, tax4, wr4_clean, met4, min_onset_fz=0.90)
+    wr4_raw = wr4_clean.copy()
+    wr4_raw[:, 0, 2] += 0.25
+    wr4_cal = wr4_raw.copy()
+    wr4_cal[:, 0, 2] = np.maximum(0.0, wr4_raw[:, 0, 2] - 0.25)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_spoof_tare_meta_mismatch",
+        physical_specimen_id="BAG=BK2-BKG01-L04-P01F|AGE_H=0",
+        custom_arrays=(ts4, tax4, wr4_raw, met4),
+        extra_meta={
+            "calibrated_wrench_n": wr4_cal.tolist(),
+            "calibration_and_sensor_health": {
+                "calibration_id": "cal_mismatch",
+                "calibration_valid": True,
+                "tare_offset": {
+                    "Index-Tip": [0.0, 0.0, 0.02],  # claims 0.02 N, actual subtraction was 0.25 N!
+                    "Middle-Tip": [0.0, 0.0, 0.0],
+                    "Ring-Tip": [0.0, 0.0, 0.0],
+                    "Little-Tip": [0.0, 0.0, 0.0],
+                },
+                "dead_finger_flags": {f: False for f in fingers},
+                "sensor_faults": [],
+            },
+        },
+    )
+
+    # 5. Legitimate constant SoftwareTare (0.25 N offset with clamped-at-0 frames and matching tare_offset)
+    #    -> uses calibrated_wrench_n cleanly and ADMITS
+    ts5, tax5, wr5_base, met5 = synthesize_tactile_episode(class_key="white_sandwich_bread|verified_stale", seed=9205)
+    ts5, tax5, wr5_base, met5 = _trim_to_strong_contact_onset(ts5, tax5, wr5_base, met5, min_onset_fz=0.90)
+    # Elevate raw tail to 0.48 N (> 0.45 N) via a valid 0.25 N resting offset so raw WOULD fail without tare,
+    # and include a near-zero frame on Little-Tip that gets clamped to 0.0 by SoftwareTare.apply.
+    wr5_base[-5:, 1, 2] = 0.23
+    wr5_base[-3:, 3, 2] = 0.0
+    tare_vecs = {
+        "Index-Tip": (0.05, -0.04, 0.15),
+        "Middle-Tip": (-0.02, 0.03, 0.25),
+        "Ring-Tip": (0.0, 0.0, 0.10),
+        "Little-Tip": (0.01, -0.01, 0.25),
+    }
+    wr5_raw = wr5_base.copy()
+    for fi, fname in enumerate(fingers):
+        ox, oy, oz = tare_vecs[fname]
+        wr5_raw[:, fi, 0] += ox
+        wr5_raw[:, fi, 1] += oy
+        wr5_raw[:, fi, 2] += oz
+    # Make last 3 frames of Little-Tip raw_fz = 0.12 N (< oz=0.25 N) so SoftwareTare clamps them to 0.0
+    wr5_raw[-3:, 3, 2] = 0.12
+
+    tare = SoftwareTare()
+    dummy_dist = np.zeros((85, 3), dtype=np.float32)
+    for fname, vec in tare_vecs.items():
+        tare.set_zero(fname, vec, dummy_dist)
+    wr5_cal = np.zeros_like(wr5_raw)
+    for ti in range(wr5_raw.shape[0]):
+        for fi, fname in enumerate(fingers):
+            res_f, _ = tare.apply(
+                fname,
+                (float(wr5_raw[ti, fi, 0]), float(wr5_raw[ti, fi, 1]), float(wr5_raw[ti, fi, 2])),
+                dummy_dist,
+                auto_track=False,
+            )
+            wr5_cal[ti, fi, :] = res_f
+
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_valid_software_tare_admit",
+        physical_specimen_id="BAG=BK2-BKG01-L05-P01F|AGE_H=0",
+        custom_arrays=(ts5, tax5, wr5_raw, met5),
+        extra_meta={
+            "calibrated_wrench_n": wr5_cal.tolist(),
+            "calibration_and_sensor_health": {
+                "calibration_id": "cal_valid_025",
+                "calibration_valid": True,
+                "tare_offset": {f: list(v) for f, v in tare_vecs.items()},
+                "dead_finger_flags": {f: False for f in fingers},
+                "sensor_faults": [],
+            },
+        },
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+
+    d1 = by_ep["ep_spoof_incomplete_release"]
+    assert d1["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "calibrated_wrench_inconsistent" in d1["reason_codes"]
+    assert "qc:incomplete_release" in d1["reason_codes"]
+
+    d2 = by_ep["ep_spoof_post_release_drift"]
+    assert d2["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "calibrated_wrench_inconsistent" in d2["reason_codes"]
+    assert "sensor_drift_elevated_baseline:Ring-Tip" in d2["reason_codes"]
+
+    d3 = by_ep["ep_spoof_excess_constant_offset"]
+    assert d3["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "calibrated_wrench_inconsistent" in d3["reason_codes"]
+
+    d4 = by_ep["ep_spoof_tare_meta_mismatch"]
+    assert d4["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "calibrated_wrench_inconsistent" in d4["reason_codes"]
+
+    d5 = by_ep["ep_valid_software_tare_admit"]
+    assert d5["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    ), f"Valid 0.25 N SoftwareTare should ADMIT, got {d5}"
+
+
+def test_p0a_unbuffered_leading_zero_taxel_drift_and_legacy_pre_contact_baseline_meta(tmp_path: Path):
+    """PR #37 non-blocking note 1 + legacy pre_contact_baseline_fz_n metadata path."""
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+    fingers = ("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
+    dt = 1.0 / 91.0
+
+    # 1. pre_contact_frames == 0 with leading zero-hot-taxel frames (all taxels < 3 LSB) AND
+    #    elevated fz = 0.72 N on Index-Tip, even though post-release tail recovers to ~0.05 N
+    #    -> QUARANTINED with sensor_drift_elevated_baseline:Index-Tip
+    ts1, tax1, wr1, met1 = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9211)
+    ts1_c, tax1_c, wr1_c, met1_c = _trim_to_strong_contact_onset(ts1, tax1, wr1, met1, min_onset_fz=0.90)
+    n_lead = 8
+    lead_ts = np.arange(n_lead, dtype=np.float64) * dt
+    full_ts1 = np.concatenate([lead_ts, ts1_c + n_lead * dt])
+    lead_tax1 = np.zeros((n_lead, tax1_c.shape[1], tax1_c.shape[2], tax1_c.shape[3]), dtype=tax1_c.dtype)
+    lead_wr1 = np.full((n_lead, wr1_c.shape[1], 3), 0.03, dtype=np.float32)
+    lead_wr1[:, 0, 2] = 0.72  # elevated baseline while 0 hot taxels!
+    lead_met1 = np.zeros((n_lead, met1_c.shape[1], 3), dtype=np.float32)
+    full_tax1 = np.concatenate([lead_tax1, tax1_c], axis=0)
+    full_wr1 = np.concatenate([lead_wr1, wr1_c], axis=0)
+    full_met1 = np.concatenate([lead_met1, met1_c], axis=0)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_unbuffered_zero_taxel_elevated_lead",
+        physical_specimen_id="BAG=BK2-BKG02-L01-P01F|AGE_H=0",
+        custom_arrays=(full_ts1, full_tax1, full_wr1, full_met1),
+        extra_meta={"calibrated_wrench_n": full_wr1.tolist()},
+    )
+
+    # 2. Legacy pre_contact_baseline_fz_n metadata path: pre_contact_frames == 0, strong contact
+    #    onset and clean release, but pre_contact_baseline_fz_n reports 0.62 N on Middle-Tip -> QUARANTINED
+    ts2, tax2, wr2, met2 = synthesize_tactile_episode(class_key="soft_bun|verified_fresh", seed=9212)
+    ts2_c, tax2_c, wr2_c, met2_c = _trim_to_strong_contact_onset(ts2, tax2, wr2, met2, min_onset_fz=0.90)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_legacy_pre_baseline_meta_elevated",
+        physical_specimen_id="BAG=BK2-BKG02-L02-P01F|AGE_H=0",
+        custom_arrays=(ts2_c, tax2_c, wr2_c, met2_c),
+        extra_meta={
+            "calibrated_wrench_n": wr2_c.tolist(),
+            "pre_contact_baseline_fz_n": {
+                "Index-Tip": 0.08,
+                "Middle-Tip": 0.62,
+                "Ring-Tip": 0.05,
+                "Little-Tip": 0.04,
+            },
+        },
+    )
+
+    # 3. Legacy pre_contact_baseline_fz_n metadata path: all fingers <= 0.45 N -> ADMITTED
+    ts3, tax3, wr3, met3 = synthesize_tactile_episode(class_key="soft_bun|verified_stale", seed=9213)
+    ts3_c, tax3_c, wr3_c, met3_c = _trim_to_strong_contact_onset(ts3, tax3, wr3, met3, min_onset_fz=0.90)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_legacy_pre_baseline_meta_clean",
+        physical_specimen_id="BAG=BK2-BKG02-L03-P01F|AGE_H=0",
+        custom_arrays=(ts3_c, tax3_c, wr3_c, met3_c),
+        extra_meta={
+            "calibrated_wrench_n": wr3_c.tolist(),
+            "pre_contact_baseline_fz_n": {f: 0.12 for f in fingers},
+        },
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+
+    d1 = by_ep["ep_unbuffered_zero_taxel_elevated_lead"]
+    assert d1["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "sensor_drift_elevated_baseline:Index-Tip" in d1["reason_codes"]
+
+    d2 = by_ep["ep_legacy_pre_baseline_meta_elevated"]
+    assert d2["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "sensor_drift_elevated_baseline:Middle-Tip" in d2["reason_codes"]
+
+    d3 = by_ep["ep_legacy_pre_baseline_meta_clean"]
+    assert d3["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    ), f"Clean legacy pre_contact_baseline_fz_n should ADMIT, got {d3}"
+
+
+def test_p0a_buffered_clamp_spoof_rejected_and_genuine_buffered_tare_admitted(tmp_path: Path):
+    """PR #37 regression: forged positive Fz tare offset larger than raw pre-contact baseline
+    cannot use max(0, raw_fz - oz) clamping to mask post-contact drift; tightened 0.36 N Fz
+    bound rejects 0.38 N while genuine buffered tare (including valid shear <= 0.60 N) admits.
+    """
+    from paxini_grip.tare import SoftwareTare
+
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+    fingers = ("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
+    n_pre = 21
+    dt = 1.0 / 91.0
+
+    # 1. Exact buffered clamp-spoof case:
+    #    pre_contact_frames=21, raw pre-contact Fz ~0.04 N, raw tail ~0.75 N,
+    #    fake cal = max(0, raw_fz - 0.35) with matching tare_offset=0.35
+    #    (would zero out pre-contact and shrink tail 0.75 -> 0.40 N to bypass drift!)
+    #    -> MUST be QUARANTINED with calibrated_wrench_inconsistent AND sensor_drift_post_contact_shift
+    ts1, tax1, wr1, met1 = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9301)
+    ts1_c, tax1_c, wr1_c, met1_c = _trim_to_strong_contact_onset(ts1, tax1, wr1, met1, min_onset_fz=0.90)
+    pre_ts = np.arange(n_pre, dtype=np.float64) * dt
+    pre_tax = np.zeros((n_pre, tax1_c.shape[1], tax1_c.shape[2], tax1_c.shape[3]), dtype=tax1_c.dtype)
+    pre_wr1 = np.zeros((n_pre, wr1_c.shape[1], 3), dtype=np.float32)
+    pre_wr1[:, :, 2] = 0.04
+    pre_met = np.zeros((n_pre, met1_c.shape[1], 3), dtype=np.float32)
+
+    raw_ts1 = np.concatenate([pre_ts, ts1_c + n_pre * dt])
+    raw_tax1 = np.concatenate([pre_tax, tax1_c], axis=0)
+    raw_wr1 = np.concatenate([pre_wr1, wr1_c], axis=0)
+    raw_met1 = np.concatenate([pre_met, met1_c], axis=0)
+    raw_wr1[-5:, 0, 2] = 0.75
+
+    fake_cal1 = raw_wr1.copy()
+    fake_cal1[:, 0, 2] = np.maximum(0.0, raw_wr1[:, 0, 2] - 0.35)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_buffered_clamp_spoof",
+        physical_specimen_id="BAG=BK3-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK3",
+        production_batch_id="B_BK3_01",
+        custom_arrays=(raw_ts1, raw_tax1, raw_wr1, raw_met1),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": fake_cal1.tolist(),
+            "calibration_and_sensor_health": {
+                "calibration_id": "cal_forged_035",
+                "calibration_valid": True,
+                "tare_offset": {
+                    "Index-Tip": [0.0, 0.0, 0.35],
+                    "Middle-Tip": [0.0, 0.0, 0.0],
+                    "Ring-Tip": [0.0, 0.0, 0.0],
+                    "Little-Tip": [0.0, 0.0, 0.0],
+                },
+                "dead_finger_flags": {f: False for f in fingers},
+                "sensor_faults": [],
+            },
+        },
+    )
+
+    # 2. Genuine buffered recording: pre_contact_frames=21, raw pre-contact Fz ~0.25 N
+    #    (plus legitimate shear offsets 0.45 / -0.42 N <= 0.60 N) and matching tare_offset
+    #    applied via SoftwareTare -> MUST ADMIT cleanly
+    ts2, tax2, wr2, met2 = synthesize_tactile_episode(class_key="soft_bun|verified_fresh", seed=9302)
+    ts2_c, tax2_c, wr2_c, met2_c = _trim_to_strong_contact_onset(ts2, tax2, wr2, met2, min_onset_fz=0.90)
+    pre_wr2 = np.zeros((n_pre, wr2_c.shape[1], 3), dtype=np.float32)
+    pre_wr2[:, :, 2] = 0.02
+
+    base_ts2 = np.concatenate([pre_ts, ts2_c + n_pre * dt])
+    base_tax2 = np.concatenate([pre_tax, tax2_c], axis=0)
+    base_wr2 = np.concatenate([pre_wr2, wr2_c], axis=0)
+    base_met2 = np.concatenate([pre_met, met2_c], axis=0)
+    base_wr2[:n_pre, 0, :] = 0.0
+    base_wr2[-5:, 0, 2] = 0.05
+
+    tare_vecs2 = {
+        "Index-Tip": (0.45, -0.42, 0.25),
+        "Middle-Tip": (0.0, 0.0, 0.02),
+        "Ring-Tip": (0.0, 0.0, 0.02),
+        "Little-Tip": (0.0, 0.0, 0.02),
+    }
+    raw_wr2 = base_wr2.copy()
+    for fi, fname in enumerate(fingers):
+        ox, oy, oz = tare_vecs2[fname]
+        raw_wr2[:, fi, 0] += ox
+        raw_wr2[:, fi, 1] += oy
+        raw_wr2[:, fi, 2] += oz
+
+    tare = SoftwareTare()
+    dummy_dist = np.zeros((85, 3), dtype=np.float32)
+    for fname, vec in tare_vecs2.items():
+        tare.set_zero(fname, vec, dummy_dist)
+    cal_wr2 = np.zeros_like(raw_wr2)
+    for ti in range(raw_wr2.shape[0]):
+        for fi, fname in enumerate(fingers):
+            res_f, _ = tare.apply(
+                fname,
+                (float(raw_wr2[ti, fi, 0]), float(raw_wr2[ti, fi, 1]), float(raw_wr2[ti, fi, 2])),
+                dummy_dist,
+                auto_track=False,
+            )
+            cal_wr2[ti, fi, :] = res_f
+
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_buffered_genuine_tare_admit",
+        physical_specimen_id="BAG=BK3-BKG01-L02-P01F|AGE_H=0",
+        bakery_id="BK3",
+        production_batch_id="B_BK3_01",
+        custom_arrays=(base_ts2, base_tax2, raw_wr2, base_met2),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": cal_wr2.tolist(),
+            "calibration_and_sensor_health": {
+                "calibration_id": "cal_genuine_buffered_025",
+                "calibration_valid": True,
+                "tare_offset": {f: list(v) for f, v in tare_vecs2.items()},
+                "dead_finger_flags": {f: False for f in fingers},
+                "sensor_faults": [],
+            },
+        },
+    )
+
+    # 3. Tightened Fz tare bound check: oz = 0.38 N (> 0.35 + 0.01 = 0.36 N) on unbuffered
+    #    recording -> MUST be QUARANTINED with calibrated_wrench_inconsistent
+    ts3, tax3, wr3, met3 = synthesize_tactile_episode(class_key="white_sandwich_bread|verified_fresh", seed=9303)
+    ts3_c, tax3_c, wr3_c, met3_c = _trim_to_strong_contact_onset(ts3, tax3, wr3, met3, min_onset_fz=0.90)
+    raw_wr3 = wr3_c.copy()
+    raw_wr3[:, 0, 2] += 0.38
+    cal_wr3 = raw_wr3.copy()
+    cal_wr3[:, 0, 2] = np.maximum(0.0, raw_wr3[:, 0, 2] - 0.38)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_unbuffered_fz_above_036_rejected",
+        physical_specimen_id="BAG=BK3-BKG01-L03-P01F|AGE_H=0",
+        bakery_id="BK3",
+        production_batch_id="B_BK3_01",
+        custom_arrays=(ts3_c, tax3_c, raw_wr3, met3_c),
+        extra_meta={
+            "calibrated_wrench_n": cal_wr3.tolist(),
+            "calibration_and_sensor_health": {
+                "calibration_id": "cal_over_036",
+                "calibration_valid": True,
+                "tare_offset": {
+                    "Index-Tip": [0.0, 0.0, 0.38],
+                    "Middle-Tip": [0.0, 0.0, 0.0],
+                    "Ring-Tip": [0.0, 0.0, 0.0],
+                    "Little-Tip": [0.0, 0.0, 0.0],
+                },
+                "dead_finger_flags": {f: False for f in fingers},
+                "sensor_faults": [],
+            },
+        },
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+
+    d1 = by_ep["ep_buffered_clamp_spoof"]
+    assert d1["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "calibrated_wrench_inconsistent" in d1["reason_codes"]
+    assert "sensor_drift_post_contact_shift:Index-Tip" in d1["reason_codes"]
+
+    d2 = by_ep["ep_buffered_genuine_tare_admit"]
+    assert d2["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    ), f"Genuine buffered recording with 0.25 N Fz tare & valid shear should ADMIT, got {d2}"
+
+    d3 = by_ep["ep_unbuffered_fz_above_036_rejected"]
+    assert d3["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "calibrated_wrench_inconsistent" in d3["reason_codes"]
+
+
+def test_p0a_buffered_raw_shift_catches_in_tolerance_clamp_bypass_and_admits_clean_tare(tmp_path: Path):
+    """PR #37 regression: even when forged oz=0.35 N lies within the 0.25 N tolerance of raw
+    pre-contact Fz=0.10 N (so calibrated_wrench_n passes tare consistency and clamps pre=0,
+    tail=0.35 N), evaluating the tare-invariant raw shift (0.70 - 0.10 = 0.60 N > 0.40 N)
+    MUST quarantine with sensor_drift_post_contact_shift:Index-Tip, while a genuine clean
+    buffered tare (raw pre=0.25 N, raw tail=0.28 N, oz=0.25 N) MUST admit.
+    """
+    from paxini_grip.tare import SoftwareTare
+
+    hist_path = REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "reg"
+    fingers = ("Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip")
+    n_pre = 21
+    dt = 1.0 / 91.0
+    pre_ts = np.arange(n_pre, dtype=np.float64) * dt
+
+    # 1. Exact in-tolerance clamp bypass:
+    #    pre_contact_frames=21, raw pre-contact Fz=0.10 N, raw tail Fz=0.70 N,
+    #    forged oz=0.35 N (|0.35 - 0.10| = 0.25 <= 0.25, cal = max(0, raw_fz - 0.35),
+    #    tare_offset=0.35 -> cal pre=0.0 N, cal tail=0.35 N)
+    #    -> MUST be QUARANTINED with sensor_drift_post_contact_shift:Index-Tip
+    ts1, tax1, wr1, met1 = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=9401)
+    ts1_c, tax1_c, wr1_c, met1_c = _trim_to_strong_contact_onset(ts1, tax1, wr1, met1, min_onset_fz=0.90)
+    pre_tax1 = np.zeros((n_pre, tax1_c.shape[1], tax1_c.shape[2], tax1_c.shape[3]), dtype=tax1_c.dtype)
+    pre_wr1 = np.zeros((n_pre, wr1_c.shape[1], 3), dtype=np.float32)
+    pre_wr1[:, :, 2] = 0.02
+    pre_wr1[:, 0, 2] = 0.10
+    pre_met1 = np.zeros((n_pre, met1_c.shape[1], 3), dtype=np.float32)
+
+    raw_ts1 = np.concatenate([pre_ts, ts1_c + n_pre * dt])
+    raw_tax1 = np.concatenate([pre_tax1, tax1_c], axis=0)
+    raw_wr1 = np.concatenate([pre_wr1, wr1_c], axis=0)
+    raw_met1 = np.concatenate([pre_met1, met1_c], axis=0)
+    raw_wr1[-5:, 0, 2] = 0.70
+
+    forged_cal1 = raw_wr1.copy()
+    forged_cal1[:, 0, 2] = np.maximum(0.0, raw_wr1[:, 0, 2] - 0.35)
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_buffered_in_tol_clamp_bypass",
+        physical_specimen_id="BAG=BK4-BKG01-L01-P01F|AGE_H=0",
+        bakery_id="BK4",
+        production_batch_id="B_BK4_01",
+        custom_arrays=(raw_ts1, raw_tax1, raw_wr1, raw_met1),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": forged_cal1.tolist(),
+            "calibration_and_sensor_health": {
+                "calibration_id": "cal_forged_in_tol_035",
+                "calibration_valid": True,
+                "tare_offset": {
+                    "Index-Tip": [0.0, 0.0, 0.35],
+                    "Middle-Tip": [0.0, 0.0, 0.0],
+                    "Ring-Tip": [0.0, 0.0, 0.0],
+                    "Little-Tip": [0.0, 0.0, 0.0],
+                },
+                "dead_finger_flags": {f: False for f in fingers},
+                "sensor_faults": [],
+            },
+        },
+    )
+
+    # 2. Genuine clean buffered tare:
+    #    pre_contact_frames=21, raw pre-contact Fz=0.25 N, raw tail Fz=0.28 N, oz=0.25 N
+    #    -> raw shift = 0.03 N -> MUST ADMIT
+    ts2, tax2, wr2, met2 = synthesize_tactile_episode(class_key="soft_bun|verified_fresh", seed=9402)
+    ts2_c, tax2_c, wr2_c, met2_c = _trim_to_strong_contact_onset(ts2, tax2, wr2, met2, min_onset_fz=0.90)
+    pre_tax2 = np.zeros((n_pre, tax2_c.shape[1], tax2_c.shape[2], tax2_c.shape[3]), dtype=tax2_c.dtype)
+    pre_wr2 = np.zeros((n_pre, wr2_c.shape[1], 3), dtype=np.float32)
+    pre_wr2[:, :, 2] = 0.02
+    pre_met2 = np.zeros((n_pre, met2_c.shape[1], 3), dtype=np.float32)
+
+    base_ts2 = np.concatenate([pre_ts, ts2_c + n_pre * dt])
+    base_tax2 = np.concatenate([pre_tax2, tax2_c], axis=0)
+    base_wr2 = np.concatenate([pre_wr2, wr2_c], axis=0)
+    base_met2 = np.concatenate([pre_met2, met2_c], axis=0)
+    base_wr2[:n_pre, 0, :] = 0.0
+    base_wr2[-5:, 0, 2] = 0.03  # raw tail = 0.25 + 0.03 = 0.28 N
+
+    tare_vecs2 = {
+        "Index-Tip": (0.0, 0.0, 0.25),
+        "Middle-Tip": (0.0, 0.0, 0.02),
+        "Ring-Tip": (0.0, 0.0, 0.02),
+        "Little-Tip": (0.0, 0.0, 0.02),
+    }
+    raw_wr2 = base_wr2.copy()
+    for fi, fname in enumerate(fingers):
+        ox, oy, oz = tare_vecs2[fname]
+        raw_wr2[:, fi, 0] += ox
+        raw_wr2[:, fi, 1] += oy
+        raw_wr2[:, fi, 2] += oz
+
+    tare = SoftwareTare()
+    dummy_dist = np.zeros((85, 3), dtype=np.float32)
+    for fname, vec in tare_vecs2.items():
+        tare.set_zero(fname, vec, dummy_dist)
+    cal_wr2 = np.zeros_like(raw_wr2)
+    for ti in range(raw_wr2.shape[0]):
+        for fi, fname in enumerate(fingers):
+            res_f, _ = tare.apply(
+                fname,
+                (float(raw_wr2[ti, fi, 0]), float(raw_wr2[ti, fi, 1]), float(raw_wr2[ti, fi, 2])),
+                dummy_dist,
+                auto_track=False,
+            )
+            cal_wr2[ti, fi, :] = res_f
+
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_buffered_clean_tare_025_028",
+        physical_specimen_id="BAG=BK4-BKG01-L02-P01F|AGE_H=0",
+        bakery_id="BK4",
+        production_batch_id="B_BK4_01",
+        custom_arrays=(base_ts2, base_tax2, raw_wr2, base_met2),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": cal_wr2.tolist(),
+            "calibration_and_sensor_health": {
+                "calibration_id": "cal_clean_025",
+                "calibration_valid": True,
+                "tare_offset": {f: list(v) for f, v in tare_vecs2.items()},
+                "dead_finger_flags": {f: False for f in fingers},
+                "sensor_faults": [],
+            },
+        },
+    )
+
+    # 3. Downward post-contact drift after tare masked by max(0, raw_fz - oz) clamping:
+    #    raw pre-contact Fz=0.25 N, raw tail Fz=-0.25 N, oz=0.25 N (cal pre=0, cal tail=0)
+    #    -> raw shift = -0.50 N (|shift| > 0.40) -> MUST be QUARANTINED
+    ts3, tax3, wr3, met3 = synthesize_tactile_episode(class_key="white_sandwich_bread|verified_fresh", seed=9403)
+    ts3_c, tax3_c, wr3_c, met3_c = _trim_to_strong_contact_onset(ts3, tax3, wr3, met3, min_onset_fz=0.90)
+    pre_tax3 = np.zeros((n_pre, tax3_c.shape[1], tax3_c.shape[2], tax3_c.shape[3]), dtype=tax3_c.dtype)
+    pre_wr3 = np.zeros((n_pre, wr3_c.shape[1], 3), dtype=np.float32)
+    pre_wr3[:, :, 2] = 0.02
+    pre_wr3[:, 0, 2] = 0.25
+    pre_met3 = np.zeros((n_pre, met3_c.shape[1], 3), dtype=np.float32)
+
+    raw_ts3 = np.concatenate([pre_ts, ts3_c + n_pre * dt])
+    raw_tax3 = np.concatenate([pre_tax3, tax3_c], axis=0)
+    raw_wr3 = np.concatenate([pre_wr3, wr3_c], axis=0)
+    raw_met3 = np.concatenate([pre_met3, met3_c], axis=0)
+    raw_wr3[n_pre:, 0, 2] += 0.25
+    raw_wr3[-5:, 0, 2] = -0.25
+    cal_wr3 = raw_wr3.copy()
+    cal_wr3[:, 0, 2] = np.maximum(0.0, raw_wr3[:, 0, 2] - 0.25)
+
+    _write_physical_episode(
+        shifts,
+        episode_id="ep_buffered_downward_drift_after_tare",
+        physical_specimen_id="BAG=BK4-BKG01-L03-P01F|AGE_H=0",
+        bakery_id="BK4",
+        production_batch_id="B_BK4_01",
+        custom_arrays=(raw_ts3, raw_tax3, raw_wr3, raw_met3),
+        extra_meta={
+            "pre_contact_frames": n_pre,
+            "calibrated_wrench_n": cal_wr3.tolist(),
+            "calibration_and_sensor_health": {
+                "calibration_id": "cal_downward_drift_025",
+                "calibration_valid": True,
+                "tare_offset": {
+                    "Index-Tip": [0.0, 0.0, 0.25],
+                    "Middle-Tip": [0.0, 0.0, 0.0],
+                    "Ring-Tip": [0.0, 0.0, 0.0],
+                    "Little-Tip": [0.0, 0.0, 0.0],
+                },
+                "dead_finger_flags": {f: False for f in fingers},
+                "sensor_faults": [],
+            },
+        },
+    )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+
+    d1 = by_ep["ep_buffered_in_tol_clamp_bypass"]
+    assert d1["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "sensor_drift_post_contact_shift:Index-Tip" in d1["reason_codes"]
+
+    d2 = by_ep["ep_buffered_clean_tare_025_028"]
+    assert d2["decision"] in (
+        EligibilityDecision.ADMITTED_TRAIN.value,
+        EligibilityDecision.ADMITTED_DEV_VAL.value,
+        EligibilityDecision.ADMITTED_LOCKED_FINAL_EVAL.value,
+    ), f"Genuine clean buffered tare (0.25 -> 0.28 N, oz=0.25 N) should ADMIT, got {d2}"
+
+    d3 = by_ep["ep_buffered_downward_drift_after_tare"]
+    assert d3["decision"] == EligibilityDecision.QUARANTINED.value
+    assert "sensor_drift_post_contact_shift:Index-Tip" in d3["reason_codes"]
+
