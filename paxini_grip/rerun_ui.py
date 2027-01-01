@@ -935,6 +935,8 @@ class WindowsRerunViewerSupervisor:
         rss_fn: Optional[Callable[[int], Optional[float]]] = None,
         avail_ram_fn: Optional[Callable[[], Optional[float]]] = None,
         wait_ready_fn: Optional[Callable[[int, float], bool]] = None,
+        log_path: Optional[Path] = None,
+        error_log_interval_s: float = 30.0,
     ) -> None:
         import subprocess
         import threading
@@ -968,6 +970,38 @@ class WindowsRerunViewerSupervisor:
         self._closing = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._log_path: Optional[Path] = Path(log_path) if log_path is not None else None
+        self._error_log_interval_s: float = max(0.0, float(error_log_interval_s))
+        self._last_error_log_at: Dict[str, float] = {}
+        self._suppressed_errors: Dict[str, int] = {}
+
+    def _record_error(
+        self,
+        event: str,
+        exc: Optional[BaseException] = None,
+        *,
+        now: Optional[float] = None,
+    ) -> bool:
+        t_now = time.monotonic() if now is None else float(now)
+        last_t = self._last_error_log_at.get(event)
+        if last_t is not None and (t_now - last_t) < self._error_log_interval_s:
+            self._suppressed_errors[event] = self._suppressed_errors.get(event, 0) + 1
+            return False
+        suppressed = self._suppressed_errors.pop(event, 0)
+        self._last_error_log_at[event] = t_now
+        detail = f": {type(exc).__name__}: {exc}" if exc is not None else ""
+        suppressed_note = f" (+{suppressed} suppressed)" if suppressed > 0 else ""
+        msg = f"[worker] Rerun supervisor {event}{detail}{suppressed_note}"
+        print(msg, flush=True)
+        if self._log_path is not None:
+            try:
+                self._log_path.parent.mkdir(parents=True, exist_ok=True)
+                ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                with self._log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{ts} {msg}\n")
+            except Exception:
+                pass
+        return True
 
     @property
     def relay_url(self) -> str:
@@ -1031,6 +1065,7 @@ class WindowsRerunViewerSupervisor:
         try:
             self.relay_proc = self._spawn_proc(self.relay_cmd(), hidden=True)
             if not self._wait_ready_fn(self.relay_port, 10.0):
+                self._record_error("relay_not_ready")
                 self.close()
                 return False
             _safe_rr_init(rr, app_id, spawn=False)
@@ -1041,7 +1076,8 @@ class WindowsRerunViewerSupervisor:
             )
             self._thread.start()
             return True
-        except Exception:
+        except Exception as exc:
+            self._record_error("start_failed", exc)
             self.close()
             return False
 
@@ -1082,6 +1118,7 @@ class WindowsRerunViewerSupervisor:
                     self._launch_viewer()
                 except Exception as exc:
                     self.viewer_proc = None
+                    self._record_error("restart_failed", exc, now=now)
                     return f"restart_failed({type(exc).__name__})"
                 if self._on_viewer_restarted is not None:
                     try:
@@ -1100,6 +1137,7 @@ class WindowsRerunViewerSupervisor:
                     self._launch_viewer()
                 except Exception as exc:
                     self.viewer_proc = None
+                    self._record_error("restart_failed", exc, now=now)
                     return f"restart_failed({type(exc).__name__})"
                 if self._on_viewer_restarted is not None:
                     try:
@@ -1124,6 +1162,7 @@ class WindowsRerunViewerSupervisor:
                     self._launch_viewer()
                 except Exception as exc:
                     self.viewer_proc = None
+                    self._record_error("recycle_failed", exc, now=now)
                     return f"recycle_failed({type(exc).__name__})"
                 if self._on_viewer_restarted is not None:
                     try:
@@ -1137,7 +1176,8 @@ class WindowsRerunViewerSupervisor:
         while not self._closing.wait(self.poll_interval_s):
             try:
                 event = self.step_once()
-            except Exception:
+            except Exception as exc:
+                self._record_error("watch_loop_error", exc)
                 continue
             if event == "user_closed":
                 return
@@ -2780,6 +2820,9 @@ class WorkerRerunHud:
         self.send_blueprint()
 
     def send_blueprint(self) -> None:
+        is_enabled = getattr(self.rr, "is_enabled", None)
+        if callable(is_enabled) and not is_enabled():
+            return
         self.rr.send_blueprint(
             build_worker_mode_blueprint(
                 self.specs,
@@ -2860,6 +2903,9 @@ class WorkerRerunHud:
     # ---- rendering ----------------------------------------------------------
     def render(self, s: WorkerHudSnapshot) -> None:
         rr = self.rr
+        is_enabled = getattr(rr, "is_enabled", None)
+        if callable(is_enabled) and not is_enabled():
+            return
         self.set_language(s.lang)
         self.set_language_selection(s.language_selection)
         instr = format_worker_instruction_markdown(s)
