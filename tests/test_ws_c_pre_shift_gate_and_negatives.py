@@ -647,6 +647,27 @@ def test_d1_run_worker_mode_verified_layouts_and_provisioned_precedence(tmp_path
     with np.load(npzs_thumb4[0]) as d:
         assert d["tactile_taxels"].shape[1:] == (4, 85, 3)
 
+    # 1b. Healthy Thumb/Index/Middle/Little glove (physically identical 85-taxel pad on Little-Tip port)
+    #     PASSES as a full verified 4-finger layout and records training-eligible data.
+    ctrl_thumb_little4, npzs_thumb_little4, _ = _run_live_worker_fixture(
+        tmp_path,
+        monkeypatch,
+        case_name="d1_thumb_little4",
+        finger_names=("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip"),
+    )
+    assert ctrl_thumb_little4.pre_shift_blocked is False
+    assert ctrl_thumb_little4.pre_shift_gate is not None
+    assert ctrl_thumb_little4.pre_shift_gate.passed is True
+    assert ctrl_thumb_little4.pre_shift_gate.degraded_layout is False
+    assert ctrl_thumb_little4.pre_shift_gate.finger_layout_grade == "full_4_finger"
+    assert len(npzs_thumb_little4) == 1
+    m_thumb_little4 = json.loads(
+        npzs_thumb_little4[0].with_name(f"{npzs_thumb_little4[0].stem}_meta.json").read_text(encoding="utf-8")
+    )
+    assert m_thumb_little4["training_eligible"] is True
+    with np.load(npzs_thumb_little4[0]) as d:
+        assert d["tactile_taxels"].shape[1:] == (4, 85, 3)
+
     # 2. Non-canonical 4-finger Thumb/Middle/Ring/Little (missing Index-Tip) ALLOWED as degraded raw collection,
     #    explicitly classified as degraded_4_finger and NOT training-eligible (Hotfix Req 3 & 4).
     ctrl_no_idx, npzs_no_idx, _ = _run_live_worker_fixture(
