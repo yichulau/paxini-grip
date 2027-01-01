@@ -671,11 +671,11 @@ class WorkerQualityConfig:
     # so downstream QC has genuine unloaded baseline frames before frame-of-first-contact.
     pre_contact_buffer_frames: int = 12
     # Stationary post-release creep timeout: if no finger is in canonical contact and all
-    # fingers sit steady below stationary_release_max_fz_n (covering up to 4.0 N elastomer/glove
-    # creep) for this long, clear _awaiting_full_release (and record elevated creep as drift) so
+    # fingers sit steady below stationary_release_max_fz_n (up to severe drift threshold 2.5 N)
+    # for this long, clear _awaiting_full_release (and record elevated creep as drift) so
     # subsequent real pinches are never deadlocked on drifting gloves.
     stationary_release_timeout_s: float = 0.60
-    stationary_release_max_fz_n: float = 4.0
+    stationary_release_max_fz_n: float = DEFAULT_DRIFT_SEVERE_THRESHOLD_N
     stationary_release_delta_n: float = 0.05
 
 
@@ -1376,6 +1376,14 @@ class WorkerModeController:
         """Return True iff a non-empty preassigned task schedule is loaded."""
         return bool(self.schedule is not None and len(self.schedule.tasks) > 0)
 
+    def _enforce_piece_touch_limit(self) -> bool:
+        """Enforce the 3/3 piece touch limit ONLY for explicitly scanned bag IDs (never in zero-scan task mode)."""
+        if self.hierarchy is None:
+            return False
+        if self._explicit_bag_selected:
+            return True
+        return not self._has_valid_schedule()
+
     def _is_awaiting_bread_change(self) -> bool:
         """Disabled in continuous zero-scan worker mode (no 3/3 bread-change wall)."""
         return False
@@ -1424,7 +1432,7 @@ class WorkerModeController:
                 self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
                 self._set_feedback("info", None)
             else:
-                if self.hierarchy is not None and self._explicit_bag_selected:
+                if self._enforce_piece_touch_limit():
                     hier_sum = self.hierarchy.summary()
                     t_lim = int(hier_sum.get("touches_per_piece") or 0)
                     t_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
@@ -2328,7 +2336,7 @@ class WorkerModeController:
                 self._show_feedback("warning", "batch_not_ready_no_record", t_now)
                 self._event("pinch ignored (no active physical_specimen_id selected)")
                 return
-            if self._explicit_bag_selected:
+            if self._enforce_piece_touch_limit():
                 hier_sum = self.hierarchy.summary()
                 touches_limit = int(hier_sum.get("touches_per_piece") or 0)
                 touches_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
@@ -2639,7 +2647,7 @@ class WorkerModeController:
                     self._session_last_class = cls_key
                     self._session_class_streak = 1
             hit_piece_limit = False
-            if self.hierarchy is not None and active_ident is not None and self._explicit_bag_selected:
+            if self._enforce_piece_touch_limit() and active_ident is not None:
                 post_sum = self.hierarchy.summary()
                 t_lim = int(post_sum.get("touches_per_piece") or 0)
                 t_done = int(post_sum.get("accepted_touches_on_checkpoint") or 0)
@@ -2985,10 +2993,8 @@ class WorkerModeController:
                 else getattr(task, "storage_duration_hours", None)
             )
             auto_pack = self._auto_pack_id_for_batch(task.batch_id)
-            auto_touch_cap = max(int(task.target_specimens), 1000)
             if (
                 not same_batch
-                or int(active_b.get("touches_per_piece") or 0) < auto_touch_cap
                 or (eff_batch_age is not None and active_b.get("batch_age_hours") != eff_batch_age)
             ):
                 self.hierarchy.select_batch(
@@ -3002,7 +3008,6 @@ class WorkerModeController:
                     product_identity=task.product.product_id,
                     verified_condition=task.verified_condition.value,
                     target_pieces=task.target_specimens,
-                    touches_per_piece=auto_touch_cap,
                     label_provenance=task.label_provenance.value,
                     storage_duration_hours=eff_batch_age,
                     start_first_piece=False,
@@ -3469,7 +3474,7 @@ class WorkerModeController:
             if self.hierarchy is not None
             else prog.next_specimen_id
         )
-        hud_touches_limit = int(hier_summary.get("touches_per_piece") or 0) if self._explicit_bag_selected else 0
+        hud_touches_limit = int(hier_summary.get("touches_per_piece") or 0) if self._enforce_piece_touch_limit() else 0
         hud_accepted_touches = int(hier_summary.get("accepted_touches_on_checkpoint") or 0)
         hud_touch_count: Optional[int] = None
         if hier_summary.get("physical_piece_id"):
@@ -4807,7 +4812,10 @@ def run_worker_mode(
 
     rr, _ = _import_rerun()
     low_ram_win = detect_low_ram_windows()
-    lite_2d = os.environ.get("PAXINI_LITE_UI", "").strip().lower() in ("1", "true", "yes", "on")
+    # On <= 9 GiB Windows laptops (e.g. 8 GB Intel UHD 620), strip 3D GPU dome viewports
+    # automatically and run 100% Rerun-native Force-Only mode (Fz line graph + banner + status
+    # + controls) so integrated GPUs never OOM-leak; macOS & >=16 GB hosts keep full 3D domes.
+    lite_2d = low_ram_win
     if low_ram_win:
         viz_hz = 6.0
     elif sys.platform == "win32" or lite_2d:
@@ -4871,7 +4879,8 @@ def run_worker_mode(
     controller.announce()  # first spoken prompt (language selector or "connect your glove")
     if lite_2d:
         print(
-            f"[worker] 2D-lite Rerun UI active (PAXINI_LITE_UI=1; viz={viz_hz:.0f} Hz, 91 Hz recording unaffected)",
+            f"[worker] Force-only Rerun UI active (<=9 GiB Windows / PAXINI_LITE_UI=1; "
+            f"Fz curve only, zero 3D GPU domes, viz={viz_hz:.0f} Hz, 91 Hz recording unaffected)",
             flush=True,
         )
 
