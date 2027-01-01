@@ -13,7 +13,7 @@ from scripts import lint_worker_sheets
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = REPO_ROOT / "design-contract.json"
-BASELINE_PATH = REPO_ROOT / ".aevo" / "worker-sheets-lint-baseline.json"
+BASELINE_PATH = REPO_ROOT / "schemas" / "worker-sheets-lint-baseline.json"
 ID_SHEET_REL = "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html"
 EN_SHEET_REL = "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html"
 
@@ -21,8 +21,6 @@ EN_SHEET_REL = "packaging/macos/quick_start/Paxini-Grip-Worker-Quick-Start.html"
 def _stage_repo_fixture(tmp_path: Path) -> Path:
     """Copy design-contract, baseline, schemas, and worker sheets into an isolated tmp repo."""
     shutil.copy2(CONTRACT_PATH, tmp_path / "design-contract.json")
-    (tmp_path / ".aevo").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(BASELINE_PATH, tmp_path / ".aevo" / "worker-sheets-lint-baseline.json")
     shutil.copytree(REPO_ROOT / "schemas", tmp_path / "schemas")
     for rel in (
         "docs/quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.html",
@@ -191,7 +189,7 @@ def test_finding2_stale_or_inflated_baseline_entries_fail_until_shrunk(tmp_path)
     repo = _stage_repo_fixture(tmp_path)
 
     # 2a. Hand-inflating a baseline count must fail as stale
-    bpath = repo / ".aevo" / "worker-sheets-lint-baseline.json"
+    bpath = repo / "schemas" / "worker-sheets-lint-baseline.json"
     bdata = json.loads(bpath.read_text(encoding="utf-8"))
     bdata["violations"][0]["count"] += 1
     bpath.write_text(json.dumps(bdata, indent=2) + "\n", encoding="utf-8")
@@ -361,7 +359,7 @@ def test_finding6_narrowing_contract_patterns_or_baseline_files_scanned_fails(tm
 
     # 6b. Removing a pinned sheet from baseline files_scanned fails
     shutil.copy2(CONTRACT_PATH, cpath)
-    bpath = repo / ".aevo" / "worker-sheets-lint-baseline.json"
+    bpath = repo / "schemas" / "worker-sheets-lint-baseline.json"
     bdata = json.loads(bpath.read_text(encoding="utf-8"))
     bdata["files_scanned"] = [ID_SHEET_REL]
     bpath.write_text(json.dumps(bdata, indent=2) + "\n", encoding="utf-8")
@@ -457,7 +455,7 @@ def test_parser_ignores_html_and_css_comments_without_false_positives(tmp_path):
 
 def test_missing_baseline_fails_closed(tmp_path):
     repo = _stage_repo_fixture(tmp_path)
-    (repo / ".aevo" / "worker-sheets-lint-baseline.json").unlink()
+    (repo / "schemas" / "worker-sheets-lint-baseline.json").unlink()
     report = lint_worker_sheets.run_lint(repo_root=repo)
     assert report["ok"] is False
     assert any("Missing lint baseline file" in e for e in report["errors"])
@@ -681,7 +679,7 @@ def test_l2_cascade_specificity_important_attr_inherited_bg_and_svg_currentcolor
 
 def test_l3_abbreviated_write_flags_rejected_by_cli(tmp_path):
     repo = _stage_repo_fixture(tmp_path)
-    bpath = repo / ".aevo" / "worker-sheets-lint-baseline.json"
+    bpath = repo / "schemas" / "worker-sheets-lint-baseline.json"
     orig_bytes = bpath.read_bytes()
 
     for abbr in ("--write", "--write-base", "--write-b"):
@@ -966,7 +964,7 @@ def test_re_review2_1_per_element_counting_catches_duplicated_lang_and_meta(tmp_
     ), rep_lang["new_violations"]
 
     # Restore original sheet + baseline, then duplicating <div class="meta"> increases min-font-size 1 -> 2 -> MUST FAIL
-    shutil.copy2(BASELINE_PATH, repo / ".aevo" / "worker-sheets-lint-baseline.json")
+    shutil.copy2(BASELINE_PATH, repo / "schemas" / "worker-sheets-lint-baseline.json")
     sheet.write_text(orig_src.replace('<div class="meta">', '<div class="meta">extra</div>\n  <div class="meta">', 1), encoding="utf-8")
     rep_meta = lint_worker_sheets.run_lint(repo_root=repo)
     assert rep_meta["ok"] is False

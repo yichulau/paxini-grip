@@ -604,7 +604,7 @@
   },
   "lint_policy": {
     "baseline_backed": true,
-    "baseline_file": ".aevo/worker-sheets-lint-baseline.json",
+    "baseline_file": "schemas/worker-sheets-lint-baseline.json",
     "block_new_violations": true,
     "enforcement_strategy": "ast_or_semantic",
     "exceptions": []
