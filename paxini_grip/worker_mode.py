@@ -4836,7 +4836,10 @@ def run_worker_mode(
             viewer_supervisor = WindowsRerunViewerSupervisor(
                 rerun_exe,
                 renderer="dx12",
-                is_busy=lambda: controller.phase == WorkerPhase.RECORDING,
+                soft_rss_limit_mib=950.0 if low_ram_win else 1200.0,
+                hard_rss_limit_mib=1350.0 if low_ram_win else 1800.0,
+                min_uptime_before_soft_recycle_s=45.0 if low_ram_win else 90.0,
+                is_busy=lambda: controller.phase == WorkerPhase.PINCHING,
                 on_viewer_restarted=lambda _url: viewer_restarted_event.set(),
             )
             if viewer_supervisor.start(rr, WORKER_RERUN_APP_ID):
@@ -5120,7 +5123,7 @@ def run_worker_mode(
                 if now - last_hud_t >= 0.1:
                     last_hud_t = now
                     hud.render(controller.hud_snapshot())
-                if (now - last_gc_t) >= 60.0 and controller.phase != WorkerPhase.RECORDING:
+                if (now - last_gc_t) >= 60.0 and controller.phase != WorkerPhase.PINCHING:
                     last_gc_t = now
                     gc.collect()
                 if not new_data:

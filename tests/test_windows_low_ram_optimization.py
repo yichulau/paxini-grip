@@ -322,3 +322,21 @@ def test_bounded_worker_history_and_sync_logs_prevent_10h_ram_growth():
     for i in range(350):
         tracker.record_upload(1, note=f"shift_{i}")
     assert len(tracker.log) <= 200
+
+
+def test_all_worker_phase_attribute_references_are_valid():
+    """Guard against typos like WorkerPhase.RECORDING that only trigger after 60s runtime."""
+    import ast
+    from paxini_grip.worker_mode import WorkerPhase
+
+    wm_path = Path(__file__).resolve().parents[1] / "paxini_grip" / "worker_mode.py"
+    tree = ast.parse(wm_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "WorkerPhase"
+        ):
+            assert hasattr(WorkerPhase, node.attr), (
+                f"Invalid WorkerPhase.{node.attr} at worker_mode.py:{node.lineno}"
+            )
