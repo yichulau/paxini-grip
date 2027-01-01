@@ -371,37 +371,78 @@ def log_finger_frame(
     pts_xyz_lsb: Sequence[Tuple[int, int, int]],
     *,
     show_arrows: bool = True,
+    log_extra_signals: bool = True,
+    min_arrow_lsb: float = 0.0,
+    use_static_positions: bool = False,
+    state_cache: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Log one finger's 3D curved dome taxels, 3D force arrows, and overlaid right-column signals."""
+    """Log one finger's 3D curved dome taxels, 3D force arrows, and overlaid right-column signals.
+
+    Optimization flags (all backwards-compatible defaults):
+      - ``log_extra_signals=False`` skips unused ``signals/shear`` and ``signals/area`` time series
+        when admin diagnostics are hidden.
+      - ``use_static_positions=True`` updates only ``colors`` + ``radii`` via ``Points3D.from_fields``
+        (assuming static ``positions`` were already logged once in ``set_fingers``).
+      - ``min_arrow_lsb`` filters out tiny idle jitter taxels from 3D arrow geometry.
+      - ``state_cache`` skips redundant 3D ``Points3D`` / ``Arrows3D`` submissions when a finger's
+        taxels are unchanged (drastically cutting DX12 command-list churn on 8 GB Intel UHD 620).
+    """
     rr.log(f"signals/fz/{slug}", rr.Scalars(metrics["fz_n"]))
-    rr.log(f"signals/shear/{slug}", rr.Scalars(metrics["shear_n"]))
-    rr.log(f"signals/area/{slug}", rr.Scalars(metrics["area_mm2"]))
+    if log_extra_signals:
+        rr.log(f"signals/shear/{slug}", rr.Scalars(metrics["shear_n"]))
+        rr.log(f"signals/area/{slug}", rr.Scalars(metrics["area_mm2"]))
 
     n = min(len(pts_xyz_lsb), len(coords))
     if n <= 0:
         return
-    arr = np.asarray(pts_xyz_lsb[:n], dtype=float)
-    pos = coords[:n]
+    arr = np.asarray(pts_xyz_lsb[:n], dtype=np.float32)
     fz_vals = np.clip(arr[:, 2], 0.0, None)
-    colors = pressure_colors(fz_vals)
-    radii = 0.32 + np.clip(fz_vals * 0.035, 0.0, 0.95)
 
-    rr.log(
-        f"sensor/{slug}/surface/taxels",
-        rr.Points3D(positions=pos, colors=colors, radii=radii),
-    )
+    arrow_thresh = max(0.0, float(min_arrow_lsb))
+    pressed = (fz_vals >= arrow_thresh) if arrow_thresh > 0.0 else (fz_vals > 0.0)
+    has_arrows = bool(show_arrows and np.any(pressed))
+
+    if state_cache is not None:
+        fz_q = np.rint(fz_vals).astype(np.int16, copy=False)
+        if has_arrows:
+            fx_q = np.rint(arr[pressed, 0]).astype(np.int16, copy=False)
+            fy_q = np.rint(arr[pressed, 1]).astype(np.int16, copy=False)
+            sig = (fz_q.tobytes(), fx_q.tobytes(), fy_q.tobytes(), True)
+        else:
+            sig = (fz_q.tobytes(), b"", b"", False)
+        prev = state_cache.get(slug)
+        if prev is not None and prev[0] == sig:
+            return
+        prev_had_arrows = bool(prev[1]) if prev is not None else False
+        state_cache[slug] = (sig, has_arrows)
+    else:
+        prev_had_arrows = True
+
+    pos = np.asarray(coords[:n], dtype=np.float32)
+    colors = pressure_colors(fz_vals)
+    radii = (0.32 + np.clip(fz_vals * 0.035, 0.0, 0.95)).astype(np.float32, copy=False)
+
+    if use_static_positions and hasattr(rr.Points3D, "from_fields"):
+        rr.log(
+            f"sensor/{slug}/surface/taxels",
+            rr.Points3D.from_fields(colors=colors, radii=radii),
+        )
+    else:
+        rr.log(
+            f"sensor/{slug}/surface/taxels",
+            rr.Points3D(positions=pos, colors=colors, radii=radii),
+        )
 
     if show_arrows:
-        pressed = fz_vals > 0
-        if np.any(pressed):
+        if has_arrows:
             # Outward radial force arrows tilted by per-taxel tangential shear (Fx, Fy)
-            mag = np.clip(fz_vals[pressed] * 0.28, 0.6, 7.0)[:, None]
+            mag = np.clip(fz_vals[pressed] * 0.28, 0.6, 7.0).astype(np.float32, copy=False)[:, None]
             shear_tilt = np.column_stack([
-                arr[pressed, 0] * 0.14,
-                arr[pressed, 1] * 0.14,
-                np.zeros(int(pressed.sum())),
+                arr[pressed, 0] * np.float32(0.14),
+                arr[pressed, 1] * np.float32(0.14),
+                np.zeros(int(pressed.sum()), dtype=np.float32),
             ])
-            vecs = normals[:n][pressed] * mag + shear_tilt
+            vecs = np.asarray(normals[:n][pressed], dtype=np.float32) * mag + shear_tilt
             rr.log(
                 f"sensor/{slug}/surface/arrows",
                 rr.Arrows3D(
@@ -411,10 +452,13 @@ def log_finger_frame(
                     radii=0.12,
                 ),
             )
-        else:
+        elif prev_had_arrows:
             rr.log(
                 f"sensor/{slug}/surface/arrows",
-                rr.Arrows3D(origins=np.zeros((0, 3)), vectors=np.zeros((0, 3))),
+                rr.Arrows3D(
+                    origins=np.zeros((0, 3), dtype=np.float32),
+                    vectors=np.zeros((0, 3), dtype=np.float32),
+                ),
             )
 
 
@@ -467,14 +511,7 @@ def _rerun_candidate_dirs(
                 base_dirs.append(sub_dir)
                 base_dirs.append(sub_dir.resolve())
 
-    candidate_dirs: List[Path] = []
-    for d in base_dirs:
-        candidate_dirs.append(d)
-        for sub in ("Scripts", "bin"):
-            sub_dir = d / sub
-            if sub_dir.is_dir():
-                candidate_dirs.append(sub_dir)
-
+    cli_dirs: List[Path] = []
     if use_rerun_cli:
         try:
             import rerun_cli  # type: ignore[import-not-found]
@@ -483,12 +520,26 @@ def _rerun_candidate_dirs(
             if cli_file:
                 cli_dir = Path(cli_file).resolve().parent
                 if cli_dir.is_dir():
-                    candidate_dirs.append(cli_dir)
+                    cli_dirs.append(cli_dir)
                     macos_dir = cli_dir / "Rerun.app" / "Contents" / "MacOS"
                     if macos_dir.is_dir():
-                        candidate_dirs.append(macos_dir)
+                        cli_dirs.append(macos_dir)
         except Exception:
             pass
+
+    candidate_dirs: List[Path] = []
+    # On Windows, prefer the native Rust rerun_cli/rerun.exe binary ahead of pip's
+    # Scripts/rerun.exe wrapper shim (which can embed a stale build-host Python path).
+    if sys.platform == "win32" and cli_dirs:
+        candidate_dirs.extend(cli_dirs)
+    for d in base_dirs:
+        candidate_dirs.append(d)
+        for sub in ("Scripts", "bin"):
+            sub_dir = d / sub
+            if sub_dir.is_dir():
+                candidate_dirs.append(sub_dir)
+    if sys.platform != "win32" and cli_dirs:
+        candidate_dirs.extend(cli_dirs)
 
     deduped: List[Path] = []
     seen: set[str] = set()
@@ -555,13 +606,10 @@ def resolve_rerun_executable(
             return ov_path
 
     exe_names = _rerun_executable_names()
-    for d in _rerun_candidate_dirs(executable=executable, env=target_env, include_rerun_cli=False):
-        for name in exe_names:
-            cand = d / name
-            if _is_executable_file(cand):
-                return cand
 
-    if use_rerun_cli:
+    def _find_in_rerun_cli() -> Optional[Path]:
+        if not use_rerun_cli:
+            return None
         try:
             import rerun_cli  # type: ignore[import-not-found]
 
@@ -585,6 +633,25 @@ def resolve_rerun_executable(
                         return cand
         except Exception:
             pass
+        return None
+
+    # On Windows, prefer the native Rust rerun_cli/rerun.exe binary ahead of Scripts/rerun.exe
+    # so pip entry-point shims with hardcoded build-machine paths never shadow the real viewer.
+    if sys.platform == "win32":
+        cli_hit = _find_in_rerun_cli()
+        if cli_hit is not None:
+            return cli_hit
+
+    for d in _rerun_candidate_dirs(executable=executable, env=target_env, include_rerun_cli=False):
+        for name in exe_names:
+            cand = d / name
+            if _is_executable_file(cand):
+                return cand
+
+    if sys.platform != "win32":
+        cli_hit = _find_in_rerun_cli()
+        if cli_hit is not None:
+            return cli_hit
 
     path_str = target_env.get("PATH", "")
     for name in exe_names:
@@ -706,6 +773,338 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
                 rr.spawn(memory_limit=mem_limit, server_memory_limit=srv_limit)
             except TypeError:
                 rr.spawn()
+
+
+def _pick_local_tcp_port(preferred: int) -> int:
+    """Return ``preferred`` if free on 127.0.0.1, else an OS-assigned free local port."""
+    import socket
+
+    for port in (int(preferred), 0):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", port))
+                return int(s.getsockname()[1])
+        except OSError:
+            continue
+    return int(preferred)
+
+
+def _wait_tcp_ready(port: int, *, timeout_s: float = 10.0) -> bool:
+    import socket
+
+    deadline = time.monotonic() + float(timeout_s)
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.15):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def _process_rss_mib(pid: int) -> Optional[float]:
+    """Return process working-set RSS in MiB (Win32 ctypes first, optional psutil fallback)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            PROCESS_VM_READ = 0x0010
+            h = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, int(pid)
+            )
+            if h:
+                try:
+                    pmc = _PMC()
+                    pmc.cb = ctypes.sizeof(_PMC)
+                    if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                        return float(pmc.WorkingSetSize) / float(1024 * 1024)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            pass
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        return float(psutil.Process(int(pid)).memory_info().rss) / float(1024 * 1024)
+    except Exception:
+        return None
+
+
+def _system_available_ram_mib() -> Optional[float]:
+    """Return available physical RAM in MiB (Win32 GlobalMemoryStatusEx or psutil)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return float(stat.ullAvailPhys) / float(1024 * 1024)
+        except Exception:
+            pass
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        return float(psutil.virtual_memory().available) / float(1024 * 1024)
+    except Exception:
+        return None
+
+
+class WindowsRerunViewerSupervisor:
+    """Decoupled Rerun relay + self-healing DX12 viewer supervisor for 8 GB Windows laptops.
+
+    On Intel UHD Graphics 620 (e.g. 2021 driver 30.0.100.9805 on 8 GB Windows 11),
+    DX12 command-list memory in ``rerun.exe`` can steadily climb while OpenGL deadlocks
+    and Vulkan is unavailable. Running a tiny headless relay (~15 MB, zero GPU) decoupled
+    from the DX12 GUI viewer lets this supervisor:
+      1. Survive unexpected viewer OOM crashes (non-zero exit code like 102) by
+         respawning ONLY ``rerun.exe`` without killing ``worker_mode`` or losing
+         calibration / active batch state.
+      2. Proactively recycle ``rerun.exe`` when its RSS crosses a safe threshold
+         (or system free RAM runs low) ONLY while the worker is idle between pinches.
+      3. Respect a clean user window close (exit code 0) as a normal app exit.
+    """
+
+    def __init__(
+        self,
+        rerun_exe: Path,
+        *,
+        relay_port: Optional[int] = None,
+        viewer_port: Optional[int] = None,
+        renderer: str = "dx12",
+        viewer_memory_limit: str = "150MiB",
+        viewer_server_memory_limit: str = "32MiB",
+        relay_memory_limit: str = "8MiB",
+        soft_rss_limit_mib: float = 1200.0,
+        hard_rss_limit_mib: float = 1800.0,
+        min_free_ram_mib: float = 750.0,
+        min_uptime_before_soft_recycle_s: float = 90.0,
+        poll_interval_s: float = 3.0,
+        is_busy: Optional[Callable[[], bool]] = None,
+        on_viewer_restarted: Optional[Callable[[str], None]] = None,
+        popen_fn: Optional[Callable[..., Any]] = None,
+        rss_fn: Optional[Callable[[int], Optional[float]]] = None,
+        avail_ram_fn: Optional[Callable[[], Optional[float]]] = None,
+        wait_ready_fn: Optional[Callable[[int, float], bool]] = None,
+    ) -> None:
+        import subprocess
+        import threading
+
+        self.rerun_exe = Path(rerun_exe)
+        self.relay_port = _pick_local_tcp_port(9876) if relay_port is None else int(relay_port)
+        self.viewer_port = _pick_local_tcp_port(9877 if self.relay_port != 9877 else 9878) if viewer_port is None else int(viewer_port)
+        self.renderer = str(renderer or "dx12")
+        self.viewer_memory_limit = str(viewer_memory_limit)
+        self.viewer_server_memory_limit = str(viewer_server_memory_limit)
+        self.relay_memory_limit = str(relay_memory_limit)
+        self.soft_rss_limit_mib = float(soft_rss_limit_mib)
+        self.hard_rss_limit_mib = float(hard_rss_limit_mib)
+        self.min_free_ram_mib = float(min_free_ram_mib)
+        self.min_uptime_before_soft_recycle_s = float(min_uptime_before_soft_recycle_s)
+        self.poll_interval_s = max(0.05, float(poll_interval_s))
+        self._is_busy = is_busy or (lambda: False)
+        self._on_viewer_restarted = on_viewer_restarted
+        self._popen = popen_fn or subprocess.Popen
+        self._rss_fn = rss_fn or _process_rss_mib
+        self._avail_ram_fn = avail_ram_fn or _system_available_ram_mib
+        self._wait_ready_fn = wait_ready_fn or (lambda port, timeout_s: _wait_tcp_ready(port, timeout_s=timeout_s))
+
+        self.relay_proc: Any = None
+        self.viewer_proc: Any = None
+        self.viewer_started_at: float = 0.0
+        self.restart_count: int = 0
+        self.recycle_count: int = 0
+        self.user_closed: bool = False
+        self._closing = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+
+    @property
+    def relay_url(self) -> str:
+        return f"rerun+http://127.0.0.1:{self.relay_port}/relay"
+
+    @property
+    def viewer_url(self) -> str:
+        return f"rerun+http://127.0.0.1:{self.viewer_port}/proxy"
+
+    def relay_cmd(self) -> List[str]:
+        return [
+            str(self.rerun_exe),
+            "--serve-relay",
+            f"--port={self.relay_port}",
+            f"--server-memory-limit={self.relay_memory_limit}",
+        ]
+
+    def viewer_cmd(self) -> List[str]:
+        return [
+            str(self.rerun_exe),
+            "--connect",
+            self.relay_url,
+            f"--port={self.viewer_port}",
+            f"--memory-limit={self.viewer_memory_limit}",
+            f"--server-memory-limit={self.viewer_server_memory_limit}",
+            f"--renderer={self.renderer}",
+        ]
+
+    def _spawn_proc(self, cmd: List[str], *, hidden: bool = False) -> Any:
+        import subprocess
+
+        kw: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if hidden and sys.platform == "win32":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return self._popen(cmd, **kw)
+
+    @staticmethod
+    def _terminate_proc(proc: Any, *, timeout_s: float = 3.0) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                return
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout_s)
+            except Exception:
+                proc.kill()
+        except Exception:
+            pass
+
+    def start(self, rr, app_id: str) -> bool:
+        """Start headless relay, connect SDK, launch DX12 viewer, and start watchdog."""
+        import threading
+
+        self.relay_proc = self._spawn_proc(self.relay_cmd(), hidden=True)
+        if not self._wait_ready_fn(self.relay_port, 10.0):
+            self.close()
+            return False
+        rr.init(app_id, spawn=False)
+        rr.connect_grpc(self.relay_url)
+        self._launch_viewer()
+        self._thread = threading.Thread(
+            target=self._watch_loop, name="paxini-rerun-supervisor", daemon=True
+        )
+        self._thread.start()
+        return True
+
+    def _launch_viewer(self) -> None:
+        self.viewer_proc = self._spawn_proc(self.viewer_cmd(), hidden=False)
+        self.viewer_started_at = time.monotonic()
+        self._wait_ready_fn(self.viewer_port, 6.0)
+
+    def should_recycle_viewer(self, *, now: Optional[float] = None) -> Optional[str]:
+        """Return recycle reason string when viewer should be proactively recycled, else None."""
+        proc = self.viewer_proc
+        if proc is None or proc.poll() is not None:
+            return None
+        t_now = time.monotonic() if now is None else float(now)
+        uptime = max(0.0, t_now - self.viewer_started_at)
+        pid = getattr(proc, "pid", None)
+        rss = self._rss_fn(int(pid)) if pid else None
+        avail = self._avail_ram_fn()
+
+        if rss is not None and rss >= self.hard_rss_limit_mib:
+            return f"viewer_rss_hard({rss:.0f}MiB>={self.hard_rss_limit_mib:.0f}MiB)"
+        if avail is not None and avail <= self.min_free_ram_mib and uptime >= 30.0:
+            return f"low_system_ram({avail:.0f}MiB<={self.min_free_ram_mib:.0f}MiB)"
+        if rss is not None and rss >= self.soft_rss_limit_mib and uptime >= self.min_uptime_before_soft_recycle_s:
+            return f"viewer_rss_soft({rss:.0f}MiB>={self.soft_rss_limit_mib:.0f}MiB)"
+        return None
+
+    def step_once(self, *, now: Optional[float] = None) -> Optional[str]:
+        """Single synchronous supervisor tick (also directly unit-testable)."""
+        with self._lock:
+            if self._closing.is_set():
+                return None
+            proc = self.viewer_proc
+            if proc is None:
+                return None
+            rc = proc.poll()
+            if rc is not None:
+                if int(rc) == 0:
+                    self.user_closed = True
+                    return "user_closed"
+                # Unexpected viewer crash (e.g. DX12 OOM code 102) -> self-heal viewer only!
+                self.restart_count += 1
+                self._launch_viewer()
+                if self._on_viewer_restarted is not None:
+                    try:
+                        self._on_viewer_restarted(self.viewer_url)
+                    except Exception:
+                        pass
+                return f"restarted_after_crash(rc={rc})"
+
+            reason = self.should_recycle_viewer(now=now)
+            if reason is not None:
+                # Never interrupt an active pinch recording! Wait until idle between loaves.
+                try:
+                    busy = bool(self._is_busy())
+                except Exception:
+                    busy = False
+                if busy:
+                    return f"deferred_busy:{reason}"
+                self._terminate_proc(proc, timeout_s=3.0)
+                self.recycle_count += 1
+                self.restart_count += 1
+                self._launch_viewer()
+                if self._on_viewer_restarted is not None:
+                    try:
+                        self._on_viewer_restarted(self.viewer_url)
+                    except Exception:
+                        pass
+                return f"recycled:{reason}"
+            return None
+
+    def _watch_loop(self) -> None:
+        while not self._closing.wait(self.poll_interval_s):
+            event = self.step_once()
+            if event == "user_closed":
+                return
+            if event and (event.startswith("restarted_after_crash") or event.startswith("recycled:")):
+                print(
+                    f"[worker] Rerun viewer self-healed ({event}; restarts={self.restart_count}); "
+                    "calibration & recording session preserved.",
+                    flush=True,
+                )
+
+    def close(self) -> None:
+        self._closing.set()
+        with self._lock:
+            self._terminate_proc(self.viewer_proc, timeout_s=2.0)
+            self._terminate_proc(self.relay_proc, timeout_s=2.0)
+            self.viewer_proc = None
+            self.relay_proc = None
 
 
 def _init_rerun_session(
@@ -2246,12 +2645,23 @@ def _pil_available() -> bool:
     return True
 
 
+def _image_entity(rr, img: np.ndarray, *, compress_jpeg: bool = True, jpeg_quality: int = 85):
+    """Build a Rerun Image entity, JPEG-compressing when supported (1.1 MB RGB -> ~25 KB)."""
+    ent = rr.Image(img)
+    if compress_jpeg and hasattr(ent, "compress"):
+        try:
+            return ent.compress(jpeg_quality=int(jpeg_quality))
+        except Exception:
+            return ent
+    return ent
+
+
 def log_worker_hud(rr, s: WorkerHudSnapshot, *, banner: bool = True, admin_diagnostics: bool = False) -> None:
     """Log the Worker Mode HUD (Markdown panels + optional banner image + admin-only diagnostics)."""
     rr.log("worker/instruction", rr.TextDocument(format_worker_instruction_markdown(s), media_type="text/markdown"))
     rr.log("worker/status", rr.TextDocument(format_worker_status_markdown(s), media_type="text/markdown"))
     if banner:
-        rr.log("worker/banner", rr.Image(render_worker_banner(s)))
+        rr.log("worker/banner", _image_entity(rr, render_worker_banner(s)))
     if admin_diagnostics:
         rr.log("admin/diagnostics", rr.TextDocument(format_worker_admin_markdown(s), media_type="text/markdown"))
 
@@ -2264,7 +2674,8 @@ class WorkerRerunHud:
     """Owns the Worker Mode blueprint, HUD logging, and optional clickable Rerun control tiles."""
 
     def __init__(self, rr, *, lang: str = "en", admin_diagnostics: bool = False,
-                 controls: bool = True, banner: bool = True, lite_2d: bool = False) -> None:
+                 controls: bool = True, banner: bool = True, lite_2d: bool = False,
+                 low_ram: bool = False, supervised: bool = False) -> None:
         import threading
         from queue import SimpleQueue
 
@@ -2272,10 +2683,13 @@ class WorkerRerunHud:
         self.lang = lang
         self.admin = bool(admin_diagnostics)
         self.lite_2d = bool(lite_2d)
+        self.low_ram = bool(low_ram)
+        self.supervised = bool(supervised)
         self.show_diagnostics = False
         self.banner = bool(banner) and _pil_available()
         self.controls_enabled = bool(controls) and self.banner and hasattr(rr, "Viewer")
         self.specs: List[Tuple[str, str]] = []
+        self._coords_by_name: Dict[str, np.ndarray] = {}
         self._last_text: Optional[Tuple[str, str, str]] = None
         self._last_banner_key: Optional[Tuple[object, ...]] = None
         self._last_controls_key: Optional[Tuple[object, ...]] = None
@@ -2284,8 +2698,10 @@ class WorkerRerunHud:
         self._events: "SimpleQueue[str]" = SimpleQueue()
         self._closing = threading.Event()
         self._viewer = None
+        self._viewer_url = ""
         self.language_selection = False
         self.expected_fingers: Tuple[str, ...] = ()
+        self._dome_state_cache: Dict[str, Any] = {}
 
     # ---- layout -----------------------------------------------------------
     def control_keys(self) -> Tuple[str, ...]:
@@ -2334,6 +2750,8 @@ class WorkerRerunHud:
     ) -> None:
         rr = self.rr
         self.specs = list(specs)
+        self._coords_by_name = dict(coords_by_name or {})
+        self._dome_state_cache.clear()
         if expected is not None:
             self.expected_fingers = tuple(str(f) for f in expected)
         palette = [(68, 206, 188), (245, 180, 72), (120, 175, 255), (242, 102, 102)]
@@ -2345,13 +2763,32 @@ class WorkerRerunHud:
                 rr.log(f"signals/shear/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.6), static=True)
                 rr.log(f"signals/area/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.6), static=True)
             if (not self.lite_2d) and coords_by_name and name in coords_by_name:
-                coords = coords_by_name[name]
+                coords = np.asarray(coords_by_name[name], dtype=np.float32)
                 rr.log(
                     f"sensor/{slug}/surface/shell",
                     rr.Points3D(positions=coords, colors=[(34, 72, 78)] * len(coords), radii=0.22),
                     static=True,
                 )
+                if hasattr(rr.Points3D, "from_fields"):
+                    rr.log(
+                        f"sensor/{slug}/surface/taxels",
+                        rr.Points3D(positions=coords),
+                        static=True,
+                    )
         self.send_blueprint()
+
+    def on_viewer_restarted(self, viewer_url: Optional[str] = None) -> None:
+        """Re-sync blueprint, static 3D dome shells, and HUD state after a supervised viewer restart."""
+        if viewer_url:
+            self._viewer_url = viewer_url
+        self._last_text = None
+        self._last_banner_key = None
+        self._last_controls_key = None
+        self._dome_state_cache.clear()
+        if self.specs:
+            self.set_fingers(self.specs, self._coords_by_name)
+        else:
+            self.send_blueprint()
 
     def set_language(self, lang: str) -> None:
         if lang != self.lang:
@@ -2386,7 +2823,8 @@ class WorkerRerunHud:
                    s.feedback_kind, s.feedback_key, tuple(sorted(s.feedback_kwargs.items())), s.guidance_key,
                    tuple(sorted(s.guidance_kwargs.items())), s.alerts)
             if key != self._last_banner_key:
-                rr.log("worker/banner", rr.Image(render_worker_banner(s)), static=True)
+                bw, bh = (1200, 176) if self.low_ram else (1600, 230)
+                rr.log("worker/banner", _image_entity(rr, render_worker_banner(s, width=bw, height=bh)), static=True)
                 self._last_banner_key = key
         if self.controls_enabled:
             ckey = (s.lang, s.paused, s.language_selection)
@@ -2420,7 +2858,7 @@ class WorkerRerunHud:
             rr.log(prev, rr.Clear.flat(), static=True)
         self._token += 1
         path = f"worker/controls/{key}/{self._token}"
-        rr.log(path, rr.Image(render_worker_control_tile(label, primary=primary)), static=True)
+        rr.log(path, _image_entity(rr, render_worker_control_tile(label, primary=primary), jpeg_quality=90), static=True)
         self._buttons[key] = path
 
     # ---- control input (viewer selection; never blocks the 91 Hz sensor loop) ---
@@ -2441,8 +2879,8 @@ class WorkerRerunHud:
     def _listen(self) -> None:
         previous = ""
         misses = 0
-        url = getattr(self, "_viewer_url", "")
         while not self._closing.wait(0.1):
+            url = getattr(self, "_viewer_url", "")
             try:
                 items = self._viewer.get_selection().items
                 misses = 0
@@ -2461,7 +2899,9 @@ class WorkerRerunHud:
                     except Exception:
                         pass
                 misses += 1
-                if misses >= 4:
+                # In supervised mode, the viewer supervisor handles crash/recycle vs clean user close,
+                # so transient RPC drops during viewer restart must NEVER kill worker_mode.
+                if (not self.supervised) and misses >= 4:
                     if not self._closing.is_set():
                         self._events.put("quit")
                     return

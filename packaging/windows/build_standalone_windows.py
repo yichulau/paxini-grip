@@ -361,6 +361,13 @@ def _slim_windows_runtime(rt: Path) -> None:
             ):
                 p.unlink(missing_ok=True)
 
+    # Remove pip's Scripts/rerun.exe wrapper shim when the native Rust rerun_cli/rerun.exe
+    # binary is present; pip entry-point .exe wrappers hardcode the build-runner Python path.
+    native_rerun = sp / "rerun_cli" / "rerun.exe"
+    scripts_rerun = rt / "Scripts" / "rerun.exe"
+    if native_rerun.is_file() and scripts_rerun.is_file():
+        scripts_rerun.unlink(missing_ok=True)
+
     for p in list(rt.rglob("__pycache__")):
         shutil.rmtree(p, ignore_errors=True)
     for ext in ("*.pyc", "*.pyo"):
