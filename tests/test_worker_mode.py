@@ -248,6 +248,12 @@ def test_confirm_pause_language_and_next_task_actions(tmp_path: Path):
     rig.c.handle_action("language", now=rig.t)
     assert rig.c.lang == "ms" and rig.c.hud_snapshot().lang == "ms"
 
+    # Pressing next_task while BG-1 is incomplete resumes BG-1; once BG-1 completes, next_task advances to BR-1.
+    rig.c.handle_action("next_task", now=rig.t)
+    assert rig.session.active_task.batch_id == "BG-1"
+    rig.idle(2.0)
+    rig.pinch()
+    assert rig.session.progress().complete is True
     rig.c.handle_action("next_task", now=rig.t)
     assert rig.session.active_task.batch_id == "BR-1"
 

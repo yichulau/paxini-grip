@@ -2205,6 +2205,12 @@ def format_worker_instruction_markdown(s: WorkerHudSnapshot) -> str:
         return "\n\n".join(lines)
     badge = WORKER_INSTRUCTION_BADGES.get(s.instruction_kind, "🔵")
     lines = [f"# {badge} {t(s.instruction_key, s.lang, **s.instruction_kwargs)}"]
+    if s.product_name:
+        cond_txt = t("condition_" + s.verified_condition, s.lang) if s.verified_condition else ""
+        task_banner = f"🍞 **{s.product_name}**" + (f" · {cond_txt}" if cond_txt else "")
+        if s.task_target > 0:
+            task_banner += f" ({s.task_done}/{s.task_target})"
+        lines.append(f"## {task_banner}")
     if s.feedback_key:
         fb = WORKER_FEEDBACK_BADGES.get(s.feedback_kind, "")
         lines.append(f"## {fb} {t(s.feedback_key, s.lang, **s.feedback_kwargs)}".rstrip())
