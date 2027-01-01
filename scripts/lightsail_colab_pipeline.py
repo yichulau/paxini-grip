@@ -537,25 +537,56 @@ class ColabMCPClient:
 
 
 def fetch_hf_dataset_state(repo_id: str) -> Dict[str, Any]:
-    """Fetch frozen 40-char HF revision + shift zip list via lightweight metadata API."""
+    """Fetch frozen 40-char HF revision + per-ZIP content digests via lightweight metadata API."""
     from huggingface_hub import HfApi
 
     api = HfApi()
-    info = api.dataset_info(repo_id=repo_id, files_metadata=False)
+    info = api.dataset_info(repo_id=repo_id, files_metadata=True)
     sha = str(getattr(info, "sha", "") or "").strip()
     siblings = getattr(info, "siblings", None) or []
-    zips = sorted(
-        str(getattr(s, "rfilename", "") or "")
-        for s in siblings
-        if str(getattr(s, "rfilename", "") or "").startswith("shifts/")
-        and str(getattr(s, "rfilename", "") or "").endswith(".zip")
-    )
+    zip_digests: Dict[str, str] = {}
+    for s in siblings:
+        rf = str(getattr(s, "rfilename", "") or "")
+        if not (rf.startswith("shifts/") and rf.endswith(".zip")):
+            continue
+        lfs = getattr(s, "lfs", None)
+        lfs_sha = ""
+        if isinstance(lfs, Mapping):
+            lfs_sha = str(lfs.get("sha256") or "")
+        elif lfs is not None:
+            lfs_sha = str(getattr(lfs, "sha256", "") or "")
+        blob_id = str(getattr(s, "blob_id", "") or "")
+        size = int(getattr(s, "size", 0) or 0)
+        zip_digests[rf] = f"{lfs_sha or blob_id}:{size}"
+    zips = sorted(zip_digests.keys())
     return {
         "repo_id": repo_id,
         "hf_revision": sha,
         "zip_count": len(zips),
         "latest_zip": zips[-1] if zips else "",
+        "zip_digests": zip_digests,
     }
+
+
+def diff_hf_zip_changes(
+    current_digests: Mapping[str, str],
+    previous_digests: Mapping[str, str],
+    *,
+    current_zip_count: int,
+    previous_zip_count: int,
+) -> Tuple[List[str], List[str]]:
+    """Return `(added_zips, updated_zips)` between two HF dataset states."""
+    if not previous_digests:
+        # Backward-compat fallback when upgrading from state JSON without zip_digests
+        n_new = max(0, int(current_zip_count) - int(previous_zip_count))
+        return ([f"<new_zip_{i}>" for i in range(n_new)], [])
+    added = sorted(k for k in current_digests if k not in previous_digests)
+    updated = sorted(
+        k
+        for k in current_digests
+        if k in previous_digests and str(current_digests[k]) != str(previous_digests[k])
+    )
+    return added, updated
 
 
 def evaluate_champion_gate(
@@ -765,9 +796,16 @@ def run_pipeline_tick(args: argparse.Namespace) -> int:
     hf = fetch_hf_dataset_state(args.hf_dataset)
     hf_rev = str(hf["hf_revision"])
     zip_count = int(hf["zip_count"])
+    cur_digests: Dict[str, str] = dict(hf.get("zip_digests") or {})
     prev_rev = str(state.get("last_trained_hf_revision") or "")
     prev_zips = int(state.get("last_trained_zip_count") or 0)
-    new_zips = max(0, zip_count - prev_zips)
+    prev_digests: Dict[str, str] = dict(state.get("last_trained_zip_digests") or {})
+    added_zips, updated_zips = diff_hf_zip_changes(
+        cur_digests,
+        prev_digests,
+        current_zip_count=zip_count,
+        previous_zip_count=prev_zips,
+    )
 
     if not args.force:
         if hf_rev == prev_rev:
@@ -775,16 +813,28 @@ def run_pipeline_tick(args: argparse.Namespace) -> int:
             state["status"] = "idle_no_new_hf_commit"
             state["latest_hf_revision"] = hf_rev
             state["latest_zip_count"] = zip_count
+            if cur_digests and not state.get("last_trained_zip_digests"):
+                state["last_trained_zip_digests"] = cur_digests
             _atomic_write_json(state_path, state)
             print(f"[colab-pipeline] status=idle rev={hf_rev[:8]} zips={zip_count}")
             return 0
-        if prev_rev and new_zips < int(args.min_new_zips):
+        # Trigger when >= min_new_zips newly added ZIPs OR >= min_updated_zips modified existing ZIPs
+        min_upd = max(1, int(getattr(args, "min_updated_zips", 1)))
+        enough_added = len(added_zips) >= int(args.min_new_zips)
+        enough_updated = len(updated_zips) >= min_upd
+        if prev_rev and not (enough_added or enough_updated):
             state["last_checked_at"] = _utc_now_iso()
-            state["status"] = f"waiting_min_new_zips:{new_zips}<{args.min_new_zips}"
+            state["status"] = (
+                f"waiting_changes:added={len(added_zips)}/{args.min_new_zips},"
+                f"updated={len(updated_zips)}/{min_upd}"
+            )
             state["latest_hf_revision"] = hf_rev
             state["latest_zip_count"] = zip_count
             _atomic_write_json(state_path, state)
-            print(f"[colab-pipeline] status=waiting new_zips={new_zips}/{args.min_new_zips} rev={hf_rev[:8]}")
+            print(
+                f"[colab-pipeline] status=waiting added={len(added_zips)}/{args.min_new_zips} "
+                f"updated={len(updated_zips)}/{min_upd} rev={hf_rev[:8]}"
+            )
             return 0
 
     if not oauth_path.exists():
@@ -847,6 +897,22 @@ def run_pipeline_tick(args: argparse.Namespace) -> int:
         cand_npz = client.download_file(rt_info, "content/out/candidate.npz", run_dir / "candidate.npz")
         cand_meta_p = client.download_file(rt_info, "content/out/candidate_meta.json", run_dir / "candidate_meta.json")
         report_p = client.download_file(rt_info, "content/out/report.json", run_dir / "report.json")
+    except Exception as run_exc:
+        # Failed-job recovery: NEVER advance last_trained_hf_revision or zip_digests so the next
+        # scheduled timer tick automatically retries cleanly after runtime teardown.
+        state.update(
+            {
+                "last_checked_at": _utc_now_iso(),
+                "last_failed_at": _utc_now_iso(),
+                "last_error": f"{type(run_exc).__name__}: {run_exc}",
+                "consecutive_failures": int(state.get("consecutive_failures") or 0) + 1,
+                "latest_hf_revision": hf_rev,
+                "latest_zip_count": zip_count,
+                "status": "failed_will_retry",
+            }
+        )
+        _atomic_write_json(state_path, state)
+        raise
     finally:
         if rt_name:
             try:
@@ -877,10 +943,13 @@ def run_pipeline_tick(args: argparse.Namespace) -> int:
             "last_trained_at": _utc_now_iso(),
             "last_trained_hf_revision": hf_rev,
             "last_trained_zip_count": zip_count,
+            "last_trained_zip_digests": cur_digests,
             "latest_hf_revision": hf_rev,
             "latest_zip_count": zip_count,
             "last_run_id": run_id,
             "last_gpu_spec": spec,
+            "last_error": None,
+            "consecutive_failures": 0,
             "beat_champion": bool(beat),
             "gate_reasons": reasons,
             "publish": pub_info,
@@ -915,6 +984,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--swa-start", type=int, default=110)
     p.add_argument("--exclude-dates", default=DEFAULT_EXCLUDE_DATES)
     p.add_argument("--min-new-zips", type=int, default=3)
+    p.add_argument(
+        "--min-updated-zips",
+        type=int,
+        default=1,
+        help="Trigger immediately when at least this many existing shift ZIPs are modified in-place.",
+    )
     p.add_argument("--worker-compatibility-confirmation", type=Path, default=None)
     p.add_argument("--force", action="store_true", help="Run Colab GPU training even if HF revision is unchanged.")
     p.add_argument("--dry-run", action="store_true", help="Train & evaluate on Colab, but do not push git branch/PR.")

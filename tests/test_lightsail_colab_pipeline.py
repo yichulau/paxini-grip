@@ -317,3 +317,117 @@ def test_colab_mcp_client_reattaches_on_300s_chunked_encoding_error(tmp_path: Pa
     assert sess.posts[0]["json"]["params"]["arguments"]["executionId"] == sess.posts[1]["json"]["params"]["arguments"]["executionId"]
 
 
+def test_updated_existing_zip_and_three_new_zip_trigger_and_failed_job_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    state_p = tmp_path / "state.json"
+    oauth_p = tmp_path / "oauth.json"
+    oauth_p.write_text(
+        json.dumps(
+            {
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+                "access_token": "tok",
+                "expires_at": 9999999999,
+            }
+        ),
+        encoding="utf-8",
+    )
+    base_digests = {f"shifts/2027-01-01/s{i}.zip": f"sha{i}:100" for i in range(10)}
+    state_p.write_text(
+        json.dumps(
+            {
+                "last_trained_hf_revision": "1" * 40,
+                "last_trained_zip_count": 10,
+                "last_trained_zip_digests": base_digests,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) Only 2 new ZIPs (<3) and 0 updated -> waiting
+    d_two = dict(base_digests)
+    d_two["shifts/2027-01-02/n1.zip"] = "shan1:100"
+    d_two["shifts/2027-01-02/n2.zip"] = "shan2:100"
+    monkeypatch.setattr(
+        lcp,
+        "fetch_hf_dataset_state",
+        lambda _r: {
+            "repo_id": _r,
+            "hf_revision": "2" * 40,
+            "zip_count": len(d_two),
+            "latest_zip": "shifts/2027-01-02/n2.zip",
+            "zip_digests": d_two,
+        },
+    )
+    args = lcp.build_parser().parse_args(
+        [
+            "--oauth-path",
+            str(oauth_p),
+            "--state-path",
+            str(state_p),
+            "--runs-dir",
+            str(tmp_path / "runs"),
+            "--repo-dir",
+            str(tmp_path),
+            "--min-new-zips",
+            "3",
+        ]
+    )
+    assert lcp.run_pipeline_tick(args) == 0
+    st = json.loads(state_p.read_text(encoding="utf-8"))
+    assert st["status"] == "waiting_changes:added=2/3,updated=0/1"
+
+    # 2) 1 EXISTING ZIP updated in-place (same zip_count=10!) -> triggers GPU + failed-job recovery test
+    d_upd = dict(base_digests)
+    d_upd["shifts/2027-01-01/s0.zip"] = "sha0_UPDATED:250"
+    monkeypatch.setattr(
+        lcp,
+        "fetch_hf_dataset_state",
+        lambda _r: {
+            "repo_id": _r,
+            "hf_revision": "3" * 40,
+            "zip_count": len(d_upd),
+            "latest_zip": "shifts/2027-01-01/s9.zip",
+            "zip_digests": d_upd,
+        },
+    )
+
+    deleted_rts: List[str] = []
+
+    class _BoomClient:
+        def __init__(self, **_kw):
+            pass
+
+        def initialize(self):
+            return {}
+
+        def pick_gpu_spec(self, _pref):
+            return {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
+
+        def create_runtime(self, _spec):
+            return {"name": "runtimes/r-boom"}
+
+        def create_session(self, _rt):
+            return "runtimes/r-boom/sessions/s-1"
+
+        def execute_code(self, _s, _c):
+            raise RuntimeError("simulated_colab_crash")
+
+        def delete_runtime(self, rt_name):
+            deleted_rts.append(rt_name)
+
+    monkeypatch.setattr(lcp, "ColabMCPClient", _BoomClient)
+    with pytest.raises(RuntimeError, match="simulated_colab_crash"):
+        lcp.run_pipeline_tick(args)
+
+    # Runtime MUST be deleted in finally, and last_trained_hf_revision MUST NOT advance so next tick retries!
+    assert deleted_rts == ["runtimes/r-boom"]
+    st_fail = json.loads(state_p.read_text(encoding="utf-8"))
+    assert st_fail["status"] == "failed_will_retry"
+    assert st_fail["consecutive_failures"] == 1
+    assert st_fail["last_trained_hf_revision"] == "1" * 40
+
+
+
