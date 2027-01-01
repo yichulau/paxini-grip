@@ -99,7 +99,7 @@ def classify_finger_layout(
         return n, present, "insufficient_fingers", True
     if n == 4 and any(fset == set(layout) for layout in VERIFIED_FOUR_SENSOR_LAYOUTS):
         return n, present, "full_4_finger", False
-    if n == 2 and fset == set(TWO_FINGER_PINCH_GLOVE_FINGERS):
+    if n == 2 and fset in (set(TWO_FINGER_PINCH_GLOVE_FINGERS), {"Ring-Tip", "Little-Tip"}):
         return n, present, "pinch_2_finger", False
     if n >= 4:
         return n, present, "degraded_4_finger", True

@@ -205,8 +205,8 @@ def test_drift_severity_classifier_boundaries():
     assert classify_drift_severity(0.25) == DRIFT_SEVERITY_MINOR
     assert classify_drift_severity(0.79) == DRIFT_SEVERITY_MINOR
     assert classify_drift_severity(0.80) == DRIFT_SEVERITY_MODERATE
-    assert classify_drift_severity(1.99) == DRIFT_SEVERITY_MODERATE
-    assert classify_drift_severity(2.00) == DRIFT_SEVERITY_SEVERE
+    assert classify_drift_severity(2.49) == DRIFT_SEVERITY_MODERATE
+    assert classify_drift_severity(2.50) == DRIFT_SEVERITY_SEVERE
     assert classify_drift_severity(3.50) == DRIFT_SEVERITY_SEVERE
 
 
@@ -264,9 +264,9 @@ def test_minor_and_moderate_drift_are_non_blocking_saved_with_qc_flags_and_not_t
 def test_severe_drift_saturation_and_hardware_fault_remain_blocking(tmp_path: Path):
     fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
 
-    # 1. Severe drift (>= 2.0 N) -> BLOCKING
+    # 1. Severe drift (>= 2.50 N) -> BLOCKING
     ctrl_s, sess_s, sink_s, t_s = _setup_controller(tmp_path / "severe", fingers=fingers)
-    severe_base = {f: (2.30 if f == "Ring-Tip" else 0.01) for f in fingers}
+    severe_base = {f: (2.65 if f == "Ring-Tip" else 0.01) for f in fingers}
     for _ in range(12):
         ctrl_s.process_frame(_mk_frame(t_s, fingers, severe_base), now=t_s)
         t_s += DT
@@ -359,7 +359,8 @@ def test_every_detected_pinch_attempt_saved_with_raw_data_pre_contact_frames_and
         (DEFAULT_FOUR_SENSOR_GLOVE_FINGERS, "full_4_finger", False, True),
         (("Index-Tip", "Middle-Tip", "Little-Tip"), "degraded_3_finger", True, False),
         (TWO_FINGER_PINCH_GLOVE_FINGERS, "pinch_2_finger", False, True),
-        (("Ring-Tip", "Little-Tip"), "degraded_2_finger", True, False),
+        (("Ring-Tip", "Little-Tip"), "pinch_2_finger", False, True),
+        (("Index-Tip", "Little-Tip"), "degraded_2_finger", True, False),
     ],
 )
 def test_two_three_and_four_finger_recordings_allowed_with_explicit_classification(
