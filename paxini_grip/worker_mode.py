@@ -4210,7 +4210,9 @@ def run_worker_mode(
         _connect_or_spawn_rerun,
         _import_rerun,
         compute_contact_metrics,
+        compute_dome_normals,
         detect_low_ram_windows,
+        log_finger_frame,
         resolve_surface_coords,
     )
     from .tactile_mapper import _open_boards, detect_paxini_ports
@@ -4457,6 +4459,7 @@ def run_worker_mode(
         supervisor.save_active_state()
 
     coords_by_name: Dict[str, np.ndarray] = {}
+    normals_by_name: Dict[str, np.ndarray] = {}
     n_pts_by_name: Dict[str, int] = {}
 
     controller = WorkerModeController(
@@ -4542,22 +4545,24 @@ def run_worker_mode(
         sync_thread.start()
 
     rr, _ = _import_rerun()
-    lite_2d = detect_low_ram_windows()
-    viz_hz = 12.0 if (sys.platform == "win32" or lite_2d) else 45.0
+    low_ram_win = detect_low_ram_windows()
+    lite_2d = os.environ.get("PAXINI_LITE_UI", "").strip().lower() in ("1", "true", "yes", "on")
+    viz_hz = 12.0 if (sys.platform == "win32" or low_ram_win or lite_2d) else 45.0
     _connect_or_spawn_rerun(rr, WORKER_RERUN_APP_ID, spawn=spawn, no_viewer=False)
     hud = WorkerRerunHud(
         rr,
         lang=controller.lang,
         admin_diagnostics=admin_diagnostics,
         controls=controls,
+        lite_2d=lite_2d,
     )
     hud.listen()
-    hud.set_fingers([], expected=resolved_expected_fingers or ())
+    hud.set_fingers([])
     keybuf = ScannerKeyBuffer()
     controller.announce()  # first spoken prompt (language selector or "connect your glove")
     if lite_2d:
         print(
-            f"[worker] Low-RAM 2D-lite Rerun UI active (<=9 GiB Windows host; viz={viz_hz:.0f} Hz, 91 Hz recording unaffected)",
+            f"[worker] 2D-lite Rerun UI active (PAXINI_LITE_UI=1; viz={viz_hz:.0f} Hz, 91 Hz recording unaffected)",
             flush=True,
         )
 
@@ -4666,9 +4671,12 @@ def run_worker_mode(
                             _close_workers()
                     if workers:
                         coords_by_name.clear()
+                        normals_by_name.clear()
                         for name, _ in finger_specs:
                             coords, _lbl = resolve_surface_coords(n_pts_by_name[name], sensor_part)
                             coords_by_name[name] = coords
+                            normals_by_name[name] = compute_dome_normals(coords)
+                        hud.set_fingers(finger_specs, coords_by_name)
                         # Wait up to ~1.5 s until each board delivers real frames (frame_seq > 0)
                         # and collect distinct snapshots only as frame_seq advances.
                         probe_frames, probe_seqs = _collect_distinct_probe_frames(target_count=3, wait_s=1.5)
@@ -4684,14 +4692,6 @@ def run_worker_mode(
                         if controller.pre_shift_blocked and controller.pre_shift_gate is not None:
                             print(f"[worker] PRE-SHIFT SENSOR GATE BLOCKED (EN): {controller.pre_shift_gate.message_en}", flush=True)
                             print(f"[worker] PRE-SHIFT SENSOR GATE BLOCKED (ID): {controller.pre_shift_gate.message_id}", flush=True)
-                        gate_expected = (
-                            controller.pre_shift_gate.expected_fingers
-                            if controller.pre_shift_gate is not None
-                            else resolved_expected_fingers
-                        )
-                        hud.set_fingers(
-                            finger_specs, coords_by_name, expected=gate_expected or (), n_pts_by_name=n_pts_by_name
-                        )
                         controller.diagnostics["ports"] = [w.port for w in workers]
                         controller.diagnostics["firmware"] = [w.firmware for w in workers]
                         had_connection = True
@@ -4705,8 +4705,7 @@ def run_worker_mode(
                     if failed:
                         controller._event(f"board stream error: {failed[0].error}")
                         _close_workers()
-                        lost = tuple(n for n, _ in finger_specs if n not in hud.expected_fingers)
-                        hud.set_fingers([], expected=hud.expected_fingers + lost)
+                        hud.set_fingers([])
                         controller.on_glove_disconnected(reconnecting=True, now=now)
                         next_connect_t = now + 1.0
                     else:
@@ -4738,21 +4737,24 @@ def run_worker_mode(
                                 )
                                 for name, slug in finger_specs:
                                     force = viz_forces.get(name, (0.0, 0.0, 0.0))
-                                    rr.log(f"signals/fz/{slug}", rr.Scalars(float(force[2])))
-                                    if admin_diagnostics:
-                                        pts = viz_taxels.get(name, [])
+                                    pts = viz_taxels.get(name, [])
+                                    if lite_2d:
+                                        rr.log(f"signals/fz/{slug}", rr.Scalars(float(force[2])))
+                                        if admin_diagnostics:
+                                            m = compute_contact_metrics(coords_by_name[name], force[0], force[1], force[2], pts, n_pts_by_name[name])
+                                            rr.log(f"signals/shear/{slug}", rr.Scalars(m["shear_n"]))
+                                            rr.log(f"signals/area/{slug}", rr.Scalars(m["area_mm2"]))
+                                    else:
                                         m = compute_contact_metrics(coords_by_name[name], force[0], force[1], force[2], pts, n_pts_by_name[name])
-                                        rr.log(f"signals/shear/{slug}", rr.Scalars(m["shear_n"]))
-                                        rr.log(f"signals/area/{slug}", rr.Scalars(m["area_mm2"]))
-                                hud.log_fingers(
-                                    viz_forces,
-                                    viz_taxels,
-                                    drift=reading.drift_fingers if reading is not None else (),
-                                    faults=tuple(frame.faulted_fingers)
-                                    + tuple(
-                                        n for n, h in (reading.sensor_health if reading is not None else {}).items() if not h.ok
-                                    ),
-                                )
+                                        log_finger_frame(
+                                            rr,
+                                            slug,
+                                            coords_by_name[name],
+                                            normals_by_name[name],
+                                            m,
+                                            pts,
+                                            show_arrows=True,
+                                        )
                             if now - rate_t0 >= 2.0:
                                 controller.diagnostics["frame_rate_hz"] = round(frames_seen / (now - rate_t0), 1)
                                 frames_seen, rate_t0 = 0, now
