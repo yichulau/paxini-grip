@@ -1724,6 +1724,8 @@ class WorkerHudSnapshot:
     today_rejected: int = 0
     sync_status: str = "disabled"
     sync_pending: int = 0
+    sync_last_ok_utc: str = ""
+    sync_last_error: str = ""
     paused: bool = False
     batch_complete: bool = False
     alerts: Tuple[str, ...] = ()
@@ -1841,8 +1843,24 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
     health_badges = {"healthy": "🟢", "degraded": "🟡", "fault": "🔴"}
     health_key = s.sensor_health_status if s.sensor_health_status in health_badges else "healthy"
     health = f"{health_badges[health_key]} {t('status_health_' + health_key, lang)}"
-    sync_txt = t("status_sync_" + s.sync_status, lang, count=s.sync_pending)
-    sync = f"{WORKER_SYNC_BADGES.get(s.sync_status, '⚪')} {sync_txt}"
+    if s.sync_status == "disabled" and s.sync_pending > 0:
+        sync_txt = t("status_sync_disabled_pending", lang, count=s.sync_pending)
+        sync_badge = "🟠"
+    elif s.sync_status == "error" and s.sync_pending > 0:
+        sync_txt = t("status_sync_error_pending", lang, count=s.sync_pending)
+        sync_badge = WORKER_SYNC_BADGES.get("error", "🔴")
+    else:
+        sync_txt = t("status_sync_" + s.sync_status, lang, count=s.sync_pending)
+        sync_badge = WORKER_SYNC_BADGES.get(s.sync_status, "⚪")
+    sync_parts = [f"{sync_badge} {sync_txt}"]
+    if s.sync_last_ok_utc:
+        raw_ts = str(s.sync_last_ok_utc).strip()
+        short_ts = raw_ts.replace("T", " ").replace("+00:00", " UTC")
+        sync_parts.append(f"{t('hud_sync_last_ok', lang)}: {short_ts}")
+    if s.sync_last_error and s.sync_status == "error":
+        clean_err = " ".join(str(s.sync_last_error).split())[:90]
+        sync_parts.append(f"{t('hud_sync_error_detail', lang)}: {clean_err}")
+    sync = " · ".join(sync_parts)
     cond = t("condition_" + s.verified_condition, lang) if s.verified_condition else none
     if s.batch_id:
         task = t("task_progress", lang, done=s.task_done, target=s.task_target)

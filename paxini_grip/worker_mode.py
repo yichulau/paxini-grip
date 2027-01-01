@@ -2732,6 +2732,8 @@ class WorkerModeController:
             today_rejected=prog.today_rejected,
             sync_status=self.sync.status,
             sync_pending=self.sync.pending,
+            sync_last_ok_utc=self.sync.last_ok_utc,
+            sync_last_error=self.sync.last_error,
             paused=self.phase == WorkerPhase.PAUSED,
             batch_complete=prog.complete,
             alerts=tuple(sorted(self.alerts)),
@@ -3295,6 +3297,19 @@ def _handle_shift_correction(
     return res
 
 
+# Trigger background cloud sync automatically after this many accepted samples
+# (in addition to startup, batch completion, periodic timer, and clean shutdown).
+SYNC_BATCH_FLUSH_EVERY = 5
+LEGACY_STALE_DATASET_REPO = "YiChuLau/paxini-factory-shifts"
+
+
+def _redact_sync_error(exc: BaseException, token: Optional[str] = None) -> str:
+    msg = f"{type(exc).__name__}: {exc}"
+    if token and len(token) >= 6:
+        msg = msg.replace(token, "[REDACTED]")
+    return msg
+
+
 def _flush_pending_sync_queue(
     *,
     sync_queue: PendingSyncQueue,
@@ -3357,8 +3372,21 @@ def _flush_pending_sync_queue(
                 synced_fingerprint=dir_fp or None,
             )
             sync.record_upload(q_pending, note=f"{q_kind} {q_shift}")
+            print(
+                f"[worker-sync] uploaded {q_kind} {q_shift} ({q_pending} pending cleared) -> {dataset_repo}",
+                flush=True,
+            )
         except Exception as exc:
+            redacted = _redact_sync_error(exc, token)
             sync.fail(exc)
+            if token and len(token) >= 6:
+                with sync._lock:
+                    sync.last_error = redacted
+            print(
+                f"[worker-sync] upload failed ({sync.status}) for {q_kind} {q_shift} -> "
+                f"{dataset_repo}: {redacted}",
+                flush=True,
+            )
             failed = True
             break
     if not failed:
@@ -3376,10 +3404,16 @@ def sync_worker_pending_shifts(
     push_negative_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Discover offline bread shifts AND isolated negatives under ``worker_home`` and flush ``sync_queue.json``."""
-    from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token
+    from .worker_lifecycle import (
+        WorkerPaths,
+        import_one_time_provisioning_file,
+        load_worker_config,
+        load_worker_secret_token,
+    )
 
     paths = WorkerPaths.resolve(worker_home)
     paths.ensure_dirs()
+    import_one_time_provisioning_file(paths)
     cfg = load_worker_config(paths)
     resolved_repo = (
         str(dataset_repo or "").strip()
@@ -3514,7 +3548,7 @@ def run_worker_mode(
     controls: bool = True,
     duration: Optional[float] = None,
     sensor_part: Optional[str] = None,
-    sync_interval_s: float = 600.0,
+    sync_interval_s: float = 120.0,
     pilot_collection: bool = True,
     disable_online_learning: bool = False,
     voice: bool = True,
@@ -3548,7 +3582,13 @@ def run_worker_mode(
     from .tactile_mapper import _open_boards, detect_paxini_ports
     from .worker_hardware import GloveConnectionSupervisor, HardwareAutoDetector
     from .language_prefs import resolve_worker_language, save_language_preference
-    from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token, run_worker_startup
+    from .worker_lifecycle import (
+        WorkerPaths,
+        import_one_time_provisioning_file,
+        load_worker_config,
+        load_worker_secret_token,
+        run_worker_startup,
+    )
 
     # Defense-in-depth: honor Collection-Only Pilot environment locks (e.g. from pilot_config.env)
     if os.environ.get("PAXINI_PILOT_COLLECTION_ONLY", "").strip().lower() in ("1", "true", "yes"):
@@ -3558,6 +3598,13 @@ def run_worker_mode(
 
     paths = WorkerPaths.resolve(worker_home)
     paths.ensure_dirs()
+    prov_import = import_one_time_provisioning_file(paths)
+    if prov_import.get("imported"):
+        print(
+            f"[worker] Imported one-time provisioning for {prov_import.get('device_id')} "
+            f"-> {prov_import.get('hf_dataset_repo')} (deleted_source={prov_import.get('deleted_source')})",
+            flush=True,
+        )
     cfg = load_worker_config(paths)
     lang_resolution = resolve_worker_language(
         cli_language=lang,
@@ -3703,16 +3750,27 @@ def run_worker_mode(
 
     token = None
     dataset_repo = cfg.hf_dataset_repo if cfg else ""
+    if dataset_repo.strip().lower() == LEGACY_STALE_DATASET_REPO.lower():
+        print(
+            f"[worker] WARNING: worker_config.json still points to retired repo {dataset_repo!r}. "
+            "Re-provision with --dataset-repo YiChuLau/paxini-paper-bag-tactile-91hz or drop paxini_provision.json.",
+            flush=True,
+        )
     if dataset_repo and not no_sync:
         try:
             token = load_worker_secret_token(paths, config=cfg)
         except Exception:
             token = None
     sync_enabled = bool(dataset_repo) and bool(token) and not no_sync
-    if dataset_repo and not no_sync and not token:
+    if not no_sync and not sync_enabled:
+        reason_detail = (
+            f"no HF write token provisioned for {dataset_repo}"
+            if dataset_repo
+            else "no hf_dataset_repo configured in worker_config.json"
+        )
         print(
-            f"[worker] Cloud upload disabled for {dataset_repo} (no HF write token provisioned); "
-            "shifts stay saved locally in state/sync_queue.json until provisioned with --hf-token-env HF_TOKEN.",
+            f"[worker] Cloud upload disabled ({reason_detail}); "
+            "shifts stay saved locally in state/sync_queue.json until provisioned.",
             flush=True,
         )
     sync = SyncStatusTracker(enabled=sync_enabled)
@@ -3720,11 +3778,13 @@ def run_worker_mode(
     sync_request = threading.Event()
     neg_root = paths.shifts_dir.parent / "negatives"
     neg_shift_dir = neg_root / shift_id
-    if sync.enabled:
-        sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
-        sync_queue.enqueue_untracked_negatives(neg_root)
-        if sync_queue.total() > 0:
-            sync.mark_new_data(sync_queue.total())  # offline / pre-provisioning data from earlier launches
+    # Always discover unsynced local shifts so the HUD displays the exact pending count
+    # even before credentials are provisioned.
+    sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
+    sync_queue.enqueue_untracked_negatives(neg_root)
+    if sync_queue.total() > 0:
+        sync.set_pending(sync_queue.total())  # offline / pre-provisioning data from earlier launches
+        if sync.enabled:
             sync_request.set()  # flush immediately on startup instead of waiting sync_interval_s
 
     def _on_negative_recorded(_neg_rec: Any) -> None:
@@ -3732,10 +3792,17 @@ def run_worker_mode(
         sync.mark_new_data(1)
 
     class _QueuedSink:
+        def __init__(self) -> None:
+            self._since_flush = 0
+
         def __call__(self, pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
             ref = sink(pinch, meta)
             if sink.last_qc_training_eligible is not False:
                 sync_queue.add(shift_id, shift_dir, 1)
+                self._since_flush += 1
+                if sync.enabled and self._since_flush >= SYNC_BATCH_FLUSH_EVERY:
+                    self._since_flush = 0
+                    sync_request.set()
             return ref
 
         @property
@@ -3821,22 +3888,24 @@ def run_worker_mode(
             if fired:
                 sync_request.clear()
             due = (time.monotonic() - last) >= sync_interval_s
-            if controller.quit_requested and not fired:
+            quitting = bool(controller.quit_requested)
+            if (fired or due or quitting) and sync_queue.total() > 0:
+                _flush_pending_sync_queue(
+                    sync_queue=sync_queue,
+                    sync=sync,
+                    dataset_repo=dataset_repo,
+                    worker_id=worker_id,
+                    extra_files=[session.journal_path],
+                    token=token,
+                )
+                last = time.monotonic()
+            if quitting:
                 return
-            if not (fired or due) or sync_queue.total() <= 0:
-                continue
-            _flush_pending_sync_queue(
-                sync_queue=sync_queue,
-                sync=sync,
-                dataset_repo=dataset_repo,
-                worker_id=worker_id,
-                extra_files=[session.journal_path],
-                token=token,
-            )
-            last = time.monotonic()
 
+    sync_thread: Optional[threading.Thread] = None
     if sync.enabled:
-        threading.Thread(target=_sync_loop, daemon=True).start()
+        sync_thread = threading.Thread(target=_sync_loop, daemon=True)
+        sync_thread.start()
 
     rr, _ = _import_rerun()
     lite_2d = detect_low_ram_windows()
@@ -4094,7 +4163,11 @@ def run_worker_mode(
                 online_worker.close(timeout=2.0)
             except Exception:
                 pass
-        # Anything not yet uploaded stays in state/sync_queue.json and is retried next launch.
+        # Give the background sync thread a bounded window to push pending episodes on clean exit;
+        # anything not yet uploaded stays in state/sync_queue.json and is retried next launch.
+        if sync_thread is not None and sync_queue.total() > 0:
+            sync_request.set()
+            sync_thread.join(timeout=8.0)
         hud.close()
         spoken.close()
     prog = session.progress()
@@ -4117,6 +4190,7 @@ __all__ = [
     "PendingSyncQueue",
     "PredictionDecisionPolicy",
     "SESSION_POLICY_FILENAME",
+    "SYNC_BATCH_FLUSH_EVERY",
     "ScannerKeyBuffer",
     "SyncStatusTracker",
     "WORKER_KEY_ACTIONS",
