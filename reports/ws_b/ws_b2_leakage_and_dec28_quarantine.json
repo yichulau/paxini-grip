@@ -1,0 +1,1063 @@
+{
+  "schema": "paxini_ws_b2_leakage_report_v1",
+  "generated_at_utc": "2026-12-31T09:00:57+00:00",
+  "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "total_gold_episodes": 2239,
+  "specimen_id_audit": {
+    "unique_physical_specimen_ids": 2166,
+    "cross_device_colliding_specimen_ids": 60,
+    "cross_device_extra_episodes": 67,
+    "same_device_duplicate_specimen_ids": 6,
+    "same_device_extra_episodes": 6,
+    "cross_device_collisions_sample": [
+      {
+        "physical_specimen_id": "B20261228-SOFT-FRESH-S0001",
+        "count": 3,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02",
+          "glove_win_03"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-SOFT-FRESH"
+        ],
+        "classes": [
+          "soft_bun|verified_fresh"
+        ],
+        "shas": [
+          "c779c246c4a4",
+          "0a3a55fcd14c",
+          "f8cd59364850"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-FRESH-S0002",
+        "count": 3,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02",
+          "glove_win_03"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-SOFT-FRESH"
+        ],
+        "classes": [
+          "soft_bun|verified_fresh"
+        ],
+        "shas": [
+          "81f9aa113e40",
+          "88733e74d422",
+          "861ccdc421d2"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-FRESH-S0003",
+        "count": 3,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02",
+          "glove_win_03"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-SOFT-FRESH"
+        ],
+        "classes": [
+          "soft_bun|verified_fresh"
+        ],
+        "shas": [
+          "9900145900a9",
+          "9b96e5777d74",
+          "8a4ea682a737"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-FRESH-S0004",
+        "count": 3,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02",
+          "glove_win_03"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-SOFT-FRESH"
+        ],
+        "classes": [
+          "soft_bun|verified_fresh"
+        ],
+        "shas": [
+          "22d209b6c966",
+          "35b3d465c02b",
+          "f6bb6fba8f4b"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-FRESH-S0005",
+        "count": 3,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02",
+          "glove_win_03"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-SOFT-FRESH"
+        ],
+        "classes": [
+          "soft_bun|verified_fresh"
+        ],
+        "shas": [
+          "35897299dd95",
+          "8ec183351bb3",
+          "a29daa6cfa10"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-STALE-S0001",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28",
+          "2026-12-29"
+        ],
+        "batches": [
+          "B20261228-SOFT-STALE"
+        ],
+        "classes": [
+          "soft_bun|verified_stale"
+        ],
+        "shas": [
+          "31c9389d0db2",
+          "2fed693b4b4b"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-STALE-S0002",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28",
+          "2026-12-29"
+        ],
+        "batches": [
+          "B20261228-SOFT-STALE"
+        ],
+        "classes": [
+          "soft_bun|verified_stale"
+        ],
+        "shas": [
+          "6fa0128a5b9d",
+          "678aad57bd17"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-STALE-S0003",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28",
+          "2026-12-29"
+        ],
+        "batches": [
+          "B20261228-SOFT-STALE"
+        ],
+        "classes": [
+          "soft_bun|verified_stale"
+        ],
+        "shas": [
+          "ad6cc38b9b74",
+          "e6d751bf34d1"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-STALE-S0004",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28",
+          "2026-12-29"
+        ],
+        "batches": [
+          "B20261228-SOFT-STALE"
+        ],
+        "classes": [
+          "soft_bun|verified_stale"
+        ],
+        "shas": [
+          "e5fd61bafa35",
+          "a012c1067f58"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-SOFT-STALE-S0005",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28",
+          "2026-12-29"
+        ],
+        "batches": [
+          "B20261228-SOFT-STALE"
+        ],
+        "classes": [
+          "soft_bun|verified_stale"
+        ],
+        "shas": [
+          "c00887a4b873",
+          "f34e9bbfa909"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-WHITE-FRESH-S0001",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-WHITE-FRESH"
+        ],
+        "classes": [
+          "white_sandwich_bread|verified_fresh"
+        ],
+        "shas": [
+          "5bfd57245692",
+          "e6ce809b9f91"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-WHITE-FRESH-S0002",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-WHITE-FRESH"
+        ],
+        "classes": [
+          "white_sandwich_bread|verified_fresh"
+        ],
+        "shas": [
+          "cb91b13f3fba",
+          "a5032e1b11a5"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-WHITE-FRESH-S0003",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-WHITE-FRESH"
+        ],
+        "classes": [
+          "white_sandwich_bread|verified_fresh"
+        ],
+        "shas": [
+          "36f084ce0426",
+          "1a56d8b12689"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-WHITE-FRESH-S0004",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-WHITE-FRESH"
+        ],
+        "classes": [
+          "white_sandwich_bread|verified_fresh"
+        ],
+        "shas": [
+          "f1924915310d",
+          "dc869726c0e4"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261228-WHITE-FRESH-S0005",
+        "count": 2,
+        "devices": [
+          "glove_win_01",
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-28"
+        ],
+        "batches": [
+          "B20261228-WHITE-FRESH"
+        ],
+        "classes": [
+          "white_sandwich_bread|verified_fresh"
+        ],
+        "shas": [
+          "e9d810a1eb54",
+          "86f443ebbb45"
+        ]
+      }
+    ],
+    "same_device_duplicates": [
+      {
+        "physical_specimen_id": "B20261229-LAPTOPV2-SOFT-FRESH-R2-S0111",
+        "count": 2,
+        "devices": [
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-30"
+        ],
+        "batches": [
+          "B20261229-LAPTOPV2-SOFT-FRESH-R2"
+        ],
+        "classes": [
+          "soft_bun|verified_fresh"
+        ],
+        "shas": [
+          "80e11d5311e3",
+          "7b8a5996ee86"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261229-LAPTOPV2-SOFT-FRESH-R2-S0112",
+        "count": 2,
+        "devices": [
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-30"
+        ],
+        "batches": [
+          "B20261229-LAPTOPV2-SOFT-FRESH-R2"
+        ],
+        "classes": [
+          "soft_bun|verified_fresh"
+        ],
+        "shas": [
+          "cae0121bf7ed",
+          "70bf78fb1a16"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261229-LAPTOPV2-SOFT-FRESH-R2-S0113",
+        "count": 2,
+        "devices": [
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-30"
+        ],
+        "batches": [
+          "B20261229-LAPTOPV2-SOFT-FRESH-R2"
+        ],
+        "classes": [
+          "soft_bun|verified_fresh"
+        ],
+        "shas": [
+          "79780cffb9ea",
+          "3f01f1ddc1cd"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261229-LAPTOPV2-WHITE-STALE-R1-S0079",
+        "count": 2,
+        "devices": [
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-29"
+        ],
+        "batches": [
+          "B20261229-LAPTOPV2-WHITE-STALE-R1"
+        ],
+        "classes": [
+          "white_sandwich_bread|verified_stale"
+        ],
+        "shas": [
+          "65b5aba2437d",
+          "d00081e862d1"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261229-LAPTOPV2-WHITE-STALE-R1-S0080",
+        "count": 2,
+        "devices": [
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-29"
+        ],
+        "batches": [
+          "B20261229-LAPTOPV2-WHITE-STALE-R1"
+        ],
+        "classes": [
+          "white_sandwich_bread|verified_stale"
+        ],
+        "shas": [
+          "4f05e04a91c9",
+          "39e806637cce"
+        ]
+      },
+      {
+        "physical_specimen_id": "B20261229-LAPTOPV2-WHITE-STALE-R2-S0060",
+        "count": 2,
+        "devices": [
+          "glove_win_02"
+        ],
+        "dates": [
+          "2026-12-30"
+        ],
+        "batches": [
+          "B20261229-LAPTOPV2-WHITE-STALE-R2"
+        ],
+        "classes": [
+          "white_sandwich_bread|verified_stale"
+        ],
+        "shas": [
+          "370d7a1b0f3e",
+          "71e37a49672a"
+        ]
+      }
+    ]
+  },
+  "leakage_channels": [
+    {
+      "channel_id": "L1_specimen_counter_vs_physical_loaf",
+      "severity": "P0_CRITICAL",
+      "summary": "physical_specimen_id auto-increments on every accepted pinch at median 4.81s spacing; no physical loaf_id exists. Grouping CV solely by physical_specimen_id (as in Gen 5 train_tacnet_v2.py) splits consecutive 5-second pinches from the exact same loaf, batch, and calibration across train and validation."
+    },
+    {
+      "channel_id": "L2_single_class_calibration_and_tare_drift",
+      "severity": "P0_CRITICAL",
+      "summary": "107/110 (97.3%) GOLD calibrations contain strictly ONE bread class, and 14/14 batches contain strictly ONE class. Any resting baseline offset or sensor drift acts as a near-deterministic class shortcut under specimen-ID CV."
+    },
+    {
+      "channel_id": "L3_cross_device_specimen_id_collision_dec28",
+      "severity": "P0_HIGH",
+      "summary": "60 physical_specimen_ids collide across glove_win_01, glove_win_02, and glove_win_03 in un-namespaced B20261228-* batches (recorded Dec 28 and Dec 29 morning before commit b9afec2)."
+    },
+    {
+      "channel_id": "L4_3f_missing_ring_tip_single_class_confound",
+      "severity": "P0_HIGH",
+      "summary": "100% of GOLD 3-finger recordings (134/134) belong to ONE class (white_sandwich_bread|verified_stale, batch B20261229-LAPTOPV2-WHITE-STALE-R1, missing Ring-Tip); 2 additional 4F recordings sharing physical_specimen_ids with 3F episodes are atomically co-quarantined (136 total quarantined)."
+    },
+    {
+      "channel_id": "L5_gen5_full_pool_training_contamination",
+      "severity": "P0_HIGH",
+      "summary": "Frozen models/bakery_tacnet_v2.npz was trained on 100% of the 2,039 pre-cutoff GOLD episodes (<= 2026-12-30T07:05:07.558+00:00). Only 200 post-cutoff episodes (all in 1 class: soft_bun|verified_fresh, batch R2) remain uncontaminated for frozen-model testing."
+    }
+  ],
+  "dec28_label_dispute_audit": {
+    "quarantined_count": 228,
+    "by_date_dir": {
+      "2026-12-28": 133,
+      "2026-12-29": 95
+    },
+    "by_device_id": {
+      "glove_win_01": 71,
+      "glove_win_02": 152,
+      "glove_win_03": 5
+    },
+    "by_batch_id": {
+      "B20261228-SOFT-FRESH": 60,
+      "B20261228-SOFT-STALE": 55,
+      "B20261228-WHITE-FRESH": 102,
+      "B20261228-WHITE-STALE": 11
+    },
+    "subgroup_signal_consistency": [
+      {
+        "batch_id": "B20261228-SOFT-FRESH",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_01",
+        "finger_set": "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip",
+        "n_gold": 5,
+        "labeled_class": "soft_bun|verified_fresh",
+        "ref_rf_joint_agreement": 0.6,
+        "ref_rf_sku_agreement": 0.8,
+        "ref_rf_freshness_agreement": 0.8,
+        "ref_lr_freshness_agreement": 0.6,
+        "ref_rf_top_predictions": {
+          "soft_bun|verified_fresh": 3,
+          "white_sandwich_bread|verified_fresh": 1,
+          "soft_bun|verified_stale": 1
+        },
+        "median_compliance_mm2_per_n": 27.31,
+        "median_peak_fz_n": 4.4,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime",
+          "non_canonical_thumb_finger_layout",
+          "dec28_only_device_glove_win_01"
+        ]
+      },
+      {
+        "batch_id": "B20261228-SOFT-FRESH",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_02",
+        "finger_set": "Index-Tip,Middle-Tip,Ring-Tip,Little-Tip",
+        "n_gold": 45,
+        "labeled_class": "soft_bun|verified_fresh",
+        "ref_rf_joint_agreement": 0.5111,
+        "ref_rf_sku_agreement": 0.5556,
+        "ref_rf_freshness_agreement": 0.7333,
+        "ref_lr_freshness_agreement": 0.5778,
+        "ref_rf_top_predictions": {
+          "soft_bun|verified_fresh": 23,
+          "white_sandwich_bread|verified_fresh": 9,
+          "croissant|verified_stale": 7
+        },
+        "median_compliance_mm2_per_n": 39.49,
+        "median_peak_fz_n": 2.3,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime"
+        ]
+      },
+      {
+        "batch_id": "B20261228-SOFT-FRESH",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_02",
+        "finger_set": "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip",
+        "n_gold": 5,
+        "labeled_class": "soft_bun|verified_fresh",
+        "ref_rf_joint_agreement": 0.8,
+        "ref_rf_sku_agreement": 0.8,
+        "ref_rf_freshness_agreement": 0.8,
+        "ref_lr_freshness_agreement": 0.6,
+        "ref_rf_top_predictions": {
+          "soft_bun|verified_fresh": 4,
+          "croissant|verified_stale": 1
+        },
+        "median_compliance_mm2_per_n": 54.4,
+        "median_peak_fz_n": 2.2,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime",
+          "non_canonical_thumb_finger_layout"
+        ]
+      },
+      {
+        "batch_id": "B20261228-SOFT-FRESH",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_03",
+        "finger_set": "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip",
+        "n_gold": 5,
+        "labeled_class": "soft_bun|verified_fresh",
+        "ref_rf_joint_agreement": 0.4,
+        "ref_rf_sku_agreement": 0.4,
+        "ref_rf_freshness_agreement": 0.6,
+        "ref_lr_freshness_agreement": 0.4,
+        "ref_rf_top_predictions": {
+          "soft_bun|verified_fresh": 2,
+          "white_sandwich_bread|verified_stale": 1,
+          "croissant|verified_stale": 1
+        },
+        "median_compliance_mm2_per_n": 24.33,
+        "median_peak_fz_n": 3.1,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime",
+          "non_canonical_thumb_finger_layout",
+          "dec28_only_device_glove_win_03"
+        ]
+      },
+      {
+        "batch_id": "B20261228-SOFT-STALE",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_01",
+        "finger_set": "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip",
+        "n_gold": 5,
+        "labeled_class": "soft_bun|verified_stale",
+        "ref_rf_joint_agreement": 0.2,
+        "ref_rf_sku_agreement": 0.2,
+        "ref_rf_freshness_agreement": 0.8,
+        "ref_lr_freshness_agreement": 0.6,
+        "ref_rf_top_predictions": {
+          "croissant|verified_stale": 3,
+          "soft_bun|verified_stale": 1,
+          "white_sandwich_bread|verified_fresh": 1
+        },
+        "median_compliance_mm2_per_n": 23.29,
+        "median_peak_fz_n": 5.0,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime",
+          "non_canonical_thumb_finger_layout",
+          "dec28_only_device_glove_win_01"
+        ]
+      },
+      {
+        "batch_id": "B20261228-SOFT-STALE",
+        "date_dir": "2026-12-29",
+        "device_id": "glove_win_02",
+        "finger_set": "Index-Tip,Middle-Tip,Ring-Tip,Little-Tip",
+        "n_gold": 50,
+        "labeled_class": "soft_bun|verified_stale",
+        "ref_rf_joint_agreement": 0.02,
+        "ref_rf_sku_agreement": 0.82,
+        "ref_rf_freshness_agreement": 0.14,
+        "ref_lr_freshness_agreement": 0.18,
+        "ref_rf_top_predictions": {
+          "soft_bun|verified_fresh": 40,
+          "white_sandwich_bread|verified_stale": 6,
+          "white_sandwich_bread|verified_fresh": 2
+        },
+        "median_compliance_mm2_per_n": 31.17,
+        "median_peak_fz_n": 3.45,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec29_morning_stale_dec28_schedule_overlap",
+          "empirical_freshness_label_inversion_vs_laptopv2"
+        ]
+      },
+      {
+        "batch_id": "B20261228-WHITE-FRESH",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_01",
+        "finger_set": "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip",
+        "n_gold": 50,
+        "labeled_class": "white_sandwich_bread|verified_fresh",
+        "ref_rf_joint_agreement": 0.12,
+        "ref_rf_sku_agreement": 0.14,
+        "ref_rf_freshness_agreement": 0.6,
+        "ref_lr_freshness_agreement": 0.6,
+        "ref_rf_top_predictions": {
+          "soft_bun|verified_fresh": 20,
+          "croissant|verified_stale": 15,
+          "white_sandwich_bread|verified_fresh": 6
+        },
+        "median_compliance_mm2_per_n": 31.21,
+        "median_peak_fz_n": 3.25,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime",
+          "non_canonical_thumb_finger_layout",
+          "dec28_only_device_glove_win_01",
+          "empirical_sku_signal_mismatch_vs_laptopv2"
+        ]
+      },
+      {
+        "batch_id": "B20261228-WHITE-FRESH",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_02",
+        "finger_set": "Index-Tip,Middle-Tip,Ring-Tip,Little-Tip",
+        "n_gold": 7,
+        "labeled_class": "white_sandwich_bread|verified_fresh",
+        "ref_rf_joint_agreement": 0.1429,
+        "ref_rf_sku_agreement": 0.2857,
+        "ref_rf_freshness_agreement": 0.5714,
+        "ref_lr_freshness_agreement": 0.5714,
+        "ref_rf_top_predictions": {
+          "soft_bun|verified_fresh": 3,
+          "croissant|verified_stale": 2,
+          "white_sandwich_bread|verified_stale": 1
+        },
+        "median_compliance_mm2_per_n": 42.91,
+        "median_peak_fz_n": 1.4,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime",
+          "empirical_sku_signal_mismatch_vs_laptopv2"
+        ]
+      },
+      {
+        "batch_id": "B20261228-WHITE-FRESH",
+        "date_dir": "2026-12-29",
+        "device_id": "glove_win_02",
+        "finger_set": "Index-Tip,Middle-Tip,Ring-Tip,Little-Tip",
+        "n_gold": 45,
+        "labeled_class": "white_sandwich_bread|verified_fresh",
+        "ref_rf_joint_agreement": 0.1556,
+        "ref_rf_sku_agreement": 0.2667,
+        "ref_rf_freshness_agreement": 0.8222,
+        "ref_lr_freshness_agreement": 0.6444,
+        "ref_rf_top_predictions": {
+          "soft_bun|verified_fresh": 29,
+          "white_sandwich_bread|verified_fresh": 7,
+          "white_sandwich_bread|verified_stale": 5
+        },
+        "median_compliance_mm2_per_n": 40.49,
+        "median_peak_fz_n": 2.2,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec29_morning_stale_dec28_schedule_overlap",
+          "empirical_sku_signal_mismatch_vs_laptopv2"
+        ]
+      },
+      {
+        "batch_id": "B20261228-WHITE-STALE",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_01",
+        "finger_set": "Index-Tip,Middle-Tip,Ring-Tip,Little-Tip",
+        "n_gold": 3,
+        "labeled_class": "white_sandwich_bread|verified_stale",
+        "ref_rf_joint_agreement": 0.0,
+        "ref_rf_sku_agreement": 0.3333,
+        "ref_rf_freshness_agreement": 0.6667,
+        "ref_lr_freshness_agreement": 1.0,
+        "ref_rf_top_predictions": {
+          "croissant|verified_stale": 1,
+          "soft_bun|verified_stale": 1,
+          "white_sandwich_bread|verified_fresh": 1
+        },
+        "median_compliance_mm2_per_n": 15.51,
+        "median_peak_fz_n": 6.3,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime",
+          "dec28_only_device_glove_win_01",
+          "empirical_sku_signal_mismatch_vs_laptopv2"
+        ]
+      },
+      {
+        "batch_id": "B20261228-WHITE-STALE",
+        "date_dir": "2026-12-28",
+        "device_id": "glove_win_01",
+        "finger_set": "Thumb-Tip,Index-Tip,Middle-Tip,Ring-Tip",
+        "n_gold": 8,
+        "labeled_class": "white_sandwich_bread|verified_stale",
+        "ref_rf_joint_agreement": 0.0,
+        "ref_rf_sku_agreement": 0.125,
+        "ref_rf_freshness_agreement": 0.375,
+        "ref_lr_freshness_agreement": 0.25,
+        "ref_rf_top_predictions": {
+          "croissant|verified_stale": 3,
+          "soft_bun|verified_fresh": 3,
+          "croissant|verified_fresh": 1
+        },
+        "median_compliance_mm2_per_n": 28.07,
+        "median_peak_fz_n": 3.1,
+        "quarantine_reasons": [
+          "unnamespaced_b20261228_schedule",
+          "dec28_pre_tare_and_qc_fix_regime",
+          "non_canonical_thumb_finger_layout",
+          "dec28_only_device_glove_win_01",
+          "empirical_sku_signal_mismatch_vs_laptopv2"
+        ]
+      }
+    ]
+  },
+  "quarantined_3f_count": 136,
+  "quarantined_3f_native_count": 134,
+  "quarantined_3f_atomic_colliding_4f_count": 2,
+  "burst_cadence_by_batch": {
+    "B20261228-SOFT-FRESH": {
+      "n_gold": 60,
+      "unique_specimen_ids": 50,
+      "unique_calibrations": 21,
+      "span_minutes": 344.7,
+      "median_inter_pinch_s": 8.89,
+      "frac_pinches_le_10s": 0.4237,
+      "n_bursts_gt_60s": 19,
+      "n_bursts_gt_300s": 7
+    },
+    "B20261228-SOFT-STALE": {
+      "n_gold": 55,
+      "unique_specimen_ids": 50,
+      "unique_calibrations": 11,
+      "span_minutes": 1255.32,
+      "median_inter_pinch_s": 4.87,
+      "frac_pinches_le_10s": 0.6852,
+      "n_bursts_gt_60s": 9,
+      "n_bursts_gt_300s": 2
+    },
+    "B20261228-WHITE-FRESH": {
+      "n_gold": 102,
+      "unique_specimen_ids": 50,
+      "unique_calibrations": 15,
+      "span_minutes": 1278.91,
+      "median_inter_pinch_s": 5.32,
+      "frac_pinches_le_10s": 0.7228,
+      "n_bursts_gt_60s": 12,
+      "n_bursts_gt_300s": 7
+    },
+    "B20261228-WHITE-STALE": {
+      "n_gold": 11,
+      "unique_specimen_ids": 11,
+      "unique_calibrations": 4,
+      "span_minutes": 308.95,
+      "median_inter_pinch_s": 5.07,
+      "frac_pinches_le_10s": 0.6,
+      "n_bursts_gt_60s": 4,
+      "n_bursts_gt_300s": 4
+    },
+    "B20261229-LAPTOPV2-CROIS-FRESH-R1": {
+      "n_gold": 200,
+      "unique_specimen_ids": 200,
+      "unique_calibrations": 4,
+      "span_minutes": 42.75,
+      "median_inter_pinch_s": 4.81,
+      "frac_pinches_le_10s": 0.8794,
+      "n_bursts_gt_60s": 6,
+      "n_bursts_gt_300s": 2
+    },
+    "B20261229-LAPTOPV2-CROIS-FRESH-R2": {
+      "n_gold": 200,
+      "unique_specimen_ids": 200,
+      "unique_calibrations": 1,
+      "span_minutes": 19.07,
+      "median_inter_pinch_s": 4.58,
+      "frac_pinches_le_10s": 0.9648,
+      "n_bursts_gt_60s": 2,
+      "n_bursts_gt_300s": 1
+    },
+    "B20261229-LAPTOPV2-CROIS-STALE-R1": {
+      "n_gold": 200,
+      "unique_specimen_ids": 200,
+      "unique_calibrations": 1,
+      "span_minutes": 32.0,
+      "median_inter_pinch_s": 5.12,
+      "frac_pinches_le_10s": 0.7688,
+      "n_bursts_gt_60s": 5,
+      "n_bursts_gt_300s": 1
+    },
+    "B20261229-LAPTOPV2-CROIS-STALE-R2": {
+      "n_gold": 200,
+      "unique_specimen_ids": 200,
+      "unique_calibrations": 2,
+      "span_minutes": 24.14,
+      "median_inter_pinch_s": 4.29,
+      "frac_pinches_le_10s": 0.8894,
+      "n_bursts_gt_60s": 2,
+      "n_bursts_gt_300s": 1
+    },
+    "B20261229-LAPTOPV2-SOFT-FRESH-R1": {
+      "n_gold": 200,
+      "unique_specimen_ids": 200,
+      "unique_calibrations": 6,
+      "span_minutes": 70.74,
+      "median_inter_pinch_s": 8.15,
+      "frac_pinches_le_10s": 0.5678,
+      "n_bursts_gt_60s": 11,
+      "n_bursts_gt_300s": 4
+    },
+    "B20261229-LAPTOPV2-SOFT-FRESH-R2": {
+      "n_gold": 200,
+      "unique_specimen_ids": 197,
+      "unique_calibrations": 32,
+      "span_minutes": 1049.25,
+      "median_inter_pinch_s": 6.32,
+      "frac_pinches_le_10s": 0.5729,
+      "n_bursts_gt_60s": 35,
+      "n_bursts_gt_300s": 17
+    },
+    "B20261229-LAPTOPV2-SOFT-STALE-R1": {
+      "n_gold": 200,
+      "unique_specimen_ids": 200,
+      "unique_calibrations": 4,
+      "span_minutes": 911.59,
+      "median_inter_pinch_s": 4.52,
+      "frac_pinches_le_10s": 0.8241,
+      "n_bursts_gt_60s": 11,
+      "n_bursts_gt_300s": 4
+    },
+    "B20261229-LAPTOPV2-WHITE-FRESH-R1": {
+      "n_gold": 200,
+      "unique_specimen_ids": 200,
+      "unique_calibrations": 2,
+      "span_minutes": 29.35,
+      "median_inter_pinch_s": 4.4,
+      "frac_pinches_le_10s": 0.9548,
+      "n_bursts_gt_60s": 3,
+      "n_bursts_gt_300s": 2
+    },
+    "B20261229-LAPTOPV2-WHITE-STALE-R1": {
+      "n_gold": 210,
+      "unique_specimen_ids": 208,
+      "unique_calibrations": 8,
+      "span_minutes": 61.88,
+      "median_inter_pinch_s": 5.48,
+      "frac_pinches_le_10s": 0.7321,
+      "n_bursts_gt_60s": 7,
+      "n_bursts_gt_300s": 3
+    },
+    "B20261229-LAPTOPV2-WHITE-STALE-R2": {
+      "n_gold": 201,
+      "unique_specimen_ids": 200,
+      "unique_calibrations": 4,
+      "span_minutes": 43.59,
+      "median_inter_pinch_s": 4.36,
+      "frac_pinches_le_10s": 0.845,
+      "n_bursts_gt_60s": 8,
+      "n_bursts_gt_300s": 2
+    }
+  },
+  "manifest_6class_summary": {
+    "total_gold_accounted": 2239,
+    "train": 890,
+    "independent_val": 475,
+    "untouched_final_holdout": 440,
+    "embargo_buffer_excluded": 70,
+    "quarantined_dec28_disputed": 228,
+    "quarantined_3f_hardware_confound": 136
+  },
+  "manifest_6class_per_class_isolation": {
+    "croissant|verified_fresh": {
+      "train_vs_eval_isolation": "BATCH_DATE_AND_CALIBRATION_DISJOINT",
+      "val_vs_holdout_isolation": "WITHIN_R2_CHRONO_BLOCK_WITH_EMBARGO",
+      "train_batches": [
+        "B20261229-LAPTOPV2-CROIS-FRESH-R1"
+      ],
+      "val_batches": [
+        "B20261229-LAPTOPV2-CROIS-FRESH-R2"
+      ],
+      "holdout_batches": [
+        "B20261229-LAPTOPV2-CROIS-FRESH-R2"
+      ],
+      "counts": {
+        "train": 200,
+        "independent_val": 95,
+        "untouched_final_holdout": 95,
+        "embargo_buffer": 10
+      }
+    },
+    "croissant|verified_stale": {
+      "train_vs_eval_isolation": "BATCH_DATE_AND_CALIBRATION_DISJOINT",
+      "val_vs_holdout_isolation": "WITHIN_R2_CHRONO_BLOCK_WITH_EMBARGO",
+      "train_batches": [
+        "B20261229-LAPTOPV2-CROIS-STALE-R1"
+      ],
+      "val_batches": [
+        "B20261229-LAPTOPV2-CROIS-STALE-R2"
+      ],
+      "holdout_batches": [
+        "B20261229-LAPTOPV2-CROIS-STALE-R2"
+      ],
+      "counts": {
+        "train": 200,
+        "independent_val": 95,
+        "untouched_final_holdout": 95,
+        "embargo_buffer": 10
+      }
+    },
+    "soft_bun|verified_fresh": {
+      "train_vs_eval_isolation": "BATCH_DATE_AND_CALIBRATION_DISJOINT",
+      "val_vs_holdout_isolation": "DATE_AND_CALIBRATION_DISJOINT",
+      "train_batches": [
+        "B20261229-LAPTOPV2-SOFT-FRESH-R1"
+      ],
+      "val_batches": [
+        "B20261229-LAPTOPV2-SOFT-FRESH-R2"
+      ],
+      "holdout_batches": [
+        "B20261229-LAPTOPV2-SOFT-FRESH-R2"
+      ],
+      "counts": {
+        "train": 200,
+        "independent_val": 117,
+        "untouched_final_holdout": 83,
+        "embargo_buffer": 0
+      }
+    },
+    "soft_bun|verified_stale": {
+      "train_vs_eval_isolation": "SINGLE_BATCH_CHRONO_BLOCK_WITH_EMBARGO",
+      "val_vs_holdout_isolation": "SINGLE_BATCH_CHRONO_BLOCK_WITH_EMBARGO",
+      "collection_gap_warning": "Only 1 clean LAPTOPV2 batch (B20261229-LAPTOPV2-SOFT-STALE-R1) exists at rev f5e872b4; collect >= 2 independent new batches on separate days/gloves before final 6-class certification.",
+      "train_batches": [
+        "B20261229-LAPTOPV2-SOFT-STALE-R1"
+      ],
+      "val_batches": [
+        "B20261229-LAPTOPV2-SOFT-STALE-R1"
+      ],
+      "holdout_batches": [
+        "B20261229-LAPTOPV2-SOFT-STALE-R1"
+      ],
+      "counts": {
+        "train": 108,
+        "independent_val": 36,
+        "untouched_final_holdout": 36,
+        "embargo_buffer": 20
+      }
+    },
+    "white_sandwich_bread|verified_fresh": {
+      "train_vs_eval_isolation": "SINGLE_BATCH_CHRONO_BLOCK_WITH_EMBARGO",
+      "val_vs_holdout_isolation": "SINGLE_BATCH_CHRONO_BLOCK_WITH_EMBARGO",
+      "collection_gap_warning": "Only 1 clean LAPTOPV2 batch (B20261229-LAPTOPV2-WHITE-FRESH-R1) exists at rev f5e872b4; collect >= 2 independent new batches on separate days/gloves before final 6-class certification.",
+      "train_batches": [
+        "B20261229-LAPTOPV2-WHITE-FRESH-R1"
+      ],
+      "val_batches": [
+        "B20261229-LAPTOPV2-WHITE-FRESH-R1"
+      ],
+      "holdout_batches": [
+        "B20261229-LAPTOPV2-WHITE-FRESH-R1"
+      ],
+      "counts": {
+        "train": 108,
+        "independent_val": 36,
+        "untouched_final_holdout": 36,
+        "embargo_buffer": 20
+      }
+    },
+    "white_sandwich_bread|verified_stale": {
+      "train_vs_eval_isolation": "BATCH_DATE_AND_CALIBRATION_DISJOINT",
+      "val_vs_holdout_isolation": "WITHIN_R2_CHRONO_BLOCK_WITH_EMBARGO",
+      "train_batches": [
+        "B20261229-LAPTOPV2-WHITE-STALE-R1"
+      ],
+      "val_batches": [
+        "B20261229-LAPTOPV2-WHITE-STALE-R2"
+      ],
+      "holdout_batches": [
+        "B20261229-LAPTOPV2-WHITE-STALE-R2"
+      ],
+      "counts": {
+        "train": 74,
+        "independent_val": 96,
+        "untouched_final_holdout": 95,
+        "embargo_buffer": 10
+      }
+    }
+  },
+  "manifest_4class_strict_summary": {
+    "total_clean_4f_in_strict_classes": 1475,
+    "train": 674,
+    "independent_val": 403,
+    "untouched_final_holdout": 368,
+    "embargo_buffer_excluded": 30
+  }
+}

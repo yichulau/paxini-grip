@@ -1668,6 +1668,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shift-dir", type=Path, default=None, help="optional shift root directory when marking --sync-queue dirty")
     p.set_defaults(func=cmd_correct_label)
 
+    from .dataset_audit import build_arg_parser as _build_dataset_audit_parser
+    from .dataset_audit import run_cli as _run_dataset_audit_cli
+
+    p = sub.add_parser(
+        "dataset-audit",
+        help="incrementally sync and audit HF shift zips without extracting to disk (tracks revision SHA and QC breakdowns)",
+    )
+    _build_dataset_audit_parser(p)
+    p.set_defaults(func=_run_dataset_audit_cli)
+
 
     for name in _GEN_COMMANDS:
         sub.choices[name].add_argument(

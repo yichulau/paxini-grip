@@ -1,0 +1,519 @@
+{
+  "schema": "paxini_ws_b4_gen5_benchmark_v1",
+  "generated_at_utc": "2026-12-31T09:02:15+00:00",
+  "hf_revision": "f5e872b406ffda029930e7fd7c828658adadd386",
+  "frozen_model": {
+    "path": "models/bakery_tacnet_v2.npz",
+    "sha256": "01bee60782b910157c72c6b8d0809f7f90a32afadc36d2b5132051939f44cdc7",
+    "size_bytes": 888676,
+    "model_generation": 5,
+    "class_names": [
+      "croissant|verified_fresh",
+      "croissant|verified_stale",
+      "soft_bun|verified_fresh",
+      "soft_bun|verified_stale",
+      "white_sandwich_bread|verified_fresh",
+      "white_sandwich_bread|verified_stale"
+    ],
+    "temperature": 1.1995,
+    "ood_threshold": 21.3335,
+    "unchanged_verified": true
+  },
+  "shipped_meta_claimed_cv_metrics": {
+    "joint_6class_acc": 0.7415,
+    "joint_6class_macro_f1": 0.7342,
+    "marginal_3sku_acc": 0.8024,
+    "marginal_blind_freshness_acc": 0.8372,
+    "sku_conditioned_freshness_acc": 0.8906,
+    "per_sku_freshness_acc": {
+      "croissant": 0.905,
+      "soft_bun": 0.8951,
+      "white_sandwich_bread": 0.8715
+    },
+    "unseen_4f_ood_false_alarm_pct": 3.19,
+    "unseen_2f_metrics": {
+      "joint_6class_acc": 0.692,
+      "joint_6class_macro_f1": 0.6837,
+      "marginal_3sku_acc": 0.7719,
+      "marginal_blind_freshness_acc": 0.8077,
+      "sku_conditioned_freshness_acc": 0.8563,
+      "per_sku_freshness_acc": {
+        "croissant": 0.8838,
+        "soft_bun": 0.8796,
+        "white_sandwich_bread": 0.8094
+      }
+    },
+    "unseen_2f_ood_false_alarm_pct": 0.98,
+    "temperature": 1.1995,
+    "ood_threshold": 21.3335,
+    "ood_unseen_to_train_ratio": 2.7985
+  },
+  "full_6class_uncontaminated_frozen_eval": {
+    "status": "UNKNOWN",
+    "reason": "Frozen models/bakery_tacnet_v2.npz was trained on 100% of all 2,039 pre-cutoff GOLD episodes (all 6 classes up to 2026-12-30T07:05:07.558+00:00). Only 1 class (soft_bun|verified_fresh, n=200) has post-cutoff unseen data at rev f5e872b4; 5/6 classes have 0 uncontaminated test episodes."
+  },
+  "native_4f": {
+    "all_gold_4f_contaminated": {
+      "n_episodes": 2105,
+      "contamination_status": "CONTAMINATED_MIXED",
+      "note": "1,905/2,105 episodes were in Gen 5's training pool (<= 2026-12-30T07:05:07.558+00:00).",
+      "present_class_count": 6,
+      "class_support": {
+        "croissant|verified_fresh": 400,
+        "croissant|verified_stale": 400,
+        "soft_bun|verified_fresh": 460,
+        "soft_bun|verified_stale": 255,
+        "white_sandwich_bread|verified_fresh": 302,
+        "white_sandwich_bread|verified_stale": 288
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 433,
+        "croissant|verified_stale": 416,
+        "soft_bun|verified_fresh": 327,
+        "soft_bun|verified_stale": 262,
+        "white_sandwich_bread|verified_fresh": 340,
+        "white_sandwich_bread|verified_stale": 327
+      },
+      "bread_identity_acc": 0.9401,
+      "bread_identity_macro_f1": 0.9374,
+      "blind_freshness_acc": 0.9691,
+      "blind_freshness_macro_f1": 0.969,
+      "known_sku_freshness_acc": 0.9748,
+      "per_sku_freshness_acc": {
+        "croissant": 1.0,
+        "soft_bun": 0.9259,
+        "white_sandwich_bread": 1.0
+      },
+      "joint_acc": 0.9368,
+      "joint_macro_f1": 0.9393,
+      "ood_flag_rate_pct": 1.09,
+      "median_latency_ms": 1.06
+    },
+    "pre_cutoff_4f_insample": {
+      "n_episodes": 1905,
+      "contamination_status": "IN_SAMPLE_GEN5_TRAINING_POOL",
+      "note": "Memorization check on native 4F episodes included in Gen 5 final fit.",
+      "present_class_count": 6,
+      "class_support": {
+        "croissant|verified_fresh": 400,
+        "croissant|verified_stale": 400,
+        "soft_bun|verified_fresh": 260,
+        "soft_bun|verified_stale": 255,
+        "white_sandwich_bread|verified_fresh": 302,
+        "white_sandwich_bread|verified_stale": 288
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 400,
+        "croissant|verified_stale": 400,
+        "soft_bun|verified_fresh": 260,
+        "soft_bun|verified_stale": 255,
+        "white_sandwich_bread|verified_fresh": 302,
+        "white_sandwich_bread|verified_stale": 288
+      },
+      "bread_identity_acc": 1.0,
+      "bread_identity_macro_f1": 1.0,
+      "blind_freshness_acc": 1.0,
+      "blind_freshness_macro_f1": 1.0,
+      "known_sku_freshness_acc": 1.0,
+      "per_sku_freshness_acc": {
+        "croissant": 1.0,
+        "soft_bun": 1.0,
+        "white_sandwich_bread": 1.0
+      },
+      "joint_acc": 1.0,
+      "joint_macro_f1": 1.0,
+      "ood_flag_rate_pct": 0.0,
+      "median_latency_ms": 1.06
+    },
+    "post_cutoff_4f_unseen": {
+      "n_episodes": 200,
+      "contamination_status": "UNSEEN_POST_CUTOFF",
+      "note": "ONLY strictly unseen native 4F episodes for frozen Gen 5 (B20261229-LAPTOPV2-SOFT-FRESH-R2, Dec 30-31; single class).",
+      "present_class_count": 1,
+      "class_support": {
+        "soft_bun|verified_fresh": 200
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 33,
+        "croissant|verified_stale": 16,
+        "soft_bun|verified_fresh": 67,
+        "soft_bun|verified_stale": 7,
+        "white_sandwich_bread|verified_fresh": 38,
+        "white_sandwich_bread|verified_stale": 39
+      },
+      "bread_identity_acc": 0.37,
+      "bread_identity_macro_f1": "UNKNOWN",
+      "blind_freshness_acc": 0.675,
+      "blind_freshness_macro_f1": "UNKNOWN",
+      "known_sku_freshness_acc": 0.735,
+      "per_sku_freshness_acc": {
+        "croissant": "UNKNOWN",
+        "soft_bun": 0.735,
+        "white_sandwich_bread": "UNKNOWN"
+      },
+      "joint_acc": 0.335,
+      "joint_macro_f1": "UNKNOWN",
+      "ood_flag_rate_pct": 11.5,
+      "median_latency_ms": 1.09
+    },
+    "manifest_a_holdout_4f_mixed": {
+      "n_episodes": 440,
+      "contamination_status": "CONTAMINATED_5_OF_6_CLASSES",
+      "note": "5/6 classes in Manifest A holdout are pre-cutoff (in Gen 5 train pool); only soft_bun|verified_fresh (n=83 Dec 31) is unseen.",
+      "present_class_count": 6,
+      "class_support": {
+        "croissant|verified_fresh": 95,
+        "croissant|verified_stale": 95,
+        "soft_bun|verified_fresh": 83,
+        "soft_bun|verified_stale": 36,
+        "white_sandwich_bread|verified_fresh": 36,
+        "white_sandwich_bread|verified_stale": 95
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 97,
+        "croissant|verified_stale": 98,
+        "soft_bun|verified_fresh": 40,
+        "soft_bun|verified_stale": 40,
+        "white_sandwich_bread|verified_fresh": 56,
+        "white_sandwich_bread|verified_stale": 109
+      },
+      "bread_identity_acc": 0.9068,
+      "bread_identity_macro_f1": 0.886,
+      "blind_freshness_acc": 0.9523,
+      "blind_freshness_macro_f1": 0.952,
+      "known_sku_freshness_acc": 0.9545,
+      "per_sku_freshness_acc": {
+        "croissant": 1.0,
+        "soft_bun": 0.8319,
+        "white_sandwich_bread": 1.0
+      },
+      "joint_acc": 0.9023,
+      "joint_macro_f1": 0.881,
+      "ood_flag_rate_pct": 2.5,
+      "median_latency_ms": 1.08
+    },
+    "quarantined_dec28_4f_insample": {
+      "n_episodes": 228,
+      "contamination_status": "IN_SAMPLE_GEN5_TRAINING_POOL",
+      "note": "Quarantined B20261228-* recordings (all pre-cutoff, memorized in Gen 5 fit).",
+      "present_class_count": 4,
+      "class_support": {
+        "soft_bun|verified_fresh": 60,
+        "soft_bun|verified_stale": 55,
+        "white_sandwich_bread|verified_fresh": 102,
+        "white_sandwich_bread|verified_stale": 11
+      },
+      "predicted_distribution": {
+        "soft_bun|verified_fresh": 60,
+        "soft_bun|verified_stale": 55,
+        "white_sandwich_bread|verified_fresh": 102,
+        "white_sandwich_bread|verified_stale": 11
+      },
+      "bread_identity_acc": 1.0,
+      "bread_identity_macro_f1": 1.0,
+      "blind_freshness_acc": 1.0,
+      "blind_freshness_macro_f1": 1.0,
+      "known_sku_freshness_acc": 1.0,
+      "per_sku_freshness_acc": {
+        "croissant": "UNKNOWN",
+        "soft_bun": 1.0,
+        "white_sandwich_bread": 1.0
+      },
+      "joint_acc": 1.0,
+      "joint_macro_f1": 1.0,
+      "ood_flag_rate_pct": 0.0,
+      "median_latency_ms": 1.08
+    }
+  },
+  "native_3f": {
+    "quarantined_3f_white_stale_insample": {
+      "n_episodes": 134,
+      "contamination_status": "IN_SAMPLE_GEN5_TRAINING_POOL",
+      "note": "Native 3F (Index+Middle+Little) in B20261229-LAPTOPV2-WHITE-STALE-R1 (pre-cutoff, single class).",
+      "present_class_count": 1,
+      "class_support": {
+        "white_sandwich_bread|verified_stale": 134
+      },
+      "predicted_distribution": {
+        "white_sandwich_bread|verified_stale": 134
+      },
+      "bread_identity_acc": 1.0,
+      "bread_identity_macro_f1": "UNKNOWN",
+      "blind_freshness_acc": 1.0,
+      "blind_freshness_macro_f1": "UNKNOWN",
+      "known_sku_freshness_acc": 1.0,
+      "per_sku_freshness_acc": {
+        "croissant": "UNKNOWN",
+        "soft_bun": "UNKNOWN",
+        "white_sandwich_bread": 1.0
+      },
+      "joint_acc": 1.0,
+      "joint_macro_f1": "UNKNOWN",
+      "ood_flag_rate_pct": 0.0,
+      "median_latency_ms": 1.07
+    }
+  },
+  "simulated_2f_index_middle": {
+    "all_gold_4f_to_sim2f_index_middle": {
+      "n_episodes": 2105,
+      "contamination_status": "CONTAMINATED_MIXED",
+      "note": "Deterministic [Index-Tip, Middle-Tip] crop of all native 4F GOLD episodes (1,905 in-sample + 200 post-cutoff).",
+      "present_class_count": 6,
+      "class_support": {
+        "croissant|verified_fresh": 400,
+        "croissant|verified_stale": 400,
+        "soft_bun|verified_fresh": 460,
+        "soft_bun|verified_stale": 255,
+        "white_sandwich_bread|verified_fresh": 302,
+        "white_sandwich_bread|verified_stale": 288
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 426,
+        "croissant|verified_stale": 410,
+        "soft_bun|verified_fresh": 383,
+        "soft_bun|verified_stale": 292,
+        "white_sandwich_bread|verified_fresh": 276,
+        "white_sandwich_bread|verified_stale": 318
+      },
+      "bread_identity_acc": 0.8437,
+      "bread_identity_macro_f1": 0.8377,
+      "blind_freshness_acc": 0.8808,
+      "blind_freshness_macro_f1": 0.8802,
+      "known_sku_freshness_acc": 0.9235,
+      "per_sku_freshness_acc": {
+        "croissant": 0.97,
+        "soft_bun": 0.8755,
+        "white_sandwich_bread": 0.9186
+      },
+      "joint_acc": 0.8086,
+      "joint_macro_f1": 0.8059,
+      "ood_flag_rate_pct": 3.8,
+      "median_latency_ms": 1.07
+    },
+    "pre_cutoff_sim2f_index_middle_insample": {
+      "n_episodes": 1905,
+      "contamination_status": "IN_SAMPLE_GEN5_TRAINING_POOL",
+      "note": "Deterministic [Index-Tip, Middle-Tip] crop of pre-cutoff 4F episodes (Gen 5 trained on top-2 + alt-2 views of these specimens).",
+      "present_class_count": 6,
+      "class_support": {
+        "croissant|verified_fresh": 400,
+        "croissant|verified_stale": 400,
+        "soft_bun|verified_fresh": 260,
+        "soft_bun|verified_stale": 255,
+        "white_sandwich_bread|verified_fresh": 302,
+        "white_sandwich_bread|verified_stale": 288
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 400,
+        "croissant|verified_stale": 398,
+        "soft_bun|verified_fresh": 318,
+        "soft_bun|verified_stale": 273,
+        "white_sandwich_bread|verified_fresh": 253,
+        "white_sandwich_bread|verified_stale": 263
+      },
+      "bread_identity_acc": 0.8877,
+      "bread_identity_macro_f1": 0.8813,
+      "blind_freshness_acc": 0.9134,
+      "blind_freshness_macro_f1": 0.9134,
+      "known_sku_freshness_acc": 0.948,
+      "per_sku_freshness_acc": {
+        "croissant": 0.97,
+        "soft_bun": 0.9476,
+        "white_sandwich_bread": 0.9186
+      },
+      "joint_acc": 0.8593,
+      "joint_macro_f1": 0.8512,
+      "ood_flag_rate_pct": 2.78,
+      "median_latency_ms": 1.07
+    },
+    "post_cutoff_sim2f_index_middle_unseen": {
+      "n_episodes": 200,
+      "contamination_status": "UNSEEN_POST_CUTOFF",
+      "note": "Strictly unseen post-cutoff [Index-Tip, Middle-Tip] crop (B20261229-LAPTOPV2-SOFT-FRESH-R2, Dec 30-31; single class).",
+      "present_class_count": 1,
+      "class_support": {
+        "soft_bun|verified_fresh": 200
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 26,
+        "croissant|verified_stale": 12,
+        "soft_bun|verified_fresh": 65,
+        "soft_bun|verified_stale": 19,
+        "white_sandwich_bread|verified_fresh": 23,
+        "white_sandwich_bread|verified_stale": 55
+      },
+      "bread_identity_acc": 0.425,
+      "bread_identity_macro_f1": "UNKNOWN",
+      "blind_freshness_acc": 0.57,
+      "blind_freshness_macro_f1": "UNKNOWN",
+      "known_sku_freshness_acc": 0.69,
+      "per_sku_freshness_acc": {
+        "croissant": "UNKNOWN",
+        "soft_bun": 0.69,
+        "white_sandwich_bread": "UNKNOWN"
+      },
+      "joint_acc": 0.325,
+      "joint_macro_f1": "UNKNOWN",
+      "ood_flag_rate_pct": 13.5,
+      "median_latency_ms": 1.09
+    }
+  },
+  "simulated_2f_top2_force": {
+    "pre_cutoff_sim2f_top2_force_insample": {
+      "n_episodes": 1905,
+      "contamination_status": "IN_SAMPLE_GEN5_TRAINING_POOL",
+      "note": "Top-2 peak-Fz crop matching train_tacnet_v2.py training view on pre-cutoff 4F episodes.",
+      "present_class_count": 6,
+      "class_support": {
+        "croissant|verified_fresh": 400,
+        "croissant|verified_stale": 400,
+        "soft_bun|verified_fresh": 260,
+        "soft_bun|verified_stale": 255,
+        "white_sandwich_bread|verified_fresh": 302,
+        "white_sandwich_bread|verified_stale": 288
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 400,
+        "croissant|verified_stale": 400,
+        "soft_bun|verified_fresh": 260,
+        "soft_bun|verified_stale": 255,
+        "white_sandwich_bread|verified_fresh": 302,
+        "white_sandwich_bread|verified_stale": 288
+      },
+      "bread_identity_acc": 1.0,
+      "bread_identity_macro_f1": 1.0,
+      "blind_freshness_acc": 1.0,
+      "blind_freshness_macro_f1": 1.0,
+      "known_sku_freshness_acc": 1.0,
+      "per_sku_freshness_acc": {
+        "croissant": 1.0,
+        "soft_bun": 1.0,
+        "white_sandwich_bread": 1.0
+      },
+      "joint_acc": 1.0,
+      "joint_macro_f1": 1.0,
+      "ood_flag_rate_pct": 0.0,
+      "median_latency_ms": 1.07
+    },
+    "post_cutoff_sim2f_top2_force_unseen": {
+      "n_episodes": 200,
+      "contamination_status": "UNSEEN_POST_CUTOFF",
+      "note": "Strictly unseen post-cutoff top-2 peak-Fz crop (B20261229-LAPTOPV2-SOFT-FRESH-R2, Dec 30-31; single class).",
+      "present_class_count": 1,
+      "class_support": {
+        "soft_bun|verified_fresh": 200
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 40,
+        "croissant|verified_stale": 19,
+        "soft_bun|verified_fresh": 67,
+        "soft_bun|verified_stale": 7,
+        "white_sandwich_bread|verified_fresh": 25,
+        "white_sandwich_bread|verified_stale": 42
+      },
+      "bread_identity_acc": 0.38,
+      "bread_identity_macro_f1": "UNKNOWN",
+      "blind_freshness_acc": 0.665,
+      "blind_freshness_macro_f1": "UNKNOWN",
+      "known_sku_freshness_acc": 0.695,
+      "per_sku_freshness_acc": {
+        "croissant": "UNKNOWN",
+        "soft_bun": 0.695,
+        "white_sandwich_bread": "UNKNOWN"
+      },
+      "joint_acc": 0.335,
+      "joint_macro_f1": "UNKNOWN",
+      "ood_flag_rate_pct": 8.0,
+      "median_latency_ms": 1.09
+    }
+  },
+  "real_2f_factory_bakery_6class": {
+    "n_episodes": 0,
+    "contamination_status": "UNMEASURED_NO_DATA",
+    "note": "0 real 2-finger factory bakery episodes exist in the 151 shift archives at rev f5e872b4.",
+    "bread_identity_acc": "UNKNOWN",
+    "blind_freshness_acc": "UNKNOWN",
+    "known_sku_freshness_acc": "UNKNOWN",
+    "per_sku_freshness_acc": {
+      "croissant": "UNKNOWN",
+      "soft_bun": "UNKNOWN",
+      "white_sandwich_bread": "UNKNOWN"
+    },
+    "joint_acc": "UNKNOWN",
+    "joint_macro_f1": "UNKNOWN",
+    "bread_identity_macro_f1": "UNKNOWN",
+    "blind_freshness_macro_f1": "UNKNOWN",
+    "ood_flag_rate_pct": "UNKNOWN",
+    "median_latency_ms": "UNKNOWN",
+    "class_support": {}
+  },
+  "real_2f_auxiliary_legacy_391_probe": {
+    "present": true,
+    "n_real_2f_episodes": 145,
+    "finger_sets": {
+      "Ring-Tip,Little-Tip": 10,
+      "Thumb-Tip,Index-Tip": 135
+    },
+    "legacy_bread_fresh_only_probe": {
+      "n_episodes": 130,
+      "contamination_status": "UNSEEN_LEGACY_CROSS_DOMAIN",
+      "note": "Legacy 2F fresh-only bread transfer probe (flaky_croissant + fresh_soft_bun only; 0 stale, 0 white_sandwich_bread).",
+      "present_class_count": 2,
+      "class_support": {
+        "croissant|verified_fresh": 62,
+        "soft_bun|verified_fresh": 68
+      },
+      "predicted_distribution": {
+        "croissant|verified_fresh": 1,
+        "croissant|verified_stale": 14,
+        "soft_bun|verified_fresh": 47,
+        "soft_bun|verified_stale": 9,
+        "white_sandwich_bread|verified_fresh": 19,
+        "white_sandwich_bread|verified_stale": 40
+      },
+      "bread_identity_acc": 0.3,
+      "bread_identity_macro_f1": 0.3369,
+      "blind_freshness_acc": 0.5154,
+      "blind_freshness_macro_f1": "UNKNOWN",
+      "known_sku_freshness_acc": 0.4769,
+      "per_sku_freshness_acc": {
+        "croissant": 0.2097,
+        "soft_bun": 0.7206,
+        "white_sandwich_bread": "UNKNOWN"
+      },
+      "joint_acc": 0.2231,
+      "joint_macro_f1": 0.2594,
+      "ood_flag_rate_pct": 8.46,
+      "median_latency_ms": 1.07
+    },
+    "legacy_decoy_fake_foam": {
+      "n_episodes": 15,
+      "ood_caught_count": 1,
+      "ood_caught_rate_pct": 6.67
+    },
+    "predictions_by_legacy_label": {
+      "fake_foam": {
+        "croissant|verified_stale": 2,
+        "soft_bun|verified_fresh": 3,
+        "soft_bun|verified_stale": 2,
+        "white_sandwich_bread|verified_fresh": 2,
+        "white_sandwich_bread|verified_stale": 6
+      },
+      "flaky_croissant": {
+        "croissant|verified_fresh": 1,
+        "croissant|verified_stale": 4,
+        "soft_bun|verified_fresh": 19,
+        "soft_bun|verified_stale": 3,
+        "white_sandwich_bread|verified_fresh": 7,
+        "white_sandwich_bread|verified_stale": 28
+      },
+      "fresh_soft_bun": {
+        "croissant|verified_stale": 10,
+        "soft_bun|verified_fresh": 28,
+        "soft_bun|verified_stale": 6,
+        "white_sandwich_bread|verified_fresh": 12,
+        "white_sandwich_bread|verified_stale": 12
+      }
+    }
+  }
+}
