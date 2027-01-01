@@ -171,8 +171,8 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
     assert hierarchy.active_identity().slice_id == "P0001"
     snap_open = ctrl.hud_snapshot()
     assert snap_open.awaiting_bread_change is False
-    instr_open = format_worker_instruction_markdown(snap_open)
-    assert "White sandwich bread" in instr_open
+    status_open = format_worker_status_markdown(snap_open)
+    assert "White sandwich bread" in status_open
 
     # 2. 3 pinches on P0001 -> after 3rd pinch, prompt 'Ganti ke roti berikutnya.' + [Sudah ganti roti]
     for idx, peak in enumerate((2.2, 2.35, 2.5), start=1):
@@ -227,8 +227,9 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
     assert hierarchy.active_identity().slice_id == "P0001"
     snap_t2 = ctrl.hud_snapshot()
     assert snap_t2.age_hours is None  # NEVER fabricated as 24h or 0h!
-    assert "Brioche bun" in format_worker_instruction_markdown(snap_t2)
-    assert "belum diketahui" in format_worker_status_markdown(snap_t2)
+    status_t2 = format_worker_status_markdown(snap_t2)
+    assert "Brioche bun" in status_t2
+    assert "belum diketahui" in status_t2
 
     # 7. Complete Task 2: 3 pinches -> change-bread prompt -> confirm -> 4th pinch -> 'Semua tugas selesai!'
     for idx, peak in enumerate((2.1, 2.25, 2.4), start=1):
