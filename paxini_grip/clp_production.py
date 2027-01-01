@@ -1,0 +1,1718 @@
+"""Production Continuous Learning Pipeline (CLP) Wiring: Legacy Inbox Scoping,
+Prospective Admission Bridge, Outbox/Inbox Dispatch, Heartbeat Routing & Eval Ingestion.
+
+Zero unconditional POSIX-only imports (cross-platform Windows / macOS / Linux).
+Never weakens historical locks, holdout exclusions, quarantines, or worker collection-only guards.
+Never auto-promotes champion models (explicit YC approval always required).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+import zipfile
+
+from paxini_grip.clp_evaluator import (
+    GEN5_DEFAULT_MODEL_PATH,
+    HoldoutLeakageError,
+    IntegrityError,
+    _sha256_file,
+)
+from paxini_grip.clp_queue import (
+    CLPJob,
+    CLPQueue,
+    ComputeProbeResult,
+    ComputeRoutingDecision,
+    ComputeTarget,
+    EXCLUDED_EVAL_SPLITS,
+    EligibleSpecimenRecord,
+    JobState,
+    TriggerConfig,
+    TriggerEvaluation,
+    atomic_write_json,
+    evaluate_training_trigger,
+    file_lock,
+    parse_utc_iso,
+    probe_compute_environment,
+    select_compute_target,
+    utc_now_iso,
+    validate_hf_revision,
+    write_dashboard_atomic,
+)
+from paxini_grip.dataset_recorder import _append_jsonl_durable
+from paxini_grip.episode_qc import SourceProvenance, normalize_source_provenance
+from paxini_grip.prospective_admission import (
+    HISTORICAL_HF_REVISION,
+    HISTORICAL_SPLIT_SHA256,
+    HistoricalSplitIndex,
+    ProspectivePartition,
+    admit_prospective_cohort,
+    load_historical_split_index,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+DEFAULT_PROSPECTIVE_CUTOFF_UTC: str = "2027-01-01T00:00:00Z"
+DEFAULT_HISTORICAL_SPLITS_PATH: Path = (
+    REPO_ROOT / "reports" / "ws_b" / "manifests" / "partition_6class_conservative_f5e872b4.json"
+)
+DEFAULT_STUDIO_HEARTBEAT_MAX_AGE_S: float = 1200.0  # 20 minutes (4x 5-min Studio poll interval)
+
+DECISION_HISTORICAL_NOT_PROSPECTIVE: str = "HISTORICAL_NOT_PROSPECTIVE"
+DECISION_PROSPECTIVE_CANDIDATE: str = "PROSPECTIVE_CANDIDATE"
+DECISION_CORRUPT_ARCHIVE: str = "CORRUPT_ARCHIVE"
+
+SCOPING_LOG_SCHEMA: str = "paxini_clp_inbox_scoping_v1"
+SCOPING_LOG_FILENAME: str = "inbox_scoping_decisions.jsonl"
+
+DISPATCH_JOB_SCHEMA: str = "paxini_clp_dispatch_job_v1"
+DISPATCH_RESULT_SCHEMA: str = "paxini_clp_dispatch_result_v1"
+STUDIO_HEARTBEAT_SCHEMA: str = "paxini_clp_studio_heartbeat_v1"
+
+_DATE_DIR_RE = re.compile(r"(?:^|/)(20\d{2}-\d{2}-\d{2})(?:/|$)")
+_DATE_COMPACT_RE = re.compile(r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
+_LEGACY_BASELINE_FILENAMES: frozenset[str] = frozenset(
+    {
+        "paper_bag_joint_391.zip",
+        "baseline.zip",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Legacy Inbox Scoping (HISTORICAL_NOT_PROSPECTIVE vs PROSPECTIVE_CANDIDATE)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InboxScopingDecision:
+    """Deterministic recorded scoping decision for a shift archive or directory."""
+
+    archive_path: str
+    archive_rel_path: str
+    archive_sha256: str
+    decision: str  # HISTORICAL_NOT_PROSPECTIVE | PROSPECTIVE_CANDIDATE | CORRUPT_ARCHIVE
+    reason_codes: Tuple[str, ...]
+    cutoff_utc: str
+    hf_revision: str
+    episode_count_hint: int = 0
+    earliest_recorded_utc: Optional[str] = None
+    latest_recorded_utc: Optional[str] = None
+
+    def to_dict(self, *, timestamp_utc: str) -> Dict[str, Any]:
+        return {
+            "schema": SCOPING_LOG_SCHEMA,
+            "timestamp_utc": timestamp_utc,
+            "hf_revision": self.hf_revision,
+            "cutoff_utc": self.cutoff_utc,
+            "archive_path": self.archive_path,
+            "archive_rel_path": self.archive_rel_path,
+            "archive_sha256": self.archive_sha256,
+            "decision": self.decision,
+            "reason_codes": list(self.reason_codes),
+            "episode_count_hint": int(self.episode_count_hint),
+            "earliest_recorded_utc": self.earliest_recorded_utc,
+            "latest_recorded_utc": self.latest_recorded_utc,
+        }
+
+
+@dataclass(frozen=True)
+class InboxScopingResult:
+    """Aggregated inbox scoping outcome."""
+
+    cutoff_utc: str
+    decisions: Tuple[InboxScopingDecision, ...]
+    prospective_paths: Tuple[Path, ...]
+    historical_not_prospective: int
+    prospective_candidates: int
+    corrupt_archives: Tuple[str, ...]
+    integrity_failures: int
+    scoping_log_path: Path
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "cutoff_utc": self.cutoff_utc,
+            "historical_not_prospective": int(self.historical_not_prospective),
+            "prospective_candidates": int(self.prospective_candidates),
+            "corrupt_archives": list(self.corrupt_archives),
+            "integrity_failures": int(self.integrity_failures),
+            "prospective_paths": [str(p) for p in self.prospective_paths],
+            "scoping_log_path": str(self.scoping_log_path),
+        }
+
+
+def _parse_cutoff_utc(cutoff_utc: str) -> datetime:
+    dt = parse_utc_iso(cutoff_utc)
+    if dt is None:
+        raise ValueError(f"Invalid prospective cutoff ISO-8601 timestamp: {cutoff_utc!r}")
+    return dt
+
+
+def _extract_path_date(rel_posix: str) -> Optional[datetime]:
+    m = _DATE_DIR_RE.search(rel_posix)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    m2 = _DATE_COMPACT_RE.search(Path(rel_posix).name)
+    if m2:
+        try:
+            y, mo, d = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+            return datetime(y, mo, d, tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def _collect_timestamps_from_mapping(obj: Mapping[str, Any]) -> List[datetime]:
+    found: List[datetime] = []
+    for k in (
+        "recorded_at_utc",
+        "started_at_utc",
+        "ended_at_utc",
+        "created_at_utc",
+        "uploaded_at",
+        "timestamp_utc",
+    ):
+        val = obj.get(k)
+        if val:
+            dt = parse_utc_iso(str(val))
+            if dt is not None:
+                found.append(dt)
+    return found
+
+
+def _revision_is_historical(rev: Any) -> bool:
+    s = str(rev or "").strip().lower()
+    if not s:
+        return False
+    return s == HISTORICAL_HF_REVISION or s.startswith(HISTORICAL_HF_REVISION[:8])
+
+
+def _load_existing_scoping_keys(log_path: Path) -> Set[Tuple[str, str, str]]:
+    seen: Set[Tuple[str, str, str]] = set()
+    if not log_path.exists():
+        return seen
+    try:
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, Mapping):
+                seen.add(
+                    (
+                        str(rec.get("archive_rel_path") or ""),
+                        str(rec.get("archive_sha256") or ""),
+                        str(rec.get("decision") or ""),
+                    )
+                )
+    except OSError:
+        pass
+    return seen
+
+
+def _classify_zip_archive(
+    zip_path: Path,
+    *,
+    shifts_dir: Path,
+    cutoff_dt: datetime,
+    cutoff_utc: str,
+    hf_revision: str,
+    historical_index: Optional[HistoricalSplitIndex],
+    is_staging: bool,
+) -> InboxScopingDecision:
+    rel_posix = zip_path.relative_to(shifts_dir).as_posix()
+    try:
+        arch_sha = _sha256_file(zip_path)
+    except OSError as exc:
+        return InboxScopingDecision(
+            archive_path=str(zip_path),
+            archive_rel_path=rel_posix,
+            archive_sha256="",
+            decision=DECISION_CORRUPT_ARCHIVE,
+            reason_codes=(f"unreadable_archive:{type(exc).__name__}",),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+        )
+
+    historical_reasons: List[str] = []
+    prospective_reasons: List[str] = []
+    all_timestamps: List[datetime] = []
+    ep_count = 0
+    hist_ep_hits = 0
+    is_staging_archive = False
+
+    # 1. Path / filename checks
+    rel_low = rel_posix.lower()
+    fname_low = zip_path.name.lower()
+    if fname_low in _LEGACY_BASELINE_FILENAMES or "/baseline/" in f"/{rel_low}":
+        historical_reasons.append("legacy_baseline_archive")
+
+    path_dt = _extract_path_date(rel_posix)
+    if path_dt is not None:
+        if path_dt < cutoff_dt:
+            historical_reasons.append(f"path_date_before_cutoff:{path_dt.strftime('%Y-%m-%d')}")
+        else:
+            prospective_reasons.append(f"path_date_post_cutoff:{path_dt.strftime('%Y-%m-%d')}")
+
+    # 2. Lightweight zip metadata inspection (no array loading)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                return InboxScopingDecision(
+                    archive_path=str(zip_path),
+                    archive_rel_path=rel_posix,
+                    archive_sha256=arch_sha,
+                    decision=DECISION_CORRUPT_ARCHIVE,
+                    reason_codes=(f"corrupt_zip_member:{bad_member}",),
+                    cutoff_utc=cutoff_utc,
+                    hf_revision=hf_revision,
+                )
+            names = set(zf.namelist())
+            if "shift_meta.json" in names:
+                try:
+                    sm = json.loads(zf.read("shift_meta.json").decode("utf-8"))
+                    if isinstance(sm, Mapping):
+                        if bool(sm.get("is_staging", False)):
+                            is_staging_archive = True
+                        if _revision_is_historical(sm.get("hf_revision") or sm.get("dataset_revision")):
+                            historical_reasons.append(f"historical_hf_revision:{HISTORICAL_HF_REVISION[:8]}")
+                        all_timestamps.extend(_collect_timestamps_from_mapping(sm))
+                except Exception:
+                    pass
+
+            manifest_names = sorted(n for n in names if n.endswith("manifest.json"))
+            meta_entries: List[Mapping[str, Any]] = []
+            for mn in manifest_names:
+                try:
+                    man = json.loads(zf.read(mn).decode("utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(man, Mapping):
+                    continue
+                if bool(man.get("is_staging", False)):
+                    is_staging_archive = True
+                if _revision_is_historical(man.get("hf_revision") or man.get("dataset_revision")):
+                    historical_reasons.append(f"historical_hf_revision:{HISTORICAL_HF_REVISION[:8]}")
+                all_timestamps.extend(_collect_timestamps_from_mapping(man))
+                eps = man.get("episodes")
+                if isinstance(eps, list):
+                    for ep in eps:
+                        if isinstance(ep, Mapping):
+                            meta_entries.append(ep)
+
+            # Also inspect standalone *_meta.json files when manifest entries lack timestamps or hashes
+            standalone_metas = sorted(
+                n for n in names if n.endswith("_meta.json") and not n.endswith("shift_meta.json")
+            )
+            need_meta_scan = (not meta_entries) or (not all_timestamps)
+            if standalone_metas and need_meta_scan:
+                for sm_name in standalone_metas:
+                    try:
+                        ep_m = json.loads(zf.read(sm_name).decode("utf-8"))
+                        if isinstance(ep_m, Mapping):
+                            meta_entries.append(ep_m)
+                    except Exception:
+                        continue
+
+            ep_count = max(len(meta_entries), len(standalone_metas))
+            for ep in meta_entries:
+                if bool(ep.get("is_staging", False)):
+                    is_staging_archive = True
+                if _revision_is_historical(ep.get("hf_revision") or ep.get("dataset_revision")):
+                    historical_reasons.append(f"historical_hf_revision:{HISTORICAL_HF_REVISION[:8]}")
+                all_timestamps.extend(_collect_timestamps_from_mapping(ep))
+                if historical_index is not None:
+                    raw_sha = str(ep.get("raw_tactile_sha256") or ep.get("content_sha256") or "").strip().lower()
+                    act_sha = str(ep.get("active_contact_tactile_sha256") or "").strip().lower()
+                    phys_id = str(
+                        ep.get("physical_specimen_id")
+                        or ep.get("specimen_id")
+                        or ep.get("sample_id")
+                        or ""
+                    ).strip()
+                    hit = historical_index.lookup(
+                        raw_tactile_sha256=raw_sha,
+                        active_contact_tactile_sha256=act_sha,
+                        physical_specimen_id=phys_id,
+                    )
+                    if hit is not None:
+                        hist_ep_hits += 1
+    except zipfile.BadZipFile:
+        return InboxScopingDecision(
+            archive_path=str(zip_path),
+            archive_rel_path=rel_posix,
+            archive_sha256=arch_sha,
+            decision=DECISION_CORRUPT_ARCHIVE,
+            reason_codes=("bad_zip_file",),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+        )
+    except Exception as exc:
+        return InboxScopingDecision(
+            archive_path=str(zip_path),
+            archive_rel_path=rel_posix,
+            archive_sha256=arch_sha,
+            decision=DECISION_CORRUPT_ARCHIVE,
+            reason_codes=(f"zip_inspect_error:{type(exc).__name__}",),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+        )
+
+    earliest_iso: Optional[str] = None
+    latest_iso: Optional[str] = None
+    if all_timestamps:
+        earliest = min(all_timestamps)
+        latest = max(all_timestamps)
+        earliest_iso = earliest.isoformat(timespec="seconds")
+        latest_iso = latest.isoformat(timespec="seconds")
+        if latest < cutoff_dt:
+            historical_reasons.append("recorded_before_cutoff")
+        elif earliest >= cutoff_dt:
+            prospective_reasons.append("recorded_at_or_after_cutoff")
+        else:
+            # Mixed timestamps spanning cutoff -> evaluate via prospective admission so guards inspect each episode
+            prospective_reasons.append("contains_post_cutoff_recordings")
+
+    if ep_count > 0 and hist_ep_hits > 0:
+        if hist_ep_hits == len(meta_entries) and not prospective_reasons:
+            historical_reasons.append(f"belongs_to_historical_split:{hist_ep_hits}/{len(meta_entries)}")
+        elif not prospective_reasons and not all_timestamps:
+            historical_reasons.append(f"belongs_to_historical_split:{hist_ep_hits}")
+
+    # Staging archives are always prospective candidates when running in staging mode
+    if is_staging and (is_staging_archive or not historical_reasons):
+        return InboxScopingDecision(
+            archive_path=str(zip_path),
+            archive_rel_path=rel_posix,
+            archive_sha256=arch_sha,
+            decision=DECISION_PROSPECTIVE_CANDIDATE,
+            reason_codes=tuple(dict.fromkeys(prospective_reasons or ["staging_prospective_candidate"])),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+            episode_count_hint=ep_count,
+            earliest_recorded_utc=earliest_iso,
+            latest_recorded_utc=latest_iso,
+        )
+
+    # Check if the overall HF revision itself is the frozen historical revision f5e872b4
+    if not prospective_reasons and _revision_is_historical(hf_revision):
+        historical_reasons.append(f"inbox_hf_revision_historical:{HISTORICAL_HF_REVISION[:8]}")
+
+    # Deterministic final classification:
+    # - Any explicit post-cutoff path/timestamp -> PROSPECTIVE_CANDIDATE (so clp_admit enforces full QC & historical guard!)
+    # - Otherwise any historical signal -> HISTORICAL_NOT_PROSPECTIVE (0 integrity failures)
+    # - Otherwise (unmarked archive without pre-cutoff signals) -> PROSPECTIVE_CANDIDATE (fail-closed QC in clp_admit)
+    if prospective_reasons and not any(
+        r.startswith(("legacy_baseline_archive", "path_date_before_cutoff", "historical_hf_revision"))
+        for r in historical_reasons
+    ):
+        return InboxScopingDecision(
+            archive_path=str(zip_path),
+            archive_rel_path=rel_posix,
+            archive_sha256=arch_sha,
+            decision=DECISION_PROSPECTIVE_CANDIDATE,
+            reason_codes=tuple(dict.fromkeys(prospective_reasons)),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+            episode_count_hint=ep_count,
+            earliest_recorded_utc=earliest_iso,
+            latest_recorded_utc=latest_iso,
+        )
+
+    if historical_reasons:
+        return InboxScopingDecision(
+            archive_path=str(zip_path),
+            archive_rel_path=rel_posix,
+            archive_sha256=arch_sha,
+            decision=DECISION_HISTORICAL_NOT_PROSPECTIVE,
+            reason_codes=tuple(dict.fromkeys(historical_reasons)),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+            episode_count_hint=ep_count,
+            earliest_recorded_utc=earliest_iso,
+            latest_recorded_utc=latest_iso,
+        )
+
+    return InboxScopingDecision(
+        archive_path=str(zip_path),
+        archive_rel_path=rel_posix,
+        archive_sha256=arch_sha,
+        decision=DECISION_PROSPECTIVE_CANDIDATE,
+        reason_codes=("default_prospective_candidate",),
+        cutoff_utc=cutoff_utc,
+        hf_revision=hf_revision,
+        episode_count_hint=ep_count,
+        earliest_recorded_utc=earliest_iso,
+        latest_recorded_utc=latest_iso,
+    )
+
+
+def _classify_unpacked_shift_dir(
+    shift_dir: Path,
+    *,
+    shifts_dir: Path,
+    cutoff_dt: datetime,
+    cutoff_utc: str,
+    hf_revision: str,
+    historical_index: Optional[HistoricalSplitIndex],
+    is_staging: bool,
+) -> InboxScopingDecision:
+    rel_posix = shift_dir.relative_to(shifts_dir).as_posix()
+    h = hashlib.sha256()
+    meta_files = sorted(p for p in shift_dir.rglob("*_meta.json") if p.is_file() and p.name != "shift_meta.json")
+    manifest_files = sorted(p for p in shift_dir.rglob("manifest.json") if p.is_file())
+    for fp in (*manifest_files, *meta_files):
+        h.update(fp.relative_to(shift_dir).as_posix().encode("utf-8"))
+        h.update(b"\x00")
+        try:
+            h.update(fp.read_bytes())
+        except OSError:
+            pass
+    dir_sha = h.hexdigest()
+
+    historical_reasons: List[str] = []
+    prospective_reasons: List[str] = []
+    all_timestamps: List[datetime] = []
+    is_staging_dir = False
+
+    path_dt = _extract_path_date(rel_posix)
+    if path_dt is not None:
+        if path_dt < cutoff_dt:
+            historical_reasons.append(f"path_date_before_cutoff:{path_dt.strftime('%Y-%m-%d')}")
+        else:
+            prospective_reasons.append(f"path_date_post_cutoff:{path_dt.strftime('%Y-%m-%d')}")
+
+    for jf in (shift_dir / "shift_meta.json", *manifest_files, *meta_files):
+        if not jf.exists() or not jf.is_file():
+            continue
+        try:
+            doc = json.loads(jf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        if bool(doc.get("is_staging", False)):
+            is_staging_dir = True
+        if _revision_is_historical(doc.get("hf_revision") or doc.get("dataset_revision")):
+            historical_reasons.append(f"historical_hf_revision:{HISTORICAL_HF_REVISION[:8]}")
+        all_timestamps.extend(_collect_timestamps_from_mapping(doc))
+        if isinstance(doc.get("episodes"), list):
+            for ep in doc["episodes"]:
+                if isinstance(ep, Mapping):
+                    all_timestamps.extend(_collect_timestamps_from_mapping(ep))
+
+    earliest_iso: Optional[str] = None
+    latest_iso: Optional[str] = None
+    if all_timestamps:
+        earliest = min(all_timestamps)
+        latest = max(all_timestamps)
+        earliest_iso = earliest.isoformat(timespec="seconds")
+        latest_iso = latest.isoformat(timespec="seconds")
+        if latest < cutoff_dt:
+            historical_reasons.append("recorded_before_cutoff")
+        elif earliest >= cutoff_dt:
+            prospective_reasons.append("recorded_at_or_after_cutoff")
+        else:
+            prospective_reasons.append("contains_post_cutoff_recordings")
+
+    if is_staging and (is_staging_dir or not historical_reasons):
+        return InboxScopingDecision(
+            archive_path=str(shift_dir),
+            archive_rel_path=rel_posix,
+            archive_sha256=dir_sha,
+            decision=DECISION_PROSPECTIVE_CANDIDATE,
+            reason_codes=tuple(dict.fromkeys(prospective_reasons or ["staging_prospective_candidate"])),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+            episode_count_hint=len(meta_files),
+            earliest_recorded_utc=earliest_iso,
+            latest_recorded_utc=latest_iso,
+        )
+
+    if not prospective_reasons and _revision_is_historical(hf_revision):
+        historical_reasons.append(f"inbox_hf_revision_historical:{HISTORICAL_HF_REVISION[:8]}")
+
+    if prospective_reasons and not any(
+        r.startswith(("path_date_before_cutoff", "historical_hf_revision")) for r in historical_reasons
+    ):
+        return InboxScopingDecision(
+            archive_path=str(shift_dir),
+            archive_rel_path=rel_posix,
+            archive_sha256=dir_sha,
+            decision=DECISION_PROSPECTIVE_CANDIDATE,
+            reason_codes=tuple(dict.fromkeys(prospective_reasons)),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+            episode_count_hint=len(meta_files),
+            earliest_recorded_utc=earliest_iso,
+            latest_recorded_utc=latest_iso,
+        )
+
+    if historical_reasons:
+        return InboxScopingDecision(
+            archive_path=str(shift_dir),
+            archive_rel_path=rel_posix,
+            archive_sha256=dir_sha,
+            decision=DECISION_HISTORICAL_NOT_PROSPECTIVE,
+            reason_codes=tuple(dict.fromkeys(historical_reasons)),
+            cutoff_utc=cutoff_utc,
+            hf_revision=hf_revision,
+            episode_count_hint=len(meta_files),
+            earliest_recorded_utc=earliest_iso,
+            latest_recorded_utc=latest_iso,
+        )
+
+    return InboxScopingDecision(
+        archive_path=str(shift_dir),
+        archive_rel_path=rel_posix,
+        archive_sha256=dir_sha,
+        decision=DECISION_PROSPECTIVE_CANDIDATE,
+        reason_codes=("default_prospective_candidate",),
+        cutoff_utc=cutoff_utc,
+        hf_revision=hf_revision,
+        episode_count_hint=len(meta_files),
+        earliest_recorded_utc=earliest_iso,
+        latest_recorded_utc=latest_iso,
+    )
+
+
+def scope_inbox_archives(
+    shifts_dir: Path | str,
+    *,
+    registry_dir: Path | str,
+    hf_revision: str,
+    historical_splits: Optional[Path | str] = None,
+    cutoff_utc: str = DEFAULT_PROSPECTIVE_CUTOFF_UTC,
+    is_staging: bool = False,
+) -> InboxScopingResult:
+    """Scope inbox archives into ``HISTORICAL_NOT_PROSPECTIVE`` vs ``PROSPECTIVE_CANDIDATE``.
+
+    - Historical archives (pre-cutoff `< 2027-01-01T00:00:00Z`, HF revision `f5e872b4`, or
+      belonging to the canonical historical split) receive deterministic recorded decision
+      ``HISTORICAL_NOT_PROSPECTIVE`` and NEVER count as integrity failures.
+    - Post-cutoff shifts (`shifts/2027-01-0[1-3]/...` or recorded `>= cutoff`) receive
+      ``PROSPECTIVE_CANDIDATE`` and are forwarded to ``admit_prospective_cohort``.
+    - All decisions are durably appended to ``<registry_dir>/inbox_scoping_decisions.jsonl``.
+    """
+    cutoff_dt = _parse_cutoff_utc(cutoff_utc)
+    base = Path(shifts_dir)
+    reg_dir = Path(registry_dir)
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    log_path = reg_dir / SCOPING_LOG_FILENAME
+
+    historical_index: Optional[HistoricalSplitIndex] = None
+    if not is_staging:
+        historical_index = load_historical_split_index(
+            historical_splits,
+            require_canonical=True,
+        )
+    elif historical_splits is not None and Path(historical_splits).exists():
+        historical_index = load_historical_split_index(historical_splits, require_canonical=False)
+
+    decisions: List[InboxScopingDecision] = []
+    if base.exists():
+        # 1. Discover .zip archives
+        for zp in sorted(base.rglob("*.zip")):
+            if not zp.is_file() or ".tmp." in zp.name:
+                continue
+            if any(part.startswith(".") for part in zp.relative_to(base).parts):
+                continue
+            decisions.append(
+                _classify_zip_archive(
+                    zp,
+                    shifts_dir=base,
+                    cutoff_dt=cutoff_dt,
+                    cutoff_utc=cutoff_utc,
+                    hf_revision=hf_revision,
+                    historical_index=historical_index,
+                    is_staging=is_staging,
+                )
+            )
+
+        # 2. Discover unpacked shift directories containing *_meta.json + .npz
+        unpacked_dirs: Set[Path] = set()
+        for mp in sorted(base.rglob("*_meta.json")):
+            if not mp.is_file() or mp.name == "shift_meta.json":
+                continue
+            if any(part.startswith(".") for part in mp.relative_to(base).parts):
+                continue
+            npz_p = mp.with_name(mp.name[: -len("_meta.json")] + ".npz")
+            if not npz_p.is_file():
+                continue
+            # Group by shift root (parent of episodes/ or immediate parent)
+            s_dir = mp.parent.parent if mp.parent.name == "episodes" and mp.parent.parent != base else mp.parent
+            unpacked_dirs.add(s_dir)
+
+        for s_dir in sorted(unpacked_dirs):
+            decisions.append(
+                _classify_unpacked_shift_dir(
+                    s_dir,
+                    shifts_dir=base,
+                    cutoff_dt=cutoff_dt,
+                    cutoff_utc=cutoff_utc,
+                    hf_revision=hf_revision,
+                    historical_index=historical_index,
+                    is_staging=is_staging,
+                )
+            )
+
+    # Append any newly observed decisions durably (idempotent across ticks)
+    existing_keys = _load_existing_scoping_keys(log_path)
+    now_iso = utc_now_iso()
+    for dec in decisions:
+        key = (dec.archive_rel_path, dec.archive_sha256, dec.decision)
+        if key not in existing_keys:
+            _append_jsonl_durable(log_path, dec.to_dict(timestamp_utc=now_iso))
+            existing_keys.add(key)
+
+    hist_count = sum(1 for d in decisions if d.decision == DECISION_HISTORICAL_NOT_PROSPECTIVE)
+    prosp_paths = tuple(Path(d.archive_path) for d in decisions if d.decision == DECISION_PROSPECTIVE_CANDIDATE)
+    corrupt = tuple(d.archive_rel_path for d in decisions if d.decision == DECISION_CORRUPT_ARCHIVE)
+
+    return InboxScopingResult(
+        cutoff_utc=cutoff_utc,
+        decisions=tuple(decisions),
+        prospective_paths=prosp_paths,
+        historical_not_prospective=hist_count,
+        prospective_candidates=len(prosp_paths),
+        corrupt_archives=corrupt,
+        integrity_failures=len(corrupt),
+        scoping_log_path=log_path,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Prospective Manifest -> Trigger Records (TRAIN & DEV_VAL Only)
+# ---------------------------------------------------------------------------
+
+
+def manifest_to_trigger_records(
+    manifest: Mapping[str, Any],
+) -> Tuple[List[EligibleSpecimenRecord], int]:
+    """Convert admitted bread episodes from a frozen prospective manifest into trigger records.
+
+    - Strictly maps ``TRAIN`` -> ``"train"`` and ``DEVELOPMENT_VALIDATION`` -> ``"dev_val"``.
+    - Strictly EXCLUDES ``LOCKED_FINAL_EVALUATION`` and ``QUARANTINE`` (never exposed to trigger).
+    - Separates negative controls (``recording_domain == "negative_object"``) so trigger
+      bread specimen & class counts reflect genuine bread specimens.
+    """
+    admitted = manifest.get("admitted_episodes") or []
+    records: List[EligibleSpecimenRecord] = []
+    negative_specimens: Set[str] = set()
+
+    for ep in admitted:
+        if not isinstance(ep, Mapping):
+            continue
+        part = str(ep.get("partition") or "").strip().upper()
+        if part == ProspectivePartition.LOCKED_FINAL_EVALUATION.value or part == ProspectivePartition.QUARANTINE.value:
+            continue
+        if part == ProspectivePartition.TRAIN.value:
+            split = "train"
+        elif part == ProspectivePartition.DEVELOPMENT_VALIDATION.value:
+            split = "dev_val"
+        else:
+            continue
+
+        domain_kind = str(ep.get("recording_domain") or "bread").strip().lower()
+        sid = str(ep.get("physical_specimen_id") or "").strip()
+        if not sid:
+            continue
+        if domain_kind == "negative_object":
+            negative_specimens.add(sid)
+            continue
+
+        cls = str(ep.get("canonical_label") or ep.get("label") or "").strip().lower()
+        bakery = str(ep.get("bakery_id") or "").strip().lower()
+        raw_sha = str(ep.get("raw_tactile_sha256") or "").strip().lower()
+        prov = normalize_source_provenance(ep.get("source_provenance")) or SourceProvenance.ORIGINAL_PHYSICAL.value
+        records.append(
+            EligibleSpecimenRecord(
+                specimen_id=sid,
+                class_label=cls,
+                domain=bakery,
+                content_hashes=(raw_sha,) if raw_sha else (),
+                split=split,
+                provenance=prov,
+            )
+        )
+
+    return records, len(negative_specimens)
+
+
+# ---------------------------------------------------------------------------
+# 3. Dispatch Bridge: Outbox Job Bundle, Heartbeat & Result Inbox Ingestion
+# ---------------------------------------------------------------------------
+
+
+def write_dispatch_job_bundle(
+    outbox_dir: Path | str,
+    *,
+    job: CLPJob,
+    manifest_path: Optional[Path],
+    manifest_sha256: str,
+    shifts_dir: Path,
+    prospective_archives: Sequence[Path],
+    hf_dataset: str,
+    results_inbox_dir: Path,
+) -> Path:
+    """Atomically write an idempotent dispatch bundle ``<outbox_dir>/<run_id>/job.json``."""
+    out_dir = Path(outbox_dir) / job.run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    job_json_path = out_dir / "job.json"
+
+    rel_archives: List[str] = []
+    shifts_resolved = Path(shifts_dir).resolve()
+    for p in prospective_archives:
+        p_res = Path(p).resolve()
+        try:
+            rel_archives.append(p_res.relative_to(shifts_resolved).as_posix())
+        except ValueError:
+            rel_archives.append(str(p_res))
+
+    payload: Dict[str, Any] = {
+        "schema": DISPATCH_JOB_SCHEMA,
+        "run_id": job.run_id,
+        "state": job.state,
+        "staging": bool(job.staging),
+        "hf_dataset": str(hf_dataset),
+        "hf_revision": job.hf_revision,
+        "dataset_fingerprint": job.dataset_fingerprint,
+        "new_eligible_specimens": int(job.new_eligible_specimens),
+        "manifest_path": str(manifest_path.resolve()) if manifest_path is not None else None,
+        "manifest_sha256": str(manifest_sha256 or ""),
+        "shifts_dir": str(shifts_resolved),
+        "prospective_archives": sorted(set(rel_archives)),
+        "train_specimen_ids": list(job.train_specimen_ids),
+        "dev_val_specimen_ids": list(job.dev_val_specimen_ids),
+        "excluded_splits": sorted(EXCLUDED_EVAL_SPLITS),
+        "checkpoint_path": job.checkpoint_path,
+        "expected_result_dir": str((Path(results_inbox_dir) / job.run_id).resolve()),
+        "candidate_only": True,
+        "allow_auto_promote": False,
+        "created_at_utc": job.created_at,
+        "updated_at_utc": utc_now_iso(),
+    }
+    atomic_write_json(job_json_path, payload)
+    return job_json_path
+
+
+def read_studio_heartbeat(
+    heartbeat_path: Path | str,
+    *,
+    max_age_s: float = DEFAULT_STUDIO_HEARTBEAT_MAX_AGE_S,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Read Mac Studio worker heartbeat JSON and determine freshness."""
+    p = Path(heartbeat_path)
+    ref_now = now or datetime.now(timezone.utc)
+    if not p.exists() or not p.is_file():
+        return {
+            "present": False,
+            "fresh": False,
+            "status": "missing",
+            "age_s": None,
+            "max_age_s": float(max_age_s),
+            "heartbeat_path": str(p),
+        }
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping):
+            raise ValueError("heartbeat JSON is not an object")
+    except Exception as exc:
+        return {
+            "present": True,
+            "fresh": False,
+            "status": f"corrupt:{type(exc).__name__}",
+            "age_s": None,
+            "max_age_s": float(max_age_s),
+            "heartbeat_path": str(p),
+        }
+
+    hb_dt = parse_utc_iso(str(doc.get("timestamp_utc") or ""))
+    age_s = (ref_now - hb_dt).total_seconds() if hb_dt is not None else float("inf")
+    fresh = bool(hb_dt is not None and age_s <= float(max_age_s) and age_s >= -300.0)
+    return {
+        "present": True,
+        "fresh": fresh,
+        "status": "fresh" if fresh else "stale",
+        "age_s": round(float(age_s), 1) if hb_dt is not None else None,
+        "max_age_s": float(max_age_s),
+        "heartbeat_path": str(p),
+        "worker_host": str(doc.get("worker_host") or ""),
+        "timestamp_utc": str(doc.get("timestamp_utc") or ""),
+        "colab_available": bool(doc.get("colab_available", False)),
+        "colab_detail": str(doc.get("colab_detail") or ""),
+        "torch_available": bool(doc.get("torch_available", False)),
+        "mps_available": bool(doc.get("mps_available", False)),
+        "cpu_available": bool(doc.get("cpu_available", False)),
+        "load_avg_1m": float(doc.get("load_avg_1m", 0.0)),
+        "cpu_count": int(doc.get("cpu_count", 1)),
+        "available_ram_gb": float(doc.get("available_ram_gb", 0.0)),
+        "active_run_id": doc.get("active_run_id"),
+    }
+
+
+def build_outbox_compute_probe(
+    *,
+    heartbeat_info: Mapping[str, Any],
+    colab_probe: Optional[Callable[[], Tuple[bool, str]]] = None,
+    colab_available: Optional[bool] = None,
+) -> ComputeProbeResult:
+    """Construct controller ComputeProbeResult from remote Colab + Studio worker heartbeat.
+
+    If Studio heartbeat is missing/stale and Colab is unavailable, returns a probe with
+    colab=False, torch=False, mps=False, cpu=False so ``select_compute_target`` transitions
+    to ``WAITING_FOR_GPU`` with ``escalation_required=True``.
+    """
+    if colab_available is not None:
+        eff_colab = bool(colab_available)
+        colab_detail = "override"
+    elif colab_probe is not None:
+        try:
+            eff_colab, colab_detail = colab_probe()
+            eff_colab = bool(eff_colab)
+        except Exception as exc:
+            eff_colab = False
+            colab_detail = f"probe_error:{exc}"
+    else:
+        env_flag = os.environ.get("PAXINI_COLAB_GPU_AVAILABLE", "").strip().lower()
+        if env_flag in ("1", "true", "yes"):
+            eff_colab = True
+            colab_detail = "env:PAXINI_COLAB_GPU_AVAILABLE"
+        elif bool(heartbeat_info.get("fresh")) and bool(heartbeat_info.get("colab_available")):
+            eff_colab = True
+            colab_detail = str(heartbeat_info.get("colab_detail") or "studio_heartbeat_colab_ready")
+        else:
+            eff_colab = False
+            colab_detail = (
+                "studio_heartbeat_fresh_colab_unavailable"
+                if bool(heartbeat_info.get("fresh"))
+                else f"studio_worker_heartbeat_{heartbeat_info.get('status', 'missing')}"
+            )
+
+    if bool(heartbeat_info.get("fresh")):
+        return ComputeProbeResult(
+            colab_available=eff_colab,
+            torch_available=bool(heartbeat_info.get("torch_available", False)),
+            mps_available=bool(heartbeat_info.get("mps_available", False)),
+            cpu_available=bool(heartbeat_info.get("cpu_available", False)),
+            load_avg_1m=float(heartbeat_info.get("load_avg_1m", 0.0)),
+            cpu_count=max(int(heartbeat_info.get("cpu_count", 1)), 1),
+            available_ram_gb=float(heartbeat_info.get("available_ram_gb", 0.0)),
+            colab_detail=colab_detail,
+        )
+
+    # Studio worker unavailable (heartbeat missing/stale): only Colab can run
+    return ComputeProbeResult(
+        colab_available=eff_colab,
+        torch_available=False,
+        mps_available=False,
+        cpu_available=False,
+        load_avg_1m=0.0,
+        cpu_count=1,
+        available_ram_gb=0.0,
+        colab_detail=colab_detail,
+    )
+
+
+def _run_default_clp_eval(
+    *,
+    manifest_path: Path,
+    shifts_dir: Path,
+    registry_path: Path,
+    candidate_path: Path,
+    candidate_name: str,
+    mechanical_out: Path,
+    out_report: Path,
+    out_worker_tasks: Path,
+    gen5_path: Path,
+    compare_round2_refs: bool = True,
+    n_bootstrap: int = 300,
+) -> Dict[str, Any]:
+    """Invoke ``scripts/clp_eval.py`` in-process for full Gen 5 + B'/C'/E' + Mechanical eval."""
+    from scripts.clp_eval import main as clp_eval_main
+
+    argv: List[str] = [
+        "--manifest",
+        str(manifest_path),
+        "--shifts-dir",
+        str(shifts_dir),
+        "--registry",
+        str(registry_path),
+        "--candidate",
+        str(candidate_path),
+        "--candidate-name",
+        str(candidate_name),
+        "--train-mechanical-baseline",
+        "--mechanical-out",
+        str(mechanical_out),
+        "--out-report",
+        str(out_report),
+        "--out-worker-tasks",
+        str(out_worker_tasks),
+        "--n-bootstrap",
+        str(int(n_bootstrap)),
+    ]
+    if gen5_path.exists():
+        argv.extend(["--compare-gen5", "--gen5-path", str(gen5_path)])
+    if compare_round2_refs:
+        argv.append("--compare-round2-refs")
+
+    rc = clp_eval_main(argv)
+    if rc != 0:
+        raise RuntimeError(f"scripts/clp_eval.py exited with code {rc} for {candidate_name}")
+    report = json.loads(out_report.read_text(encoding="utf-8"))
+    worker_tasks = json.loads(out_worker_tasks.read_text(encoding="utf-8")) if out_worker_tasks.exists() else {}
+    return {
+        "report_path": str(out_report),
+        "worker_tasks_path": str(out_worker_tasks),
+        "registry_path": str(registry_path),
+        "report": report,
+        "worker_tasks": worker_tasks,
+    }
+
+
+def _summarize_eval_for_dashboard(
+    eval_bundle: Mapping[str, Any],
+    *,
+    candidate_name: str,
+) -> Dict[str, Any]:
+    report = eval_bundle.get("report") or {}
+    evaluations = report.get("evaluations") or {}
+    comparisons = report.get("comparisons") or []
+    worker_tasks = eval_bundle.get("worker_tasks") or {}
+
+    model_scores: Dict[str, Dict[str, Any]] = {}
+    for mname, ev in evaluations.items():
+        if not isinstance(ev, Mapping):
+            continue
+        ep_lvl = ev.get("episode_level") or {}
+        sp_lvl = ev.get("specimen_level") or {}
+        model_scores[str(mname)] = {
+            "episode_6class_acc": (ep_lvl.get("six_class_accuracy") or {}).get("point"),
+            "specimen_6class_acc": (sp_lvl.get("six_class_accuracy") or {}).get("point"),
+            "product_3class_acc": (ep_lvl.get("product_3class_accuracy") or {}).get("point"),
+            "freshness_2class_acc": (ep_lvl.get("freshness_2class_accuracy") or {}).get("point"),
+            "macro_f1": (ep_lvl.get("six_class_macro_f1") or {}).get("point"),
+        }
+
+    cand_gate: Dict[str, Any] = {}
+    for comp in comparisons:
+        if not isinstance(comp, Mapping):
+            continue
+        chall = comp.get("challenger") or {}
+        if str(chall.get("model_id") or "") == candidate_name:
+            cand_gate = dict(comp.get("promotion_gate") or {})
+            break
+
+    id_instructions = list(worker_tasks.get("bahasa_indonesia_instructions") or [])
+    return {
+        "eval_report_path": eval_bundle.get("report_path"),
+        "worker_tasks_path": eval_bundle.get("worker_tasks_path"),
+        "registry_path": eval_bundle.get("registry_path"),
+        "split_role": report.get("split_role"),
+        "holdout_leakage_checked": bool(report.get("holdout_leakage_checked", False)),
+        "eval_set_fingerprint": report.get("eval_set_fingerprint"),
+        "gen5_pretraining_overlap_disclosure": report.get("gen5_pretraining_overlap_disclosure"),
+        "models_evaluated": sorted(model_scores.keys()),
+        "model_scores": model_scores,
+        "candidate_promotion_gate": cand_gate,
+        "champion_promoted": False,
+        "active_learning_instructions_id_count": len(id_instructions),
+        "active_learning_sample_id": id_instructions[:4],
+    }
+
+
+def ingest_dispatch_results(
+    *,
+    queue: CLPQueue,
+    results_inbox_dir: Path,
+    eval_dir: Path,
+    shifts_dir: Path,
+    default_manifest_path: Optional[Path] = None,
+    gen5_path: Path = REPO_ROOT / GEN5_DEFAULT_MODEL_PATH,
+    compare_round2_refs: bool = True,
+    n_bootstrap: int = 300,
+    staging: bool = False,
+    eval_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Ingest Studio/Colab worker results from ``results_inbox_dir/<run_id>/result.json``.
+
+    Idempotent & restart-safe:
+    - Already-terminal jobs (``COMPLETED``, ``REJECTED``, ``SUPERSEDED``) are skipped cleanly.
+    - Verifies ``candidate.npz`` SHA-256 against ``result.json["candidate_sha256"]`` before eval.
+    - Runs full ``scripts/clp_eval.py`` comparison on ``DEVELOPMENT_VALIDATION`` ONLY
+      (vs Gen 5 with 358/475 overlap disclosure, B'/C'/E', and Mechanical Baseline) and emits
+      Bahasa Indonesia active-learning tasks.
+    - NEVER promotes champion.
+    """
+    inbox = Path(results_inbox_dir)
+    if not inbox.exists():
+        return []
+
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    registry_name = "clp_staging_model_registry.json" if staging else "clp_model_registry.json"
+    registry_path = eval_dir / registry_name
+    eval_fn = eval_runner or _run_default_clp_eval
+
+    ingested: List[Dict[str, Any]] = []
+    for res_file in sorted(inbox.glob("*/result.json")):
+        if not res_file.is_file():
+            continue
+        try:
+            res_doc = json.loads(res_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(res_doc, Mapping):
+            continue
+
+        run_id = str(res_doc.get("run_id") or res_file.parent.name).strip()
+        if not run_id:
+            continue
+        job = queue.get_job(run_id)
+        if job is None:
+            continue
+        if job.state in (JobState.COMPLETED.value, JobState.REJECTED.value, JobState.SUPERSEDED.value):
+            continue
+
+        status = str(res_doc.get("status") or "").strip().upper()
+        target = str(res_doc.get("compute_target") or job.compute_target or ComputeTarget.NONE.value)
+        if target not in (
+            ComputeTarget.COLAB_GPU.value,
+            ComputeTarget.MAC_STUDIO_MPS.value,
+            ComputeTarget.MAC_STUDIO_CPU.value,
+            ComputeTarget.NONE.value,
+        ):
+            target = ComputeTarget.NONE.value
+        ckpt_path = str(res_doc.get("checkpoint_path") or job.checkpoint_path or "").strip() or None
+
+        if status == JobState.RUNNING.value:
+            queue.update_job(
+                run_id,
+                state=JobState.RUNNING.value,
+                compute_target=target,
+                checkpoint_path=ckpt_path,
+                heartbeat=True,
+                escalation_required=False,
+            )
+            ingested.append({"run_id": run_id, "action": "heartbeat_running"})
+            continue
+
+        if status == JobState.WAITING_FOR_GPU.value:
+            reason = str(res_doc.get("error") or res_doc.get("reason") or "waiting_for_gpu_from_worker")
+            queue.update_job(
+                run_id,
+                state=JobState.WAITING_FOR_GPU.value,
+                compute_target=ComputeTarget.NONE.value,
+                checkpoint_path=ckpt_path,
+                last_error=reason,
+                escalation_required=bool(res_doc.get("escalation_required", True)),
+                clear_worker_pid=True,
+            )
+            ingested.append({"run_id": run_id, "action": "parked_waiting_for_gpu", "reason": reason})
+            continue
+
+        if status in (JobState.FAILED_RETRYABLE.value, "FAILED", "ERROR"):
+            next_retry = job.retry_count + 1
+            final_state = (
+                JobState.REJECTED.value if next_retry >= job.max_retries else JobState.FAILED_RETRYABLE.value
+            )
+            err_msg = str(res_doc.get("error") or "worker_training_failed")
+            queue.update_job(
+                run_id,
+                state=final_state,
+                compute_target=target,
+                checkpoint_path=ckpt_path,
+                retry_count=next_retry,
+                last_error=err_msg,
+                clear_worker_pid=True,
+            )
+            ingested.append({"run_id": run_id, "action": final_state.lower(), "error": err_msg})
+            continue
+
+        if status != JobState.COMPLETED.value:
+            continue
+
+        # COMPLETED: Verify candidate artifact integrity before evaluation
+        raw_cand = str(res_doc.get("candidate_path") or "").strip()
+        cand_path = Path(raw_cand) if raw_cand else (res_file.parent / "candidate.npz")
+        if not cand_path.is_absolute():
+            cand_path = (res_file.parent / cand_path).resolve()
+        elif not cand_path.exists():
+            # Fallback to sibling candidate.npz when uploaded from another host
+            sibling = res_file.parent / cand_path.name
+            if sibling.exists():
+                cand_path = sibling
+
+        expected_sha = str(res_doc.get("candidate_sha256") or "").strip().lower()
+        if not cand_path.exists() or not cand_path.is_file():
+            err_msg = f"missing_candidate_artifact:{cand_path}"
+            next_retry = job.retry_count + 1
+            final_state = (
+                JobState.REJECTED.value if next_retry >= job.max_retries else JobState.FAILED_RETRYABLE.value
+            )
+            queue.update_job(
+                run_id,
+                state=final_state,
+                retry_count=next_retry,
+                last_error=err_msg,
+                clear_worker_pid=True,
+            )
+            ingested.append({"run_id": run_id, "action": "missing_candidate", "error": err_msg})
+            continue
+
+        actual_sha = _sha256_file(cand_path).lower()
+        if expected_sha and actual_sha != expected_sha:
+            err_msg = f"candidate_sha256_mismatch:actual={actual_sha[:16]}!=expected={expected_sha[:16]}"
+            queue.update_job(
+                run_id,
+                state=JobState.REJECTED.value,
+                last_error=err_msg,
+                clear_worker_pid=True,
+            )
+            ingested.append({"run_id": run_id, "action": "rejected_sha_mismatch", "error": err_msg})
+            continue
+
+        # Resolve frozen prospective manifest for DEVELOPMENT_VALIDATION evaluation
+        manifest_raw = str(res_doc.get("manifest_path") or "").strip()
+        manifest_p = Path(manifest_raw) if manifest_raw else default_manifest_path
+        if manifest_p is not None and not manifest_p.exists() and default_manifest_path is not None:
+            manifest_p = default_manifest_path
+
+        cand_name = str(res_doc.get("candidate_name") or f"candidate_{run_id}")
+        metrics_summary: Dict[str, Any] = dict(res_doc.get("metrics") or {})
+        metrics_summary.update(
+            {
+                "candidate_path": str(cand_path),
+                "candidate_sha256": actual_sha,
+                "compute_target": target,
+                "champion_promoted": False,
+            }
+        )
+
+        eval_summary: Dict[str, Any] = {}
+        if manifest_p is not None and manifest_p.exists():
+            out_report = eval_dir / f"eval_{run_id}.json"
+            out_tasks = eval_dir / f"worker_tasks_id_{run_id}.json"
+            mech_out = eval_dir / f"mechanical_baseline_{run_id}.npz"
+            try:
+                eval_bundle = eval_fn(
+                    manifest_path=manifest_p,
+                    shifts_dir=shifts_dir,
+                    registry_path=registry_path,
+                    candidate_path=cand_path,
+                    candidate_name=cand_name,
+                    mechanical_out=mech_out,
+                    out_report=out_report,
+                    out_worker_tasks=out_tasks,
+                    gen5_path=gen5_path,
+                    compare_round2_refs=compare_round2_refs,
+                    n_bootstrap=n_bootstrap,
+                )
+                eval_summary = _summarize_eval_for_dashboard(eval_bundle, candidate_name=cand_name)
+                metrics_summary["eval"] = eval_summary
+                # Write latest canonical pointers atomically
+                atomic_write_json(eval_dir / "latest_eval_summary.json", eval_summary)
+            except (HoldoutLeakageError, IntegrityError) as exc:
+                queue.update_job(
+                    run_id,
+                    state=JobState.REJECTED.value,
+                    last_error=f"eval_integrity_error:{exc}",
+                    clear_worker_pid=True,
+                )
+                ingested.append({"run_id": run_id, "action": "rejected_eval_integrity", "error": str(exc)})
+                continue
+            except Exception as exc:
+                next_retry = job.retry_count + 1
+                final_state = (
+                    JobState.REJECTED.value if next_retry >= job.max_retries else JobState.FAILED_RETRYABLE.value
+                )
+                queue.update_job(
+                    run_id,
+                    state=final_state,
+                    retry_count=next_retry,
+                    last_error=f"eval_error:{type(exc).__name__}:{exc}",
+                    clear_worker_pid=True,
+                )
+                ingested.append({"run_id": run_id, "action": "eval_failed", "error": str(exc)})
+                continue
+
+        metrics_summary["champion_promoted"] = False
+        queue.update_job(
+            run_id,
+            state=JobState.COMPLETED.value,
+            compute_target=target,
+            checkpoint_path=ckpt_path,
+            metrics_summary=metrics_summary,
+            clear_error=True,
+            clear_worker_pid=True,
+            escalation_required=False,
+            mark_trained_specimens=True,
+        )
+        ingested.append(
+            {
+                "run_id": run_id,
+                "action": "completed_and_evaluated",
+                "candidate_sha256": actual_sha,
+                "eval_summary": eval_summary,
+            }
+        )
+
+    return ingested
+
+
+def _find_latest_manifest(manifests_dir: Path) -> Optional[Path]:
+    if not manifests_dir.exists():
+        return None
+    candidates = sorted(
+        (p for p in manifests_dir.glob("prospective_manifest_*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+    )
+    return candidates[-1] if candidates else None
+
+
+# ---------------------------------------------------------------------------
+# 4. Full End-to-End Production Chain Tick
+# ---------------------------------------------------------------------------
+
+
+def run_production_clp_tick(
+    *,
+    state_dir: Path,
+    shifts_dir: Path,
+    dashboard_out: Optional[Path] = None,
+    hf_revision: Optional[str] = None,
+    hf_dataset: str = "YiChuLau/paxini-paper-bag-tactile-91hz",
+    sync_state_path: Optional[Path] = None,
+    historical_splits: Optional[Path] = None,
+    prospective_cutoff_utc: str = DEFAULT_PROSPECTIVE_CUTOFF_UTC,
+    staging: bool = False,
+    trigger_config: Optional[TriggerConfig] = None,
+    dispatch_mode: str = "outbox",  # "outbox" | "inline"
+    outbox_dir: Optional[Path] = None,
+    results_inbox_dir: Optional[Path] = None,
+    studio_heartbeat_path: Optional[Path] = None,
+    studio_heartbeat_max_age_s: float = DEFAULT_STUDIO_HEARTBEAT_MAX_AGE_S,
+    gen5_path: Path = REPO_ROOT / GEN5_DEFAULT_MODEL_PATH,
+    compare_round2_refs: bool = True,
+    n_bootstrap: int = 300,
+    trainer_cmd: Optional[str] = None,
+    stale_timeout_s: float = 1800.0,
+    max_retries: int = 3,
+    train_timeout_s: int = 1400,
+    allow_local_fallback: bool = True,
+    dry_run: bool = False,
+    compute_probe: Optional[ComputeProbeResult] = None,
+    colab_probe: Optional[Callable[[], Tuple[bool, str]]] = None,
+    hf_repo_info_fn: Optional[Callable[[str], Any]] = None,
+    trainer_runner: Optional[Callable[[CLPJob, Path, Path], Tuple[int, Dict[str, Any], str]]] = None,
+    eval_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Execute one full production-wired CLP loop tick:
+
+    1. Resolve & freeze exact 40-char HF commit SHA (never ``'main'``).
+    2. Acquire single-flight file lock (cross-platform).
+    3. Scope inbox archives (legacy pre-cutoff / historical -> ``HISTORICAL_NOT_PROSPECTIVE``,
+       0 false integrity failures; post-cutoff -> ``PROSPECTIVE_CANDIDATE``).
+    4. Run prospective admission (``admit_prospective_cohort`` with canonical verified
+       ``partition_6class_conservative_f5e872b4.json`` in production; isolated staging registry
+       in staging) -> append-only ``prospective_registry.jsonl`` + frozen prospective manifest.
+    5. Ingest completed/paused/failed worker results from ``dispatch/inbox/`` -> run
+       ``scripts/clp_eval.py`` vs Gen 5 (358/475 overlap disclosed), B'/C'/E', and Mechanical
+       Baseline strictly on ``DEVELOPMENT_VALIDATION`` -> Bahasa Indonesia active-learning tasks.
+    6. Read Mac Studio worker heartbeat & select compute routing (escalating to
+       ``WAITING_FOR_GPU`` + ``escalation_required=True`` ONLY if both Colab and Studio
+       are unavailable).
+    7. Recover stale RUNNING jobs -> evaluate deterministic training trigger -> enqueue ->
+       write atomic dispatch job bundle ``dispatch/outbox/<run_id>/job.json`` (or execute
+       inline trainer if configured).
+    8. Atomically write YC §11-12 ``dashboard.json`` with ``historical_not_prospective``,
+       ``prospective_candidates``, 0 false integrity failures, eval summary, and health.
+    """
+    from scripts.clp_loop import (
+        execute_trainer_command,
+        resolve_and_freeze_hf_revision,
+        resolve_staging_paths,
+        validate_trainer_command,
+    )
+
+    eff_state, eff_dash = resolve_staging_paths(
+        state_dir=state_dir,
+        dashboard_out=dashboard_out,
+        staging=staging,
+    )
+    eff_state.mkdir(parents=True, exist_ok=True)
+    loop_lock_path = eff_state / "clp_loop.lock"
+
+    if trainer_cmd is not None:
+        validate_trainer_command(trainer_cmd)
+
+    frozen_rev = resolve_and_freeze_hf_revision(
+        hf_revision,
+        hf_dataset=hf_dataset,
+        sync_state_path=sync_state_path,
+        hf_repo_info_fn=hf_repo_info_fn,
+    )
+
+    eff_hist_splits = historical_splits
+    if eff_hist_splits is None and not staging:
+        eff_hist_splits = DEFAULT_HISTORICAL_SPLITS_PATH
+
+    registry_dir = eff_state / "registry"
+    manifests_dir = eff_state / "manifests"
+    eval_dir = eff_state / "eval"
+    eff_outbox = Path(outbox_dir) if outbox_dir is not None else (eff_state / "dispatch" / "outbox")
+    eff_inbox = Path(results_inbox_dir) if results_inbox_dir is not None else (eff_state / "dispatch" / "inbox")
+    eff_hb_path = (
+        Path(studio_heartbeat_path)
+        if studio_heartbeat_path is not None
+        else (eff_state / "dispatch" / "heartbeats" / "studio_worker.json")
+    )
+
+    try:
+        with file_lock(loop_lock_path, blocking=False):
+            queue = CLPQueue(eff_state, staging=staging)
+
+            # 1. Scope inbox archives (legacy historical -> HISTORICAL_NOT_PROSPECTIVE, 0 integrity failures)
+            scoping = scope_inbox_archives(
+                shifts_dir,
+                registry_dir=registry_dir,
+                hf_revision=frozen_rev,
+                historical_splits=eff_hist_splits,
+                cutoff_utc=prospective_cutoff_utc,
+                is_staging=staging,
+            )
+
+            # 2. Run prospective admission on post-cutoff prospective candidates
+            manifest_doc: Optional[Dict[str, Any]] = None
+            manifest_path: Optional[Path] = None
+            manifest_sha256: str = ""
+            admission_summary: Dict[str, Any] = {
+                "ran": False,
+                "registry_path": str(registry_dir / "prospective_registry.jsonl"),
+            }
+
+            if scoping.prospective_paths:
+                admit_rev = f"staging-{frozen_rev[:12]}" if staging else frozen_rev
+                admit_res = admit_prospective_cohort(
+                    shifts_dir=list(scoping.prospective_paths),
+                    hf_revision=admit_rev,
+                    registry_dir=registry_dir,
+                    out_manifest=manifests_dir,
+                    historical_splits=eff_hist_splits if not staging else None,
+                    is_staging=staging,
+                )
+                manifest_doc = admit_res.manifest
+                manifest_path = admit_res.manifest_path
+                if manifest_path is not None and manifest_path.exists():
+                    manifest_sha256 = _sha256_file(manifest_path)
+                admission_summary = {
+                    "ran": True,
+                    "manifest_path": str(manifest_path) if manifest_path else None,
+                    "manifest_sha256": manifest_sha256,
+                    "registry_path": str(admit_res.registry_path),
+                    "dataset_fingerprint": manifest_doc.get("dataset_fingerprint"),
+                    "new_admitted_episodes": manifest_doc.get("new_admitted_episodes", 0),
+                    "duplicate_skipped_episodes": manifest_doc.get("duplicate_skipped_episodes", 0),
+                    "quarantined_episodes_this_run": manifest_doc.get("quarantined_episodes_this_run", 0),
+                    "total_eligible_bread_specimens": manifest_doc.get("total_eligible_bread_specimens", 0),
+                    "total_eligible_negative_specimens": manifest_doc.get("total_eligible_negative_specimens", 0),
+                }
+            else:
+                # Reuse latest previously emitted frozen manifest if any exists
+                latest_mp = _find_latest_manifest(manifests_dir)
+                if latest_mp is not None:
+                    try:
+                        manifest_doc = json.loads(latest_mp.read_text(encoding="utf-8"))
+                        manifest_path = latest_mp
+                        manifest_sha256 = _sha256_file(latest_mp)
+                    except Exception:
+                        manifest_doc = None
+
+            # 3. Ingest completed/paused/failed worker results from dispatch/inbox & run clp_eval
+            ingested_results = ingest_dispatch_results(
+                queue=queue,
+                results_inbox_dir=eff_inbox,
+                eval_dir=eval_dir,
+                shifts_dir=Path(shifts_dir),
+                default_manifest_path=manifest_path,
+                gen5_path=gen5_path,
+                compare_round2_refs=compare_round2_refs,
+                n_bootstrap=n_bootstrap,
+                staging=staging,
+                eval_runner=eval_runner,
+            )
+
+            # 4. Compute routing (outbox mode reads Studio worker heartbeat; inline mode probes host)
+            hb_info = read_studio_heartbeat(
+                eff_hb_path,
+                max_age_s=studio_heartbeat_max_age_s,
+                now=now,
+            )
+            if compute_probe is not None:
+                probe = compute_probe
+            elif dispatch_mode == "outbox":
+                probe = build_outbox_compute_probe(
+                    heartbeat_info=hb_info,
+                    colab_probe=colab_probe,
+                )
+            else:
+                probe = probe_compute_environment(colab_probe=colab_probe)
+
+            routing = select_compute_target(probe, allow_local_fallback=allow_local_fallback)
+
+            # 5. Recover stale RUNNING jobs (preserving run_id + checkpoint_path)
+            recovered_jobs = queue.recover_stale_jobs(
+                stale_timeout_s=stale_timeout_s,
+                now=now,
+                check_pid=(dispatch_mode != "outbox"),
+                compute_decision=routing,
+            )
+
+            # 6. Evaluate deterministic training trigger over admitted TRAIN + DEV_VAL bread specimens
+            if manifest_doc is not None:
+                trigger_records, n_neg_specimens = manifest_to_trigger_records(manifest_doc)
+                manifest_fp = str(manifest_doc.get("dataset_fingerprint") or "").strip().lower() or None
+            else:
+                trigger_records, n_neg_specimens = [], 0
+                manifest_fp = None
+
+            trigger_eval = evaluate_training_trigger(
+                trigger_records,
+                trained_specimen_ids=queue.trained_specimen_ids(),
+                known_fingerprints=queue.known_fingerprints(),
+                integrity_failures=scoping.integrity_failures,
+                config=trigger_config or TriggerConfig(),
+                dataset_fingerprint=manifest_fp,
+                allow_staging_synthetic=bool(staging and (manifest_doc or {}).get("is_staging", False)),
+            )
+
+            # 7. Enqueue if trigger passed (duplicate fingerprint suppressed atomically)
+            enqueued_job: Optional[CLPJob] = None
+            enqueued_new = False
+            if trigger_eval.should_trigger:
+                init_state = (
+                    JobState.WAITING_FOR_GPU.value
+                    if routing.job_state_hint == JobState.WAITING_FOR_GPU.value
+                    else JobState.PENDING.value
+                )
+                cand_job, created = queue.enqueue(
+                    hf_revision=frozen_rev,
+                    dataset_fingerprint=trigger_eval.dataset_fingerprint,
+                    new_eligible_specimens=trigger_eval.new_eligible_specimens,
+                    compute_target=routing.compute_target,
+                    initial_state=init_state,
+                    gpu_runtime_status=routing.to_runtime_status(),
+                    specimen_ids=trigger_eval.all_specimen_ids,
+                    train_specimen_ids=trigger_eval.train_specimen_ids,
+                    dev_val_specimen_ids=trigger_eval.dev_val_specimen_ids,
+                    trigger_summary=trigger_eval.to_dict(),
+                    max_retries=max_retries,
+                    escalation_required=routing.escalation_required,
+                )
+                if created:
+                    ckpt_path = eff_state / "candidates" / cand_job.run_id / "checkpoint.pt"
+                    cand_job = queue.update_job(
+                        cand_job.run_id,
+                        checkpoint_path=str(ckpt_path),
+                    )
+                enqueued_job = cand_job
+                enqueued_new = created
+
+            # 8. Dispatch job bundle (outbox mode) OR execute inline trainer
+            dispatched_bundles: List[str] = []
+            executed_job: Optional[CLPJob] = None
+            last_error: Optional[str] = None
+            has_inline_executor = (trainer_cmd is not None) or (trainer_runner is not None)
+
+            if not dry_run and dispatch_mode == "outbox" and not has_inline_executor:
+                # Write/refresh atomic job.json bundles for all dispatchable jobs
+                for job in queue.list_jobs():
+                    if job.state in (
+                        JobState.PENDING.value,
+                        JobState.WAITING_FOR_GPU.value,
+                        JobState.FAILED_RETRYABLE.value,
+                    ):
+                        if job.retry_count >= job.max_retries:
+                            continue
+                        if not job.checkpoint_path:
+                            ckpt_p = eff_state / "candidates" / job.run_id / "checkpoint.pt"
+                            job = queue.update_job(job.run_id, checkpoint_path=str(ckpt_p))
+                        # If both Colab and Studio are unavailable, park in WAITING_FOR_GPU with escalation
+                        if routing.job_state_hint == JobState.WAITING_FOR_GPU.value:
+                            job = queue.update_job(
+                                job.run_id,
+                                state=JobState.WAITING_FOR_GPU.value,
+                                compute_target=ComputeTarget.NONE.value,
+                                gpu_runtime_status=routing.to_runtime_status(),
+                                escalation_required=bool(routing.escalation_required),
+                            )
+                        elif job.state == JobState.WAITING_FOR_GPU.value:
+                            # Compute recovered -> move back to PENDING so Studio poller picks it up cleanly
+                            job = queue.update_job(
+                                job.run_id,
+                                state=JobState.PENDING.value,
+                                compute_target=routing.compute_target,
+                                gpu_runtime_status=routing.to_runtime_status(),
+                                escalation_required=False,
+                            )
+                        bundle_p = write_dispatch_job_bundle(
+                            eff_outbox,
+                            job=job,
+                            manifest_path=manifest_path,
+                            manifest_sha256=manifest_sha256,
+                            shifts_dir=Path(shifts_dir),
+                            prospective_archives=scoping.prospective_paths,
+                            hf_dataset=hf_dataset,
+                            results_inbox_dir=eff_inbox,
+                        )
+                        dispatched_bundles.append(str(bundle_p))
+            elif not dry_run and has_inline_executor:
+                claimed = queue.claim_next_runnable_job(routing)
+                if claimed is not None:
+                    if not claimed.checkpoint_path:
+                        ckpt_p = eff_state / "candidates" / claimed.run_id / "checkpoint.pt"
+                        claimed = queue.update_job(claimed.run_id, checkpoint_path=str(ckpt_p))
+                    try:
+                        if trainer_runner is not None:
+                            rc, metrics, err_msg = trainer_runner(claimed, eff_state, Path(shifts_dir))
+                        else:
+                            assert trainer_cmd is not None
+                            rc, metrics, err_msg = execute_trainer_command(
+                                trainer_cmd,
+                                claimed,
+                                state_dir=eff_state,
+                                shifts_dir=Path(shifts_dir),
+                                timeout_s=train_timeout_s,
+                            )
+                    except Exception as exc:
+                        rc = 1
+                        metrics = {"champion_promoted": False}
+                        err_msg = f"trainer_exception:{type(exc).__name__}:{exc}"
+
+                    if rc == 0:
+                        executed_job = queue.update_job(
+                            claimed.run_id,
+                            state=JobState.COMPLETED.value,
+                            metrics_summary={**metrics, "champion_promoted": False},
+                            clear_error=True,
+                            clear_worker_pid=True,
+                            escalation_required=False,
+                            mark_trained_specimens=True,
+                        )
+                    else:
+                        next_retry = claimed.retry_count + 1
+                        final_state = (
+                            JobState.REJECTED.value
+                            if next_retry >= claimed.max_retries
+                            else JobState.FAILED_RETRYABLE.value
+                        )
+                        last_error = f"trainer_exit_{rc}:{err_msg}" if err_msg else f"trainer_exit_{rc}"
+                        executed_job = queue.update_job(
+                            claimed.run_id,
+                            state=final_state,
+                            retry_count=next_retry,
+                            last_error=last_error,
+                            metrics_summary={**metrics, "champion_promoted": False},
+                            clear_worker_pid=True,
+                        )
+
+            # 9. Load latest evaluation summary (if any) and write atomic dashboard.json
+            latest_eval_summary: Dict[str, Any] = {}
+            latest_eval_ptr = eval_dir / "latest_eval_summary.json"
+            if latest_eval_ptr.exists():
+                try:
+                    latest_eval_summary = json.loads(latest_eval_ptr.read_text(encoding="utf-8"))
+                except Exception:
+                    latest_eval_summary = {}
+
+            extra_data: Dict[str, Any] = {
+                "historical_not_prospective": int(scoping.historical_not_prospective),
+                "prospective_candidates": int(scoping.prospective_candidates),
+                "prospective_cutoff_utc": prospective_cutoff_utc,
+                "scoping_log_path": str(scoping.scoping_log_path),
+                "prospective_registry_path": str(registry_dir / "prospective_registry.jsonl"),
+                "prospective_manifest_path": str(manifest_path) if manifest_path is not None else None,
+                "prospective_manifest_sha256": manifest_sha256 or None,
+                "negative_control_specimens": int(n_neg_specimens),
+            }
+            extra_training: Dict[str, Any] = {
+                "dispatch_mode": dispatch_mode,
+                "dispatch_outbox_dir": str(eff_outbox),
+                "results_inbox_dir": str(eff_inbox),
+                "dispatched_bundles_this_tick": dispatched_bundles,
+                "ingested_results_this_tick": ingested_results,
+            }
+            extra_performance: Dict[str, Any] = {
+                "champion_promoted": False,
+                "latest_eval_summary": latest_eval_summary,
+                "active_learning_tasks_id_path": latest_eval_summary.get("worker_tasks_path"),
+                "active_learning_sample_id": latest_eval_summary.get("active_learning_sample_id", []),
+            }
+            extra_health: Dict[str, Any] = {
+                "studio_worker_heartbeat": hb_info,
+                "historical_guard_active": not staging,
+            }
+
+            dashboard = write_dashboard_atomic(
+                eff_dash,
+                queue,
+                hf_revision=frozen_rev,
+                trigger_eval=trigger_eval,
+                routing=routing,
+                worker_protection_active=True,
+                last_error=last_error,
+                now_iso=(now.isoformat(timespec="seconds") if now is not None else None),
+                extra_data=extra_data,
+                extra_training=extra_training,
+                extra_performance=extra_performance,
+                extra_health=extra_health,
+            )
+
+            return {
+                "status": "ok",
+                "locked_out": False,
+                "production_chain": True,
+                "staging": staging,
+                "state_dir": str(eff_state),
+                "dashboard_out": str(eff_dash),
+                "hf_revision": frozen_rev,
+                "scoping": scoping.to_summary_dict(),
+                "admission": admission_summary,
+                "ingested_results": ingested_results,
+                "recovered_run_ids": [j.run_id for j in recovered_jobs],
+                "trigger": trigger_eval.to_dict(),
+                "routing": routing.to_runtime_status(),
+                "studio_heartbeat": hb_info,
+                "enqueued_run_id": enqueued_job.run_id if enqueued_job else None,
+                "enqueued_new": enqueued_new,
+                "dispatched_bundles": dispatched_bundles,
+                "executed_run_id": executed_job.run_id if executed_job else None,
+                "executed_state": executed_job.state if executed_job else None,
+                "dashboard": dashboard,
+            }
+    except BlockingIOError:
+        return {
+            "status": "skipped_locked",
+            "locked_out": True,
+            "production_chain": True,
+            "staging": staging,
+            "state_dir": str(eff_state),
+            "dashboard_out": str(eff_dash),
+            "hf_revision": frozen_rev,
+            "utc": utc_now_iso(),
+        }

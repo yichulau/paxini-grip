@@ -1807,8 +1807,15 @@ def _discover_episodes_from_dir(root_dir: Path) -> List[DiscoveredEpisode]:
     return discovered
 
 
-def discover_shift_episodes(shifts_path: Union[Path, str]) -> List[DiscoveredEpisode]:
-    """Discover all tactile episodes from a shift directory or single shift `.zip`."""
+def discover_shift_episodes(
+    shifts_path: Union[Path, str, Sequence[Union[Path, str]]],
+) -> List[DiscoveredEpisode]:
+    """Discover all tactile episodes from a shift directory, single shift `.zip`, or sequence of paths."""
+    if isinstance(shifts_path, (list, tuple)):
+        discovered: List[DiscoveredEpisode] = []
+        for item in shifts_path:
+            discovered.extend(discover_shift_episodes(item))
+        return discovered
     p = Path(shifts_path)
     if not p.exists():
         raise FileNotFoundError(f"Shifts path does not exist: {p}")
@@ -2534,7 +2541,7 @@ def _evaluate_single_episode_qc(
 
 def admit_prospective_cohort(
     *,
-    shifts_dir: Union[Path, str],
+    shifts_dir: Union[Path, str, Sequence[Union[Path, str]]],
     hf_revision: str,
     registry_dir: Union[Path, str],
     out_manifest: Optional[Union[Path, str]] = None,
@@ -3471,7 +3478,11 @@ def admit_prospective_cohort(
             "hf_revision": frozen_rev,
             "is_staging": bool(is_staging),
             "grouping_level": locked_grouping_level,
-            "shifts_dir": str(shifts_dir),
+            "shifts_dir": (
+                [str(p) for p in shifts_dir]
+                if isinstance(shifts_dir, (list, tuple))
+                else str(shifts_dir)
+            ),
             "dataset_fingerprint": dataset_fp,
             "canonical_manifest_filename": canonical_manifest_name,
             "discovered_episodes": len(episodes),

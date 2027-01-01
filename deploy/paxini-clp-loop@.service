@@ -1,0 +1,52 @@
+[Unit]
+Description=Paxini Durable CLP Loop Instance (%i) ($0 Lightsail Controller)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=paxini
+Group=paxini
+WorkingDirectory=/opt/paxini-grip
+Restart=no
+
+# Bounded host resources (aligned with Lightsail 4 GiB deployment limits, $0 incremental cost)
+MemoryHigh=512M
+MemoryMax=1G
+CPUQuota=100%
+TimeoutStartSec=1500
+RuntimeMaxSec=1500
+
+# Candidate-only & worker protection guardrails (never promotes champion or weakens pilot guards)
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/paxini-grip
+Environment=PAXINI_ALLOW_AUTO_PROMOTE=0
+Environment=PAXINI_CLP_CANDIDATE_ONLY=1
+Environment=PAXINI_CLP_SHIFTS_DIR=/var/lib/paxini/clp-%i/shifts
+Environment=PAXINI_CLP_SYNC_STATE=/var/lib/paxini/state/sync_state.json
+Environment=PAXINI_CLP_TRIGGER_MIN_SPECIMENS=30
+EnvironmentFile=-/etc/paxini/clp-loop-%i.env
+
+# Template instance isolation:
+# - Instance 'staging' writes strictly to /var/lib/paxini/clp-staging (isolated state, registry, splits, dashboard)
+# - Distinct flock path per instance (never collides with internal clp_loop.lock or production lock)
+ExecStart=/usr/bin/flock -n /var/lib/paxini/state/clp_service_%i.lock \
+  /opt/paxini-grip/.venv/bin/python /opt/paxini-grip/scripts/clp_loop.py \
+  --instance %i \
+  --production-chain \
+  --state-dir /var/lib/paxini/clp-%i \
+  --shifts-dir ${PAXINI_CLP_SHIFTS_DIR} \
+  --sync-state ${PAXINI_CLP_SYNC_STATE} \
+  --historical-splits /opt/paxini-grip/reports/ws_b/manifests/partition_6class_conservative_f5e872b4.json \
+  --prospective-cutoff 2027-01-01T00:00:00Z \
+  --dispatch-mode outbox \
+  --dashboard-out /var/lib/paxini/clp-%i/dashboard.json \
+  --trigger-min-specimens ${PAXINI_CLP_TRIGGER_MIN_SPECIMENS}
+
+# Service hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paxini /var/log/paxini
+StandardOutput=journal
+StandardError=journal

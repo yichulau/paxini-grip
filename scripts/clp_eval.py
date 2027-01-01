@@ -74,6 +74,42 @@ from paxini_grip.clp_evaluator import (
 DEFAULT_REGISTRY_PATH = Path("clp_model_registry.json")
 _STAGING_FILENAME_TOKENS: Tuple[str, ...] = ("staging", "self_test", "selftest")
 
+# Canonical vendored Round 2 WS-D reference checkpoints (verified SHA-256 prefixes)
+ROUND2_REFERENCE_MODELS: Tuple[Tuple[str, Path, str], ...] = (
+    (
+        "b_prime_finetune",
+        Path("models/candidates/ws_d_round2/tacnet_v2_best_finetune_B_prime_finetune_f5e872b4.npz"),
+        "287f06517288fb8a",
+    ),
+    (
+        "c_prime_finetune",
+        Path("models/candidates/ws_d_round2/tacnet_v2_C_prime_finetune_f5e872b4.npz"),
+        "1c23502930ab2f49",
+    ),
+    (
+        "e_prime_finetune",
+        Path("models/candidates/ws_d_round2/tacnet_v2_E_prime_finetune_f5e872b4.npz"),
+        "03812a6724547310",
+    ),
+)
+
+
+def resolve_round2_reference_models(repo_root: Path = _REPO_ROOT) -> List[Tuple[str, Path, str]]:
+    """Return verified ``(name, abs_path, sha256)`` tuples for vendored B'/C'/E' reference models."""
+    resolved: List[Tuple[str, Path, str]] = []
+    for name, rel_path, expected_prefix in ROUND2_REFERENCE_MODELS:
+        cand_path = (Path(repo_root) / rel_path).resolve()
+        if not cand_path.exists():
+            continue
+        actual_sha = _sha256_file(cand_path)
+        if not actual_sha.startswith(expected_prefix):
+            raise IntegrityError(
+                f"Vendored Round 2 reference model {name} SHA-256 mismatch at {cand_path}: "
+                f"actual={actual_sha[:16]} != expected prefix {expected_prefix}"
+            )
+        resolved.append((name, cand_path, actual_sha))
+    return resolved
+
 
 # ---------------------------------------------------------------------------
 # Deterministic Synthetic Tactile Episode Generator (Staging Self-Test Only)
@@ -691,6 +727,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evaluate frozen Gen 5 (models/bakery_tacnet_v2.npz) with mandatory 358/475 historical overlap disclosure.",
     )
     ap.add_argument(
+        "--compare-round2-refs",
+        action="store_true",
+        help="Evaluate vendored WS-D Round 2 reference models B', C', E' on the identical DEVELOPMENT_VALIDATION split.",
+    )
+    ap.add_argument(
+        "--reference-model",
+        action="append",
+        default=[],
+        help="Additional reference model to evaluate as NAME=PATH on the identical DEVELOPMENT_VALIDATION split (repeatable).",
+    )
+    ap.add_argument(
         "--gen5-path",
         type=Path,
         default=GEN5_DEFAULT_MODEL_PATH,
@@ -973,8 +1020,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             evaluations[cand_id] = cand_eval
 
+    # Evaluate reference models (B'/C'/E' Round 2 and/or explicit --reference-model NAME=PATH)
+    # strictly on the identical DEVELOPMENT_VALIDATION set without altering active champion.
+    ref_specs: List[Tuple[str, Path]] = []
+    if getattr(args, "compare_round2_refs", False):
+        for ref_name, ref_path, _ref_sha in resolve_round2_reference_models(_REPO_ROOT):
+            ref_specs.append((ref_name, ref_path))
+    for raw_spec in (getattr(args, "reference_model", None) or ()):
+        spec_s = str(raw_spec).strip()
+        if not spec_s:
+            continue
+        if "=" in spec_s:
+            r_name, r_path = spec_s.split("=", 1)
+            ref_specs.append((r_name.strip(), Path(r_path.strip())))
+        else:
+            rp = Path(spec_s)
+            ref_specs.append((rp.stem, rp))
+
+    for ref_name, ref_path in ref_specs:
+        if not ref_path.exists():
+            print(f"ERROR: Reference model {ref_name!r} not found at {ref_path}", file=sys.stderr)
+            return 2
+        ref_model = load_clp_model(ref_path)
+        ref_eval = evaluate_model_on_dev_val(
+            ref_model,
+            dev_bread,
+            negative_episodes=dev_neg,
+            model_id=ref_name,
+            model_family="ws_d_round2_reference",
+            weights_path=ref_path,
+            weights_sha256=_sha256_file(ref_path),
+            train_bakeries=train_bakeries,
+            train_operators=train_ops,
+            train_batches=train_batches,
+            n_bootstrap=args.n_bootstrap,
+        )
+        evaluations[ref_name] = ref_eval
+
     if not evaluations:
-        print("ERROR: Specify at least one of --candidate, --train-mechanical-baseline, or --compare-gen5.", file=sys.stderr)
+        print("ERROR: Specify at least one of --candidate, --train-mechanical-baseline, --compare-gen5, or --compare-round2-refs.", file=sys.stderr)
         return 2
 
     # Choose primary dev-val report for active learning (strictly DEVELOPMENT_VALIDATION only)

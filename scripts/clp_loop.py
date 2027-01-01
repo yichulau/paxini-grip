@@ -70,6 +70,14 @@ FORBIDDEN_TRAINER_TOKENS: Tuple[str, ...] = (
     "PAXINI_ALLOW_AUTO_PROMOTE=1",
 )
 
+def _has_staging_dir_segment(path: Path) -> bool:
+    for part in path.parts:
+        low = part.lower()
+        if low == "staging" or low.endswith(("-staging", "_staging")):
+            return True
+    return False
+
+
 def resolve_staging_paths(
     *,
     state_dir: Path,
@@ -79,11 +87,11 @@ def resolve_staging_paths(
     """Enforce strict staging isolation using resolved paths so ``--staging`` never mutates production state."""
     eff_state = Path(state_dir).resolve()
     if staging:
-        if "staging" not in {p.lower() for p in eff_state.parts}:
+        if not _has_staging_dir_segment(eff_state):
             eff_state = (eff_state / "staging").resolve()
         if dashboard_out is not None:
             dash = Path(dashboard_out).resolve()
-            if "staging" not in {p.lower() for p in dash.parts}:
+            if not _has_staging_dir_segment(dash):
                 dash_posix = dash.as_posix()
                 raw_posix = Path(dashboard_out).as_posix()
                 is_prod_var = (
@@ -780,6 +788,44 @@ def run_clp_tick(
         }
 
 
+def resolve_instance_paths(
+    *,
+    instance: Optional[str],
+    state_dir: Path,
+    shifts_dir: Optional[Path],
+    dashboard_out: Optional[Path],
+    staging: bool,
+) -> Tuple[Path, Path, Optional[Path], bool]:
+    """Resolve template-unit ``--instance`` overrides while guaranteeing strict staging isolation.
+
+    When ``--instance staging`` is supplied (e.g. from ``paxini-clp-loop@staging.service``),
+    automatically enables ``staging=True`` and refuses to read or write production
+    ``/var/lib/paxini/clp`` or ``/var/lib/paxini/data/inbox``.
+    """
+    inst = str(instance or "").strip().lower()
+    eff_staging = bool(staging or inst == "staging")
+    eff_state = Path(state_dir)
+    eff_dash = Path(dashboard_out) if dashboard_out is not None else None
+
+    if inst == "staging":
+        if eff_state == DEFAULT_STATE_DIR:
+            eff_state = Path("/var/lib/paxini/clp-staging")
+        if eff_dash is None:
+            eff_dash = eff_state / "dashboard.json"
+
+    if shifts_dir is None:
+        eff_shifts = (eff_state / "shifts") if inst == "staging" else DEFAULT_SHIFTS_DIR
+    else:
+        eff_shifts = Path(shifts_dir)
+        if inst == "staging" and eff_shifts.as_posix().rstrip("/") == DEFAULT_SHIFTS_DIR.as_posix().rstrip("/"):
+            raise ValueError(
+                f"Staging instance refused production shifts_dir {eff_shifts}; "
+                "use an isolated staging shifts directory (e.g. /var/lib/paxini/clp-staging/shifts)."
+            )
+
+    return eff_state, eff_shifts, eff_dash, eff_staging
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -789,7 +835,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="Persistent CLP queue/state directory.")
-    parser.add_argument("--shifts-dir", type=Path, default=DEFAULT_SHIFTS_DIR, help="Directory with shift zips/manifests.")
+    parser.add_argument("--shifts-dir", type=Path, default=None, help="Directory with shift zips/manifests.")
     parser.add_argument("--dashboard-out", type=Path, default=None, help="Output path for atomic dashboard.json.")
     parser.add_argument(
         "--hf-revision",
@@ -800,6 +846,74 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hf-dataset", type=str, default=DEFAULT_HF_DATASET, help="HF dataset repo for SHA resolution.")
     parser.add_argument("--sync-state", type=Path, default=None, help="Optional sync_state.json for pinned HF revision.")
     parser.add_argument("--staging", action="store_true", help="Run strictly isolated in staging namespace.")
+    parser.add_argument(
+        "--instance",
+        type=str,
+        default=None,
+        help="Optional systemd template instance name (e.g. 'prod' or 'staging'). 'staging' enforces strict staging isolation.",
+    )
+    parser.add_argument(
+        "--production-chain",
+        action="store_true",
+        help=(
+            "Run full production CLP chain: legacy inbox scoping (HISTORICAL_NOT_PROSPECTIVE), "
+            "prospective admission (clp_admit), trigger, dispatch outbox, result ingestion + "
+            "clp_eval (Gen 5 + B'/C'/E' + Mechanical Baseline + Bahasa Indonesia tasks), and dashboard.json."
+        ),
+    )
+    parser.add_argument(
+        "--historical-splits",
+        type=Path,
+        default=None,
+        help=(
+            "Path to canonical historical f5e872b4 split JSON (required in production --production-chain mode; "
+            "defaults to reports/ws_b/manifests/partition_6class_conservative_f5e872b4.json)."
+        ),
+    )
+    parser.add_argument(
+        "--prospective-cutoff",
+        type=str,
+        default="2027-01-01T00:00:00Z",
+        help="UTC ISO-8601 cutoff separating legacy historical archives from prospective shifts (default: 2027-01-01T00:00:00Z).",
+    )
+    parser.add_argument(
+        "--dispatch-mode",
+        type=str,
+        choices=("outbox", "inline"),
+        default="outbox",
+        help="Training dispatch mode in --production-chain: 'outbox' (Lightsail->Studio SSH bridge) or 'inline' (--trainer-cmd).",
+    )
+    parser.add_argument("--outbox-dir", type=Path, default=None, help="Override dispatch outbox directory for job.json bundles.")
+    parser.add_argument("--results-inbox-dir", type=Path, default=None, help="Override dispatch results inbox directory.")
+    parser.add_argument(
+        "--studio-heartbeat",
+        type=Path,
+        default=None,
+        help="Path to Mac Studio worker heartbeat JSON (default: <state-dir>/dispatch/heartbeats/studio_worker.json).",
+    )
+    parser.add_argument(
+        "--studio-heartbeat-max-age-s",
+        type=float,
+        default=1200.0,
+        help="Max age in seconds before Studio worker heartbeat is considered stale (default: 1200s).",
+    )
+    parser.add_argument(
+        "--gen5-path",
+        type=Path,
+        default=Path("models/bakery_tacnet_v2.npz"),
+        help="Path to frozen Gen 5 weights for clp_eval comparison (default: models/bakery_tacnet_v2.npz).",
+    )
+    parser.add_argument(
+        "--no-round2-refs",
+        action="store_true",
+        help="Skip vendored WS-D Round 2 B'/C'/E' reference evaluation during result ingestion.",
+    )
+    parser.add_argument(
+        "--eval-bootstrap",
+        type=int,
+        default=300,
+        help="Bootstrap resamples for clp_eval CIs during result ingestion (default: 300).",
+    )
     parser.add_argument(
         "--trigger-min-specimens",
         type=int,
@@ -850,22 +964,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         min_dev_val_specimens=int(args.min_dev_val_specimens),
     )
     try:
-        result = run_clp_tick(
+        eff_state_arg, eff_shifts_arg, eff_dash_arg, eff_staging = resolve_instance_paths(
+            instance=args.instance,
             state_dir=args.state_dir,
             shifts_dir=args.shifts_dir,
             dashboard_out=args.dashboard_out,
-            hf_revision=args.hf_revision,
-            hf_dataset=args.hf_dataset,
-            sync_state_path=args.sync_state,
             staging=bool(args.staging),
-            trigger_config=tcfg,
-            trainer_cmd=args.trainer_cmd,
-            stale_timeout_s=float(args.stale_timeout_s),
-            max_retries=int(args.max_retries),
-            train_timeout_s=int(args.train_timeout_s),
-            allow_local_fallback=not bool(args.no_local_fallback),
-            dry_run=bool(args.dry_run),
         )
+        if bool(args.production_chain):
+            from paxini_grip.clp_production import run_production_clp_tick
+
+            result = run_production_clp_tick(
+                state_dir=eff_state_arg,
+                shifts_dir=eff_shifts_arg,
+                dashboard_out=eff_dash_arg,
+                hf_revision=args.hf_revision,
+                hf_dataset=args.hf_dataset,
+                sync_state_path=args.sync_state,
+                historical_splits=args.historical_splits,
+                prospective_cutoff_utc=str(args.prospective_cutoff),
+                staging=eff_staging,
+                trigger_config=tcfg,
+                dispatch_mode=str(args.dispatch_mode),
+                outbox_dir=args.outbox_dir,
+                results_inbox_dir=args.results_inbox_dir,
+                studio_heartbeat_path=args.studio_heartbeat,
+                studio_heartbeat_max_age_s=float(args.studio_heartbeat_max_age_s),
+                gen5_path=args.gen5_path,
+                compare_round2_refs=not bool(args.no_round2_refs),
+                n_bootstrap=int(args.eval_bootstrap),
+                trainer_cmd=args.trainer_cmd,
+                stale_timeout_s=float(args.stale_timeout_s),
+                max_retries=int(args.max_retries),
+                train_timeout_s=int(args.train_timeout_s),
+                allow_local_fallback=not bool(args.no_local_fallback),
+                dry_run=bool(args.dry_run),
+            )
+        else:
+            result = run_clp_tick(
+                state_dir=eff_state_arg,
+                shifts_dir=eff_shifts_arg,
+                dashboard_out=eff_dash_arg,
+                hf_revision=args.hf_revision,
+                hf_dataset=args.hf_dataset,
+                sync_state_path=args.sync_state,
+                staging=eff_staging,
+                trigger_config=tcfg,
+                trainer_cmd=args.trainer_cmd,
+                stale_timeout_s=float(args.stale_timeout_s),
+                max_retries=int(args.max_retries),
+                train_timeout_s=int(args.train_timeout_s),
+                allow_local_fallback=not bool(args.no_local_fallback),
+                dry_run=bool(args.dry_run),
+            )
     except ValueError as exc:
         print(f"[clp-loop] ERROR: {exc}", file=sys.stderr)
         return 2

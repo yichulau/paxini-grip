@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.paxini.clp-studio-worker</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/yclau/Desktop/paxini-grip/.venv/bin/python</string>
+    <string>/Users/yclau/Desktop/paxini-grip/scripts/clp_studio_worker.py</string>
+    <string>--bridge-mode</string>
+    <string>ssh</string>
+    <string>--remote-host</string>
+    <string>aevo-lightsail</string>
+    <string>--remote-state-dir</string>
+    <string>/var/lib/paxini/clp</string>
+    <string>--max-threads</string>
+    <string>4</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/yclau/Desktop/paxini-grip</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>OMP_NUM_THREADS</key>
+    <string>4</string>
+    <key>MKL_NUM_THREADS</key>
+    <string>4</string>
+    <key>OPENBLAS_NUM_THREADS</key>
+    <string>4</string>
+    <key>PAXINI_ALLOW_AUTO_PROMOTE</key>
+    <string>0</string>
+    <key>PAXINI_CLP_CANDIDATE_ONLY</key>
+    <string>1</string>
+  </dict>
+
+  <!-- Poll Lightsail outbox every 5 minutes (300s) and publish fresh heartbeat -->
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/yclau/Library/Logs/paxini-clp-studio-worker.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/yclau/Library/Logs/paxini-clp-studio-worker.err.log</string>
+</dict>
+</plist>

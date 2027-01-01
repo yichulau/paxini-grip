@@ -360,7 +360,19 @@ def _coerce_specimen_record(
     raise TypeError(f"Unsupported specimen record type: {type(item)!r}")
 
 
-def _record_is_production_eligible_provenance(rec: EligibleSpecimenRecord) -> bool:
+def _record_is_production_eligible_provenance(
+    rec: EligibleSpecimenRecord,
+    *,
+    allow_staging_synthetic: bool = False,
+) -> bool:
+    if allow_staging_synthetic:
+        norm = normalize_source_provenance(rec.provenance)
+        orig = normalize_source_provenance(rec.original_source_provenance)
+        if norm == SourceProvenance.SYNTHETIC_FIXTURE.value and orig in (
+            None,
+            SourceProvenance.SYNTHETIC_FIXTURE.value,
+        ):
+            return True
     meta: Dict[str, Any] = {"source_provenance": rec.provenance or None}
     if rec.original_source_provenance is not None:
         meta["original_source_provenance"] = rec.original_source_provenance
@@ -494,6 +506,7 @@ def evaluate_training_trigger(
     dev_val_specimens: Optional[int] = None,
     config: Optional[TriggerConfig] = None,
     dataset_fingerprint: Optional[str] = None,
+    allow_staging_synthetic: bool = False,
 ) -> TriggerEvaluation:
     """Deterministically decide whether a new CLP training job should be enqueued.
 
@@ -540,7 +553,9 @@ def evaluate_training_trigger(
 
         if is_tombstoned:
             continue
-        if not _record_is_production_eligible_provenance(rec):
+        if not _record_is_production_eligible_provenance(
+            rec, allow_staging_synthetic=bool(allow_staging_synthetic)
+        ):
             continue
         grouped.setdefault(rec.specimen_id, []).append(rec)
 
@@ -1536,6 +1551,10 @@ def build_dashboard_payload(
     worker_protection_active: bool = True,
     last_error: Optional[str] = None,
     now_iso: Optional[str] = None,
+    extra_data: Optional[Mapping[str, Any]] = None,
+    extra_training: Optional[Mapping[str, Any]] = None,
+    extra_performance: Optional[Mapping[str, Any]] = None,
+    extra_health: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble the YC §11-12 dashboard document with `data`, `training`, `performance`, and `health`."""
     ts = now_iso or utc_now_iso()
@@ -1694,6 +1713,18 @@ def build_dashboard_payload(
         "last_error": last_error or (active_job.last_error if active_job else None),
     }
 
+    if extra_data:
+        data_section.update(dict(extra_data))
+    if extra_training:
+        training_section.update(dict(extra_training))
+    if extra_performance:
+        # Never allow extra_performance to claim automatic champion promotion
+        perf_update = dict(extra_performance)
+        perf_update["champion_promoted"] = False
+        performance_section.update(perf_update)
+    if extra_health:
+        health_section.update(dict(extra_health))
+
     return {
         "schema": CLP_DASHBOARD_SCHEMA,
         "updated_at": ts,
@@ -1716,6 +1747,10 @@ def write_dashboard_atomic(
     worker_protection_active: bool = True,
     last_error: Optional[str] = None,
     now_iso: Optional[str] = None,
+    extra_data: Optional[Mapping[str, Any]] = None,
+    extra_training: Optional[Mapping[str, Any]] = None,
+    extra_performance: Optional[Mapping[str, Any]] = None,
+    extra_health: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build and atomically write ``dashboard.json`` (temp + fsync + os.replace)."""
     payload = build_dashboard_payload(
@@ -1726,6 +1761,10 @@ def write_dashboard_atomic(
         worker_protection_active=worker_protection_active,
         last_error=last_error,
         now_iso=now_iso,
+        extra_data=extra_data,
+        extra_training=extra_training,
+        extra_performance=extra_performance,
+        extra_health=extra_health,
     )
     atomic_write_json(dashboard_path, payload)
     return payload
