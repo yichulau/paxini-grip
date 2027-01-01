@@ -1,0 +1,2192 @@
+{
+  "schema": "paxini_clp_staging_l4_proof_v1",
+  "generated_at_utc": "2027-01-01T03:08:46.694418+00:00",
+  "runtime_environment": {
+    "colab_runtime": "runtimes/ws-b4-gen5-repro-l4",
+    "staging_root": "/content/paxini_clp_staging",
+    "gpu": {
+      "cuda_available": true,
+      "gpu_name": "NVIDIA L4",
+      "vram_mib": 22563.1,
+      "torch_version": "2.14.1+cu130",
+      "cuda_version": "13.0",
+      "tf32_disabled_for_fp32_parity": true
+    }
+  },
+  "integrity_and_safety_guarantees": {
+    "isolated_staging_root_only": true,
+    "ws_d_directory_unmodified": true,
+    "untouched_final_holdout_440_touched": false,
+    "independent_val_475_used_in_training": false,
+    "staging_locked_eval_133_touched": false,
+    "champion_preserved": true,
+    "active_champion": "models/bakery_tacnet_v2.npz (Gen 5)",
+    "yc_approval_required_for_promotion": true,
+    "gen5_historical_val_overlap_disclosure": "358/475 (75.4%) historical independent_val episodes precede Gen 5 cutoff; all 890 historical splits['train'] recordings also precede Gen 5 cutoff."
+  },
+  "dataset_and_idempotency_proof": {
+    "schema": "paxini_clp_staging_ingest_proof_v1",
+    "generated_at_utc": "2027-01-01T03:08:01.038525+00:00",
+    "staging_root": "/content/paxini_clp_staging",
+    "source_split_manifest_sha256": "2570726190c51a5368a59fa7554a19eac85cf35b0d4ddf42c1e68700baddc282",
+    "forbidden_bucket_counts_guarded": {
+      "untouched_final_holdout": 440,
+      "independent_val": 475,
+      "embargo_buffer": 70,
+      "quarantined_dec28_disputed": 228,
+      "quarantined_3f_hardware_confound": 136
+    },
+    "zero_forbidden_overlap_verified": {
+      "raw_tactile_sha256_overlap": 0,
+      "active_contact_tactile_sha256_overlap": 0,
+      "physical_specimen_id_overlap": 0
+    },
+    "dataset_fingerprint_before": "9d035ffaa39c561a025265f226339e5443d23538293a7feac5eb2470db98cea1",
+    "dataset_fingerprint_after_initial": "7e922d97b38bed464a984ea76a1187e873b803cd7f901a939ef498beec56aa44",
+    "dataset_fingerprint_after_duplicate": "7e922d97b38bed464a984ea76a1187e873b803cd7f901a939ef498beec56aa44",
+    "initial_ingest": {
+      "shift_name": "shift_staging_001",
+      "incoming_episodes": 890,
+      "admitted_new_episodes": 890,
+      "admitted_new_physical_specimens": 890,
+      "skipped_duplicates": 0,
+      "fingerprint_before": "9d035ffaa39c561a025265f226339e5443d23538293a7feac5eb2470db98cea1",
+      "fingerprint_after": "7e922d97b38bed464a984ea76a1187e873b803cd7f901a939ef498beec56aa44",
+      "fingerprint_changed": true,
+      "retrain_triggered": true,
+      "trigger_reason": "ADMITTED_890_NEW_PHYSICAL_SPECIMENS"
+    },
+    "duplicate_reupload_ingest": {
+      "shift_name": "shift_staging_001_duplicate",
+      "incoming_episodes": 890,
+      "admitted_new_episodes": 0,
+      "admitted_new_physical_specimens": 0,
+      "skipped_duplicates": 890,
+      "fingerprint_before": "7e922d97b38bed464a984ea76a1187e873b803cd7f901a939ef498beec56aa44",
+      "fingerprint_after": "7e922d97b38bed464a984ea76a1187e873b803cd7f901a939ef498beec56aa44",
+      "fingerprint_changed": false,
+      "retrain_triggered": false,
+      "trigger_reason": "NO_NEW_PHYSICAL_SPECIMENS"
+    },
+    "staging_partition_summary": {
+      "summary_counts": {
+        "staging_train": 624,
+        "staging_dev_val": 133,
+        "staging_locked_eval": 133
+      },
+      "unique_specimens": {
+        "staging_train": 624,
+        "staging_dev_val": 133,
+        "staging_locked_eval": 133
+      },
+      "per_class_counts": {
+        "croissant|verified_fresh": {
+          "total_specimens": 200,
+          "staging_train_specimens": 140,
+          "staging_dev_val_specimens": 30,
+          "staging_locked_eval_specimens": 30
+        },
+        "croissant|verified_stale": {
+          "total_specimens": 200,
+          "staging_train_specimens": 140,
+          "staging_dev_val_specimens": 30,
+          "staging_locked_eval_specimens": 30
+        },
+        "soft_bun|verified_fresh": {
+          "total_specimens": 200,
+          "staging_train_specimens": 140,
+          "staging_dev_val_specimens": 30,
+          "staging_locked_eval_specimens": 30
+        },
+        "soft_bun|verified_stale": {
+          "total_specimens": 108,
+          "staging_train_specimens": 76,
+          "staging_dev_val_specimens": 16,
+          "staging_locked_eval_specimens": 16
+        },
+        "white_sandwich_bread|verified_fresh": {
+          "total_specimens": 108,
+          "staging_train_specimens": 76,
+          "staging_dev_val_specimens": 16,
+          "staging_locked_eval_specimens": 16
+        },
+        "white_sandwich_bread|verified_stale": {
+          "total_specimens": 74,
+          "staging_train_specimens": 52,
+          "staging_dev_val_specimens": 11,
+          "staging_locked_eval_specimens": 11
+        }
+      },
+      "zero_cross_split_leakage_verified": true,
+      "staging_locked_eval_untouched": true
+    },
+    "feature_extraction": {
+      "cache_path": "/content/paxini_clp_staging/cache/staging_features_v1.npz",
+      "cache_sha256": "ff68dc6ca9c3538e8028c037497541ed0c8f5e911f9dda48a0f76d0fc7a1615a",
+      "extracted_episodes": 757,
+      "extracted_staging_train": 624,
+      "extracted_staging_dev_val": 133,
+      "extracted_staging_locked_eval": 0,
+      "extracted_independent_val": 0,
+      "extracted_untouched_final_holdout": 0,
+      "seconds": 18.3
+    }
+  },
+  "checkpoint_resume_proof": {
+    "segment_1_pause": {
+      "status": "WAITING_FOR_GPU",
+      "completed_epochs": 20,
+      "epochs_total": 40,
+      "checkpoint_path": "/content/paxini_clp_staging/checkpoints/staging_gpu_candidate_latest.pt",
+      "checkpoint_sha256": "e30b7f62b50ab5a9d17012f0fa44ba0996549a7e654b7a8e2770a1dcdf881867",
+      "state_path": "/content/paxini_clp_staging/checkpoints/staging_gpu_candidate_state.json",
+      "seconds_this_segment": 8.94,
+      "last_train_loss": 0.31894
+    },
+    "segment_2_resume": {
+      "status": "COMPLETED",
+      "resumed_from_checkpoint": true,
+      "resumed_epoch": 20,
+      "epochs_total": 40,
+      "swa_snapshots": 6,
+      "n_train_specimens_consumed": 624,
+      "n_train_views_consumed": 2496,
+      "final_train_loss": 0.197,
+      "seconds_this_segment": 8.9,
+      "checkpoint_sha256": "73c9f9e28352aaec747d2a7f7f0a86b5de86e84ee2d883093218c3d457c0dd68",
+      "history_sample": [
+        {
+          "epoch": 1,
+          "train_loss": 0.70668,
+          "lr": 0.0003994
+        },
+        {
+          "epoch": 21,
+          "train_loss": 0.34276,
+          "lr": 0.0002059
+        },
+        {
+          "epoch": 40,
+          "train_loss": 0.197,
+          "lr": 4e-05
+        }
+      ]
+    }
+  },
+  "artifact_checksums": {
+    "gen5_champion": {
+      "file_sha256": "01bee60782b910157c72c6b8d0809f7f90a32afadc36d2b5132051939f44cdc7",
+      "path": "models/bakery_tacnet_v2.npz"
+    },
+    "b_prime_finetune": {
+      "file_sha256": "287f06517288fb8ac02291491d9405f8c2a390cf1d4b97ab806e98897b15166d",
+      "path": "models/candidates/ws_d_round2/tacnet_v2_best_finetune_B_prime_finetune_f5e872b4.npz"
+    },
+    "c_prime_finetune": {
+      "file_sha256": "1c23502930ab2f495477460b7475a335e48797d655ed7ffa0d8d4039e8bdad17",
+      "path": "models/candidates/ws_d_round2/tacnet_v2_C_prime_finetune_f5e872b4.npz"
+    },
+    "e_prime_finetune": {
+      "file_sha256": "03812a6724547310ede07c4d9a41604801a49a8e7a072334cab73a2c110fca2f",
+      "path": "models/candidates/ws_d_round2/tacnet_v2_E_prime_finetune_f5e872b4.npz"
+    },
+    "mechanical_baseline": {
+      "npz_path": "/content/paxini_clp_staging/artifacts/staging_mech_baseline.npz",
+      "meta_path": "/content/paxini_clp_staging/artifacts/staging_mech_baseline_meta.json",
+      "file_sha256": "21a54a9fa6e2632abd147da6f404306dc7227e56c6cc4edd8b04713df4a76be0",
+      "fit_seconds": 0.05
+    },
+    "staging_gpu_candidate": {
+      "npz_path": "/content/paxini_clp_staging/artifacts/staging_gpu_candidate.npz",
+      "meta_path": "/content/paxini_clp_staging/artifacts/staging_gpu_candidate_meta.json",
+      "file_sha256": "3cef2c8e861c15c9ab21bac9921a354c9fecd0341766477ab834b4587bcc30a3",
+      "model_sha256": "74742148c614d6acd54e72674f2e4a9bc316c971b6c0b2acad3d1bf4814b0f96",
+      "backbone_fingerprint": "8fa5399482e39b09dd3f89f51ec95dc5368e7eeb9a49f693ba99d154b9bf5451",
+      "model_banner": "PAXINI CLP STAGING | candidate=staging_gpu_candidate | data_fp=7e922d97b38b | n_specimens=624 | model_sha256=74742148c614d6ac"
+    },
+    "inferior_shuffled_candidate": {
+      "npz_path": "/content/paxini_clp_staging/artifacts/staging_inferior_shuffled.npz",
+      "meta_path": "/content/paxini_clp_staging/artifacts/staging_inferior_shuffled_meta.json",
+      "file_sha256": "fa0234075b177e795708284284d4673101ee468a7e006d30472f5fa906be2df4",
+      "model_sha256": "0e8b84f0ba86f6b2bcdea171a04904480ad6d989126418148c16bdafb079fa76",
+      "backbone_fingerprint": "4db74280ec1424d1a82771b81e6611a9c35c0c2beb341d161f1112ac82482c45",
+      "model_banner": "PAXINI CLP STAGING | candidate=inferior_shuffled_candidate | data_fp=7e922d97b38b | n_specimens=624 | model_sha256=0e8b84f0ba86f6b2"
+    }
+  },
+  "pytorch_vs_numpy_parity": {
+    "staging_gpu_candidate": {
+      "n_episodes_checked": 133,
+      "max_abs_diff_logits": 1.7173588275909424e-06,
+      "max_abs_diff_probs": 4.165244961162884e-07,
+      "max_abs_diff_embedding": 1.6689300537109375e-06,
+      "tolerance": 1e-05,
+      "passed": true
+    },
+    "inferior_shuffled_candidate": {
+      "n_episodes_checked": 133,
+      "max_abs_diff_logits": 4.76837158203125e-06,
+      "max_abs_diff_probs": 1.265355539625812e-06,
+      "max_abs_diff_embedding": 2.7418136596679688e-06,
+      "tolerance": 1e-05,
+      "passed": true
+    }
+  },
+  "seven_model_staging_dev_val_comparison": {
+    "eval_cohort": "staging_dev_val",
+    "n_episodes": 133,
+    "n_unique_physical_specimens": 133,
+    "models": {
+      "gen5_champion": {
+        "model_id": "gen5_champion",
+        "overlap_disclosure": "DISCLOSURE: Frozen production champion Gen 5 has 358/475 (75.4%) pre-cutoff overlap on historical independent_val, and all 890 historical TRAIN recordings (source of staging DEV_VAL) are pre-Gen5-cutoff.",
+        "episode_level": {
+          "n": 133,
+          "joint_6class_acc": 0.8872,
+          "product_acc": 0.8872,
+          "freshness_acc": 0.9398,
+          "macro_f1": 0.8614,
+          "ece_10bin": 0.09527,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.9355,
+              "recall": 0.9667,
+              "f1": 0.9508,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 0.8824,
+              "recall": 1.0,
+              "f1": 0.9375,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 0.9615,
+              "recall": 0.8333,
+              "f1": 0.8929,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 1.0,
+              "recall": 0.625,
+              "f1": 0.7692,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.8235,
+              "recall": 0.875,
+              "f1": 0.8485,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 0.6667,
+              "recall": 0.9091,
+              "f1": 0.7692,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                29,
+                0,
+                0,
+                0,
+                0,
+                1
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                1,
+                25,
+                0,
+                2,
+                2
+              ],
+              [
+                2,
+                1,
+                0,
+                10,
+                1,
+                2
+              ],
+              [
+                0,
+                1,
+                1,
+                0,
+                14,
+                0
+              ],
+              [
+                0,
+                1,
+                0,
+                0,
+                0,
+                10
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.9774,
+            "selective_acc_not_ood": 0.9,
+            "coverage_not_ood_conf80": 0.6767,
+            "selective_acc_not_ood_conf80": 1.0,
+            "mean_confidence": 0.808
+          }
+        },
+        "specimen_level": {
+          "n": 133,
+          "joint_6class_acc": 0.8872,
+          "product_acc": 0.8872,
+          "freshness_acc": 0.9398,
+          "macro_f1": 0.8614,
+          "ece_10bin": 0.09527,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.9355,
+              "recall": 0.9667,
+              "f1": 0.9508,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 0.8824,
+              "recall": 1.0,
+              "f1": 0.9375,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 0.9615,
+              "recall": 0.8333,
+              "f1": 0.8929,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 1.0,
+              "recall": 0.625,
+              "f1": 0.7692,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.8235,
+              "recall": 0.875,
+              "f1": 0.8485,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 0.6667,
+              "recall": 0.9091,
+              "f1": 0.7692,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                29,
+                0,
+                0,
+                0,
+                0,
+                1
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                1,
+                25,
+                0,
+                2,
+                2
+              ],
+              [
+                2,
+                1,
+                0,
+                10,
+                1,
+                2
+              ],
+              [
+                0,
+                1,
+                1,
+                0,
+                14,
+                0
+              ],
+              [
+                0,
+                1,
+                0,
+                0,
+                0,
+                10
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.9774,
+            "selective_acc_not_ood": 0.9,
+            "coverage_not_ood_conf80": 0.6767,
+            "selective_acc_not_ood_conf80": 1.0,
+            "mean_confidence": 0.808
+          }
+        },
+        "bootstrap_95_ci": {
+          "n_resamples": 1000,
+          "joint_6class_acc_ci95": [
+            0.8346,
+            0.9398
+          ],
+          "product_acc_ci95": [
+            0.8346,
+            0.9398
+          ],
+          "freshness_acc_ci95": [
+            0.8947,
+            0.9774
+          ],
+          "macro_f1_ci95": [
+            0.7914,
+            0.9215
+          ]
+        },
+        "sim2f_index_middle_joint_acc": 0.7218,
+        "negative_rejection_synthetic_empty_pinch": {
+          "n_probes": 20,
+          "ood_flag_rate": 0.3,
+          "reject_rate_ood_or_conf80": 0.4,
+          "mean_confidence": 0.85,
+          "mean_maha_dist": 18.5453
+        },
+        "inference_latency_cpu_ms": {
+          "mean": 5.158,
+          "p50": 5.109,
+          "p95": 5.42
+        }
+      },
+      "b_prime_finetune": {
+        "model_id": "b_prime_finetune",
+        "overlap_disclosure": "DISCLOSURE: Historical WS-D Round 2 model trained on all 890 historical splits['train'] episodes (which include the 133 staging DEV_VAL specimens); included for side-by-side staging parity.",
+        "episode_level": {
+          "n": 133,
+          "joint_6class_acc": 1.0,
+          "product_acc": 1.0,
+          "freshness_acc": 1.0,
+          "macro_f1": 1.0,
+          "ece_10bin": 0.01605,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                30,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                30,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                16,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                16,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                11
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.9925,
+            "selective_acc_not_ood": 1.0,
+            "coverage_not_ood_conf80": 0.9925,
+            "selective_acc_not_ood_conf80": 1.0,
+            "mean_confidence": 0.9839
+          }
+        },
+        "specimen_level": {
+          "n": 133,
+          "joint_6class_acc": 1.0,
+          "product_acc": 1.0,
+          "freshness_acc": 1.0,
+          "macro_f1": 1.0,
+          "ece_10bin": 0.01605,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                30,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                30,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                16,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                16,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                11
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.9925,
+            "selective_acc_not_ood": 1.0,
+            "coverage_not_ood_conf80": 0.9925,
+            "selective_acc_not_ood_conf80": 1.0,
+            "mean_confidence": 0.9839
+          }
+        },
+        "bootstrap_95_ci": {
+          "n_resamples": 1000,
+          "joint_6class_acc_ci95": [
+            1.0,
+            1.0
+          ],
+          "product_acc_ci95": [
+            1.0,
+            1.0
+          ],
+          "freshness_acc_ci95": [
+            1.0,
+            1.0
+          ],
+          "macro_f1_ci95": [
+            1.0,
+            1.0
+          ]
+        },
+        "sim2f_index_middle_joint_acc": 0.8346,
+        "negative_rejection_synthetic_empty_pinch": {
+          "n_probes": 20,
+          "ood_flag_rate": 0.9,
+          "reject_rate_ood_or_conf80": 0.9,
+          "mean_confidence": 0.9347,
+          "mean_maha_dist": 10.1632
+        },
+        "inference_latency_cpu_ms": {
+          "mean": 5.186,
+          "p50": 5.161,
+          "p95": 5.367
+        }
+      },
+      "c_prime_finetune": {
+        "model_id": "c_prime_finetune",
+        "overlap_disclosure": "DISCLOSURE: Historical WS-D Round 2 model trained on all 890 historical splits['train'] episodes (which include the 133 staging DEV_VAL specimens); included for side-by-side staging parity.",
+        "episode_level": {
+          "n": 133,
+          "joint_6class_acc": 0.9398,
+          "product_acc": 0.9398,
+          "freshness_acc": 0.9624,
+          "macro_f1": 0.9385,
+          "ece_10bin": 0.05128,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.9667,
+              "recall": 0.9667,
+              "f1": 0.9667,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 0.8824,
+              "recall": 1.0,
+              "f1": 0.9375,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 1.0,
+              "recall": 0.8333,
+              "f1": 0.9091,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 1.0,
+              "recall": 0.9375,
+              "f1": 0.9677,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.8889,
+              "recall": 1.0,
+              "f1": 0.9412,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 0.9091,
+              "recall": 0.9091,
+              "f1": 0.9091,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                29,
+                0,
+                0,
+                0,
+                0,
+                1
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                3,
+                25,
+                0,
+                2,
+                0
+              ],
+              [
+                1,
+                0,
+                0,
+                15,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                16,
+                0
+              ],
+              [
+                0,
+                1,
+                0,
+                0,
+                0,
+                10
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.9925,
+            "selective_acc_not_ood": 0.9394,
+            "coverage_not_ood_conf80": 0.9023,
+            "selective_acc_not_ood_conf80": 0.9917,
+            "mean_confidence": 0.9321
+          }
+        },
+        "specimen_level": {
+          "n": 133,
+          "joint_6class_acc": 0.9398,
+          "product_acc": 0.9398,
+          "freshness_acc": 0.9624,
+          "macro_f1": 0.9385,
+          "ece_10bin": 0.05128,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.9667,
+              "recall": 0.9667,
+              "f1": 0.9667,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 0.8824,
+              "recall": 1.0,
+              "f1": 0.9375,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 1.0,
+              "recall": 0.8333,
+              "f1": 0.9091,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 1.0,
+              "recall": 0.9375,
+              "f1": 0.9677,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.8889,
+              "recall": 1.0,
+              "f1": 0.9412,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 0.9091,
+              "recall": 0.9091,
+              "f1": 0.9091,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                29,
+                0,
+                0,
+                0,
+                0,
+                1
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                3,
+                25,
+                0,
+                2,
+                0
+              ],
+              [
+                1,
+                0,
+                0,
+                15,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                16,
+                0
+              ],
+              [
+                0,
+                1,
+                0,
+                0,
+                0,
+                10
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.9925,
+            "selective_acc_not_ood": 0.9394,
+            "coverage_not_ood_conf80": 0.9023,
+            "selective_acc_not_ood_conf80": 0.9917,
+            "mean_confidence": 0.9321
+          }
+        },
+        "bootstrap_95_ci": {
+          "n_resamples": 1000,
+          "joint_6class_acc_ci95": [
+            0.8947,
+            0.9774
+          ],
+          "product_acc_ci95": [
+            0.8947,
+            0.9774
+          ],
+          "freshness_acc_ci95": [
+            0.9248,
+            0.9925
+          ],
+          "macro_f1_ci95": [
+            0.8872,
+            0.977
+          ]
+        },
+        "sim2f_index_middle_joint_acc": 0.9925,
+        "negative_rejection_synthetic_empty_pinch": {
+          "n_probes": 20,
+          "ood_flag_rate": 0.35,
+          "reject_rate_ood_or_conf80": 0.5,
+          "mean_confidence": 0.9157,
+          "mean_maha_dist": 9.1931
+        },
+        "inference_latency_cpu_ms": {
+          "mean": 5.184,
+          "p50": 5.169,
+          "p95": 5.432
+        }
+      },
+      "e_prime_finetune": {
+        "model_id": "e_prime_finetune",
+        "overlap_disclosure": "DISCLOSURE: Historical WS-D Round 2 model trained on all 890 historical splits['train'] episodes (which include the 133 staging DEV_VAL specimens); included for side-by-side staging parity.",
+        "episode_level": {
+          "n": 133,
+          "joint_6class_acc": 1.0,
+          "product_acc": 1.0,
+          "freshness_acc": 1.0,
+          "macro_f1": 1.0,
+          "ece_10bin": 0.01185,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                30,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                30,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                16,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                16,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                11
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 1.0,
+            "selective_acc_not_ood": 1.0,
+            "coverage_not_ood_conf80": 1.0,
+            "selective_acc_not_ood_conf80": 1.0,
+            "mean_confidence": 0.9882
+          }
+        },
+        "specimen_level": {
+          "n": 133,
+          "joint_6class_acc": 1.0,
+          "product_acc": 1.0,
+          "freshness_acc": 1.0,
+          "macro_f1": 1.0,
+          "ece_10bin": 0.01185,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                30,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                30,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                16,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                16,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                11
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 1.0,
+            "selective_acc_not_ood": 1.0,
+            "coverage_not_ood_conf80": 1.0,
+            "selective_acc_not_ood_conf80": 1.0,
+            "mean_confidence": 0.9882
+          }
+        },
+        "bootstrap_95_ci": {
+          "n_resamples": 1000,
+          "joint_6class_acc_ci95": [
+            1.0,
+            1.0
+          ],
+          "product_acc_ci95": [
+            1.0,
+            1.0
+          ],
+          "freshness_acc_ci95": [
+            1.0,
+            1.0
+          ],
+          "macro_f1_ci95": [
+            1.0,
+            1.0
+          ]
+        },
+        "sim2f_index_middle_joint_acc": 1.0,
+        "negative_rejection_synthetic_empty_pinch": {
+          "n_probes": 20,
+          "ood_flag_rate": 0.3,
+          "reject_rate_ood_or_conf80": 0.35,
+          "mean_confidence": 0.9486,
+          "mean_maha_dist": 9.9268
+        },
+        "inference_latency_cpu_ms": {
+          "mean": 5.323,
+          "p50": 5.212,
+          "p95": 5.955
+        }
+      },
+      "mechanical_baseline": {
+        "model_id": "mechanical_baseline",
+        "overlap_disclosure": "ZERO_OVERLAP_WITH_STAGING_DEV_VAL: Trained strictly on 624 staging TRAIN physical specimens only.",
+        "episode_level": {
+          "n": 133,
+          "joint_6class_acc": 0.594,
+          "product_acc": 0.6541,
+          "freshness_acc": 0.7293,
+          "macro_f1": 0.5789,
+          "ece_10bin": 0.10367,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.8421,
+              "recall": 0.5333,
+              "f1": 0.6531,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 0.6296,
+              "recall": 0.5667,
+              "f1": 0.5965,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 0.72,
+              "recall": 0.6,
+              "f1": 0.6545,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 0.6364,
+              "recall": 0.875,
+              "f1": 0.7368,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.5,
+              "recall": 0.5625,
+              "f1": 0.5294,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 0.2273,
+              "recall": 0.4545,
+              "f1": 0.303,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                16,
+                3,
+                2,
+                1,
+                0,
+                8
+              ],
+              [
+                0,
+                17,
+                4,
+                0,
+                2,
+                7
+              ],
+              [
+                0,
+                3,
+                18,
+                3,
+                4,
+                2
+              ],
+              [
+                1,
+                0,
+                0,
+                14,
+                1,
+                0
+              ],
+              [
+                1,
+                2,
+                1,
+                3,
+                9,
+                0
+              ],
+              [
+                1,
+                2,
+                0,
+                1,
+                2,
+                5
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.9023,
+            "selective_acc_not_ood": 0.6167,
+            "coverage_not_ood_conf80": 0.2331,
+            "selective_acc_not_ood_conf80": 0.9355,
+            "mean_confidence": 0.6606
+          }
+        },
+        "specimen_level": {
+          "n": 133,
+          "joint_6class_acc": 0.594,
+          "product_acc": 0.6541,
+          "freshness_acc": 0.7293,
+          "macro_f1": 0.5789,
+          "ece_10bin": 0.10367,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.8421,
+              "recall": 0.5333,
+              "f1": 0.6531,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 0.6296,
+              "recall": 0.5667,
+              "f1": 0.5965,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 0.72,
+              "recall": 0.6,
+              "f1": 0.6545,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 0.6364,
+              "recall": 0.875,
+              "f1": 0.7368,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.5,
+              "recall": 0.5625,
+              "f1": 0.5294,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 0.2273,
+              "recall": 0.4545,
+              "f1": 0.303,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                16,
+                3,
+                2,
+                1,
+                0,
+                8
+              ],
+              [
+                0,
+                17,
+                4,
+                0,
+                2,
+                7
+              ],
+              [
+                0,
+                3,
+                18,
+                3,
+                4,
+                2
+              ],
+              [
+                1,
+                0,
+                0,
+                14,
+                1,
+                0
+              ],
+              [
+                1,
+                2,
+                1,
+                3,
+                9,
+                0
+              ],
+              [
+                1,
+                2,
+                0,
+                1,
+                2,
+                5
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.9023,
+            "selective_acc_not_ood": 0.6167,
+            "coverage_not_ood_conf80": 0.2331,
+            "selective_acc_not_ood_conf80": 0.9355,
+            "mean_confidence": 0.6606
+          }
+        },
+        "bootstrap_95_ci": {
+          "n_resamples": 1000,
+          "joint_6class_acc_ci95": [
+            0.5186,
+            0.6767
+          ],
+          "product_acc_ci95": [
+            0.5714,
+            0.7293
+          ],
+          "freshness_acc_ci95": [
+            0.6541,
+            0.7972
+          ],
+          "macro_f1_ci95": [
+            0.4925,
+            0.6554
+          ]
+        },
+        "sim2f_index_middle_joint_acc": 0.4662,
+        "negative_rejection_synthetic_empty_pinch": {
+          "n_probes": 20,
+          "ood_flag_rate": 1.0,
+          "reject_rate_ood_or_conf80": 1.0,
+          "mean_confidence": 0.973,
+          "mean_maha_dist": 27.0593
+        },
+        "inference_latency_cpu_ms": {
+          "mean": 0.069,
+          "p50": 0.067,
+          "p95": 0.079
+        }
+      },
+      "staging_gpu_candidate": {
+        "model_id": "staging_gpu_candidate",
+        "overlap_disclosure": "STAGING_TRAIN_ONLY_FINETUNE: Fine-tuned from Gen 5 weights strictly on 624 staging TRAIN specimens (0 staging DEV_VAL or staging LOCKED_EVAL specimens seen during fine-tuning; note Gen 5 init weights predate the staging split).",
+        "episode_level": {
+          "n": 133,
+          "joint_6class_acc": 0.9323,
+          "product_acc": 0.9549,
+          "freshness_acc": 0.9624,
+          "macro_f1": 0.929,
+          "ece_10bin": 0.08691,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.9333,
+              "recall": 0.9333,
+              "f1": 0.9333,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 0.9286,
+              "recall": 0.8667,
+              "f1": 0.8966,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 0.8333,
+              "recall": 0.9375,
+              "f1": 0.8824,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.8824,
+              "recall": 0.9375,
+              "f1": 0.9091,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 1.0,
+              "recall": 0.9091,
+              "f1": 0.9524,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                28,
+                0,
+                1,
+                0,
+                1,
+                0
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                26,
+                3,
+                1,
+                0
+              ],
+              [
+                1,
+                0,
+                0,
+                15,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                1,
+                0,
+                15,
+                0
+              ],
+              [
+                1,
+                0,
+                0,
+                0,
+                0,
+                10
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.6692,
+            "selective_acc_not_ood": 0.9888,
+            "coverage_not_ood_conf80": 0.6692,
+            "selective_acc_not_ood_conf80": 0.9888,
+            "mean_confidence": 0.85
+          }
+        },
+        "specimen_level": {
+          "n": 133,
+          "joint_6class_acc": 0.9323,
+          "product_acc": 0.9549,
+          "freshness_acc": 0.9624,
+          "macro_f1": 0.929,
+          "ece_10bin": 0.08691,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.9333,
+              "recall": 0.9333,
+              "f1": 0.9333,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 0.9286,
+              "recall": 0.8667,
+              "f1": 0.8966,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 0.8333,
+              "recall": 0.9375,
+              "f1": 0.8824,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.8824,
+              "recall": 0.9375,
+              "f1": 0.9091,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 1.0,
+              "recall": 0.9091,
+              "f1": 0.9524,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                28,
+                0,
+                1,
+                0,
+                1,
+                0
+              ],
+              [
+                0,
+                30,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                26,
+                3,
+                1,
+                0
+              ],
+              [
+                1,
+                0,
+                0,
+                15,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                1,
+                0,
+                15,
+                0
+              ],
+              [
+                1,
+                0,
+                0,
+                0,
+                0,
+                10
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.6692,
+            "selective_acc_not_ood": 0.9888,
+            "coverage_not_ood_conf80": 0.6692,
+            "selective_acc_not_ood_conf80": 0.9888,
+            "mean_confidence": 0.85
+          }
+        },
+        "bootstrap_95_ci": {
+          "n_resamples": 1000,
+          "joint_6class_acc_ci95": [
+            0.8872,
+            0.9699
+          ],
+          "product_acc_ci95": [
+            0.9173,
+            0.985
+          ],
+          "freshness_acc_ci95": [
+            0.9248,
+            0.9925
+          ],
+          "macro_f1_ci95": [
+            0.8772,
+            0.9716
+          ]
+        },
+        "sim2f_index_middle_joint_acc": 0.8797,
+        "negative_rejection_synthetic_empty_pinch": {
+          "n_probes": 20,
+          "ood_flag_rate": 0.9,
+          "reject_rate_ood_or_conf80": 0.9,
+          "mean_confidence": 0.8151,
+          "mean_maha_dist": 14.1416
+        },
+        "inference_latency_cpu_ms": {
+          "mean": 5.144,
+          "p50": 5.14,
+          "p95": 5.311
+        }
+      },
+      "inferior_shuffled_candidate": {
+        "model_id": "inferior_shuffled_candidate",
+        "overlap_disclosure": "ZERO_OVERLAP_DELIBERATELY_INFERIOR: Trained from scratch on 624 staging TRAIN specimens with shuffled labels; MUST be automatically REJECTED.",
+        "episode_level": {
+          "n": 133,
+          "joint_6class_acc": 0.1429,
+          "product_acc": 0.2857,
+          "freshness_acc": 0.4962,
+          "macro_f1": 0.1299,
+          "ece_10bin": 0.58898,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.2308,
+              "recall": 0.1,
+              "f1": 0.1395,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 0.2963,
+              "recall": 0.2667,
+              "f1": 0.2807,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 0.2174,
+              "recall": 0.1667,
+              "f1": 0.1887,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 0.1111,
+              "recall": 0.125,
+              "f1": 0.1176,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.0,
+              "recall": 0.0,
+              "f1": 0.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 0.037,
+              "recall": 0.0909,
+              "f1": 0.0526,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                3,
+                7,
+                5,
+                6,
+                6,
+                3
+              ],
+              [
+                4,
+                8,
+                4,
+                3,
+                8,
+                3
+              ],
+              [
+                5,
+                2,
+                5,
+                1,
+                5,
+                12
+              ],
+              [
+                0,
+                3,
+                2,
+                2,
+                2,
+                7
+              ],
+              [
+                1,
+                3,
+                5,
+                6,
+                0,
+                1
+              ],
+              [
+                0,
+                4,
+                2,
+                0,
+                4,
+                1
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.8496,
+            "selective_acc_not_ood": 0.1327,
+            "coverage_not_ood_conf80": 0.4511,
+            "selective_acc_not_ood_conf80": 0.1,
+            "mean_confidence": 0.724
+          }
+        },
+        "specimen_level": {
+          "n": 133,
+          "joint_6class_acc": 0.1429,
+          "product_acc": 0.2857,
+          "freshness_acc": 0.4962,
+          "macro_f1": 0.1299,
+          "ece_10bin": 0.58898,
+          "per_class": {
+            "croissant|verified_fresh": {
+              "precision": 0.2308,
+              "recall": 0.1,
+              "f1": 0.1395,
+              "support": 30
+            },
+            "croissant|verified_stale": {
+              "precision": 0.2963,
+              "recall": 0.2667,
+              "f1": 0.2807,
+              "support": 30
+            },
+            "soft_bun|verified_fresh": {
+              "precision": 0.2174,
+              "recall": 0.1667,
+              "f1": 0.1887,
+              "support": 30
+            },
+            "soft_bun|verified_stale": {
+              "precision": 0.1111,
+              "recall": 0.125,
+              "f1": 0.1176,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_fresh": {
+              "precision": 0.0,
+              "recall": 0.0,
+              "f1": 0.0,
+              "support": 16
+            },
+            "white_sandwich_bread|verified_stale": {
+              "precision": 0.037,
+              "recall": 0.0909,
+              "f1": 0.0526,
+              "support": 11
+            }
+          },
+          "confusion_matrix": {
+            "labels": [
+              "croissant|verified_fresh",
+              "croissant|verified_stale",
+              "soft_bun|verified_fresh",
+              "soft_bun|verified_stale",
+              "white_sandwich_bread|verified_fresh",
+              "white_sandwich_bread|verified_stale"
+            ],
+            "matrix": [
+              [
+                3,
+                7,
+                5,
+                6,
+                6,
+                3
+              ],
+              [
+                4,
+                8,
+                4,
+                3,
+                8,
+                3
+              ],
+              [
+                5,
+                2,
+                5,
+                1,
+                5,
+                12
+              ],
+              [
+                0,
+                3,
+                2,
+                2,
+                2,
+                7
+              ],
+              [
+                1,
+                3,
+                5,
+                6,
+                0,
+                1
+              ],
+              [
+                0,
+                4,
+                2,
+                0,
+                4,
+                1
+              ]
+            ]
+          },
+          "abstention": {
+            "coverage_not_ood": 0.8496,
+            "selective_acc_not_ood": 0.1327,
+            "coverage_not_ood_conf80": 0.4511,
+            "selective_acc_not_ood_conf80": 0.1,
+            "mean_confidence": 0.724
+          }
+        },
+        "bootstrap_95_ci": {
+          "n_resamples": 1000,
+          "joint_6class_acc_ci95": [
+            0.0827,
+            0.2105
+          ],
+          "product_acc_ci95": [
+            0.2105,
+            0.3609
+          ],
+          "freshness_acc_ci95": [
+            0.406,
+            0.5865
+          ],
+          "macro_f1_ci95": [
+            0.0777,
+            0.186
+          ]
+        },
+        "sim2f_index_middle_joint_acc": 0.1729,
+        "negative_rejection_synthetic_empty_pinch": {
+          "n_probes": 20,
+          "ood_flag_rate": 0.95,
+          "reject_rate_ood_or_conf80": 0.95,
+          "mean_confidence": 0.7843,
+          "mean_maha_dist": 10.065
+        },
+        "inference_latency_cpu_ms": {
+          "mean": 5.252,
+          "p50": 5.249,
+          "p95": 5.42
+        }
+      }
+    }
+  },
+  "promotion_gate_decisions": {
+    "staging_gpu_candidate": {
+      "model_id": "staging_gpu_candidate",
+      "decision": "ELIGIBLE_PENDING_YC_APPROVAL",
+      "failed_gates": [],
+      "checks": {
+        "parity_under_1e5": true,
+        "joint_acc_above_floor_0.70": true,
+        "macro_f1_above_floor_0.65": true,
+        "freshness_acc_above_floor_0.75": true,
+        "ece_below_0.25": true,
+        "beats_or_matches_mech_baseline_minus_0.02": true
+      },
+      "reason": "Passed all staging quality & parity gates; frozen Gen 5 champion preserved pending YC sign-off.",
+      "auto_promoted": false,
+      "yc_approval_required": true
+    },
+    "inferior_shuffled_candidate": {
+      "model_id": "inferior_shuffled_candidate",
+      "decision": "REJECT",
+      "failed_gates": [
+        "joint_acc_above_floor_0.70",
+        "macro_f1_above_floor_0.65",
+        "freshness_acc_above_floor_0.75",
+        "ece_below_0.25",
+        "beats_or_matches_mech_baseline_minus_0.02"
+      ],
+      "checks": {
+        "parity_under_1e5": true,
+        "joint_acc_above_floor_0.70": false,
+        "macro_f1_above_floor_0.65": false,
+        "freshness_acc_above_floor_0.75": false,
+        "ece_below_0.25": false,
+        "beats_or_matches_mech_baseline_minus_0.02": false
+      },
+      "reason": "Failed automated staging gates: joint_acc_above_floor_0.70, macro_f1_above_floor_0.65, freshness_acc_above_floor_0.75, ece_below_0.25, beats_or_matches_mech_baseline_minus_0.02",
+      "auto_promoted": false,
+      "yc_approval_required": true
+    }
+  },
+  "worker_collection_guidance_bahasa_indonesia": {
+    "source_split_strictly": "staging_dev_val_only",
+    "staging_locked_eval_accessed": false,
+    "staging_candidate_dev_val_joint_acc": 0.9323,
+    "mech_baseline_dev_val_joint_acc": 0.594,
+    "priority_targets": [
+      {
+        "class_key": "soft_bun|verified_stale",
+        "label_id": "Roti Lembut / Soft Bun BASI / LAMA (Stale)",
+        "dev_val_f1": 0.8824,
+        "dev_val_recall": 0.9375,
+        "dev_val_precision": 0.8333,
+        "current_staging_specimens": 108,
+        "recommended_new_physical_specimens": 40
+      },
+      {
+        "class_key": "soft_bun|verified_fresh",
+        "label_id": "Roti Lembut / Soft Bun SEGAR (Fresh)",
+        "dev_val_f1": 0.8966,
+        "dev_val_recall": 0.8667,
+        "dev_val_precision": 0.9286,
+        "current_staging_specimens": 200,
+        "recommended_new_physical_specimens": 25
+      },
+      {
+        "class_key": "white_sandwich_bread|verified_stale",
+        "label_id": "Roti Tawar / White Sandwich Bread BASI / LAMA (Stale)",
+        "dev_val_f1": 0.9524,
+        "dev_val_recall": 0.9091,
+        "dev_val_precision": 1.0,
+        "current_staging_specimens": 74,
+        "recommended_new_physical_specimens": 40
+      }
+    ],
+    "top_dev_val_confusions": [
+      {
+        "count": 3,
+        "true_class": "soft_bun|verified_fresh",
+        "predicted_class": "soft_bun|verified_stale"
+      },
+      {
+        "count": 1,
+        "true_class": "white_sandwich_bread|verified_stale",
+        "predicted_class": "croissant|verified_fresh"
+      },
+      {
+        "count": 1,
+        "true_class": "white_sandwich_bread|verified_fresh",
+        "predicted_class": "soft_bun|verified_fresh"
+      },
+      {
+        "count": 1,
+        "true_class": "soft_bun|verified_stale",
+        "predicted_class": "croissant|verified_fresh"
+      },
+      {
+        "count": 1,
+        "true_class": "soft_bun|verified_fresh",
+        "predicted_class": "white_sandwich_bread|verified_fresh"
+      }
+    ],
+    "instructions_bahasa_indonesia": [
+      "=== INSTRUKSI PENGUMPULAN DATA OPERATOR (BERDASARKAN STAGING DEV_VAL SAJA) ===",
+      "ATURAN WAJIB: Gunakan spesimen roti FISIK BARU dari batch/hari produksi BERBEDA. JANGAN mengunggah ulang atau merekam ulang roti yang sama.",
+      "1. PRIORITAS #1 \u2014 Roti Lembut / Soft Bun BASI / LAMA (Stale): Kumpulkan minimal 40 spesimen fisik BARU (saat ini baru 108 spesimen di staging; F1 DEV_VAL=0.88, Recall=0.94). Ambil dari minimal 2 batch/kemasan berbeda dan lakukan kalibrasi ulang (tare) setiap ganti batch.",
+      "2. PRIORITAS #2 \u2014 Roti Lembut / Soft Bun SEGAR (Fresh): Kumpulkan minimal 25 spesimen fisik BARU (saat ini baru 200 spesimen di staging; F1 DEV_VAL=0.90, Recall=0.87). Ambil dari minimal 2 batch/kemasan berbeda dan lakukan kalibrasi ulang (tare) setiap ganti batch.",
+      "3. PRIORITAS #3 \u2014 Roti Tawar / White Sandwich Bread BASI / LAMA (Stale): Kumpulkan minimal 40 spesimen fisik BARU (saat ini baru 74 spesimen di staging; F1 DEV_VAL=0.95, Recall=0.91). Ambil dari minimal 2 batch/kemasan berbeda dan lakukan kalibrasi ulang (tare) setiap ganti batch.",
+      "POLA KESALAHAN UTAMA DI STAGING DEV_VAL:",
+      "- Kebingungan #1 (3 spesimen di staging DEV_VAL): Roti Lembut / Soft Bun SEGAR (Fresh) sering salah terdeteksi sebagai Roti Lembut / Soft Bun BASI / LAMA (Stale).",
+      "- Kebingungan #2 (1 spesimen di staging DEV_VAL): Roti Tawar / White Sandwich Bread BASI / LAMA (Stale) sering salah terdeteksi sebagai Croissant SEGAR (Fresh).",
+      "- Kebingungan #3 (1 spesimen di staging DEV_VAL): Roti Tawar / White Sandwich Bread SEGAR (Fresh) sering salah terdeteksi sebagai Roti Lembut / Soft Bun SEGAR (Fresh).",
+      "TEKNIK PENCENGKRAMAN SARUNG TANGAN (WAJIB 4 JARI / INDEX+MIDDLE BERSIH):",
+      "- Pastikan ke-4 sensor ujung jari (Index, Middle, Ring, Little) menyentuh permukaan roti dengan mantap (tekan perlahan 1\u20132 detik sampai puncak gaya lalu lepas mulus \u2014 jangan menyentak).",
+      "- Untuk perbandingan SEGAR vs BASI, pastikan sampel BASI benar-benar berumur >= 24\u201348 jam terbuka dan catat kode batch baru (`batch_id`) serta `physical_specimen_id` unik untuk tiap potong roti.",
+      "- Lakukan 5 rekaman NEGATIF / TANPA ROTI (cubit udara kosong atau permukaan meja keras) di akhir shift untuk memperkuat penolakan OOD/negatif."
+    ]
+  }
+}
