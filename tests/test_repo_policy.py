@@ -180,3 +180,49 @@ def test_water_bottle_qa_status_is_non_bread_and_gen3_boost_cli_valid():
     assert "YiChuLau/paxini-paper-bag-tactile-91hz" in card
     assert "`NON-BREAD`" in card
     assert "colab.research.google.com/github/yichulau/paxini-grip" in card
+
+
+def test_verify_repo_pytest_args_preserves_default_and_supports_cli_and_env(monkeypatch):
+    mod = _load_verifier()
+    monkeypatch.delenv("PAXINI_PYTEST_ARGS", raising=False)
+
+    # Default local behavior is unchanged: [python, -m, pytest, -q]
+    assert mod.build_pytest_command(python_executable="py") == ["py", "-m", "pytest", "-q"]
+
+    # Env var PAXINI_PYTEST_ARGS appends extra args
+    monkeypatch.setenv("PAXINI_PYTEST_ARGS", "-n auto --dist loadfile")
+    assert mod.build_pytest_command(python_executable="py") == [
+        "py",
+        "-m",
+        "pytest",
+        "-q",
+        "-n",
+        "auto",
+        "--dist",
+        "loadfile",
+    ]
+
+    # CLI --pytest-args appends after env args so CLI flags can override
+    assert mod.build_pytest_command(
+        pytest_args=["--maxfail=1", "-k policy"],
+        python_executable="py",
+    ) == [
+        "py",
+        "-m",
+        "pytest",
+        "-q",
+        "-n",
+        "auto",
+        "--dist",
+        "loadfile",
+        "--maxfail=1",
+        "-k",
+        "policy",
+    ]
+
+    # Leading-dash single flag values like `--pytest-args "--durations=25"` must parse cleanly
+    assert mod._normalize_argv(["--pytest-args", "--durations=25", "--skip-pytest"]) == [
+        "--pytest-args=--durations=25",
+        "--skip-pytest",
+    ]
+    assert mod.main(["--skip-pytest", "--pytest-args", "--durations=25"]) == 0

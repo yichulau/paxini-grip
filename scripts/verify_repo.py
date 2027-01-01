@@ -20,12 +20,15 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import py_compile
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -311,11 +314,15 @@ def check_notebooks_and_secrets_invariant(root: Path = REPO_ROOT) -> List[str]:
 def check_syntax_and_cli(root: Path = REPO_ROOT) -> List[str]:
     """Compile all Python files and dynamically verify --help on EVERY CLI subcommand."""
     errors: List[str] = []
-    for p in _iter_py_files(root, ("paxini_grip", "scripts", "tests")):
-        try:
-            py_compile.compile(str(p), doraise=True)
-        except py_compile.PyCompileError as e:
-            errors.append(f"py_compile failed for {p.relative_to(root)}: {e}")
+    # Compile into a private temp file instead of shared __pycache__/*.pyc so
+    # concurrent pytest-xdist workers on Windows never race on .pyc replacement.
+    with tempfile.TemporaryDirectory(prefix="paxini_pycompile_") as td:
+        out_pyc = str(Path(td) / "check.pyc")
+        for p in _iter_py_files(root, ("paxini_grip", "scripts", "tests")):
+            try:
+                py_compile.compile(str(p), cfile=out_pyc, doraise=True)
+            except py_compile.PyCompileError as e:
+                errors.append(f"py_compile failed for {p.relative_to(root)}: {e}")
 
     probe = (
         "import argparse; from paxini_grip.cli import build_parser; "
@@ -337,10 +344,55 @@ def check_syntax_and_cli(root: Path = REPO_ROOT) -> List[str]:
     return errors
 
 
+def build_pytest_command(
+    *,
+    pytest_args: Sequence[str] | None = None,
+    env_pytest_args: str | None = None,
+    python_executable: str | None = None,
+) -> List[str]:
+    """Build the pytest command line without changing default local behavior.
+
+    Default (no env or CLI extras): ``[sys.executable, "-m", "pytest", "-q"]``.
+    Extra args from ``PAXINI_PYTEST_ARGS`` and ``--pytest-args`` are appended in order.
+    """
+    cmd: List[str] = [python_executable or sys.executable, "-m", "pytest", "-q"]
+    raw_env = os.environ.get("PAXINI_PYTEST_ARGS", "") if env_pytest_args is None else env_pytest_args
+    if raw_env and raw_env.strip():
+        cmd.extend(shlex.split(raw_env))
+    if pytest_args:
+        for chunk in pytest_args:
+            if chunk and chunk.strip():
+                cmd.extend(shlex.split(chunk))
+    return cmd
+
+
+def _normalize_argv(argv: Sequence[str]) -> List[str]:
+    """Rewrite ``--pytest-args <val>`` as ``--pytest-args=<val>`` so leading '-' values parse."""
+    out: List[str] = []
+    it = iter(argv)
+    for tok in it:
+        if tok == "--pytest-args":
+            nxt = next(it, None)
+            if nxt is None:
+                out.append(tok)
+            else:
+                out.append(f"--pytest-args={nxt}")
+        else:
+            out.append(tok)
+    return out
+
+
 def main(argv: List[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--skip-pytest", action="store_true", help="Run policy, syntax, and CLI checks only (fast).")
-    args = ap.parse_args(argv)
+    ap.add_argument(
+        "--pytest-args",
+        action="append",
+        default=[],
+        help="Extra arguments forwarded to pytest (repeatable, shell-split; also reads PAXINI_PYTEST_ARGS).",
+    )
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = ap.parse_args(_normalize_argv(raw_argv))
 
     print("[1/3] Checking Rerun-only visualization & hardware-viewer policies ...")
     policy_errors = (
@@ -373,8 +425,13 @@ def main(argv: List[str] | None = None) -> int:
         print("\nVerification PASSED.")
         return 0
 
-    print("[3/3] Running pytest suite ...")
-    res = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=str(REPO_ROOT))
+    pytest_cmd = build_pytest_command(pytest_args=args.pytest_args)
+    extra_display = " ".join(pytest_cmd[4:])
+    if extra_display:
+        print(f"[3/3] Running pytest suite ({extra_display}) ...")
+    else:
+        print("[3/3] Running pytest suite ...")
+    res = subprocess.run(pytest_cmd, cwd=str(REPO_ROOT))
     if res.returncode != 0:
         print("\nVerification FAILED (pytest errors).")
         return res.returncode
