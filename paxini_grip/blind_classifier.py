@@ -3436,6 +3436,7 @@ def merge_and_export_colab_bundle(
     allowed_labels: Optional[Sequence[str]] = None,
     reject_mixed_condition_labels: bool = True,
     reject_condition_labels: bool = False,
+    worker_compatibility: Optional[Any] = None,
 ) -> Dict[str, object]:
     """Merge datasets, enforce source provenance & raw tactile deduplication, lock split, and zip.
 
@@ -3469,6 +3470,7 @@ def merge_and_export_colab_bundle(
         is_production_eligible_provenance,
         normalize_source_provenance,
     )
+    from .worker_compatibility import evaluate_prospective_worker_compatibility
 
     allowed_label_set: Optional[Tuple[str, ...]] = (
         tuple(dict.fromkeys(_sanitize_slug(str(c)) for c in allowed_labels if str(c).strip()))
@@ -3734,6 +3736,22 @@ def merge_and_export_colab_bundle(
         if not prov_ok:
             skipped_non_physical += 1
             skipped_provenance_reasons[prov_reason] = skipped_provenance_reasons.get(prov_reason, 0) + 1
+            if len(occs) > 1:
+                skipped_duplicates += len(occs) - 1
+                _record_dup_reasons(occs, winner)
+            skipped_unverified += 1
+            continue
+
+        compat_ok, compat_reason = evaluate_prospective_worker_compatibility(
+            meta,
+            raw_tactile_sha256=digest,
+            active_contact_tactile_sha256=str(winner.get("active_contact_sha") or "") or None,
+            trust_legacy_historical=bool(winner["trust_legacy_missing"]),
+            allow_staging_synthetic_fixture=bool(allow_non_physical_provenance),
+            confirmation=worker_compatibility,
+        )
+        if not compat_ok:
+            skipped_provenance_reasons[compat_reason] = skipped_provenance_reasons.get(compat_reason, 0) + 1
             if len(occs) > 1:
                 skipped_duplicates += len(occs) - 1
                 _record_dup_reasons(occs, winner)

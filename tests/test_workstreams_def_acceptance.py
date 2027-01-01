@@ -10,6 +10,7 @@ Verification Levels:
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ from paxini_grip.blind_classifier import (
     OnlineRecursiveAdapter,
     TacNet91Hz,
     extract_episode_tensors,
-    merge_and_export_colab_bundle,
+    merge_and_export_colab_bundle as _merge_and_export_colab_bundle,
 )
 from paxini_grip.dataset_recorder import (
     VisuoTactileDatasetRecorder,
@@ -94,7 +95,25 @@ from paxini_grip.validation import (
     compute_comprehensive_metrics,
     evaluate_promotion_gate,
 )
-from scripts.continuous_train import TrainingRunLock, run_continuous_training
+from paxini_grip.worker_compatibility import (
+    WORKER_COMPATIBILITY_CONFIRMATION_SCHEMA,
+    WorkerCompatibilityConfirmation,
+)
+from scripts.continuous_train import TrainingRunLock, run_continuous_training as _run_continuous_training
+
+_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
+    confirmed=True,
+    confirmed_by="unit_test_reviewer",
+    confirmed_at_utc="2027-01-01T00:00:00+00:00",
+    verification_evidence="unit_test_workstreams_def_acceptance",
+    allow_all_in_scope=True,
+)
+merge_and_export_colab_bundle = functools.partial(
+    _merge_and_export_colab_bundle, worker_compatibility=_TEST_WORKER_COMPAT
+)
+run_continuous_training = functools.partial(
+    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FINGERS_4 = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip")
@@ -1476,6 +1495,20 @@ class TestReviewFindingsRegressions:
             ],
             seed_base=77,
         )
+        compat_p = tmp_path / "compat_cli_test.json"
+        compat_p.write_text(
+            json.dumps(
+                {
+                    "schema": WORKER_COMPATIBILITY_CONFIRMATION_SCHEMA,
+                    "confirmed": True,
+                    "confirmed_by": "unit_test_reviewer",
+                    "confirmed_at_utc": "2027-01-01T00:00:00+00:00",
+                    "verification_evidence": "unit_test_cli_empty_benchmark",
+                    "allow_all_in_scope": True,
+                }
+            ),
+            encoding="utf-8",
+        )
         rc = ct_main([
             "--prod-model", str(tmp_path / "m_cli" / "paper_bag_tacnet.npz"),
             "--state-dir", str(tmp_path / "st_cli"),
@@ -1485,6 +1518,7 @@ class TestReviewFindingsRegressions:
             "--evolution-log", str(tmp_path / "m_cli" / "evo.json"),
             "--report-md", str(tmp_path / "m_cli" / "REPORT.md"),
             "--enforce-group-dimensions", "physical_specimen_id,site_id",
+            "--worker-compatibility-confirmation", str(compat_p),
         ])
         assert rc == 0
         out = capsys.readouterr().out

@@ -58,7 +58,7 @@ from .batch_collection import (
     check_label_vocabulary_compatibility,
     load_task_schedule,
 )
-from .episode_qc import SourceProvenance, normalize_source_provenance
+from .episode_qc import SILVER_GT_SOURCES, SourceProvenance, normalize_source_provenance
 from .features import count_drops
 from .i18n import DEFAULT_LANGUAGE, next_language, normalize_language, prompt_overrides_for, t
 from .negative_collection import (
@@ -2409,9 +2409,18 @@ class WorkerModeController:
                     split_tag=str(h_sum_now.get("split_tag") or "train"),
                 )
                 age_known = bool(h_sum_now.get("storage_age_known", True))
+                hier_meta["storage_age_known"] = age_known
                 hier_meta["storage_age_status"] = "known" if age_known else "unknown"
                 if not age_known:
                     hier_meta["storage_duration_hours"] = None
+                    hier_meta["age_hours"] = None
+                    hier_meta["age_tag"] = "HUNK"
+                    if isinstance(hier_meta.get("specimen_hierarchy"), dict):
+                        hier_meta["specimen_hierarchy"]["storage_duration_hours"] = None
+                        hier_meta["specimen_hierarchy"]["age_hours"] = None
+                        hier_meta["specimen_hierarchy"]["age_tag"] = "HUNK"
+                        hier_meta["specimen_hierarchy"]["storage_age_known"] = False
+                        hier_meta["specimen_hierarchy"]["storage_age_status"] = "unknown"
             base_spec_id = (
                 active_ident.physical_specimen_id
                 if active_ident is not None
@@ -3871,6 +3880,16 @@ class WorkerDatasetSink:
                 diagnostics=dict(base_qc.diagnostics),
             )
 
+        meta_tier_hint = str(meta.get("trust_tier") or meta.get("quality_grade") or "").strip().upper()
+        if pre_training_eligible is False:
+            init_trust_tier = "UNVERIFIED"
+        elif eff_gt_source.lower() in SILVER_GT_SOURCES or meta_tier_hint == "SILVER":
+            init_trust_tier = "SILVER"
+        elif meta_tier_hint in ("BRONZE", "DEGRADED_MINOR", "DEGRADED_MODERATE", "BLOCKED", "INVALID", "UNVERIFIED"):
+            init_trust_tier = "UNVERIFIED"
+        else:
+            init_trust_tier = "GOLD"
+
         saved = rec.save_episode(
             timestamps_s=pinch.timestamps_s,
             taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
@@ -3895,7 +3914,7 @@ class WorkerDatasetSink:
                 "prediction": dict(pred_obj) if isinstance(pred_obj, Mapping) else None,
                 "confidence": conf_val,
                 "derived_features": dict(meta.get("quality") or {}),
-                "trust_tier": "UNVERIFIED" if pre_training_eligible is False else "GOLD",
+                "trust_tier": init_trust_tier,
                 "excluded_from_training": bool(meta.get("excluded_from_training", False)) or (pre_training_eligible is False),
                 "calibrated_wrench_n": [[list(fr.get(n, (0.0, 0.0, 0.0))) for n in names] for fr in pinch.cal_forces],
                 "is_replay": eff_is_replay,

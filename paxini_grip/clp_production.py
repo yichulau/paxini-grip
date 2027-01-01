@@ -2228,6 +2228,7 @@ def _run_default_clp_eval(
     gen5_path: Path,
     compare_round2_refs: bool = True,
     n_bootstrap: int = 300,
+    worker_compatibility: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Invoke ``scripts/clp_eval.py`` in-process for full Gen 5 + B'/C'/E' + Mechanical eval."""
     from scripts.clp_eval import main as clp_eval_main
@@ -2258,7 +2259,7 @@ def _run_default_clp_eval(
     if compare_round2_refs:
         argv.append("--compare-round2-refs")
 
-    rc = clp_eval_main(argv)
+    rc = clp_eval_main(argv, worker_compatibility=worker_compatibility)
     if rc != 0:
         raise RuntimeError(f"scripts/clp_eval.py exited with code {rc} for {candidate_name}")
     report = json.loads(out_report.read_text(encoding="utf-8"))
@@ -2375,6 +2376,7 @@ def ingest_dispatch_results(
     n_bootstrap: int = 300,
     staging: bool = False,
     eval_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+    worker_compatibility: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Ingest Studio/Colab worker results from ``results_inbox_dir/<run_id>/result.json``.
 
@@ -2705,19 +2707,22 @@ def ingest_dispatch_results(
             out_tasks = eval_dir / f"worker_tasks_id_{run_id}.json"
             mech_out = eval_dir / f"mechanical_baseline_{run_id}.npz"
             try:
-                eval_bundle = eval_fn(
-                    manifest_path=manifest_p,
-                    shifts_dir=shifts_dir,
-                    registry_path=registry_path,
-                    candidate_path=cand_path,
-                    candidate_name=cand_name,
-                    mechanical_out=mech_out,
-                    out_report=out_report,
-                    out_worker_tasks=out_tasks,
-                    gen5_path=gen5_path,
-                    compare_round2_refs=compare_round2_refs,
-                    n_bootstrap=n_bootstrap,
-                )
+                eval_kwargs: Dict[str, Any] = {
+                    "manifest_path": manifest_p,
+                    "shifts_dir": shifts_dir,
+                    "registry_path": registry_path,
+                    "candidate_path": cand_path,
+                    "candidate_name": cand_name,
+                    "mechanical_out": mech_out,
+                    "out_report": out_report,
+                    "out_worker_tasks": out_tasks,
+                    "gen5_path": gen5_path,
+                    "compare_round2_refs": compare_round2_refs,
+                    "n_bootstrap": n_bootstrap,
+                }
+                if eval_fn is _run_default_clp_eval:
+                    eval_kwargs["worker_compatibility"] = worker_compatibility
+                eval_bundle = eval_fn(**eval_kwargs)
                 eval_summary = _summarize_eval_for_dashboard(eval_bundle, candidate_name=cand_name)
                 metrics_summary["eval"] = eval_summary
                 atomic_write_json(eval_dir / "latest_eval_summary.json", eval_summary)
@@ -2839,6 +2844,7 @@ def run_production_clp_tick(
     trainer_runner: Optional[Callable[[CLPJob, Path, Path], Tuple[int, Dict[str, Any], str]]] = None,
     eval_runner: Optional[Callable[..., Dict[str, Any]]] = None,
     now: Optional[datetime] = None,
+    worker_compatibility: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Execute one full production-wired CLP loop tick:
 
@@ -2937,6 +2943,7 @@ def run_production_clp_tick(
                     out_manifest=manifests_dir,
                     historical_splits=eff_hist_splits,
                     is_staging=staging,
+                    worker_compatibility=worker_compatibility,
                 )
                 manifest_doc = admit_res.manifest
                 # Freeze content-stable manifest snapshot so SHA-256 never drifts across ticks
@@ -2986,6 +2993,7 @@ def run_production_clp_tick(
                 n_bootstrap=n_bootstrap,
                 staging=staging,
                 eval_runner=eval_runner,
+                worker_compatibility=worker_compatibility,
             )
 
             # 4. Compute routing (outbox mode reads Studio worker heartbeat; inline mode probes host)

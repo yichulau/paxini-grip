@@ -19,6 +19,7 @@ Covers:
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -63,7 +64,7 @@ from paxini_grip.task_schema import (
 )
 from paxini_grip.task_training import (
     TaskLabeledSample,
-    train_and_evaluate_task,
+    train_and_evaluate_task as _train_and_evaluate_task,
 )
 from paxini_grip.validation import NoRegressionGateConfig
 from paxini_grip.worker_collection_schema import (
@@ -71,19 +72,52 @@ from paxini_grip.worker_collection_schema import (
     WORKER_COLLECTION_SCHEMA_ID,
     WORKER_COLLECTION_SCHEMA_VERSION,
     PseudonymValidationError,
-    apply_label_correction,
+    apply_label_correction as _apply_label_correction,
     build_calibration_health_snapshot,
-    build_worker_collection_record,
-    evaluate_training_eligibility_by_task,
-    load_worker_collection_record,
+    build_worker_collection_record as _build_worker_collection_record,
+    evaluate_training_eligibility_by_task as _evaluate_training_eligibility_by_task,
+    load_worker_collection_record as _load_worker_collection_record,
     pseudonymize_device,
     pseudonymize_operator,
-    upgrade_legacy_record,
+    upgrade_legacy_record as _upgrade_legacy_record,
     validate_pseudonym,
-    validate_worker_collection_record,
+    validate_worker_collection_record as _validate_worker_collection_record,
 )
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from paxini_grip.worker_mode import WorkerDatasetSink
 from tests.test_worker_mode import Rig
+
+# Existing schema & task-training unit tests verify post-confirmation task isolation,
+# orthogonal labels, corrections, and promotion gates; fail-closed default quarantine is
+# tested in tests/test_pr42_pipeline_integration_fixes.py.
+_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
+    confirmed=True,
+    confirmed_by="unit_test_reviewer",
+    confirmed_at_utc="2027-01-01T00:00:00+00:00",
+    verification_evidence="unit_test_task_classification_and_schema",
+    allow_all_in_scope=True,
+)
+train_and_evaluate_task = functools.partial(
+    _train_and_evaluate_task, worker_compatibility=_TEST_WORKER_COMPAT
+)
+apply_label_correction = functools.partial(
+    _apply_label_correction, worker_compatibility=_TEST_WORKER_COMPAT
+)
+build_worker_collection_record = functools.partial(
+    _build_worker_collection_record, worker_compatibility=_TEST_WORKER_COMPAT
+)
+evaluate_training_eligibility_by_task = functools.partial(
+    _evaluate_training_eligibility_by_task, worker_compatibility=_TEST_WORKER_COMPAT
+)
+load_worker_collection_record = functools.partial(
+    _load_worker_collection_record, worker_compatibility=_TEST_WORKER_COMPAT
+)
+upgrade_legacy_record = functools.partial(
+    _upgrade_legacy_record, worker_compatibility=_TEST_WORKER_COMPAT
+)
+validate_worker_collection_record = functools.partial(
+    _validate_worker_collection_record, worker_compatibility=_TEST_WORKER_COMPAT
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_GEN3_MODEL = REPO_ROOT / LEGACY_GEN3_MODEL_PATH
@@ -869,7 +903,9 @@ def test_worker_dataset_sink_emits_canonical_13_field_record_and_tracks_undo_and
     meta_path = npz.with_name(f"{npz.stem}_meta.json")
 
     assert sink.last_canonical_record is not None
-    assert validate_worker_collection_record(sink.last_canonical_record) == []
+    # WorkerDatasetSink itself never marks new recordings compatible (fail-closed quarantine)
+    assert _validate_worker_collection_record(sink.last_canonical_record) == []
+    assert sink.last_canonical_record["training_eligibility_by_task"]["freshness"]["eligible"] is False
     loaded = load_worker_collection_record(meta_path)
     assert validate_worker_collection_record(loaded) == []
     assert loaded["schema_version"] == WORKER_COLLECTION_SCHEMA_VERSION
@@ -1032,7 +1068,7 @@ def test_regression_finding1_worker_sink_on_disk_sync_and_mixed_corrections(tmp_
     assert raw_disk["label_corrections"][0]["field"] == "freshness"
     assert raw_disk["label_corrections"][0]["old_value"] == "verified_fresh"
     assert raw_disk["label_corrections"][0]["new_value"] == "verified_stale"
-    assert validate_worker_collection_record(raw_disk["worker_collection_record"]) == []
+    assert _validate_worker_collection_record(raw_disk["worker_collection_record"]) == []
 
     # 2. Mixed product_identity correction records true prior product ('white_sandwich_bread'), NOT 'verified_stale'
     sink.correct_episode_label(npz, "brioche_bun", supervisor_id="sup_02", reason="Wrong SKU scanned")
@@ -1045,7 +1081,7 @@ def test_regression_finding1_worker_sink_on_disk_sync_and_mixed_corrections(tmp_
     assert raw_disk2["label_corrections"][1]["field"] == "product_identity"
     assert raw_disk2["label_corrections"][1]["old_value"] == "white_sandwich_bread"
     assert raw_disk2["label_corrections"][1]["new_value"] == "brioche_bun"
-    assert validate_worker_collection_record(raw_disk2["worker_collection_record"]) == []
+    assert _validate_worker_collection_record(raw_disk2["worker_collection_record"]) == []
 
     # 3. Prior apply_label_correction entries must NEVER suppress syncing a newer correction_history entry
     wcr_with_extra = apply_label_correction(
@@ -1118,8 +1154,13 @@ def test_regression_finding2_no_bread_fabrication_no_source_laundering_and_stric
     assert sink.last_canonical_record is not None
     assert sink.last_canonical_record["product_identity"] is None
     assert sink.last_canonical_record["freshness"] == "verified_fresh"
+    # WorkerDatasetSink itself never marks new recordings compatible; with explicit confirmation,
+    # freshness is eligible while omitted product_identity stays ineligible.
     assert sink.last_canonical_record["training_eligibility_by_task"]["product_identity"]["eligible"] is False
-    assert sink.last_canonical_record["training_eligibility_by_task"]["freshness"]["eligible"] is True
+    assert sink.last_canonical_record["training_eligibility_by_task"]["freshness"]["eligible"] is False
+    confirmed_elig = evaluate_training_eligibility_by_task(sink.last_canonical_record)
+    assert confirmed_elig["product_identity"]["eligible"] is False
+    assert confirmed_elig["freshness"]["eligible"] is True
 
     # (b) Explicit ground_truth_source='model_prediction' MUST raise GroundTruthViolationError (never laundered!)
     with pytest.raises(GroundTruthViolationError):

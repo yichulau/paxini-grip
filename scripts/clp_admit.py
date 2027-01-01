@@ -45,6 +45,7 @@ from paxini_grip.prospective_admission import (
     ProspectiveAdmissionError,
     admit_prospective_cohort,
 )
+from paxini_grip.worker_compatibility import load_worker_compatibility_confirmation
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -110,6 +111,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly operate on an isolated synthetic staging fixture and staging registry.",
     )
     ap.add_argument(
+        "--worker-compatibility-confirmation",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path to an external paxini_worker_compatibility_confirmation_v1 JSON file "
+            "explicitly confirming compatibility for scoped prospective worker recordings "
+            "(fail-closed quarantine by default when omitted)."
+        ),
+    )
+    ap.add_argument(
         "--json",
         action="store_true",
         dest="json_output",
@@ -123,6 +134,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     try:
+        compat_conf = (
+            load_worker_compatibility_confirmation(args.worker_compatibility_confirmation)
+            if args.worker_compatibility_confirmation is not None
+            else None
+        )
         res = admit_prospective_cohort(
             shifts_dir=args.shifts_dir,
             hf_revision=args.hf_revision,
@@ -131,6 +147,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             historical_splits=args.historical_splits,
             is_staging=bool(args.staging),
             grouping_level=args.grouping_level,
+            worker_compatibility=compat_conf,
         )
     except (ProspectiveAdmissionError, PartitionLeakageError, FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -82,6 +83,11 @@ from paxini_grip.prospective_admission import (
     STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK,
     _resolve_domain_and_label,
     load_historical_split_index,
+)
+from paxini_grip.worker_compatibility import (
+    PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED,
+    WorkerCompatibilityConfirmation,
+    evaluate_prospective_worker_compatibility,
 )
 from paxini_grip.episode_qc import compute_raw_tactile_sha256
 from paxini_grip.clp_queue import (
@@ -317,11 +323,48 @@ def ensure_verified_archive(
                 pass
 
 
+def _optional_age_hours(meta: Mapping[str, Any]) -> Optional[float]:
+    """Return finite storage duration in hours when explicitly known, else ``None`` (never fabricate 0.0)."""
+    hier = meta.get("specimen_hierarchy") if isinstance(meta.get("specimen_hierarchy"), Mapping) else {}
+    if (
+        str(meta.get("storage_age_status") or "").strip().lower() == "unknown"
+        or meta.get("storage_age_known") is False
+        or str(hier.get("storage_age_status") or "").strip().lower() == "unknown"
+        or hier.get("storage_age_known") is False
+    ):
+        return None
+    raw_age: Any = meta.get("storage_duration_hours")
+    if raw_age is None:
+        raw_age = meta.get("age_hours")
+    if raw_age is None:
+        raw_age = hier.get("storage_duration_hours", hier.get("age_hours"))
+    if raw_age is None or isinstance(raw_age, bool):
+        return None
+    if isinstance(raw_age, str) and raw_age.strip().lower() in (
+        "",
+        "none",
+        "null",
+        "unknown",
+        "n/a",
+        "na",
+        "hunk",
+    ):
+        return None
+    try:
+        val = float(raw_age)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
 def build_local_working_manifest_from_archives(
     *,
     job_doc: Mapping[str, Any],
     local_shifts_dir: Path,
     out_manifest_path: Path,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Path:
     """Construct an ephemeral Studio-local working manifest strictly for the job's
     ``train_specimen_ids`` and ``dev_val_specimen_ids`` from verified downloaded archives.
@@ -464,6 +507,21 @@ def build_local_working_manifest_from_archives(
                             f"Refusing archive {rel_arch!r}: staging repack episode {ep_id!r} "
                             f"({raw_sha[:16]}) is NOT in canonical historical TRAIN"
                         )
+                compat_ok, compat_reason = evaluate_prospective_worker_compatibility(
+                    meta,
+                    raw_tactile_sha256=raw_sha or None,
+                    active_contact_tactile_sha256=act_sha or None,
+                    source_archive=rel_arch,
+                    trust_legacy_historical=False,
+                    allow_staging_synthetic_fixture=bool(job_doc.get("staging", False)),
+                    extra_authorised_historical_train_raw_shas=(canon_train_raw_shas if is_staging_repack else None),
+                    confirmation=worker_compatibility,
+                )
+                if not compat_ok:
+                    raise ValueError(
+                        f"Refusing archive {rel_arch!r}: episode {ep_id!r} blocked by prospective "
+                        f"worker compatibility guard ({compat_reason or PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED})"
+                    )
                 resolved_dom, resolved_lbl, _lbl_errs = _resolve_domain_and_label(meta)
                 lbl = str(
                     resolved_lbl
@@ -483,6 +541,7 @@ def build_local_working_manifest_from_archives(
                     continue
                 seen_keys.add(dedup_k)
 
+                eff_age_hours = _optional_age_hours(meta)
                 admitted_episodes.append(
                     {
                         "episode_id": ep_id,
@@ -497,8 +556,9 @@ def build_local_working_manifest_from_archives(
                         "production_batch_id": str(meta.get("production_batch_id") or meta.get("batch_id") or ""),
                         "pack_id": str(meta.get("pack_id") or ""),
                         "loaf_id": str(meta.get("loaf_id") or ""),
-                        "age_hours": float(meta.get("age_hours", 0.0)),
-                        "pinch_index": int(meta.get("pinch_index", 1)),
+                        "age_hours": eff_age_hours,
+                        "storage_duration_hours": eff_age_hours,
+                        "pinch_index": int(meta.get("pinch_index") or 1),
                         "finger_names": list(meta.get("finger_names") or []),
                         "source_provenance": meta.get("source_provenance"),
                         "source_archive": rel_arch,
@@ -681,6 +741,7 @@ class GitDispatchBridge:
         hf_local_mirror: Optional[Path | str] = None,
         archive_downloader: Optional[Callable[[str, str, str, Path], None]] = None,
         hf_tree_lister: Optional[Callable[[str, str], Sequence[Mapping[str, Any]]]] = None,
+        worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
     ) -> None:
         self.repo_url = str(repo_url).strip()
         self.clone_dir = Path(clone_dir).resolve()
@@ -692,6 +753,7 @@ class GitDispatchBridge:
         self.hf_local_mirror = Path(hf_local_mirror).resolve() if hf_local_mirror is not None else None
         self.archive_downloader = archive_downloader
         self.hf_tree_lister = hf_tree_lister
+        self.worker_compatibility = worker_compatibility
 
     def _run_git(self, args: Sequence[str], *, check: bool = True, timeout_s: int = 90) -> subprocess.CompletedProcess[str]:
         cmd = ["git", "-C", str(self.clone_dir), *args]
@@ -931,6 +993,7 @@ class GitDispatchBridge:
             job_doc=job_doc,
             local_shifts_dir=local_shifts_dir,
             out_manifest_path=local_job_dir / "_local_work_manifest.json",
+            worker_compatibility=self.worker_compatibility,
         )
         return dict(job_doc), local_manifest, local_shifts_dir
 
@@ -1114,6 +1177,7 @@ def _verify_manifest_and_specimens_fail_closed(
     train_specimen_ids: Optional[Sequence[str]] = None,
     dev_val_specimen_ids: Optional[Sequence[str]] = None,
     expected_train_dev_val_fingerprint: Optional[str] = None,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Verify fingerprints fail-closed and filter strictly to the job's TRAIN and DEV_VAL specimens."""
     manifest_meta = loaded.get("manifest_meta") or {}
@@ -1140,7 +1204,14 @@ def _verify_manifest_and_specimens_fail_closed(
     train_bread, _train_neg, train_audit = select_eligible_train_episodes(
         episodes,
         forbidden_sha256s=loaded.get("forbidden_holdout_sha256s"),
+        worker_compatibility=worker_compatibility,
+        allow_staging_synthetic_fixture=bool(manifest_meta.get("is_staging", False)),
     )
+    if int(train_audit.get("excluded_unconfirmed_worker_compatibility", 0)) > 0:
+        raise RuntimeError(
+            f"{PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED}:"
+            f"blocked_train_episodes={train_audit['excluded_unconfirmed_worker_compatibility']}"
+        )
     dev_bread, _dev_neg, dev_audit = select_eligible_dev_val_episodes(
         episodes,
         forbidden_sha256s=loaded.get("forbidden_holdout_sha256s"),
@@ -1192,6 +1263,7 @@ def train_tacnet_v2_on_device(
     train_specimen_ids: Optional[Sequence[str]] = None,
     dev_val_specimen_ids: Optional[Sequence[str]] = None,
     train_dev_val_fingerprint: Optional[str] = None,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Train TacNetV2 candidate on MPS or CPU strictly on the job's ``train_specimen_ids``
     and evaluate strictly on ``dev_val_specimen_ids``, verifying fingerprints fail-closed.
@@ -1212,7 +1284,11 @@ def train_tacnet_v2_on_device(
 
     from paxini_grip.tacnet_v2 import (
         DEFAULT_BAKERY_JOINT_CLASSES,
+        EXTRA_PHYS_DIM,
+        SPATIAL_CHANNELS,
+        SPATIAL_TAXELS,
         TacNetV2,
+        V2_PHYS_DIM,
         build_torch_tacnet_v2,
     )
     from scripts.clp_colab_train import (
@@ -1221,6 +1297,23 @@ def train_tacnet_v2_on_device(
         load_folded_tacnet_into_torch,
     )
 
+    def _compose_phys_40(ep_obj: Any) -> np.ndarray:
+        xp = np.nan_to_num(np.asarray(ep_obj.x_phys, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+        if xp.size == V2_PHYS_DIM:
+            return xp
+        xex_raw = getattr(ep_obj, "x_extra_phys", None)
+        if xex_raw is None:
+            xex = np.zeros((EXTRA_PHYS_DIM,), dtype=np.float32)
+        else:
+            xex = np.nan_to_num(np.asarray(xex_raw, dtype=np.float32).reshape(EXTRA_PHYS_DIM), nan=0.0, posinf=0.0, neginf=0.0)
+        return np.concatenate([xp, xex], axis=0).astype(np.float32)
+
+    def _compose_spatial(ep_obj: Any) -> np.ndarray:
+        sp_raw = getattr(ep_obj, "x_spatial", None)
+        if sp_raw is None:
+            return np.zeros((SPATIAL_CHANNELS, SPATIAL_TAXELS), dtype=np.float32)
+        return np.nan_to_num(np.asarray(sp_raw, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+
     loaded = load_prospective_manifest(manifest_path, shifts_dirs=[shifts_dir])
     train_bread, dev_bread, audit_bundle = _verify_manifest_and_specimens_fail_closed(
         loaded=loaded,
@@ -1228,6 +1321,7 @@ def train_tacnet_v2_on_device(
         train_specimen_ids=train_specimen_ids,
         dev_val_specimen_ids=dev_val_specimen_ids,
         expected_train_dev_val_fingerprint=train_dev_val_fingerprint,
+        worker_compatibility=worker_compatibility,
     )
     if len(train_bread) < 6:
         raise ValueError(f"Insufficient eligible TRAIN bread episodes ({len(train_bread)}) in {manifest_path}")
@@ -1239,9 +1333,9 @@ def train_tacnet_v2_on_device(
         if lbl not in cls_to_idx:
             continue
         ep = rec["tensors"]
-        Xp_list.append(np.asarray(ep.x_phys, dtype=np.float32))
+        Xp_list.append(_compose_phys_40(ep))
         Xs_list.append(np.asarray(ep.x_seq, dtype=np.float32))
-        Xsp_list.append(np.asarray(ep.x_spatial, dtype=np.float32))
+        Xsp_list.append(_compose_spatial(ep))
         y_list.append(cls_to_idx[lbl])
 
     Xp = np.stack(Xp_list, axis=0)
@@ -1363,9 +1457,9 @@ def train_tacnet_v2_on_device(
             if lbl not in cls_to_idx:
                 continue
             ep_t = rec["tensors"]
-            dv_xp.append(np.asarray(ep_t.x_phys, dtype=np.float32))
+            dv_xp.append(_compose_phys_40(ep_t))
             dv_xs.append(np.asarray(ep_t.x_seq, dtype=np.float32))
-            dv_xsp.append(np.asarray(ep_t.x_spatial, dtype=np.float32))
+            dv_xsp.append(_compose_spatial(ep_t))
             dv_y.append(cls_to_idx[lbl])
         if dv_y:
             dv_xp_t = torch.from_numpy(np.clip((np.stack(dv_xp) - pm) / np.maximum(ps, 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
@@ -1478,6 +1572,7 @@ def _call_local_trainer(
     train_specimen_ids: Sequence[str],
     dev_val_specimen_ids: Sequence[str],
     train_dev_val_fingerprint: str,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     kwargs: Dict[str, Any] = {
         "manifest_path": manifest_path,
@@ -1499,6 +1594,8 @@ def _call_local_trainer(
             kwargs["dev_val_specimen_ids"] = list(dev_val_specimen_ids)
         if has_varkw or "train_dev_val_fingerprint" in sig.parameters:
             kwargs["train_dev_val_fingerprint"] = train_dev_val_fingerprint
+        if has_varkw or "worker_compatibility" in sig.parameters:
+            kwargs["worker_compatibility"] = worker_compatibility
     except Exception:
         pass
     return train_fn(**kwargs)
@@ -1698,6 +1795,7 @@ def run_studio_worker_poll(
     gen5_path: Path = REPO_ROOT / GEN5_DEFAULT_MODEL_PATH,
     compare_round2_refs: bool = True,
     n_bootstrap: int = 300,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
     epochs: int = 30,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
@@ -2035,6 +2133,7 @@ def run_studio_worker_poll(
                                 train_specimen_ids=train_sids,
                                 dev_val_specimen_ids=dev_val_sids,
                                 train_dev_val_fingerprint=tdv_fp,
+                                worker_compatibility=worker_compatibility,
                             )
                             train_metrics["fallback_from_colab_reason"] = str(colab_exc)
                     else:
@@ -2053,6 +2152,7 @@ def run_studio_worker_poll(
                             train_specimen_ids=train_sids,
                             dev_val_specimen_ids=dev_val_sids,
                             train_dev_val_fingerprint=tdv_fp,
+                            worker_compatibility=worker_compatibility,
                         )
                 except Exception as exc:
                     err_msg = f"{type(exc).__name__}:{exc}"
@@ -2097,19 +2197,22 @@ def run_studio_worker_poll(
                     )
                     cand_name = f"candidate_{run_id}"
                     try:
-                        eval_bundle = eval_fn(
-                            manifest_path=eval_manifest,
-                            shifts_dir=local_shifts,
-                            registry_path=eval_dir / "studio_model_registry.json",
-                            candidate_path=out_npz,
-                            candidate_name=cand_name,
-                            mechanical_out=eval_dir / f"mechanical_baseline_{run_id}.npz",
-                            out_report=eval_dir / f"eval_{run_id}.json",
-                            out_worker_tasks=eval_dir / f"worker_tasks_id_{run_id}.json",
-                            gen5_path=gen5_path,
-                            compare_round2_refs=compare_round2_refs,
-                            n_bootstrap=n_bootstrap,
-                        )
+                        eval_kwargs: Dict[str, Any] = {
+                            "manifest_path": eval_manifest,
+                            "shifts_dir": local_shifts,
+                            "registry_path": eval_dir / "studio_model_registry.json",
+                            "candidate_path": out_npz,
+                            "candidate_name": cand_name,
+                            "mechanical_out": eval_dir / f"mechanical_baseline_{run_id}.npz",
+                            "out_report": eval_dir / f"eval_{run_id}.json",
+                            "out_worker_tasks": eval_dir / f"worker_tasks_id_{run_id}.json",
+                            "gen5_path": gen5_path,
+                            "compare_round2_refs": compare_round2_refs,
+                            "n_bootstrap": n_bootstrap,
+                        }
+                        if eval_fn is _run_default_clp_eval:
+                            eval_kwargs["worker_compatibility"] = worker_compatibility
+                        eval_bundle = eval_fn(**eval_kwargs)
                         eval_summary = _summarize_eval_for_dashboard(eval_bundle, candidate_name=cand_name)
                         if bool(job_doc.get("staging", False)) or bool(job_doc.get("staging_source_mode")):
                             eval_summary["staging_not_generalization_claim"] = True

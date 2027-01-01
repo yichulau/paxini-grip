@@ -92,6 +92,11 @@ from .task_schema import (
     normalize_slug,
     validate_label_source,
 )
+from .worker_compatibility import (
+    PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED,
+    WorkerCompatibilityConfirmation,
+    evaluate_prospective_worker_compatibility,
+)
 from .worker_hardware import DEFAULT_UNLOADED_FORCE_THRESHOLD_N
 
 # ---------------------------------------------------------------------------
@@ -2716,6 +2721,8 @@ def _evaluate_single_episode_qc(
     is_staging: bool,
     historical_index: HistoricalSplitIndex,
     qc_config: QCConfig,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
+    verified_historical_train_shas: Optional[Iterable[str]] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[ParsedSpecimenIdentity], List[str], List[str], Dict[str, Any]]:
     """Run all non-duplicate per-recording ingestion QC checks.
 
@@ -2724,9 +2731,11 @@ def _evaluate_single_episode_qc(
     reasons: List[str] = []
     meta = ep.meta
 
-    # 1. Explicit exclusion / undo / invalidation / replay / derived flags
+    # 1. Explicit exclusion / undo / invalidation / replay / derived / non-GOLD quality tier flags
     if bool(meta.get("excluded_from_training", False)):
         reasons.append("excluded_from_training")
+    if meta.get("training_eligible") is False:
+        reasons.append("training_eligible_false")
     gt_status = str(meta.get("ground_truth_status") or "").strip().lower()
     if gt_status in ("undone", "invalidated"):
         reasons.append(f"ground_truth_status:{gt_status}")
@@ -2734,6 +2743,22 @@ def _evaluate_single_episode_qc(
         reasons.append("replay_recording_blocked")
     if meta.get("derived_view") or meta.get("is_new_specimen") is False:
         reasons.append("derivative_view_blocked")
+
+    # Never allow SILVER, BRONZE, DEGRADED_*, REVIEW, REJECTED, or INVALID recordings to silently become GOLD
+    raw_qgrade = str(meta.get("quality_grade") or "").strip().upper()
+    if raw_qgrade in ("SILVER", "BRONZE", "DEGRADED_MINOR", "DEGRADED_MODERATE", "BLOCKED", "INVALID"):
+        reasons.append(f"non_gold_quality_grade:{raw_qgrade}")
+    raw_trust_tier = str(meta.get("trust_tier") or "").strip().upper()
+    if raw_trust_tier in ("SILVER", "BRONZE", "UNVERIFIED", "INVALID", "REJECTED", "REVIEW"):
+        reasons.append(f"non_gold_trust_tier:{raw_trust_tier}")
+    raw_dq = meta.get("data_quality_status")
+    raw_dq_status = (
+        str(raw_dq.get("status") or "").strip().upper()
+        if isinstance(raw_dq, Mapping)
+        else str(raw_dq or "").strip().upper()
+    )
+    if raw_dq_status in ("SILVER", "BRONZE", "REVIEW", "REJECTED", "UNLABELLED", "INVALID"):
+        reasons.append(f"non_gold_qc_status:{raw_dq_status}")
 
     # 2. Provenance validation (physical-original only in production; synthetic_fixture ONLY in staging)
     prov_probe = dict(meta)
@@ -2757,6 +2782,39 @@ def _evaluate_single_episode_qc(
         )
     if not prov_ok:
         reasons.append(f"ineligible_provenance:{prov_reason}")
+
+    # 2b. Fail-closed prospective worker compatibility quarantine guard:
+    #     New prospective worker recordings stay quarantined unless compatibility is
+    #     explicitly confirmed out-of-band (never self-attested via QC/GOLD/schedule).
+    ep_shift_for_compat = str(
+        ep.shift_meta.get("shift_id")
+        or ep.manifest_meta.get("shift_id")
+        or meta.get("shift_id")
+        or ""
+    ).strip()
+    staging_repack_train_shas: Optional[Iterable[str]] = verified_historical_train_shas
+    if (
+        staging_repack_train_shas is None
+        and is_staging
+        and _is_staging_payload(ep)
+        and _extract_staging_source_mode(ep) == STAGING_SOURCE_MODE_HF_HISTORICAL_TRAIN_REPACK
+    ):
+        staging_repack_train_shas = [
+            sha for sha, bkt in historical_index.hash_to_bucket.items() if bkt == "train"
+        ]
+    compat_ok, compat_reason = evaluate_prospective_worker_compatibility(
+        meta,
+        raw_tactile_sha256=ep.raw_tactile_sha256,
+        active_contact_tactile_sha256=ep.active_contact_tactile_sha256,
+        source_archive=ep.source_archive,
+        shift_id=ep_shift_for_compat or None,
+        trust_legacy_historical=False,
+        allow_staging_synthetic_fixture=bool(is_staging),
+        extra_authorised_historical_train_raw_shas=staging_repack_train_shas,
+        confirmation=worker_compatibility,
+    )
+    if not compat_ok:
+        reasons.append(compat_reason or PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED)
 
     # 3. Domain & ground-truth label validation (rejects predictions-as-ground-truth)
     domain, canon_label, lbl_errors = _resolve_domain_and_label(meta)
@@ -2860,6 +2918,18 @@ def _evaluate_single_episode_qc(
                 config=qc_config,
             )
         else:
+            actual_gt_src = str(
+                meta.get("ground_truth_source")
+                or meta.get("label_source")
+                or meta.get("label_provenance")
+                or ""
+            ).strip()
+            if actual_gt_src.lower() in FORBIDDEN_GT_SOURCES or actual_gt_src.lower() in FORBIDDEN_LABEL_SOURCES:
+                qc_gt_src = "unlabelled"
+            elif actual_gt_src:
+                qc_gt_src = actual_gt_src
+            else:
+                qc_gt_src = "independent_batch_verification" if canon_label else "unlabelled"
             qc_res = evaluate_episode_qc(
                 timestamps_s=ep.timestamps_s,
                 taxels_seq=ep.tactile_taxels,
@@ -2867,7 +2937,7 @@ def _evaluate_single_episode_qc(
                 metrics_seq=ep.contact_metrics,
                 qc_wrench_seq=qc_wrench_arg,
                 ground_truth_label=canon_label,
-                ground_truth_source="independent_batch_verification" if canon_label else "unlabelled",
+                ground_truth_source=qc_gt_src,
                 calibration_valid=cal_valid,
                 action_type=str(meta.get("exploration_action") or "squeeze"),
                 config=qc_config,
@@ -2878,8 +2948,10 @@ def _evaluate_single_episode_qc(
         diag["pre_contact_frames"] = pre_contact_frames
         for rc in qc_res.reason_codes:
             reasons.append(f"qc:{rc}")
-        if qc_res.status not in (QC_STATUS_GOLD, QC_STATUS_SILVER):
-            if not qc_res.reason_codes:
+        if qc_res.status != QC_STATUS_GOLD:
+            if qc_res.status == QC_STATUS_SILVER:
+                reasons.append("non_gold_quality_tier:SILVER")
+            elif not qc_res.reason_codes:
                 reasons.append(f"qc_status:{qc_res.status}")
 
         # 8. Per-channel dead-channel / flatline / sensor drift health check
@@ -2909,6 +2981,7 @@ def admit_prospective_cohort(
     is_staging: bool = False,
     grouping_level: Optional[str] = None,
     qc_config: Optional[QCConfig] = None,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> AdmissionRunResult:
     """Run idempotent, fail-closed prospective cohort admission and emit a frozen manifest.
 
@@ -3345,6 +3418,7 @@ def admit_prospective_cohort(
             is_staging=bool(is_staging),
             historical_index=historical_index,
             qc_config=cfg,
+            worker_compatibility=worker_compatibility,
         )
         all_reasons = list(dict.fromkeys([*deriv_reasons, *qc_reasons]))
 
@@ -3966,6 +4040,9 @@ def admit_prospective_cohort(
         "dataset_fingerprint": dataset_fp,
         "dataset_fingerprint_12": fp12,
         "canonical_manifest_filename": canonical_manifest_name,
+        "worker_compatibility_confirmation": (
+            worker_compatibility.to_audit_dict() if worker_compatibility is not None else None
+        ),
         "registry_path": str(state.registry_path),
         "historical_guard": {
             "historical_guard_active": hist_guard_active,

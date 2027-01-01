@@ -1,6 +1,7 @@
 """Tests for Private HF Factory Sync, Verified Game Recording & Nightly Continuous Trainer."""
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 
@@ -11,7 +12,19 @@ from paxini_grip.blind_classifier import TacNet91Hz
 from paxini_grip.cli import build_parser
 from paxini_grip.dataset_recorder import VisuoTactileDatasetRecorder
 from paxini_grip.hf_sync import load_hf_repo_config, pack_shift_archive, unpack_shift_archives
-from scripts.continuous_train import run_continuous_training
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
+from scripts.continuous_train import run_continuous_training as _run_continuous_training
+
+_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
+    confirmed=True,
+    confirmed_by="unit_test_reviewer",
+    confirmed_at_utc="2027-01-01T00:00:00+00:00",
+    verification_evidence="unit_test_continuous_training",
+    allow_all_in_scope=True,
+)
+run_continuous_training = functools.partial(
+    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
+)
 
 
 def _synth_episode(n_fingers: int, stiff: bool, seed: int):

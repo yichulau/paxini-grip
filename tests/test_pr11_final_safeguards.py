@@ -28,6 +28,7 @@ Covers:
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -48,7 +49,7 @@ from paxini_grip.blind_classifier import (
     OnlineRecursiveAdapter,
     TacNet91Hz,
     extract_episode_tensors,
-    merge_and_export_colab_bundle,
+    merge_and_export_colab_bundle as _merge_and_export_colab_bundle,
 )
 from paxini_grip.cli import build_parser as build_cli_parser
 from paxini_grip.dataset_recorder import (
@@ -70,6 +71,7 @@ from paxini_grip.validation import (
     build_strict_group_splits,
     evaluate_promotion_gate,
 )
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from paxini_grip.worker_hardware import HardwareFrameSample
 from paxini_grip.worker_mode import (
     AudioFeedback,
@@ -78,7 +80,21 @@ from paxini_grip.worker_mode import (
 )
 from scripts.continuous_train import (
     build_parser as build_ct_parser,
-    run_continuous_training,
+    run_continuous_training as _run_continuous_training,
+)
+
+_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
+    confirmed=True,
+    confirmed_by="unit_test_reviewer",
+    confirmed_at_utc="2027-01-01T00:00:00+00:00",
+    verification_evidence="unit_test_pr11_final_safeguards",
+    allow_all_in_scope=True,
+)
+merge_and_export_colab_bundle = functools.partial(
+    _merge_and_export_colab_bundle, worker_compatibility=_TEST_WORKER_COMPAT
+)
+run_continuous_training = functools.partial(
+    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
 )
 
 REAL_GEN3_MODEL_NPZ = Path("models/paper_bag_tacnet.npz")

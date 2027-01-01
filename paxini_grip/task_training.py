@@ -89,6 +89,7 @@ from .worker_collection_schema import (
     evaluate_training_eligibility_by_task,
     upgrade_legacy_record,
 )
+from .worker_compatibility import WorkerCompatibilityConfirmation
 
 # Collector-invariant masked physics indices (same invariant as continuous_train.py)
 TASK_MASKED_PHYS_INDICES: Tuple[int, ...] = (21, 22, 23, 24)
@@ -334,6 +335,7 @@ def train_and_evaluate_task(
     pilot_collection_only: bool = False,
     allow_auto_promote: bool = True,
     candidate_is_experimental: bool = False,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> TaskTrainingResult:
     """Run the complete isolated per-task eligibility -> data gate -> split -> train -> eval -> promote flow."""
     tdef = registry.get(task_name)
@@ -357,12 +359,14 @@ def train_and_evaluate_task(
             s.record,
             trust_legacy_provenance=trust_legacy_provenance,
             registry=registry,
+            worker_compatibility=worker_compatibility,
         )
         elig_map = evaluate_training_eligibility_by_task(
             rec,
             registry=registry,
             trust_legacy_missing=trust_legacy_provenance,
             allow_non_physical=allow_non_physical,
+            worker_compatibility=worker_compatibility,
         )
         rec["training_eligibility_by_task"] = elig_map
         task_elig = elig_map[tdef.name]
@@ -672,6 +676,7 @@ def load_task_samples_from_dataset_dirs(
     trusted_legacy_base_dirs: Optional[Sequence[Union[Path, str]]] = None,
     allow_non_physical_provenance: bool = False,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Tuple[List[TaskLabeledSample], Dict[str, Any]]:
     """Load, deduplicate, reconcile corrections/undos, and upgrade all episodes into schema v2 samples.
 
@@ -879,12 +884,14 @@ def load_task_samples_from_dataset_dirs(
                 meta,
                 trust_legacy_provenance=bool(winner["trust_legacy_missing"]),
                 registry=registry,
+                worker_compatibility=worker_compatibility,
             )
             canonical["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
                 canonical,
                 registry=registry,
                 trust_legacy_missing=bool(winner["trust_legacy_missing"]),
                 allow_non_physical=bool(allow_non_physical_provenance),
+                worker_compatibility=worker_compatibility,
             )
         except Exception:
             skipped_invalid_record += 1
@@ -975,6 +982,7 @@ def run_task_scoped_training_suite(
     manual_override_nonprod: bool = False,
     override_reason: str = "",
     code_commit: Optional[str] = None,
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, TaskTrainingResult]:
     """Run isolated task-scoped training across all requested tasks without touching Gen-3."""
     results: Dict[str, TaskTrainingResult] = {}
@@ -999,6 +1007,7 @@ def run_task_scoped_training_suite(
             manual_override_nonprod=manual_override_nonprod,
             override_reason=override_reason,
             code_commit=code_commit,
+            worker_compatibility=worker_compatibility,
         )
         results[tdef.name] = res
     return results

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timedelta, timezone
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -21,7 +22,7 @@ from paxini_grip.clp_evaluator import (
     MechanicalFeatureBaseline,
     _sha256_file,
     load_prospective_manifest,
-    select_eligible_train_episodes,
+    select_eligible_train_episodes as _select_eligible_train_episodes,
 )
 from paxini_grip.clp_production import (
     DECISION_HISTORICAL_NOT_PROSPECTIVE,
@@ -37,7 +38,7 @@ from paxini_grip.clp_production import (
     mark_result_consumed,
     read_studio_heartbeat,
     resolve_hf_archive_paths,
-    run_production_clp_tick,
+    run_production_clp_tick as _run_production_clp_tick,
     sanitize_public_dispatch_job,
     scope_inbox_archives,
     validate_git_dispatch_tree,
@@ -65,6 +66,7 @@ from paxini_grip.prospective_admission import (
     HISTORICAL_HF_REVISION,
     HISTORICAL_SPLIT_SHA256,
 )
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from scripts.clp_dispatch_git_sync import (
     _SUDO_LIST_OUTBOX_SCRIPT,
     _SUDO_READ_FILE_META_SCRIPT,
@@ -81,13 +83,35 @@ from scripts.clp_staging_fixture import (
     synthesize_tactile_episode,
 )
 from scripts.clp_studio_worker import (
-    GitDispatchBridge,
+    GitDispatchBridge as _GitDispatchBridge,
     LocalBridge,
     build_studio_heartbeat_payload,
     ensure_verified_archive,
     main as clp_studio_worker_main,
     resolve_studio_instance_work_dirs,
-    run_studio_worker_poll,
+    run_studio_worker_poll as _run_studio_worker_poll,
+)
+
+# Existing CLP wiring tests exercise post-confirmation admission, dispatch, and Studio polling;
+# fail-closed default quarantine is verified in tests/test_pr42_pipeline_integration_fixes.py.
+_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
+    confirmed=True,
+    confirmed_by="unit_test_reviewer",
+    confirmed_at_utc="2027-01-01T00:00:00+00:00",
+    verification_evidence="unit_test_clp_production_wiring",
+    allow_all_in_scope=True,
+)
+select_eligible_train_episodes = functools.partial(
+    _select_eligible_train_episodes, worker_compatibility=_TEST_WORKER_COMPAT
+)
+run_production_clp_tick = functools.partial(
+    _run_production_clp_tick, worker_compatibility=_TEST_WORKER_COMPAT
+)
+GitDispatchBridge = functools.partial(
+    _GitDispatchBridge, worker_compatibility=_TEST_WORKER_COMPAT
+)
+run_studio_worker_poll = functools.partial(
+    _run_studio_worker_poll, worker_compatibility=_TEST_WORKER_COMPAT
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -2250,6 +2274,7 @@ def test_p0b_staging_historical_guard_active_blocks_non_train_splits(tmp_path: P
         registry_dir=reg_dir,
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         is_staging=True,
+        worker_compatibility=_TEST_WORKER_COMPAT,
     )
     assert res.manifest["historical_guard"]["historical_guard_active"] is True
     assert res.manifest["historical_guard"]["historical_guard_mode"] == HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY
@@ -2501,6 +2526,7 @@ def test_p0b_bare_repo_git_e2e_hf_historical_train_repack(tmp_path: Path, monkey
     # Point canonical splits check in this isolated offline test to synth_splits
     import paxini_grip.clp_production as _clp_prod
     import paxini_grip.prospective_admission as _prosp
+    import paxini_grip.worker_compatibility as _wcompat
     import scripts.clp_staging_prepare as _stg_prep
     import scripts.clp_studio_worker as _studio_w
 
@@ -2514,6 +2540,13 @@ def test_p0b_bare_repo_git_e2e_hf_historical_train_repack(tmp_path: Path, monkey
         idx = orig_loader(path, require_canonical=False)
         return _dc_replace(idx, matches_canonical_sha256=True, matches_expected_counts=True)
 
+    synth_train_raw = frozenset(r["raw_tactile_sha256"].lower() for r in train_rows)
+    synth_train_act = frozenset(r["active_contact_tactile_sha256"].lower() for r in train_rows)
+    monkeypatch.setattr(
+        _wcompat,
+        "load_canonical_historical_train_hashes",
+        lambda *_a, **_kw: (synth_train_raw, synth_train_act),
+    )
     monkeypatch.setattr(_prosp, "load_historical_split_index", _test_load_hist)
     monkeypatch.setattr(_clp_prod, "load_historical_split_index", _test_load_hist)
     monkeypatch.setattr(_stg_prep, "load_historical_split_index", _test_load_hist)

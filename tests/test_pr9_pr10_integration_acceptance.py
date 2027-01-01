@@ -14,6 +14,7 @@ Covers:
 """
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 import shutil
@@ -27,7 +28,7 @@ from paxini_grip.blind_classifier import (
     AsyncOnlineLearningWorker,
     OnlineRecursiveAdapter,
     TacNet91Hz,
-    merge_and_export_colab_bundle,
+    merge_and_export_colab_bundle as _merge_and_export_colab_bundle,
 )
 from paxini_grip.cli import build_parser
 from paxini_grip.dataset_recorder import (
@@ -66,7 +67,22 @@ from paxini_grip.worker_mode import (
     _handle_shift_correction,
     _handle_shift_undo,
 )
-from scripts.continuous_train import run_continuous_training
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
+from scripts.continuous_train import run_continuous_training as _run_continuous_training
+
+_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
+    confirmed=True,
+    confirmed_by="unit_test_reviewer",
+    confirmed_at_utc="2027-01-01T00:00:00+00:00",
+    verification_evidence="unit_test_pr9_pr10_integration_acceptance",
+    allow_all_in_scope=True,
+)
+merge_and_export_colab_bundle = functools.partial(
+    _merge_and_export_colab_bundle, worker_compatibility=_TEST_WORKER_COMPAT
+)
+run_continuous_training = functools.partial(
+    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
+)
 
 FINGERS_2 = ("Ring-Tip", "Little-Tip")
 REAL_MODEL_NPZ = Path("models/paper_bag_tacnet.npz")

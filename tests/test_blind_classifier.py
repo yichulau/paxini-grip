@@ -1305,7 +1305,21 @@ class TestGen4ActiveExploration:
                     )
 
         zip_out = tmp_path / "gen4_bundle.zip"
-        merge_and_export_colab_bundle([ds_dir], zip_out, test_fraction=0.5, seed=7)
+        from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
+
+        merge_and_export_colab_bundle(
+            [ds_dir],
+            zip_out,
+            test_fraction=0.5,
+            seed=7,
+            worker_compatibility=WorkerCompatibilityConfirmation(
+                confirmed=True,
+                confirmed_by="unit_test_reviewer",
+                confirmed_at_utc="2027-01-01T00:00:00+00:00",
+                verification_evidence="unit_test_gen4_matrix",
+                allow_all_in_scope=True,
+            ),
+        )
 
         import zipfile as _zf
 

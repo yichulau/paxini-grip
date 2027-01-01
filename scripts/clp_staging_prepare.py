@@ -199,6 +199,7 @@ def prepare_staging_historical_train_repack(
                     is_staging=False,
                     historical_index=empty_hist,
                     qc_config=qc_cfg,
+                    verified_historical_train_shas=canon_train_shas,
                 )
                 if qc_reasons or parsed_ident is None or canon_lbl is None or dom != "bread":
                     skipped_qc += 1
