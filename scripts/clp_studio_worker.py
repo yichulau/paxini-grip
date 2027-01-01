@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -317,6 +318,42 @@ def ensure_verified_archive(
                 pass
 
 
+def _optional_age_hours(meta: Mapping[str, Any]) -> Optional[float]:
+    """Return finite storage duration in hours when explicitly known, else ``None`` (never fabricate 0.0)."""
+    hier = meta.get("specimen_hierarchy") if isinstance(meta.get("specimen_hierarchy"), Mapping) else {}
+    if (
+        str(meta.get("storage_age_status") or "").strip().lower() == "unknown"
+        or meta.get("storage_age_known") is False
+        or str(hier.get("storage_age_status") or "").strip().lower() == "unknown"
+        or hier.get("storage_age_known") is False
+    ):
+        return None
+    raw_age: Any = meta.get("storage_duration_hours")
+    if raw_age is None:
+        raw_age = meta.get("age_hours")
+    if raw_age is None:
+        raw_age = hier.get("storage_duration_hours", hier.get("age_hours"))
+    if raw_age is None or isinstance(raw_age, bool):
+        return None
+    if isinstance(raw_age, str) and raw_age.strip().lower() in (
+        "",
+        "none",
+        "null",
+        "unknown",
+        "n/a",
+        "na",
+        "hunk",
+    ):
+        return None
+    try:
+        val = float(raw_age)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
 def build_local_working_manifest_from_archives(
     *,
     job_doc: Mapping[str, Any],
@@ -483,6 +520,7 @@ def build_local_working_manifest_from_archives(
                     continue
                 seen_keys.add(dedup_k)
 
+                eff_age_hours = _optional_age_hours(meta)
                 admitted_episodes.append(
                     {
                         "episode_id": ep_id,
@@ -497,8 +535,9 @@ def build_local_working_manifest_from_archives(
                         "production_batch_id": str(meta.get("production_batch_id") or meta.get("batch_id") or ""),
                         "pack_id": str(meta.get("pack_id") or ""),
                         "loaf_id": str(meta.get("loaf_id") or ""),
-                        "age_hours": float(meta.get("age_hours", 0.0)),
-                        "pinch_index": int(meta.get("pinch_index", 1)),
+                        "age_hours": eff_age_hours,
+                        "storage_duration_hours": eff_age_hours,
+                        "pinch_index": int(meta.get("pinch_index") or 1),
                         "finger_names": list(meta.get("finger_names") or []),
                         "source_provenance": meta.get("source_provenance"),
                         "source_archive": rel_arch,
@@ -1212,7 +1251,11 @@ def train_tacnet_v2_on_device(
 
     from paxini_grip.tacnet_v2 import (
         DEFAULT_BAKERY_JOINT_CLASSES,
+        EXTRA_PHYS_DIM,
+        SPATIAL_CHANNELS,
+        SPATIAL_TAXELS,
         TacNetV2,
+        V2_PHYS_DIM,
         build_torch_tacnet_v2,
     )
     from scripts.clp_colab_train import (
@@ -1220,6 +1263,23 @@ def train_tacnet_v2_on_device(
         fit_mahalanobis_ood,
         load_folded_tacnet_into_torch,
     )
+
+    def _compose_phys_40(ep_obj: Any) -> np.ndarray:
+        xp = np.nan_to_num(np.asarray(ep_obj.x_phys, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+        if xp.size == V2_PHYS_DIM:
+            return xp
+        xex_raw = getattr(ep_obj, "x_extra_phys", None)
+        if xex_raw is None:
+            xex = np.zeros((EXTRA_PHYS_DIM,), dtype=np.float32)
+        else:
+            xex = np.nan_to_num(np.asarray(xex_raw, dtype=np.float32).reshape(EXTRA_PHYS_DIM), nan=0.0, posinf=0.0, neginf=0.0)
+        return np.concatenate([xp, xex], axis=0).astype(np.float32)
+
+    def _compose_spatial(ep_obj: Any) -> np.ndarray:
+        sp_raw = getattr(ep_obj, "x_spatial", None)
+        if sp_raw is None:
+            return np.zeros((SPATIAL_CHANNELS, SPATIAL_TAXELS), dtype=np.float32)
+        return np.nan_to_num(np.asarray(sp_raw, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
     loaded = load_prospective_manifest(manifest_path, shifts_dirs=[shifts_dir])
     train_bread, dev_bread, audit_bundle = _verify_manifest_and_specimens_fail_closed(
@@ -1239,9 +1299,9 @@ def train_tacnet_v2_on_device(
         if lbl not in cls_to_idx:
             continue
         ep = rec["tensors"]
-        Xp_list.append(np.asarray(ep.x_phys, dtype=np.float32))
+        Xp_list.append(_compose_phys_40(ep))
         Xs_list.append(np.asarray(ep.x_seq, dtype=np.float32))
-        Xsp_list.append(np.asarray(ep.x_spatial, dtype=np.float32))
+        Xsp_list.append(_compose_spatial(ep))
         y_list.append(cls_to_idx[lbl])
 
     Xp = np.stack(Xp_list, axis=0)
@@ -1363,9 +1423,9 @@ def train_tacnet_v2_on_device(
             if lbl not in cls_to_idx:
                 continue
             ep_t = rec["tensors"]
-            dv_xp.append(np.asarray(ep_t.x_phys, dtype=np.float32))
+            dv_xp.append(_compose_phys_40(ep_t))
             dv_xs.append(np.asarray(ep_t.x_seq, dtype=np.float32))
-            dv_xsp.append(np.asarray(ep_t.x_spatial, dtype=np.float32))
+            dv_xsp.append(_compose_spatial(ep_t))
             dv_y.append(cls_to_idx[lbl])
         if dv_y:
             dv_xp_t = torch.from_numpy(np.clip((np.stack(dv_xp) - pm) / np.maximum(ps, 1e-6), -8.0, 8.0).astype(np.float32)).to(device)
