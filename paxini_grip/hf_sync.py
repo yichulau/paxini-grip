@@ -2037,6 +2037,88 @@ def _atomic_download_verified_zip(
                 pass
 
 
+def _check_repo_info_privacy(
+    info: Any,
+    *,
+    repo_id: str,
+    repo_type: str = "dataset",
+    allow_public: Optional[bool] = None,
+) -> bool:
+    """Validate privacy flag on a fetched ``repo_info`` object (fail-closed)."""
+    is_private = getattr(info, "private", None)
+    eff_allow_public = False
+    if repo_type == "dataset":
+        eff_allow_public = is_public_dataset_repo(repo_id) if allow_public is None else bool(allow_public)
+    if eff_allow_public:
+        if not isinstance(is_private, bool):
+            raise RepoPrivacyError(
+                f"Cannot verify repo metadata of {repo_type} repo {repo_id!r}: private={is_private!r}."
+            )
+        return True
+    if is_private is not True:
+        raise RepoPrivacyError(
+            f"Refusing upload to {repo_type} repo {repo_id!r}: private={is_private!r} (must be strictly True)."
+        )
+    return True
+
+
+def _fetch_repo_snapshot(
+    api: Any,
+    *,
+    repo_id: str,
+    repo_type: str = "dataset",
+    allow_public: Optional[bool] = None,
+) -> Tuple[Optional[str], Dict[str, Tuple[Optional[str], Optional[str], Optional[int]]]]:
+    """Verify repo privacy and fetch ``(dataset_revision, siblings_meta)`` in one API call.
+
+    ``siblings_meta`` maps ``rfilename -> (remote_version_token, remote_sha256, size_bytes)``
+    when the backend exposes sibling metadata (e.g. ``HfApi.repo_info(..., files_metadata=True)``),
+    eliminating per-file ``get_paths_info()`` round trips.
+    """
+    if not repo_id or not str(repo_id).strip():
+        raise RepoPrivacyError("Empty repository ID — cannot verify privacy (fail-closed).")
+    try:
+        try:
+            info = api.repo_info(repo_id=repo_id, repo_type=repo_type, files_metadata=True)
+        except TypeError:
+            info = api.repo_info(repo_id=repo_id, repo_type=repo_type)
+    except Exception as exc:
+        raise RepoPrivacyError(
+            f"Cannot verify privacy of {repo_type} repo {repo_id!r} ({type(exc).__name__}: {exc}). "
+            "Upload aborted (fail-closed)."
+        ) from exc
+
+    _check_repo_info_privacy(info, repo_id=repo_id, repo_type=repo_type, allow_public=allow_public)
+
+    raw_rev = getattr(info, "sha", None)
+    remote_revision = str(raw_rev).strip() if isinstance(raw_rev, str) and raw_rev.strip() else None
+
+    siblings_meta: Dict[str, Tuple[Optional[str], Optional[str], Optional[int]]] = {}
+    siblings = getattr(info, "siblings", None)
+    if isinstance(siblings, (list, tuple)):
+        for sib in siblings:
+            rf = getattr(sib, "rfilename", None)
+            if not isinstance(rf, str) or not rf:
+                continue
+            lfs = getattr(sib, "lfs", None)
+            lfs_sha = None
+            if isinstance(lfs, dict):
+                lfs_sha = lfs.get("sha256")
+            elif lfs is not None:
+                lfs_sha = getattr(lfs, "sha256", None)
+            blob_id = getattr(sib, "blob_id", None)
+            raw_size = getattr(sib, "size", None)
+            size_int = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) else None
+            if isinstance(lfs_sha, str) and lfs_sha.strip():
+                s_sha = lfs_sha.strip().lower()
+                siblings_meta[rf] = (f"sha256:{s_sha}", s_sha, size_int)
+            elif isinstance(blob_id, str) and blob_id.strip():
+                siblings_meta[rf] = (f"blob:{blob_id.strip()}", None, size_int)
+            else:
+                siblings_meta[rf] = (None, None, size_int)
+    return remote_revision, siblings_meta
+
+
 def pull_all_shifts(
     *,
     dataset_repo: str,
@@ -2046,18 +2128,25 @@ def pull_all_shifts(
     role: CredentialRole | str = CredentialRole.CENTRAL_TRAINING,
     api_client: Optional[Any] = None,
     allow_public: Optional[bool] = None,
+    prune_superseded: bool = True,
 ) -> Dict[str, Any]:
-    """Incrementally download & reconcile all shift `.zip` archives by content version + SHA-256.
+    """Incrementally download & reconcile all shift `.zip` archives by revision + per-file SHA-256.
 
     Supports tokenless (anonymous) pulls against the configured public dataset repo
     (``YiChuLau/paxini-paper-bag-tactile-91hz`` or ``allow_public=True``). Only downloads
     archives under ``shifts/*.zip`` (and ``seed/*.zip`` when ``include_seed=True``), never
     treating root ``paper_bag_joint_391.zip``, ``data/``, or ``README.md`` as worker shifts.
 
-    NEVER skips an updated remote archive just because an earlier local zip with the same
-    filename already exists. Tracks remote version/SHA-256 + local SHA-256 in an atomic
-    `.pull_sync_state.json` sidecar, downloads via verified atomic `.part` swap, and recovers
-    cleanly after interrupted transfers.
+    Keyed on the HF dataset revision (``repo_info.sha``) and per-file SHA-256 hashes in
+    ``.pull_sync_state.json``:
+      - Uses a single ``repo_info(..., files_metadata=True)`` call when supported to obtain
+        revision + per-file LFS SHA-256s without querying every file individually.
+      - When the dataset revision is unchanged and local files match their recorded size/mtime/inode
+        and hashes, skips re-downloading, per-file API queries, and redundant full-file hashing.
+      - When the revision changed, downloads only new or modified files via verified atomic
+        ``.part`` swap and persists ``.pull_sync_state.json`` atomically after each file so
+        interrupted runs resume cleanly.
+      - Set ``prune_superseded=False`` to guarantee no local archive is ever unlinked.
     """
     authorize_role_action(role, "download_shift_data", worker_context=False)
     eff_allow_public = is_public_dataset_repo(dataset_repo) if allow_public is None else bool(allow_public)
@@ -2067,7 +2156,12 @@ def pull_all_shifts(
         role=role,
         allow_anonymous=eff_allow_public,
     )
-    verify_repo_private(api, repo_id=dataset_repo, repo_type="dataset", allow_public=eff_allow_public)
+    remote_revision, siblings_meta = _fetch_repo_snapshot(
+        api,
+        repo_id=dataset_repo,
+        repo_type="dataset",
+        allow_public=eff_allow_public,
+    )
 
     inbox = Path(inbox_dir)
     shifts_dir = inbox / "shifts"
@@ -2086,7 +2180,20 @@ def pull_all_shifts(
             pass
     files_state: Dict[str, Dict[str, Any]] = dict(pull_state.get("files", {}))
 
-    repo_files = sorted(api.list_repo_files(repo_id=dataset_repo, repo_type="dataset"))
+    prev_revision = str(pull_state.get("dataset_revision") or "").strip() or None
+    prev_repo_id = str(pull_state.get("repo_id") or "").strip()
+    prev_include_seed = pull_state.get("include_seed")
+    revision_unchanged = bool(
+        remote_revision
+        and prev_revision == remote_revision
+        and prev_repo_id == dataset_repo
+        and (prev_include_seed is None or bool(prev_include_seed) == bool(include_seed))
+    )
+
+    if siblings_meta:
+        repo_files = sorted(siblings_meta.keys())
+    else:
+        repo_files = sorted(api.list_repo_files(repo_id=dataset_repo, repo_type="dataset"))
     shift_rfs = [
         rf
         for rf in repo_files
@@ -2128,8 +2235,31 @@ def pull_all_shifts(
     downloaded_seeds: List[Path] = []
     seen_hashes: Set[str] = set()
     skipped_duplicates: List[str] = []
+    file_sha256_by_path: Dict[str, str] = {}
+    downloaded_count = 0
+    reused_count = 0
+    state_dirty = False
+
+    def _persist_progress(*, completed: bool = False) -> None:
+        nonlocal state_dirty
+        pull_state["schema"] = "paxini_pull_sync_state_v1"
+        pull_state["repo_id"] = dataset_repo
+        pull_state["include_seed"] = bool(include_seed)
+        pull_state["files"] = files_state
+        pull_state["updated_at_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if completed:
+            if remote_revision:
+                pull_state["dataset_revision"] = remote_revision
+            pull_state.pop("in_progress_revision", None)
+        else:
+            if remote_revision:
+                pull_state["in_progress_revision"] = remote_revision
+        _atomic_write_json(state_path, pull_state)
+        state_dirty = False
 
     def _prune_superseded_local(prev_rec: Mapping[str, Any], new_local_p: Path) -> None:
+        if not prune_superseded:
+            return
         old_str = str(prev_rec.get("local_path") or "").strip()
         if not old_str:
             return
@@ -2145,41 +2275,85 @@ def pull_all_shifts(
             except OSError:
                 pass
 
+    def _stat_record(p: Path) -> Tuple[int, int, int, int]:
+        st = p.stat()
+        return (int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_ino))
+
     def _reconcile_archive(rf: str, local_p: Path) -> Tuple[str, bool]:
-        remote_ver, remote_sha = _get_remote_file_version(
-            api, repo_id=dataset_repo, repo_type="dataset", filename=rf
-        )
+        nonlocal downloaded_count, reused_count, state_dirty
         prev = files_state.get(rf) or {}
+        sib_entry = siblings_meta.get(rf)
+        if sib_entry is not None and (sib_entry[0] is not None or sib_entry[1] is not None):
+            remote_ver, remote_sha = sib_entry[0], sib_entry[1]
+        elif revision_unchanged and prev.get("remote_version") and prev.get("local_sha256"):
+            remote_ver = str(prev["remote_version"])
+            remote_sha = str(prev["local_sha256"]).strip().lower()
+        else:
+            remote_ver, remote_sha = _get_remote_file_version(
+                api, repo_id=dataset_repo, repo_type="dataset", filename=rf
+            )
+
         need_download = True
         local_sha = ""
-        if local_p.exists() and zipfile.is_zipfile(local_p):
+        if local_p.exists():
             try:
-                local_sha = _sha256_file(local_p)
+                st_size, st_mtime_ns, st_ctime_ns, st_ino = _stat_record(local_p)
             except OSError:
-                local_sha = ""
-            if (
-                local_sha
-                and remote_ver is not None
-                and prev.get("remote_version") == remote_ver
-                and prev.get("local_sha256") == local_sha
-                and (remote_sha is None or local_sha == remote_sha)
-            ):
+                st_size, st_mtime_ns, st_ctime_ns, st_ino = (-1, -1, -1, -1)
+
+            prev_sha = str(prev.get("local_sha256") or "").strip().lower()
+            prev_ver = prev.get("remote_version")
+            stat_matches = (
+                bool(prev_sha)
+                and str(prev.get("local_path") or "") == str(local_p)
+                and prev.get("local_size") == st_size
+                and prev.get("local_mtime_ns") == st_mtime_ns
+                and prev.get("local_ctime_ns") == st_ctime_ns
+                and prev.get("local_ino") == st_ino
+            )
+            remote_matches_prev = (
+                (remote_sha is not None and prev_sha == remote_sha)
+                or (
+                    remote_sha is None
+                    and remote_ver is not None
+                    and prev_ver == remote_ver
+                )
+            )
+            if stat_matches and remote_matches_prev:
+                local_sha = prev_sha
                 need_download = False
-            elif local_sha and remote_sha is not None and local_sha == remote_sha:
-                need_download = False
-                files_state[rf] = {
-                    "remote_version": remote_ver,
-                    "local_sha256": local_sha,
-                    "local_path": str(local_p),
-                    "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                }
-                pull_state["files"] = files_state
-                _atomic_write_json(state_path, pull_state)
-                _prune_superseded_local(prev, local_p)
+                reused_count += 1
+            elif zipfile.is_zipfile(local_p):
+                try:
+                    local_sha = _sha256_file(local_p)
+                except OSError:
+                    local_sha = ""
+                if (
+                    local_sha
+                    and remote_ver is not None
+                    and prev_ver == remote_ver
+                    and prev_sha == local_sha
+                    and (remote_sha is None or local_sha == remote_sha)
+                ) or (local_sha and remote_sha is not None and local_sha == remote_sha):
+                    need_download = False
+                    reused_count += 1
+                    files_state[rf] = {
+                        "remote_version": remote_ver or f"sha256:{local_sha}",
+                        "local_sha256": local_sha,
+                        "local_path": str(local_p),
+                        "local_size": st_size,
+                        "local_mtime_ns": st_mtime_ns,
+                        "local_ctime_ns": st_ctime_ns,
+                        "local_ino": st_ino,
+                        "updated_at_utc": str(prev.get("updated_at_utc") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                    }
+                    state_dirty = True
+                    _persist_progress(completed=False)
+                    _prune_superseded_local(prev, local_p)
 
         was_updated = False
         if need_download:
-            prev_sha = local_sha
+            prev_sha_before = local_sha
             local_sha = _atomic_download_verified_zip(
                 api=api,
                 token=tok,
@@ -2189,19 +2363,27 @@ def pull_all_shifts(
                 local_path=local_p,
                 expected_sha256=remote_sha,
             )
-            was_updated = (local_sha != prev_sha)
+            downloaded_count += 1
+            was_updated = (local_sha != prev_sha_before)
+            st_size, st_mtime_ns, st_ctime_ns, st_ino = _stat_record(local_p)
             files_state[rf] = {
                 "remote_version": remote_ver or f"sha256:{local_sha}",
                 "local_sha256": local_sha,
                 "local_path": str(local_p),
+                "local_size": st_size,
+                "local_mtime_ns": st_mtime_ns,
+                "local_ctime_ns": st_ctime_ns,
+                "local_ino": st_ino,
                 "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
-            pull_state["repo_id"] = dataset_repo
-            pull_state["files"] = files_state
-            _atomic_write_json(state_path, pull_state)
+            state_dirty = True
+            _persist_progress(completed=False)
             _prune_superseded_local(prev, local_p)
         else:
             _prune_superseded_local(prev, local_p)
+
+        if local_sha:
+            file_sha256_by_path[str(local_p)] = local_sha
         return local_sha, was_updated
 
     for rf in shift_rfs:
@@ -2220,13 +2402,26 @@ def pull_all_shifts(
         _reconcile_archive(rf, local_p)
         downloaded_seeds.append(local_p)
 
+    if (
+        state_dirty
+        or (remote_revision and pull_state.get("dataset_revision") != remote_revision)
+        or pull_state.get("in_progress_revision") is not None
+        or pull_state.get("include_seed") != bool(include_seed)
+    ):
+        _persist_progress(completed=True)
+
     return {
         "repo_id": dataset_repo,
+        "dataset_revision": remote_revision,
+        "revision_unchanged": bool(revision_unchanged and downloaded_count == 0),
+        "downloaded_count": downloaded_count,
+        "reused_count": reused_count,
         "shift_zips": downloaded_shifts,
         "updated_shifts": updated_shifts,
         "reconciled_count": len(updated_shifts),
         "seed_zips": downloaded_seeds,
         "skipped_duplicates": skipped_duplicates,
+        "file_sha256_by_path": file_sha256_by_path,
     }
 
 
