@@ -1550,8 +1550,10 @@ def _validate_sensor_layout(
     return names, errors
 
 
-MAX_CALIBRATED_TARE_OFFSET_N: float = float(DEFAULT_UNLOADED_FORCE_THRESHOLD_N) + 0.05
+MAX_CALIBRATED_TARE_OFFSET_N: float = float(DEFAULT_UNLOADED_FORCE_THRESHOLD_N) + 0.01
+MAX_CALIBRATED_SHEAR_TARE_OFFSET_N: float = 0.60
 CALIBRATED_TARE_CONSISTENCY_TOL_N: float = 0.025
+CALIBRATED_PRE_CONTACT_TARE_TOL_N: float = 0.25
 
 
 def _extract_declared_tare_offsets(meta: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1592,6 +1594,7 @@ def _resolve_eval_wrench(
     meta: Mapping[str, Any],
     *,
     finger_names: Sequence[str] = (),
+    pre_contact_frames: Optional[int] = None,
 ) -> Tuple[np.ndarray, bool, List[str]]:
     """Return ``(eval_wrench, used_calibrated, reason_codes)`` with physical tare verification.
 
@@ -1600,10 +1603,13 @@ def _resolve_eval_wrench(
       - ``cal_fx[t] ≈ raw_fx[t] - ox``
       - ``cal_fy[t] ≈ raw_fy[t] - oy``
       - ``cal_fz[t] ≈ max(0.0, raw_fz[t] - oz)``
-    where ``|ox|, |oy|, |oz| <= DEFAULT_UNLOADED_FORCE_THRESHOLD_N + 0.05`` (0.40 N), residual
-    constancy error is ``<= CALIBRATED_TARE_CONSISTENCY_TOL_N`` (0.025 N) across all frames
-    (including clamped-at-zero frames), and offsets match ``calibration_and_sensor_health.tare_offset``
-    (or top-level ``tare_offset``) whenever non-empty.
+    where ``|oz| <= DEFAULT_UNLOADED_FORCE_THRESHOLD_N + 0.01`` (0.36 N; worker refuses Fz > 0.35 N),
+    ``|ox|, |oy| <= MAX_CALIBRATED_SHEAR_TARE_OFFSET_N`` (0.60 N), residual constancy error is
+    ``<= CALIBRATED_TARE_CONSISTENCY_TOL_N`` (0.025 N) across all frames (including clamped-at-zero
+    frames), offsets match ``calibration_and_sensor_health.tare_offset`` (or top-level
+    ``tare_offset``) whenever non-empty, and when ``pre_contact_frames > 0`` each axis offset
+    agrees with ``median(raw[:n_pre, f, axis])`` within ``CALIBRATED_PRE_CONTACT_TARE_TOL_N``
+    (0.25 N, matching ``SafeCalibrationManager.drift_threshold_n``).
 
     If ``calibrated_wrench_n`` is present but malformed or physically inconsistent with raw wrench,
     falls back to ``raw_wrench`` AND returns ``["calibrated_wrench_inconsistent"]`` so spoofed or
@@ -1641,9 +1647,18 @@ def _resolve_eval_wrench(
             eff_names = [str(n).strip() for n in fnames_raw]
 
     declared_tare = _extract_declared_tare_offsets(meta)
-    max_off = MAX_CALIBRATED_TARE_OFFSET_N
+    max_fz_off = MAX_CALIBRATED_TARE_OFFSET_N
+    max_shear_off = MAX_CALIBRATED_SHEAR_TARE_OFFSET_N
     tol = CALIBRATED_TARE_CONSISTENCY_TOL_N
+    pre_tol = CALIBRATED_PRE_CONTACT_TARE_TOL_N
     n_f = int(raw_arr.shape[1])
+    t_len = int(raw_arr.shape[0])
+    eff_pre = (
+        _extract_pre_contact_frames(meta)
+        if pre_contact_frames is None
+        else max(0, int(pre_contact_frames))
+    )
+    n_pre = min(eff_pre, max(1, t_len // 2)) if (eff_pre > 0 and t_len > 0) else 0
 
     for fi in range(n_f):
         r_f = raw_arr[:, fi, :]
@@ -1681,13 +1696,25 @@ def _resolve_eval_wrench(
             if bool(np.any(unclamped)):
                 oz = float(np.median(r_f[unclamped, 2] - c_f[unclamped, 2]))
             else:
-                # All calibrated Fz <= 0 (clamped at 0): require existence of a valid oz <= max_off
+                # All calibrated Fz <= 0 (clamped at 0): require existence of a valid oz <= max_fz_off
                 if bool(np.any(c_f[:, 2] < -tol)):
                     return raw_arr, False, ["calibrated_wrench_inconsistent"]
                 oz = max(0.0, float(np.max(r_f[:, 2])))
 
-        if abs(ox) > max_off or abs(oy) > max_off or abs(oz) > max_off:
+        if abs(ox) > max_shear_off or abs(oy) > max_shear_off or abs(oz) > max_fz_off:
             return raw_arr, False, ["calibrated_wrench_inconsistent"]
+
+        # When unloaded pre-contact frames are present, each axis's tare offset must match the
+        # raw pre-contact median within drift_threshold_n (0.25 N), blocking clamp-spoofing where
+        # a forged positive oz > raw_pre_fz zeroes pre-contact frames while shrinking a drifted tail.
+        if n_pre > 0:
+            raw_pre_med = np.median(r_f[:n_pre, :], axis=0)
+            if (
+                abs(ox - float(raw_pre_med[0])) > pre_tol
+                or abs(oy - float(raw_pre_med[1])) > pre_tol
+                or abs(oz - float(raw_pre_med[2])) > pre_tol
+            ):
+                return raw_arr, False, ["calibrated_wrench_inconsistent"]
 
         # Verify exact SoftwareTare.apply(..., auto_track=False) forward model on all frames
         pred_x = r_f[:, 0] - ox
@@ -2785,10 +2812,12 @@ def _evaluate_single_episode_qc(
         # (matching live worker QC) while keeping raw resultant_wrench for content hashing and
         # hardware saturation rail checks. Spoofed/inconsistent calibrated_wrench_n falls back to raw
         # and appends "calibrated_wrench_inconsistent".
+        pre_contact_frames = _extract_pre_contact_frames(meta)
         eval_wrench, used_calibrated_wrench, cal_wrench_reasons = _resolve_eval_wrench(
             ep.resultant_wrench,
             meta,
             finger_names=finger_names,
+            pre_contact_frames=pre_contact_frames,
         )
         reasons.extend(cal_wrench_reasons)
         qc_wrench_arg = eval_wrench if used_calibrated_wrench else None
@@ -2822,7 +2851,7 @@ def _evaluate_single_episode_qc(
         diag["episode_qc"] = qc_res.to_dict()
         diag["used_calibrated_wrench"] = bool(used_calibrated_wrench)
         diag["calibrated_wrench_consistent"] = not bool(cal_wrench_reasons)
-        diag["pre_contact_frames"] = _extract_pre_contact_frames(meta)
+        diag["pre_contact_frames"] = pre_contact_frames
         for rc in qc_res.reason_codes:
             reasons.append(f"qc:{rc}")
         if qc_res.status not in (QC_STATUS_GOLD, QC_STATUS_SILVER):
