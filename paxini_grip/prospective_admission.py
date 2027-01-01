@@ -1759,7 +1759,9 @@ def _check_channel_health(
     Never treats contact-onset frames (``fz[:3]`` when ``pre_contact_frames == 0``) as an
     unloaded baseline:
       - When ``pre_contact_frames > 0``: evaluates unloaded baseline on ``fz[:pre_contact_frames]``
-        (preserving ``> 0.45 N`` drift detection and ``abs(tail - pre) > 0.40`` post-contact shift).
+        (preserving ``> 0.45 N`` drift detection and ``abs(tail - pre) > 0.40`` post-contact shift,
+        also verified on unclipped ``raw_wrench`` so ``max(0, raw_fz - oz)`` clamping cannot hide
+        a post-contact baseline shift).
       - When ``pre_contact_frames == 0`` (unbuffered existing recordings like ``43191c8f`` and
         ``f5e872b4`` where frame 0 is already in contact): evaluates unloaded baseline from
         explicit ``pre_contact_baseline_fz_n`` metadata (if present) and/or post-release recovery
@@ -1857,8 +1859,22 @@ def _check_channel_health(
                 pre_fz = float(np.mean(fz_f[:n_pre]))
                 if pre_fz > 0.45:
                     reasons.append(f"sensor_drift_elevated_baseline:{fname}")
-                elif not is_air_pinch and abs(tail_fz - pre_fz) > 0.40 and tail_fz > 0.35:
-                    reasons.append(f"sensor_drift_post_contact_shift:{fname}")
+                elif not is_air_pinch:
+                    cal_shift = abs(tail_fz - pre_fz) > 0.40 and tail_fz > 0.35
+                    raw_shift = False
+                    if (
+                        raw_wr_arr is not None
+                        and fi < raw_wr_arr.shape[1]
+                        and raw_wr_arr.shape[0] == t_len
+                    ):
+                        # Constant tare cannot change raw_tail_fz - raw_pre_fz; evaluating
+                        # unclipped raw wrench blocks max(0, raw_fz - oz) clamp bypasses and
+                        # catches both upward and downward post-contact drift after tare.
+                        raw_pre_fz = float(np.median(raw_wr_arr[:n_pre, fi, 2]))
+                        raw_tail_fz = float(np.mean(raw_wr_arr[-k:, fi, 2]))
+                        raw_shift = abs(raw_tail_fz - raw_pre_fz) > 0.40
+                    if cal_shift or raw_shift:
+                        reasons.append(f"sensor_drift_post_contact_shift:{fname}")
             else:
                 # Unbuffered recording (pre_contact_frames == 0): frame 0 is normally already in
                 # contact (>= 0.35 N), so NEVER treat genuine contact-onset head_fz as an unloaded
