@@ -35,6 +35,10 @@ import sys
 import traceback
 from typing import Any, Dict, List, Optional
 
+# Disable XetHub (cas-server.xethub.hf.co) before huggingface_hub imports so worker
+# shift uploads use reliable standard HTTPS directly to huggingface.co.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 EXPECTED_GEN3_MODEL_SHA256 = "618add74fba2c50bf3be17b289bea259d6224ab5d87760eafa602177df48614b"
 PILOT_LOCKED_ENV: Dict[str, str] = {
     "PAXINI_PILOT_COLLECTION_ONLY": "1",

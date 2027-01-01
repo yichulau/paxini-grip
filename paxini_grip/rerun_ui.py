@@ -527,10 +527,11 @@ def _rerun_candidate_dirs(
         except Exception:
             pass
 
+    prefer_cli_first = sys.platform == "win32" and executable is None and bool(cli_dirs)
     candidate_dirs: List[Path] = []
-    # On Windows, prefer the native Rust rerun_cli/rerun.exe binary ahead of pip's
-    # Scripts/rerun.exe wrapper shim (which can embed a stale build-host Python path).
-    if sys.platform == "win32" and cli_dirs:
+    # On Windows default runtime (executable is None), prefer the native Rust rerun_cli/rerun.exe
+    # binary ahead of pip's Scripts/rerun.exe wrapper shim (which can embed a stale build-host path).
+    if prefer_cli_first:
         candidate_dirs.extend(cli_dirs)
     for d in base_dirs:
         candidate_dirs.append(d)
@@ -538,7 +539,7 @@ def _rerun_candidate_dirs(
             sub_dir = d / sub
             if sub_dir.is_dir():
                 candidate_dirs.append(sub_dir)
-    if sys.platform != "win32" and cli_dirs:
+    if (not prefer_cli_first) and cli_dirs:
         candidate_dirs.extend(cli_dirs)
 
     deduped: List[Path] = []
@@ -635,9 +636,10 @@ def resolve_rerun_executable(
             pass
         return None
 
-    # On Windows, prefer the native Rust rerun_cli/rerun.exe binary ahead of Scripts/rerun.exe
-    # so pip entry-point shims with hardcoded build-machine paths never shadow the real viewer.
-    if sys.platform == "win32":
+    # On Windows default runtime (executable is None), prefer the native Rust rerun_cli/rerun.exe
+    # ahead of Scripts/rerun.exe so pip entry-point shims with build-machine paths never shadow it.
+    prefer_cli_first = sys.platform == "win32" and executable is None
+    if prefer_cli_first:
         cli_hit = _find_in_rerun_cli()
         if cli_hit is not None:
             return cli_hit
@@ -648,7 +650,7 @@ def resolve_rerun_executable(
             if _is_executable_file(cand):
                 return cand
 
-    if sys.platform != "win32":
+    if not prefer_cli_first:
         cli_hit = _find_in_rerun_cli()
         if cli_hit is not None:
             return cli_hit

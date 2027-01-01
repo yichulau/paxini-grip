@@ -305,8 +305,10 @@ def test_windows_resolve_rerun_executable_prefers_native_rerun_cli_over_scripts_
     fake_cli.__file__ = str(native_dir / "__init__.py")
     monkeypatch.setitem(__import__("sys").modules, "rerun_cli", fake_cli)
     monkeypatch.setattr(rerun_ui.sys, "platform", "win32")
+    monkeypatch.setattr(rerun_ui.sys, "executable", str(py_exe))
+    monkeypatch.setattr(rerun_ui.sys, "prefix", str(rt))
 
-    resolved = rerun_ui.resolve_rerun_executable(executable=py_exe, env={"PATH": ""}, include_rerun_cli=True)
+    resolved = rerun_ui.resolve_rerun_executable(env={"PATH": ""}, include_rerun_cli=True)
     assert resolved is not None and resolved.resolve() == native_exe.resolve()
 
 

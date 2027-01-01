@@ -4825,6 +4825,8 @@ def run_worker_mode(
     viewer_restarted_event = threading.Event()
     use_windows_supervisor = (
         sys.platform == "win32"
+        and bool(spawn)
+        and not os.environ.get("PYTEST_CURRENT_TEST")
         and os.environ.get("PAXINI_DISABLE_VIEWER_SUPERVISOR", "").strip().lower() not in ("1", "true", "yes")
     )
     if use_windows_supervisor:

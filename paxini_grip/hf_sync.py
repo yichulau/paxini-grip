@@ -50,6 +50,10 @@ import zipfile
 
 from .vision_vlm import _read_dotenv
 
+# Disable XetHub (cas-server.xethub.hf.co) by default so factory worker uploads use
+# standard HTTPS directly to huggingface.co instead of stalling on xethub.hf.co.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 DEFAULT_ENV_MODEL_REPO = "PAXINI_HF_MODEL_REPO"
 DEFAULT_ENV_DATASET_REPO = "PAXINI_HF_DATASET_REPO"
 DEFAULT_ENV_ALLOW_PUBLIC_DATASET = "PAXINI_HF_ALLOW_PUBLIC_DATASET"
