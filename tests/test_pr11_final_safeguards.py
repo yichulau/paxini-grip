@@ -28,7 +28,6 @@ Covers:
 """
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 from pathlib import Path
@@ -49,7 +48,7 @@ from paxini_grip.blind_classifier import (
     OnlineRecursiveAdapter,
     TacNet91Hz,
     extract_episode_tensors,
-    merge_and_export_colab_bundle as _merge_and_export_colab_bundle,
+    merge_and_export_colab_bundle,
 )
 from paxini_grip.cli import build_parser as build_cli_parser
 from paxini_grip.dataset_recorder import (
@@ -71,8 +70,8 @@ from paxini_grip.validation import (
     build_strict_group_splits,
     evaluate_promotion_gate,
 )
-from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from paxini_grip.worker_hardware import HardwareFrameSample
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from paxini_grip.worker_mode import (
     AudioFeedback,
     WorkerDatasetSink,
@@ -80,21 +79,7 @@ from paxini_grip.worker_mode import (
 )
 from scripts.continuous_train import (
     build_parser as build_ct_parser,
-    run_continuous_training as _run_continuous_training,
-)
-
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_pr11_final_safeguards",
-    allow_all_in_scope=True,
-)
-merge_and_export_colab_bundle = functools.partial(
-    _merge_and_export_colab_bundle, worker_compatibility=_TEST_WORKER_COMPAT
-)
-run_continuous_training = functools.partial(
-    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
+    run_continuous_training,
 )
 
 REAL_GEN3_MODEL_NPZ = Path("models/paper_bag_tacnet.npz")
@@ -437,11 +422,25 @@ def test_guard2_incompatible_vocab_and_condition_labels_excluded_from_product_tr
 
     # 2a. Explicit target vocabulary allowlist blocks ALL 6 verified_* + unexpected_extra_sku
     gen3_classes = TacNet91Hz.load(REAL_GEN3_MODEL_NPZ).class_names
+    compat_g2 = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_pr11",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="test_guard2_scoped_specimens",
+        allowed_specimen_ids=frozenset(
+            {
+                "pb_1", "pb_2", "pb_3", "pb_4", "pb_5",
+                "sb_1", "sb_2", "sb_3", "sb_4", "sb_5",
+                "cf_1", "cs_1", "cu_1", "co_1", "cso_1", "cfi_1", "oob_1",
+            }
+        ),
+    )
     z1 = tmp_path / "merged_explicit.zip"
     s1 = merge_and_export_colab_bundle(
         [prod_dir, cond_and_oob_dir],
         z1,
         allowed_labels=gen3_classes,
+        worker_compatibility=compat_g2,
     )
     assert s1["skipped_incompatible_labels"] == 7
     assert set(s1["class_counts"].keys()) == {"fresh_soft_bun", "stale_baguette"}
@@ -451,7 +450,11 @@ def test_guard2_incompatible_vocab_and_condition_labels_excluded_from_product_tr
 
     # 2b. Even WITHOUT explicit allowed_labels, mixed product+condition merge rejects ALL verified_*
     z2 = tmp_path / "merged_mixed.zip"
-    s2 = merge_and_export_colab_bundle([prod_dir, cond_and_oob_dir], z2)
+    s2 = merge_and_export_colab_bundle(
+        [prod_dir, cond_and_oob_dir],
+        z2,
+        worker_compatibility=compat_g2,
+    )
     assert s2["skipped_incompatible_labels"] == 6
     assert not any(is_verified_condition_label(k) for k in s2["class_counts"].keys())
 
@@ -469,6 +472,7 @@ def test_guard2_incompatible_vocab_and_condition_labels_excluded_from_product_tr
         evolution_log_path=tmp_path / "models" / "evo.json",
         report_md_path=tmp_path / "models" / "REPORT.md",
         prefer_torch=False,
+        worker_compatibility=compat_g2,
     )
     assert r1["promoted"] is True
     assert r1["classes"] == ["fresh_soft_bun", "stale_baguette"]
@@ -494,6 +498,7 @@ def test_guard2_incompatible_vocab_and_condition_labels_excluded_from_product_tr
         evolution_log_path=tmp_path / "models" / "evo.json",
         report_md_path=tmp_path / "models" / "REPORT.md",
         prefer_torch=False,
+        worker_compatibility=compat_g2,
     )
     assert r2["classes"] == ["fresh_soft_bun", "stale_baguette"]
     assert r2["merge_summary"]["skipped_incompatible_labels"] == 7
@@ -564,6 +569,18 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
 
     prod_model = tmp_path / "models" / "paper_bag_tacnet.npz"
     state_dir = tmp_path / "state"
+    compat_g3 = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_pr11",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="test_guard3_scoped_specimens",
+        allowed_specimen_ids=frozenset(
+            {
+                "p3_b1", "p3_b2", "p3_b3", "p3_b4", "p3_b5",
+                "p3_s1", "p3_s2", "p3_s3", "p3_s4", "p3_s5",
+            }
+        ),
+    )
     r1 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -572,6 +589,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         evolution_log_path=tmp_path / "models" / "evo.json",
         report_md_path=tmp_path / "models" / "REPORT.md",
         prefer_torch=False,
+        worker_compatibility=compat_g3,
     )
     assert r1["promoted"] is True
     prod_sha_before = _file_sha256(prod_model)
@@ -596,6 +614,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         prefer_torch=False,
         pilot_collection_only=True,
         prevent_duplicate_runs=False,
+        worker_compatibility=compat_g3,
     )
     assert r_pilot["promoted"] is False
     assert r_pilot["decision_code"] == "HELD_COLLECTION_ONLY_MODE"
@@ -612,6 +631,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         prefer_torch=False,
         allow_auto_promote=False,
         prevent_duplicate_runs=False,
+        worker_compatibility=compat_g3,
     )
     assert r_no_promo["promoted"] is False
     assert r_no_promo["decision_code"] == "HELD_COLLECTION_ONLY_MODE"
@@ -628,6 +648,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         prefer_torch=False,
         candidate_is_experimental=True,
         prevent_duplicate_runs=False,
+        worker_compatibility=compat_g3,
     )
     assert r_exp["promoted"] is False
     assert r_exp["decision_code"] == "HELD_EXPERIMENTAL_CANDIDATE"
@@ -644,6 +665,7 @@ def test_guard3_experimental_candidate_and_collection_only_cannot_replace_produc
         report_md_path=tmp_path / "models" / "REPORT.md",
         prefer_torch=False,
         prevent_duplicate_runs=False,
+        worker_compatibility=compat_g3,
     )
     assert r_env["promoted"] is False
     assert r_env["decision_code"] == "HELD_COLLECTION_ONLY_MODE"
@@ -798,7 +820,14 @@ def test_guard4_collection_only_fully_functional_with_online_learning_and_promot
         assert shift_zip.exists() and pack_info["episode_count"] >= 2
 
         merged_zip = tmp_path / "export" / "merged_col.zip"
-        m_sum = merge_and_export_colab_bundle([ds_root], merged_zip)
+        compat_g4 = WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="qa_test_pr11",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_guard4_scoped_batch",
+            allowed_batch_ids=frozenset({"B20261225-88"}),
+        )
+        m_sum = merge_and_export_colab_bundle([ds_root], merged_zip, worker_compatibility=compat_g4)
         assert m_sum["total_episodes"] == 2
         assert m_sum["class_counts"] == {"verified_fresh": 1, "verified_stale": 1}
 
@@ -932,7 +961,26 @@ def test_section2_reproduces_exact_79_of_109_contamination_and_blocks_it(tmp_pat
     )
     seed_zip = tmp_path / "seed_bundle.zip"
     seed_split_path = tmp_path / "seed_benchmark_split.json"
-    merge_and_export_colab_bundle([seed_raw], seed_zip, benchmark_split_path=seed_split_path, test_fraction=0.25, seed=42)
+    compat_sec2_seed = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_pr11",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="test_section2_seed_specimens",
+        allowed_specimen_ids=frozenset(
+            {
+                "hist_bun_1", "hist_bun_2", "hist_bun_3", "hist_bun_4",
+                "hist_bag_1", "hist_bag_2", "hist_bag_3", "hist_bag_4",
+            }
+        ),
+    )
+    merge_and_export_colab_bundle(
+        [seed_raw],
+        seed_zip,
+        benchmark_split_path=seed_split_path,
+        test_fraction=0.25,
+        seed=42,
+        worker_compatibility=compat_sec2_seed,
+    )
     seed_bs = json.loads(seed_split_path.read_text(encoding="utf-8"))
     hist_train_sids = set(seed_bs["train_sample_ids"])
     hist_test_sids = set(seed_bs["test_sample_ids"])
@@ -971,6 +1019,7 @@ def test_section2_reproduces_exact_79_of_109_contamination_and_blocks_it(tmp_pat
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_sec2_seed,
     )
     assert res["benchmark_role"] == BENCHMARK_ROLE_HISTORICAL_REFERENCE
     assert res["independent_evaluation"] is True
@@ -1022,6 +1071,15 @@ def test_section2_unknown_pretrained_membership_fails_closed_no_independent_clai
     sha_before = _file_sha256(prod_model_p)
 
     state_dir = tmp_path / "mystery_state"
+    compat_unk = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_pr11",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="test_unknown_pretrained_specimens",
+        allowed_specimen_ids=frozenset(
+            {"unk_b1", "unk_b2", "unk_b3", "unk_b4", "unk_s1", "unk_s2", "unk_s3", "unk_s4"}
+        ),
+    )
     res = run_continuous_training(
         prod_model_path=prod_model_p,
         state_dir=state_dir,
@@ -1031,6 +1089,7 @@ def test_section2_unknown_pretrained_membership_fails_closed_no_independent_clai
         evolution_log_path=tmp_path / "mystery_models" / "evo.json",
         report_md_path=tmp_path / "mystery_models" / "REPORT.md",
         prefer_torch=False,
+        worker_compatibility=compat_unk,
     )
     assert res["independent_evaluation"] is False
     assert res["evaluation_independence_status"] == "unverified_unknown_pretrained_training_membership"
@@ -1101,7 +1160,25 @@ def test_section2_historical_reference_vs_prospective_physical_benchmark(tmp_pat
         seed_base=200,
     )
     hist_zip = tmp_path / "hist_seed.zip"
-    merge_and_export_colab_bundle([hist_raw], hist_zip, test_fraction=0.33, seed=42)
+    compat_prosp = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_pr11",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="test_prospective_physical_specimens",
+        allowed_specimen_ids=frozenset(
+            {
+                "h_b1", "h_b2", "h_b3", "h_s1", "h_s2", "h_s3",
+                "prosp_worker_b1", "prosp_worker_b2", "prosp_worker_s1", "prosp_worker_s2",
+            }
+        ),
+    )
+    merge_and_export_colab_bundle(
+        [hist_raw],
+        hist_zip,
+        test_fraction=0.33,
+        seed=42,
+        worker_compatibility=compat_prosp,
+    )
 
     # 2a. With ONLY historical specimens, prospective_physical fails closed (0 benchmark eps!)
     r_empty = run_continuous_training(
@@ -1114,6 +1191,7 @@ def test_section2_historical_reference_vs_prospective_physical_benchmark(tmp_pat
         report_md_path=tmp_path / "pm" / "REPORT.md",
         benchmark_role=BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL,
         prefer_torch=False,
+        worker_compatibility=compat_prosp,
     )
     assert r_empty["promoted"] is False
     assert r_empty["decision_code"] == "HELD_INSUFFICIENT_DATA"
@@ -1148,6 +1226,7 @@ def test_section2_historical_reference_vs_prospective_physical_benchmark(tmp_pat
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_prosp,
     )
     assert r_prosp["benchmark_role"] == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
     assert r_prosp["test_episodes"] >= 4
@@ -1261,7 +1340,29 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
     )
     seed_zip = tmp_path / "rc1_seed.zip"
     seed_split_path = tmp_path / "rc1_seed_split.json"
-    merge_and_export_colab_bundle([seed_raw], seed_zip, benchmark_split_path=seed_split_path, test_fraction=0.25, seed=42)
+    compat_rc1 = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_pr11",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="test_rc1_finding2_specimens",
+        allowed_specimen_ids=frozenset(
+            {
+                "rc1_hb1", "rc1_hb2", "rc1_hb3", "rc1_hb4",
+                "rc1_hs1", "rc1_hs2", "rc1_hs3", "rc1_hs4",
+                "rc1_new_b1", "rc1_new_s1",
+                "prosp_r1_b1", "prosp_r1_b2", "prosp_r1_s1", "prosp_r1_s2",
+                "prosp_r2_b1", "prosp_r2_s1",
+            }
+        ),
+    )
+    merge_and_export_colab_bundle(
+        [seed_raw],
+        seed_zip,
+        benchmark_split_path=seed_split_path,
+        test_fraction=0.25,
+        seed=42,
+        worker_compatibility=compat_rc1,
+    )
     seed_bs = json.loads(seed_split_path.read_text(encoding="utf-8"))
     hist_train_sids = set(seed_bs["train_sample_ids"])
     hist_test_sids = set(seed_bs["test_sample_ids"])
@@ -1300,6 +1401,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_rc1,
     )
     assert r1["independent_evaluation"] is True
     assert (hist_state / "historical_seed_benchmark_split.json").exists()
@@ -1328,6 +1430,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_rc1,
     )
     assert r2["independent_evaluation"] is True
     assert r2["evaluation_independence_status"] == "verified_historical_reference_excluding_pretrained_train"
@@ -1363,6 +1466,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_rc1,
     )
     assert rp1["benchmark_role"] == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
     prot_p1 = json.loads((prosp_state / "protected_benchmark_split.json").read_text(encoding="utf-8"))
@@ -1394,6 +1498,7 @@ def test_rc1_finding2_run2_preserves_historical_seed_membership_and_prospective_
         min_eval_specimens=2,
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_rc1,
     )
     assert rp2["benchmark_role"] == BENCHMARK_ROLE_PROSPECTIVE_PHYSICAL
     assert rp2["leakage_audit"]["pretrained_contamination_check"]["contaminated_episodes"] == 0

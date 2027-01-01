@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timedelta, timezone
-import functools
 import hashlib
 import json
 from pathlib import Path
@@ -22,7 +21,7 @@ from paxini_grip.clp_evaluator import (
     MechanicalFeatureBaseline,
     _sha256_file,
     load_prospective_manifest,
-    select_eligible_train_episodes as _select_eligible_train_episodes,
+    select_eligible_train_episodes,
 )
 from paxini_grip.clp_production import (
     DECISION_HISTORICAL_NOT_PROSPECTIVE,
@@ -38,7 +37,7 @@ from paxini_grip.clp_production import (
     mark_result_consumed,
     read_studio_heartbeat,
     resolve_hf_archive_paths,
-    run_production_clp_tick as _run_production_clp_tick,
+    run_production_clp_tick,
     sanitize_public_dispatch_job,
     scope_inbox_archives,
     validate_git_dispatch_tree,
@@ -83,35 +82,13 @@ from scripts.clp_staging_fixture import (
     synthesize_tactile_episode,
 )
 from scripts.clp_studio_worker import (
-    GitDispatchBridge as _GitDispatchBridge,
+    GitDispatchBridge,
     LocalBridge,
     build_studio_heartbeat_payload,
     ensure_verified_archive,
     main as clp_studio_worker_main,
     resolve_studio_instance_work_dirs,
-    run_studio_worker_poll as _run_studio_worker_poll,
-)
-
-# Existing CLP wiring tests exercise post-confirmation admission, dispatch, and Studio polling;
-# fail-closed default quarantine is verified in tests/test_pr42_pipeline_integration_fixes.py.
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_clp_production_wiring",
-    allow_all_in_scope=True,
-)
-select_eligible_train_episodes = functools.partial(
-    _select_eligible_train_episodes, worker_compatibility=_TEST_WORKER_COMPAT
-)
-run_production_clp_tick = functools.partial(
-    _run_production_clp_tick, worker_compatibility=_TEST_WORKER_COMPAT
-)
-GitDispatchBridge = functools.partial(
-    _GitDispatchBridge, worker_compatibility=_TEST_WORKER_COMPAT
-)
-run_studio_worker_poll = functools.partial(
-    _run_studio_worker_poll, worker_compatibility=_TEST_WORKER_COMPAT
+    run_studio_worker_poll,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -450,6 +427,14 @@ def test_full_production_chain_post_cutoff_admission_dispatch_studio_fallback_an
     bridge.push_heartbeat(build_studio_heartbeat_payload(mps_probe, worker_host="mac-studio-test"))
 
     # Step B: Lightsail Tick 1 -> scopes legacy + admits post-cutoff + triggers + writes outbox job.json
+    compat_chain = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_clp_wiring",
+        confirmed_at_utc="2027-01-02T00:00:00+00:00",
+        verification_evidence="test_full_production_chain",
+        allowed_shift_ids=frozenset({"shift_prospective_01"}),
+        allowed_source_archives=frozenset({"shift_prospective_01.zip", "shifts/2027-01-02/shift_prospective_01.zip"}),
+    )
     tick1 = run_production_clp_tick(
         state_dir=state_dir,
         shifts_dir=inbox,
@@ -458,6 +443,7 @@ def test_full_production_chain_post_cutoff_admission_dispatch_studio_fallback_an
         staging=False,
         dispatch_mode="outbox",
         trigger_config=TriggerConfig(min_new_specimens=30, min_classes=6, min_domains=2, min_dev_val_specimens=6),
+        worker_compatibility=compat_chain,
     )
 
     assert tick1["status"] == "ok"
@@ -514,7 +500,9 @@ def test_full_production_chain_post_cutoff_admission_dispatch_studio_fallback_an
         assert compute_target == ComputeTarget.MAC_STUDIO_MPS.value
         loaded = load_prospective_manifest(manifest_path, shifts_dirs=[shifts_dir])
         train_bread, _neg, _audit = select_eligible_train_episodes(
-            loaded["episodes"], forbidden_sha256s=loaded.get("forbidden_holdout_sha256s")
+            loaded["episodes"],
+            forbidden_sha256s=loaded.get("forbidden_holdout_sha256s"),
+            worker_compatibility=compat_chain,
         )
         model = MechanicalFeatureBaseline.fit_from_episodes(train_bread, class_names=CANONICAL_6_CLASSES)
         model.save(out_npz)
@@ -535,6 +523,7 @@ def test_full_production_chain_post_cutoff_admission_dispatch_studio_fallback_an
         max_threads=4,
         compute_probe=mps_probe,
         local_trainer=_fast_mps_candidate_trainer,
+        worker_compatibility=compat_chain,
     )
     assert poll_res["status"] == "completed"
     assert poll_res["processed_run_id"] == run_id
@@ -551,6 +540,7 @@ def test_full_production_chain_post_cutoff_admission_dispatch_studio_fallback_an
         gen5_path=REPO_ROOT / GEN5_DEFAULT_MODEL_PATH,
         compare_round2_refs=True,
         n_bootstrap=50,
+        worker_compatibility=compat_chain,
     )
 
     assert tick2["status"] == "ok"
@@ -590,6 +580,7 @@ def test_full_production_chain_post_cutoff_admission_dispatch_studio_fallback_an
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_chain,
     )
     assert tick3["ingested_results"] == []
     assert tick3["enqueued_run_id"] is None
@@ -613,6 +604,14 @@ def test_fallback_routing_and_waiting_for_gpu_escalation_when_both_unavailable(t
     )
 
     # Case 1: No Studio heartbeat + Colab unavailable -> WAITING_FOR_GPU + escalation_required=True
+    compat_fb = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_clp_wiring",
+        confirmed_at_utc="2027-01-02T00:00:00+00:00",
+        verification_evidence="test_fallback_routing",
+        allowed_shift_ids=frozenset({"shift_01"}),
+        allowed_source_archives=frozenset({"shift_01.zip", "shifts/2027-01-02/shift_01.zip"}),
+    )
     tick_no_hb = run_production_clp_tick(
         state_dir=state_dir,
         shifts_dir=inbox,
@@ -620,6 +619,7 @@ def test_fallback_routing_and_waiting_for_gpu_escalation_when_both_unavailable(t
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_fb,
     )
     assert tick_no_hb["routing"]["selected_target"] == ComputeTarget.NONE.value
     assert tick_no_hb["routing"]["job_state_hint"] == JobState.WAITING_FOR_GPU.value
@@ -684,6 +684,7 @@ def test_fallback_routing_and_waiting_for_gpu_escalation_when_both_unavailable(t
         compute_probe=colab_and_mps_probe,
         colab_runner=_failing_colab,
         local_trainer=_stub_mps_trainer,
+        worker_compatibility=compat_fb,
     )
     assert poll_fb["status"] == "completed"
     assert poll_fb["compute_target"] == ComputeTarget.MAC_STUDIO_MPS.value
@@ -698,6 +699,7 @@ def test_fallback_routing_and_waiting_for_gpu_escalation_when_both_unavailable(t
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_fb,
     )
     run_id_2 = tick_wait["enqueued_run_id"]
     unavailable_probe = ComputeProbeResult(
@@ -713,6 +715,7 @@ def test_fallback_routing_and_waiting_for_gpu_escalation_when_both_unavailable(t
         bridge=LocalBridge(state_dir_2),
         work_dir=tmp_path / "studio_work_2",
         compute_probe=unavailable_probe,
+        worker_compatibility=compat_fb,
     )
     assert poll_wait["status"] == "waiting_for_gpu"
     assert poll_wait["processed_run_id"] == run_id_2
@@ -1096,6 +1099,14 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
     assert "production/studio_worker.json" in sync0["installed_heartbeats"]
 
     # Step 3: Lightsail Tick 1 admits shift from FLAT inbox, enqueues job, writes local outbox job.json
+    compat_git = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_clp_wiring",
+        confirmed_at_utc="2027-01-02T00:00:00+00:00",
+        verification_evidence="test_g6_git_control_plane_e2e",
+        allowed_shift_ids=frozenset({"shift_git_e2e"}),
+        allowed_source_archives=frozenset({"shift_git_e2e.zip", flat_rel_shift, dated_hf_rel_shift}),
+    )
     tick1 = run_production_clp_tick(
         state_dir=lightsail_state,
         shifts_dir=lightsail_inbox,
@@ -1104,6 +1115,7 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
         staging=False,
         dispatch_mode="outbox",
         trigger_config=TriggerConfig(min_new_specimens=30, min_classes=6, min_domains=2, min_dev_val_specimens=6),
+        worker_compatibility=compat_git,
     )
     run_id = tick1["enqueued_run_id"]
     assert run_id is not None
@@ -1165,7 +1177,9 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
         assert train_dev_val_fingerprint
         loaded = load_prospective_manifest(manifest_path, shifts_dirs=[shifts_dir])
         train_bread, _neg, _audit = select_eligible_train_episodes(
-            loaded["episodes"], forbidden_sha256s=loaded.get("forbidden_holdout_sha256s")
+            loaded["episodes"],
+            forbidden_sha256s=loaded.get("forbidden_holdout_sha256s"),
+            worker_compatibility=compat_git,
         )
         # Verify zero LOCKED_FINAL_EVALUATION specimens ever entered Studio's local working manifest
         all_parts = {str(ep.get("partition") or "") for ep in loaded["episodes"]}
@@ -1192,6 +1206,7 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
         gen5_path=REPO_ROOT / GEN5_DEFAULT_MODEL_PATH,
         compare_round2_refs=True,
         n_bootstrap=30,
+        worker_compatibility=compat_git,
     )
     assert poll["status"] == "completed"
     assert poll["processed_run_id"] == run_id
@@ -1248,6 +1263,7 @@ def test_g6_git_control_plane_e2e_public_repo_safety_and_reference_hf_transfer(t
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_git,
     )
     assert len(tick2["ingested_results"]) == 1
     assert tick2["ingested_results"][0]["action"] == "completed_and_evaluated"
@@ -1285,6 +1301,14 @@ def test_g6_result_ingestion_idempotent_no_retry_burn_and_stale_running_recovers
         ),
     )
 
+    compat_idem = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_clp_wiring",
+        confirmed_at_utc="2027-01-02T00:00:00+00:00",
+        verification_evidence="test_g6_result_ingestion_idempotent",
+        allowed_shift_ids=frozenset({"shift_idem"}),
+        allowed_source_archives=frozenset({"shift_idem.zip", "shifts/2027-01-02/shift_idem.zip"}),
+    )
     t1 = run_production_clp_tick(
         state_dir=state_dir,
         shifts_dir=inbox,
@@ -1292,6 +1316,7 @@ def test_g6_result_ingestion_idempotent_no_retry_burn_and_stale_running_recovers
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_idem,
     )
     run_id = t1["enqueued_run_id"]
     assert run_id is not None
@@ -1317,6 +1342,7 @@ def test_g6_result_ingestion_idempotent_no_retry_burn_and_stale_running_recovers
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_idem,
     )
     assert len(t2["ingested_results"]) == 1
     assert res_path.with_name(RESULT_CONSUMED_MARKER).exists()
@@ -1332,6 +1358,7 @@ def test_g6_result_ingestion_idempotent_no_retry_burn_and_stale_running_recovers
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_idem,
     )
     assert t3["ingested_results"] == []
     assert q.get_job(run_id).retry_count == 1
@@ -1358,6 +1385,7 @@ def test_g6_result_ingestion_idempotent_no_retry_burn_and_stale_running_recovers
         staging=False,
         dispatch_mode="outbox",
         stale_timeout_s=1800.0,
+        worker_compatibility=compat_idem,
     )
     assert run_id in t4["recovered_run_ids"]
     # Next tick with same RUNNING result.json does NOT re-ingest or re-enter RUNNING
@@ -1369,6 +1397,7 @@ def test_g6_result_ingestion_idempotent_no_retry_burn_and_stale_running_recovers
         staging=False,
         dispatch_mode="outbox",
         stale_timeout_s=1800.0,
+        worker_compatibility=compat_idem,
     )
     assert t5["ingested_results"] == []
     assert q.get_job(run_id).state != JobState.RUNNING.value
@@ -1483,6 +1512,21 @@ def test_g6_frozen_job_manifest_binding_and_content_stable_snapshot(tmp_path):
         ),
     )
 
+    compat_frozen = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_clp_wiring",
+        confirmed_at_utc="2027-01-02T00:00:00+00:00",
+        verification_evidence="test_g6_frozen_job_manifest_binding",
+        allowed_shift_ids=frozenset({"shift_a", "shift_b"}),
+        allowed_source_archives=frozenset(
+            {
+                "shift_a.zip",
+                "shift_b.zip",
+                "shifts/2027-01-02/shift_a.zip",
+                "shifts/2027-01-03/shift_b.zip",
+            }
+        ),
+    )
     t1 = run_production_clp_tick(
         state_dir=state_dir,
         shifts_dir=inbox,
@@ -1490,6 +1534,7 @@ def test_g6_frozen_job_manifest_binding_and_content_stable_snapshot(tmp_path):
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_frozen,
     )
     run_id_1 = t1["enqueued_run_id"]
     assert run_id_1 is not None
@@ -1505,6 +1550,7 @@ def test_g6_frozen_job_manifest_binding_and_content_stable_snapshot(tmp_path):
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         staging=False,
         dispatch_mode="outbox",
+        worker_compatibility=compat_frozen,
     )
     assert t2["admission"]["manifest_sha256"] == man_sha_1
     assert t2["admission"]["manifest_path"] == man_path_1
@@ -1525,6 +1571,7 @@ def test_g6_frozen_job_manifest_binding_and_content_stable_snapshot(tmp_path):
         staging=False,
         dispatch_mode="outbox",
         trigger_config=TriggerConfig(min_new_specimens=999),
+        worker_compatibility=compat_frozen,
     )
     assert t3["admission"]["manifest_sha256"] != man_sha_1
     job1_bundle = json.loads((state_dir / "dispatch" / "outbox" / run_id_1 / "job.json").read_text())
@@ -1961,6 +2008,13 @@ def test_g6_r2_git_mode_head_of_line_terminal_state_and_bounded_retries_no_commi
         return sum(1 for line in log_lines if "run_01_fail_train" in line and ("FAILED_RETRYABLE" in line or "REJECTED" in line))
 
     # Poll 1: run_01_fail_train fails training -> MUST NOT block run_02_good_train!
+    compat_hol = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_clp_wiring",
+        confirmed_at_utc="2027-01-02T00:00:00+00:00",
+        verification_evidence="test_g6_r2_git_mode_hol",
+        allowed_source_archives=frozenset({"hol_shift.zip", "shifts/hol_shift.zip", "shifts/2027-01-02/hol_shift.zip"}),
+    )
     p1 = run_studio_worker_poll(
         bridge=bridge,
         work_dir=st_work,
@@ -1968,6 +2022,7 @@ def test_g6_r2_git_mode_head_of_line_terminal_state_and_bounded_retries_no_commi
         compute_probe=mps_probe,
         local_trainer=_selective_trainer,
         eval_runner=_stub_eval,
+        worker_compatibility=compat_hol,
     )
     assert p1["status"] == "completed"
     assert p1["processed_run_id"] == "run_02_good_train"
@@ -1982,6 +2037,7 @@ def test_g6_r2_git_mode_head_of_line_terminal_state_and_bounded_retries_no_commi
         compute_probe=mps_probe,
         local_trainer=_selective_trainer,
         eval_runner=_stub_eval,
+        worker_compatibility=compat_hol,
     )
     assert p2["status"] == "failed_retryable"
     assert _count_failure_commits() == 1, "Repeated identical failure must NOT push a new failure commit!"
@@ -1994,6 +2050,7 @@ def test_g6_r2_git_mode_head_of_line_terminal_state_and_bounded_retries_no_commi
         compute_probe=mps_probe,
         local_trainer=_selective_trainer,
         eval_runner=_stub_eval,
+        worker_compatibility=compat_hol,
     )
     assert p3["status"] == "rejected"
     assert p3["result"]["status"] == JobState.REJECTED.value
@@ -2008,6 +2065,7 @@ def test_g6_r2_git_mode_head_of_line_terminal_state_and_bounded_retries_no_commi
         compute_probe=mps_probe,
         local_trainer=_selective_trainer,
         eval_runner=_stub_eval,
+        worker_compatibility=compat_hol,
     )
     assert p4["status"] == "idle"
     assert len(train_calls) == calls_before_p4
@@ -2268,13 +2326,20 @@ def test_p0b_staging_historical_guard_active_blocks_non_train_splits(tmp_path: P
         )
 
     reg_dir = tmp_path / "stg_reg"
+    compat_train_only = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_clp_wiring",
+        confirmed_at_utc="2027-01-02T00:00:00+00:00",
+        verification_evidence="test_p0b_staging_guard_train_only",
+        allowed_specimen_ids=frozenset({train_spec}),
+    )
     res = admit_prospective_cohort(
         shifts_dir=shifts,
         hf_revision="staging-guard-check",
         registry_dir=reg_dir,
         historical_splits=DEFAULT_HISTORICAL_SPLITS_PATH,
         is_staging=True,
-        worker_compatibility=_TEST_WORKER_COMPAT,
+        worker_compatibility=compat_train_only,
     )
     assert res.manifest["historical_guard"]["historical_guard_active"] is True
     assert res.manifest["historical_guard"]["historical_guard_mode"] == HISTORICAL_GUARD_MODE_STAGING_TRAIN_ONLY
@@ -2526,7 +2591,7 @@ def test_p0b_bare_repo_git_e2e_hf_historical_train_repack(tmp_path: Path, monkey
     # Point canonical splits check in this isolated offline test to synth_splits
     import paxini_grip.clp_production as _clp_prod
     import paxini_grip.prospective_admission as _prosp
-    import paxini_grip.worker_compatibility as _wcompat
+    import paxini_grip.worker_compatibility as _wc
     import scripts.clp_staging_prepare as _stg_prep
     import scripts.clp_studio_worker as _studio_w
 
@@ -2540,19 +2605,20 @@ def test_p0b_bare_repo_git_e2e_hf_historical_train_repack(tmp_path: Path, monkey
         idx = orig_loader(path, require_canonical=False)
         return _dc_replace(idx, matches_canonical_sha256=True, matches_expected_counts=True)
 
-    synth_train_raw = frozenset(r["raw_tactile_sha256"].lower() for r in train_rows)
-    synth_train_act = frozenset(r["active_contact_tactile_sha256"].lower() for r in train_rows)
-    monkeypatch.setattr(
-        _wcompat,
-        "load_canonical_historical_train_hashes",
-        lambda *_a, **_kw: (synth_train_raw, synth_train_act),
-    )
+    synth_train_raw_shas = frozenset(r["raw_tactile_sha256"] for r in train_rows)
+    synth_train_act_shas = frozenset(r["active_contact_tactile_sha256"] for r in train_rows)
+
     monkeypatch.setattr(_prosp, "load_historical_split_index", _test_load_hist)
     monkeypatch.setattr(_clp_prod, "load_historical_split_index", _test_load_hist)
     monkeypatch.setattr(_stg_prep, "load_historical_split_index", _test_load_hist)
     monkeypatch.setattr(_studio_w, "load_historical_split_index", _test_load_hist)
     monkeypatch.setattr(_clp_prod, "DEFAULT_HISTORICAL_SPLITS_PATH", synth_splits)
     monkeypatch.setattr(_studio_w, "DEFAULT_HISTORICAL_SPLITS_PATH", synth_splits)
+    monkeypatch.setattr(
+        _wc,
+        "load_canonical_historical_train_hashes",
+        lambda *_a, **_kw: (synth_train_raw_shas, synth_train_act_shas),
+    )
 
     # 2. Prepare staging repack (ONLY TRAIN episodes; 6 independent_val episodes MUST be excluded!)
     staging_root = tmp_path / "clp-staging"

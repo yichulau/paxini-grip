@@ -235,18 +235,37 @@ class WorkerCompatibilityConfirmation:
         return False
 
     def to_audit_dict(self) -> Dict[str, Any]:
+        # Minimise operational/PII metadata in manifests: never emit raw confirmed_by or
+        # private verification_evidence text into shareable manifests; emit a deterministic
+        # audit digest + scope counts instead.
+        digest_payload = json.dumps(
+            {
+                "confirmed": bool(self.confirmed),
+                "confirmed_by": str(self.confirmed_by),
+                "confirmed_at_utc": str(self.confirmed_at_utc),
+                "verification_evidence": str(self.verification_evidence),
+                "allow_all_in_scope": bool(self.allow_all_in_scope),
+                "allowed_raw_tactile_sha256s": sorted(self.allowed_raw_tactile_sha256s),
+                "allowed_batch_ids": sorted(self.allowed_batch_ids),
+                "allowed_session_ids": sorted(self.allowed_session_ids),
+                "allowed_shift_ids": sorted(self.allowed_shift_ids),
+                "allowed_source_archives": sorted(self.allowed_source_archives),
+                "allowed_specimen_ids": sorted(self.allowed_specimen_ids),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
         return {
             "schema": WORKER_COMPATIBILITY_CONFIRMATION_SCHEMA,
             "confirmed": bool(self.confirmed),
-            "confirmed_by": str(self.confirmed_by),
             "confirmed_at_utc": str(self.confirmed_at_utc),
-            "verification_evidence": str(self.verification_evidence),
+            "confirmation_digest_sha256": hashlib.sha256(digest_payload).hexdigest(),
             "allow_all_in_scope": bool(self.allow_all_in_scope),
             "allowed_raw_tactile_sha256s_count": len(self.allowed_raw_tactile_sha256s),
-            "allowed_batch_ids": sorted(self.allowed_batch_ids),
-            "allowed_session_ids": sorted(self.allowed_session_ids),
-            "allowed_shift_ids": sorted(self.allowed_shift_ids),
-            "allowed_source_archives": sorted(self.allowed_source_archives),
+            "allowed_batch_ids_count": len(self.allowed_batch_ids),
+            "allowed_session_ids_count": len(self.allowed_session_ids),
+            "allowed_shift_ids_count": len(self.allowed_shift_ids),
+            "allowed_source_archives_count": len(self.allowed_source_archives),
             "allowed_specimen_ids_count": len(self.allowed_specimen_ids),
         }
 
@@ -291,10 +310,13 @@ def load_worker_compatibility_confirmation(path: Union[Path, str]) -> WorkerComp
 
 
 def _is_modern_worker_record(record: Mapping[str, Any]) -> bool:
-    """Return True when metadata carries v2 worker-collection or preassigned-schedule markers."""
+    """Return True when metadata carries modern worker-collection or preassigned-schedule markers.
+
+    Note: ``schema == 'paxini_worker_collection_v2'`` is intentionally NOT checked here because
+    ``upgrade_legacy_record`` stamps that schema onto trusted legacy v1 records as well; caller-side
+    out-of-band ``trust_legacy_historical=True`` is strictly required for any legacy exemption.
+    """
     if isinstance(record.get("worker_collection_record"), Mapping):
-        return True
-    if str(record.get("schema") or "").strip() == "paxini_worker_collection_v2":
         return True
     if record.get("collection_quality_schema_version") not in (None, ""):
         return True
@@ -313,17 +335,22 @@ def evaluate_prospective_worker_compatibility(
     shift_id: Optional[str] = None,
     trust_legacy_historical: bool = False,
     allow_staging_synthetic_fixture: bool = False,
+    hashes_verified_from_content: bool = False,
     extra_authorised_historical_train_raw_shas: Optional[Iterable[str]] = None,
     confirmation: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Tuple[bool, str]:
     """Fail-closed compatibility check for prospective worker recordings.
 
     Returns ``(True, reason)`` ONLY for:
-      1. Explicitly declared legacy historical v1 archives (``trust_legacy_historical=True``
-         and NOT carrying v2 worker-collection or preassigned-schedule markers).
-      2. Staging-only ``synthetic_fixture`` records when ``allow_staging_synthetic_fixture=True``.
+      1. Explicitly declared legacy historical v1 archives (caller-supplied
+         ``trust_legacy_historical=True`` and NOT carrying modern worker-collection or
+         preassigned-schedule markers).
+      2. Staging-only ``synthetic_fixture`` records when ``allow_staging_synthetic_fixture=True``
+         (NEVER enabled for production training).
       3. Previously authorised canonical historical TRAIN recordings (verified against
-         ``partition_6class_conservative_f5e872b4.json`` ``splits["train"]`` SHA-256).
+         ``partition_6class_conservative_f5e872b4.json`` ``splits["train"]`` SHA-256) ONLY
+         when ``hashes_verified_from_content=True`` (recomputed from actual ``.npz`` content
+         so tampered metadata borrowing a public TRAIN hash cannot bypass the guard).
       4. Prospective worker recordings covered by an explicit, valid out-of-band
          :class:`WorkerCompatibilityConfirmation`.
 
@@ -371,12 +398,13 @@ def evaluate_prospective_worker_compatibility(
         or ""
     ).strip().lower()
 
-    canon_train_raw, canon_train_act = load_canonical_historical_train_hashes()
-    extra_train_raw = _norm_set(extra_authorised_historical_train_raw_shas)
-    if (eff_raw_sha and (eff_raw_sha in canon_train_raw or eff_raw_sha in extra_train_raw)) or (
-        eff_act_sha and eff_act_sha in canon_train_act
-    ):
-        return True, "authorised_historical_train"
+    if hashes_verified_from_content:
+        canon_train_raw, canon_train_act = load_canonical_historical_train_hashes()
+        extra_train_raw = _norm_set(extra_authorised_historical_train_raw_shas)
+        if (eff_raw_sha and (eff_raw_sha in canon_train_raw or eff_raw_sha in extra_train_raw)) or (
+            eff_act_sha and eff_act_sha in canon_train_act
+        ):
+            return True, "authorised_historical_train"
 
     if confirmation is not None and confirmation.covers_record(
         record,

@@ -89,7 +89,10 @@ from paxini_grip.worker_compatibility import (
     WorkerCompatibilityConfirmation,
     evaluate_prospective_worker_compatibility,
 )
-from paxini_grip.episode_qc import compute_raw_tactile_sha256
+from paxini_grip.episode_qc import (
+    compute_active_contact_tactile_sha256,
+    compute_raw_tactile_sha256,
+)
 from paxini_grip.clp_queue import (
     ComputeProbeResult,
     ComputeRoutingDecision,
@@ -479,27 +482,54 @@ def build_local_working_manifest_from_archives(
                     if alt in names:
                         npz_member = alt
 
-                raw_sha = str(
+                claimed_raw_sha = str(
                     meta.get("raw_tactile_sha256")
                     or meta.get("content_sha256")
                     or man_row.get("raw_tactile_sha256")
                     or ""
                 ).strip().lower()
-                if not raw_sha and npz_member in names:
+                claimed_act_sha = str(meta.get("active_contact_tactile_sha256") or "").strip().lower()
+                computed_raw_sha = ""
+                computed_act_sha = ""
+                if npz_member in names:
                     import io as _io
 
-                    with np.load(_io.BytesIO(zf.read(npz_member)), allow_pickle=False) as d_npz:
-                        if "tactile_taxels" in d_npz.files and "resultant_wrench" in d_npz.files:
-                            raw_sha = compute_raw_tactile_sha256(
-                                d_npz["tactile_taxels"], d_npz["resultant_wrench"]
-                            ).lower()
-                act_sha = str(meta.get("active_contact_tactile_sha256") or "").strip().lower()
-                if (raw_sha and raw_sha in forb_hist_raw_shas) or (act_sha and act_sha in forb_hist_act_shas):
+                    try:
+                        with np.load(_io.BytesIO(zf.read(npz_member)), allow_pickle=False) as d_npz:
+                            if "tactile_taxels" in d_npz.files and "resultant_wrench" in d_npz.files:
+                                tax_arr = d_npz["tactile_taxels"]
+                                wr_arr = d_npz["resultant_wrench"]
+                                computed_raw_sha = compute_raw_tactile_sha256(tax_arr, wr_arr).lower()
+                                computed_act_sha = compute_active_contact_tactile_sha256(tax_arr, wr_arr).lower()
+                    except Exception as exc:
+                        raise ValueError(
+                            f"Refusing archive {rel_arch!r}: episode {ep_id!r} unreadable .npz member "
+                            f"{npz_member!r}: {exc}"
+                        ) from exc
+                if claimed_raw_sha and computed_raw_sha and claimed_raw_sha != computed_raw_sha:
+                    raise ValueError(
+                        f"Refusing archive {rel_arch!r}: episode {ep_id!r} raw_tactile_sha256 mismatch "
+                        f"(claimed={claimed_raw_sha[:16]}!=computed={computed_raw_sha[:16]})"
+                    )
+                hashes_verified = bool(computed_raw_sha)
+                raw_sha = computed_raw_sha or claimed_raw_sha
+                act_sha = computed_act_sha or claimed_act_sha
+                if (
+                    (raw_sha and raw_sha in forb_hist_raw_shas)
+                    or (claimed_raw_sha and claimed_raw_sha in forb_hist_raw_shas)
+                    or (act_sha and act_sha in forb_hist_act_shas)
+                    or (claimed_act_sha and claimed_act_sha in forb_hist_act_shas)
+                ):
                     raise ValueError(
                         f"Refusing archive {rel_arch!r}: episode {ep_id!r} matches forbidden historical "
                         "non-train (independent_val/untouched_final_holdout/embargo/quarantine) content hash"
                     )
                 if is_staging_repack:
+                    if not hashes_verified:
+                        raise ValueError(
+                            f"Refusing archive {rel_arch!r}: staging repack episode {ep_id!r} "
+                            "missing verifiable .npz tactile content"
+                        )
                     if whitelist_shas is not None and raw_sha not in whitelist_shas:
                         continue
                     if canon_train_raw_shas and raw_sha not in canon_train_raw_shas:
@@ -514,6 +544,7 @@ def build_local_working_manifest_from_archives(
                     source_archive=rel_arch,
                     trust_legacy_historical=False,
                     allow_staging_synthetic_fixture=bool(job_doc.get("staging", False)),
+                    hashes_verified_from_content=hashes_verified,
                     extra_authorised_historical_train_raw_shas=(canon_train_raw_shas if is_staging_repack else None),
                     confirmation=worker_compatibility,
                 )
@@ -674,7 +705,13 @@ class LocalBridge:
             pending.append(run_id)
         return pending
 
-    def pull_job_bundle(self, run_id: str, local_job_dir: Path) -> Tuple[Dict[str, Any], Path, Path]:
+    def pull_job_bundle(
+        self,
+        run_id: str,
+        local_job_dir: Path,
+        *,
+        worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
+    ) -> Tuple[Dict[str, Any], Path, Path]:
         local_job_dir.mkdir(parents=True, exist_ok=True)
         src_job = self.outbox_dir / run_id / "job.json"
         dst_job = local_job_dir / "job.json"
@@ -895,7 +932,13 @@ class GitDispatchBridge:
             pending.append(run_id)
         return pending
 
-    def pull_job_bundle(self, run_id: str, local_job_dir: Path) -> Tuple[Dict[str, Any], Path, Path]:
+    def pull_job_bundle(
+        self,
+        run_id: str,
+        local_job_dir: Path,
+        *,
+        worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
+    ) -> Tuple[Dict[str, Any], Path, Path]:
         self._sync_clone()
         local_job_dir.mkdir(parents=True, exist_ok=True)
         src_job = self.clone_dir / self.instance / "outbox" / run_id / "job.json"
@@ -989,11 +1032,12 @@ class GitDispatchBridge:
             )
 
         # Build Studio-local working manifest strictly from verified archives + train/dev_val IDs
+        eff_compat = worker_compatibility if worker_compatibility is not None else self.worker_compatibility
         local_manifest = build_local_working_manifest_from_archives(
             job_doc=job_doc,
             local_shifts_dir=local_shifts_dir,
             out_manifest_path=local_job_dir / "_local_work_manifest.json",
-            worker_compatibility=self.worker_compatibility,
+            worker_compatibility=eff_compat,
         )
         return dict(job_doc), local_manifest, local_shifts_dir
 
@@ -1104,7 +1148,13 @@ class SSHLightsailBridge:
         parsed = json.loads(proc.stdout.strip() or "[]")
         return [str(r) for r in parsed]
 
-    def pull_job_bundle(self, run_id: str, local_job_dir: Path) -> Tuple[Dict[str, Any], Path, Path]:
+    def pull_job_bundle(
+        self,
+        run_id: str,
+        local_job_dir: Path,
+        *,
+        worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
+    ) -> Tuple[Dict[str, Any], Path, Path]:
         local_job_dir.mkdir(parents=True, exist_ok=True)
         remote_job = f"{self.remote_state_dir}/dispatch/outbox/{run_id}/job.json"
         local_job = local_job_dir / "job.json"
@@ -1888,7 +1938,18 @@ def run_studio_worker_poll(
                 prior_failures = int((failure_ledger.get(run_id) or {}).get("failure_count", 0))
 
                 try:
-                    job_doc, local_manifest, local_shifts = bridge.pull_job_bundle(run_id, job_dir)
+                    eff_pull_compat = (
+                        worker_compatibility
+                        if worker_compatibility is not None
+                        else getattr(bridge, "worker_compatibility", None)
+                    )
+                    pull_sig = inspect.signature(bridge.pull_job_bundle)
+                    if "worker_compatibility" in pull_sig.parameters:
+                        job_doc, local_manifest, local_shifts = bridge.pull_job_bundle(
+                            run_id, job_dir, worker_compatibility=eff_pull_compat
+                        )
+                    else:
+                        job_doc, local_manifest, local_shifts = bridge.pull_job_bundle(run_id, job_dir)
                 except Exception as pull_exc:
                     err_msg = f"pull_failed:{type(pull_exc).__name__}:{pull_exc}"
                     is_non_retryable = isinstance(pull_exc, HFArchiveResolutionError) and (

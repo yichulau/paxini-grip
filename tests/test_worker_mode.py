@@ -931,18 +931,16 @@ def test_worker_shift_roundtrip_pack_unpack_merge_excludes_undone_and_preserves_
     merged_zip = tmp_path / "merged_worker.zip"
     from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 
-    _test_compat = WorkerCompatibilityConfirmation(
+    shift_compat = WorkerCompatibilityConfirmation(
         confirmed=True,
         confirmed_by="unit_test_reviewer",
         confirmed_at_utc="2027-01-01T00:00:00+00:00",
         verification_evidence="unit_test_worker_shift_roundtrip",
-        allow_all_in_scope=True,
+        allowed_specimen_ids=frozenset(
+            {"B20261225-01-S0001", "B20261225-01-S0002", "B20261225-01-S0003"}
+        ),
     )
-    merge_res = merge_and_export_colab_bundle(
-        unpacked,
-        merged_zip,
-        worker_compatibility=_test_compat,
-    )
+    merge_res = merge_and_export_colab_bundle(unpacked, merged_zip, worker_compatibility=shift_compat)
     assert merge_res["total_episodes"] == 2
     assert merge_res["skipped_unverified"] == 1
     with zipfile.ZipFile(merged_zip, "r") as zf:
@@ -969,7 +967,14 @@ def test_worker_shift_roundtrip_pack_unpack_merge_excludes_undone_and_preserves_
                      metadata={"object_label": "baguette", "sample_id": "G3", "trust_tier": "GOLD",
                                "ground_truth_status": "undone"})
     guard_zip = tmp_path / "guard_merged.zip"
-    guard_res = merge_and_export_colab_bundle([guard_dir], guard_zip, worker_compatibility=_test_compat)
+    guard_compat = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="unit_test_reviewer",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="unit_test_worker_shift_guard",
+        allowed_specimen_ids=frozenset({"G1", "G2", "G3"}),
+    )
+    guard_res = merge_and_export_colab_bundle([guard_dir], guard_zip, worker_compatibility=guard_compat)
     assert guard_res["total_episodes"] == 1
     assert guard_res["skipped_unverified"] == 2
 

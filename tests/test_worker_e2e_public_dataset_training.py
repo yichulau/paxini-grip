@@ -23,7 +23,6 @@ Covers:
 """
 from __future__ import annotations
 
-import functools
 import hashlib
 import importlib.util
 import json
@@ -57,21 +56,38 @@ from paxini_grip.worker_mode import (
     WorkerDatasetSink,
     sync_worker_pending_shifts,
 )
-from scripts.continuous_train import run_continuous_training as _run_continuous_training
+from scripts.continuous_train import run_continuous_training
 
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_worker_e2e_public_dataset_training",
-    allow_all_in_scope=True,
-)
-run_continuous_training = functools.partial(
-    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REAL_GEN3_MODEL = REPO_ROOT / "models" / "paper_bag_tacnet.npz"
+REAL_GEN3_META = REPO_ROOT / "models" / "paper_bag_tacnet_meta.json"
+EXPECTED_GEN3_SHA256 = "618add74fba2c50bf3be17b289bea259d6224ab5d87760eafa602177df48614b"
+FINGERS = ("Thumb-Tip", "Index-Tip")
 
 
-def _write_test_compat_confirmation(path: Path) -> Path:
+def _scoped_compat(
+    *,
+    batch_ids: Tuple[str, ...] = (),
+    specimen_ids: Tuple[str, ...] = (),
+    evidence: str = "unit_test_worker_e2e",
+) -> WorkerCompatibilityConfirmation:
+    return WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="unit_test_reviewer",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence=evidence,
+        allowed_batch_ids=frozenset(batch_ids),
+        allowed_specimen_ids=frozenset(specimen_ids),
+    )
+
+
+def _write_scoped_compat_json(
+    path: Path,
+    *,
+    batch_ids: Tuple[str, ...] = (),
+    specimen_ids: Tuple[str, ...] = (),
+    evidence: str = "unit_test_worker_e2e",
+) -> Path:
     path.write_text(
         json.dumps(
             {
@@ -79,19 +95,14 @@ def _write_test_compat_confirmation(path: Path) -> Path:
                 "confirmed": True,
                 "confirmed_by": "unit_test_reviewer",
                 "confirmed_at_utc": "2027-01-01T00:00:00+00:00",
-                "verification_evidence": "unit_test_worker_e2e_public_dataset_training",
-                "allow_all_in_scope": True,
+                "verification_evidence": evidence,
+                "allowed_batch_ids": list(batch_ids),
+                "allowed_specimen_ids": list(specimen_ids),
             }
         ),
         encoding="utf-8",
     )
     return path
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-REAL_GEN3_MODEL = REPO_ROOT / "models" / "paper_bag_tacnet.npz"
-REAL_GEN3_META = REPO_ROOT / "models" / "paper_bag_tacnet_meta.json"
-EXPECTED_GEN3_SHA256 = "618add74fba2c50bf3be17b289bea259d6224ab5d87760eafa602177df48614b"
-FINGERS = ("Thumb-Tip", "Index-Tip")
 
 
 def _sha256(path: Path) -> str:
@@ -493,13 +504,15 @@ def test_e2e_worker_sink_public_dataset_lightsail_sync_and_scheduled_task_traini
     trainer_mod = _load_module("deploy/paxini_trainer.py", "deploy_paxini_trainer")
 
     # Simulate first-deployment edge case: legacy trainer_state.json already exists with empty task hash
+    e2e_batches = ("B20261227-FRESH", "B20261227-STALE", "B20261227-UNDO", "B20261227-CORR", "B20261227-REPLAY")
+    e2e_compat = _scoped_compat(batch_ids=e2e_batches, evidence="test_e2e_worker_sink_lightsail")
     sync_state = data_sync_mod.run_data_sync(
         var_dir=var_dir,
         log_dir=log_dir,
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
-        worker_compatibility=_TEST_WORKER_COMPAT,
+        worker_compatibility=e2e_compat,
     )
     assert sync_state["sync_mode"] == "public_hf_synced"
     assert sync_state["hf_status"] == "ok"
@@ -523,7 +536,9 @@ def test_e2e_worker_sink_public_dataset_lightsail_sync_and_scheduled_task_traini
     # 6. Run scheduled trainer (deploy/paxini_trainer.py) -> trains freshness candidate in collection-only mode!
     import sys
 
-    compat_json = _write_test_compat_confirmation(tmp_path / "test_worker_compat.json")
+    compat_json = _write_scoped_compat_json(
+        tmp_path / "e2e_compat.json", batch_ids=e2e_batches, evidence="test_e2e_worker_sink_lightsail"
+    )
     rc = trainer_mod.run_scheduled_trainer(
         repo_dir=REPO_ROOT,
         venv_python=Path(sys.executable),
@@ -652,6 +667,11 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
 
     # Case A: Worker-only dataset against Gen-3 product model -> legacy has 0 eligible episodes,
     # MUST NOT crash; trains BOTH freshness and product_identity candidates in collection-only mode!
+    compat_wo = _scoped_compat(
+        batch_ids=("B-WSB-FRESH", "B-BRI-STALE"),
+        specimen_ids=("leg_bun_1", "leg_bun_2", "leg_bag_1", "leg_bag_2"),
+        evidence="test_worker_only_and_first_deploy",
+    )
     res = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -661,6 +681,7 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
         report_md_path=reports_dir / "FACTORY_REPORT.md",
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_wo,
     )
     assert res["promoted"] is False
     assert res["legacy_skipped_no_eligible"] is True
@@ -712,6 +733,7 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
         report_md_path=reports_dir / "FACTORY_REPORT.md",
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_wo,
     )
     assert r_full["promoted"] is False
     assert _sha256(prod_model) == EXPECTED_GEN3_SHA256
@@ -731,6 +753,7 @@ def test_continuous_train_worker_only_and_first_deployment_legacy_duplicate_runs
         report_md_path=reports_dir / "FACTORY_REPORT.md",
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_wo,
     )
     assert r_first_deploy["skipped_duplicate"] is False
     assert r_first_deploy["legacy_skipped_duplicate"] is True
@@ -794,13 +817,14 @@ def test_first_deployment_lightsail_sync_triggers_tasks_when_legacy_hash_unchang
     staging.create_repo(repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset", private=False)
 
     data_sync_mod = _load_module("deploy/paxini_data_sync.py", "deploy_paxini_data_sync_fd")
+    compat_fd = _scoped_compat(batch_ids=("B-F", "B-S"), evidence="test_first_deploy_sync")
     first_sync = data_sync_mod.run_data_sync(
         var_dir=var_dir,
         log_dir=log_dir,
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
-        worker_compatibility=_TEST_WORKER_COMPAT,
+        worker_compatibility=compat_fd,
     )
 
     # Pre-populate trainer_state.json as if legacy trainer already saw this exact dataset_hash
@@ -823,7 +847,7 @@ def test_first_deployment_lightsail_sync_triggers_tasks_when_legacy_hash_unchang
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
-        worker_compatibility=_TEST_WORKER_COMPAT,
+        worker_compatibility=compat_fd,
     )
     assert second_sync["dataset_changed"] is False
     assert second_sync["retrain_trigger_ready"] is False
@@ -909,13 +933,14 @@ def test_cross_archive_undo_tombstone_and_out_of_order_hash_correction_in_data_s
     staging.create_repo(repo_id=DEFAULT_PUBLIC_DATASET_REPO, repo_type="dataset", private=False)
     data_sync_mod = _load_module("deploy/paxini_data_sync.py", "deploy_paxini_data_sync_ca")
 
+    compat_ca = _scoped_compat(batch_ids=("B-CA-F", "B-CA-S"), evidence="test_cross_archive_undo")
     sync1 = data_sync_mod.run_data_sync(
         var_dir=var_dir,
         log_dir=log_dir,
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
-        worker_compatibility=_TEST_WORKER_COMPAT,
+        worker_compatibility=compat_ca,
     )
     assert sync1["task_data_gates"]["freshness"]["passed"] is True
     assert sync1["task_data_gates"]["freshness"]["unique_specimens_by_class"] == {
@@ -979,7 +1004,7 @@ def test_cross_archive_undo_tombstone_and_out_of_order_hash_correction_in_data_s
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
-        worker_compatibility=_TEST_WORKER_COMPAT,
+        worker_compatibility=compat_ca,
     )
     # Undo tombstoned CA-F-05 across archives & out-of-order correction flipped CA-F-04 to stale!
     assert "CA-F-05" not in sync2["all_specimens"]
@@ -1012,7 +1037,7 @@ def test_cross_archive_undo_tombstone_and_out_of_order_hash_correction_in_data_s
         dataset_repo=DEFAULT_PUBLIC_DATASET_REPO,
         specimen_trigger=100,
         api_client=staging,
-        worker_compatibility=_TEST_WORKER_COMPAT,
+        worker_compatibility=compat_ca,
     )
     assert sync3["task_data_gates"]["freshness"]["unique_specimens_by_class"] == {
         "verified_fresh": 4,
@@ -1094,6 +1119,11 @@ def test_continuous_train_falls_back_to_task_training_when_legacy_has_single_cla
     shutil.copy2(REAL_GEN3_META, prod_model.with_name("paper_bag_tacnet_meta.json"))
     reports_dir = tmp_path / "reports"
 
+    compat_sl = _scoped_compat(
+        batch_ids=("B-F", "B-S"),
+        specimen_ids=("solo_bun_1", "solo_bun_2", "solo_bun_3"),
+        evidence="test_single_class_legacy_fallback",
+    )
     res = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=tmp_path / "state",
@@ -1103,6 +1133,7 @@ def test_continuous_train_falls_back_to_task_training_when_legacy_has_single_cla
         report_md_path=reports_dir / "FACTORY_REPORT.md",
         prefer_torch=False,
         pilot_collection_only=True,
+        worker_compatibility=compat_sl,
     )
     assert res["promoted"] is False
     assert res["legacy_skipped_no_eligible"] is True

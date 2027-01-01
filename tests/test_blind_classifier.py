@@ -773,6 +773,7 @@ class TestMergeAndExportColabBundle:
             benchmark_split_path=split_path,
             test_fraction=0.25,
             seed=42,
+            trusted_legacy_base_dirs=[ds1, ds2],
         )
 
         # 8 valid from ds1 + 1 unique valid from ds2 = 9 episodes total
@@ -817,6 +818,7 @@ class TestMergeAndExportColabBundle:
             benchmark_split_path=split_path,
             test_fraction=0.25,
             seed=42,
+            trusted_legacy_base_dirs=[ds1, ds2, ds3],
         )
         assert summary2["total_episodes"] == 11
         assert summary2["correction_count"] == 2
@@ -1317,7 +1319,9 @@ class TestGen4ActiveExploration:
                 confirmed_by="unit_test_reviewer",
                 confirmed_at_utc="2027-01-01T00:00:00+00:00",
                 verification_evidence="unit_test_gen4_matrix",
-                allow_all_in_scope=True,
+                allowed_specimen_ids=frozenset(
+                    {"flaky_croissant_A", "flaky_croissant_B", "fake_foam_A", "fake_foam_B"}
+                ),
             ),
         )
 

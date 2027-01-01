@@ -119,6 +119,8 @@ class TaskLabeledSample:
     record: Mapping[str, Any]
     tensors: EpisodeTensors
     sample_weight: float = 1.0
+    trusted_legacy_historical: bool = False
+    hashes_verified_from_content: bool = False
 
 
 @dataclass
@@ -355,17 +357,21 @@ def train_and_evaluate_task(
     n_dedup_skipped = 0
 
     for s in samples:
+        eff_trust_legacy = bool(trust_legacy_provenance) or bool(s.trusted_legacy_historical)
+        eff_hashes_verified = bool(s.hashes_verified_from_content)
         rec = upgrade_legacy_record(
             s.record,
-            trust_legacy_provenance=trust_legacy_provenance,
+            trust_legacy_provenance=eff_trust_legacy,
             registry=registry,
+            hashes_verified_from_content=eff_hashes_verified,
             worker_compatibility=worker_compatibility,
         )
         elig_map = evaluate_training_eligibility_by_task(
             rec,
             registry=registry,
-            trust_legacy_missing=trust_legacy_provenance,
+            trust_legacy_missing=eff_trust_legacy,
             allow_non_physical=allow_non_physical,
+            hashes_verified_from_content=eff_hashes_verified,
             worker_compatibility=worker_compatibility,
         )
         rec["training_eligibility_by_task"] = elig_map
@@ -703,6 +709,11 @@ def load_task_samples_from_dataset_dirs(
             return False
         return _read_dir_manifest_schema(d) in _LEGACY_V1_ARCHIVE_SCHEMAS
 
+    def _dir_trusts_legacy_for_compat(d: Path) -> bool:
+        # Strictly out-of-band caller-declared legacy base dirs ONLY — NEVER trust a
+        # self-declared manifest.json schema string to bypass prospective worker quarantine!
+        return trusted_resolved is not None and d.resolve() in trusted_resolved
+
     # Pass 1: discover all occurrences and group by canonical raw/active tactile SHA-256
     by_digest: Dict[str, List[Dict[str, Any]]] = {}
     active_to_primary: Dict[str, str] = {}
@@ -715,6 +726,7 @@ def load_task_samples_from_dataset_dirs(
     for d in dirs:
         man_ts, pack_ts = _read_dir_timestamps(d)
         trust_legacy = _dir_trusts_legacy_missing(d)
+        trust_legacy_compat = _dir_trusts_legacy_for_compat(d)
         dir_trust_legacy_map[str(d)] = trust_legacy
         for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
             raw_discovered += 1
@@ -738,6 +750,7 @@ def load_task_samples_from_dataset_dirs(
                 "digest": raw_sha,
                 "active_contact_sha": active_sha,
                 "trust_legacy_missing": trust_legacy,
+                "trust_legacy_compat": trust_legacy_compat,
                 "manifest_updated_at": man_ts,
                 "archive_packed_at": pack_ts,
                 "order_idx": order_idx,
@@ -879,18 +892,21 @@ def load_task_samples_from_dataset_dirs(
                 wcr["provenance"] = wcr_p
             meta["worker_collection_record"] = wcr
 
+        is_trusted_legacy_compat = bool(winner.get("trust_legacy_compat", False))
         try:
             canonical = upgrade_legacy_record(
                 meta,
-                trust_legacy_provenance=bool(winner["trust_legacy_missing"]),
+                trust_legacy_provenance=is_trusted_legacy_compat,
                 registry=registry,
+                hashes_verified_from_content=True,
                 worker_compatibility=worker_compatibility,
             )
             canonical["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
                 canonical,
                 registry=registry,
-                trust_legacy_missing=bool(winner["trust_legacy_missing"]),
+                trust_legacy_missing=is_trusted_legacy_compat,
                 allow_non_physical=bool(allow_non_physical_provenance),
+                hashes_verified_from_content=True,
                 worker_compatibility=worker_compatibility,
             )
         except Exception:
@@ -918,7 +934,15 @@ def load_task_samples_from_dataset_dirs(
         trust_tier = str(meta.get("trust_tier", "GOLD")).strip().upper()
         sample_weight = 2.0 if was_correction else (1.0 if trust_tier == "GOLD" else 0.7)
 
-        samples.append(TaskLabeledSample(record=canonical, tensors=ep, sample_weight=sample_weight))
+        samples.append(
+            TaskLabeledSample(
+                record=canonical,
+                tensors=ep,
+                sample_weight=sample_weight,
+                trusted_legacy_historical=is_trusted_legacy_compat,
+                hashes_verified_from_content=True,
+            )
+        )
         fp_rows.append(
             (
                 digest,

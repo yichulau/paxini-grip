@@ -1,7 +1,6 @@
 """Tests for Private HF Factory Sync, Verified Game Recording & Nightly Continuous Trainer."""
 from __future__ import annotations
 
-import functools
 import json
 from pathlib import Path
 
@@ -13,18 +12,7 @@ from paxini_grip.cli import build_parser
 from paxini_grip.dataset_recorder import VisuoTactileDatasetRecorder
 from paxini_grip.hf_sync import load_hf_repo_config, pack_shift_archive, unpack_shift_archives
 from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
-from scripts.continuous_train import run_continuous_training as _run_continuous_training
-
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_continuous_training",
-    allow_all_in_scope=True,
-)
-run_continuous_training = functools.partial(
-    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
-)
+from scripts.continuous_train import run_continuous_training
 
 
 def _synth_episode(n_fingers: int, stiff: bool, seed: int):
@@ -145,6 +133,15 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
     state_dir = tmp_path / "factory_state"
 
     # Run 1: Initial training (no prod model yet) -> promotes Gen 1 cleanly
+    compat_r1 = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="unit_test_reviewer",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="unit_test_continuous_train_r1",
+        allowed_specimen_ids=frozenset(
+            {"bun_1", "bun_2", "bun_3", "bun_4", "bag_1", "bag_2", "bag_3", "bag_4"}
+        ),
+    )
     r1 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -153,6 +150,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         evolution_log_path=evo_log,
         report_md_path=report_md,
         prefer_torch=False,
+        worker_compatibility=compat_r1,
     )
     assert r1["promoted"] is True
     assert r1["candidate_generation"] == 1
@@ -170,6 +168,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         evolution_log_path=evo_log,
         report_md_path=report_md,
         prefer_torch=False,
+        worker_compatibility=compat_r1,
     )
     assert r_dup["skipped_duplicate"] is True
     assert r_dup["promoted"] is False
@@ -185,6 +184,13 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         seed_base=500,
     )
     pack_shift_archive(s2b, inbox / "shifts" / "shift_2b.zip", worker_id="w2", shift_id="shift_2b")
+    compat_r2 = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="unit_test_reviewer",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="unit_test_continuous_train_r2",
+        allowed_specimen_ids=compat_r1.allowed_specimen_ids | frozenset({"bun_5", "bag_5"}),
+    )
     r2 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -193,6 +199,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         evolution_log_path=evo_log,
         report_md_path=report_md,
         prefer_torch=False,
+        worker_compatibility=compat_r2,
     )
     assert r2["promoted"] is True
     assert r2["candidate_generation"] == 2
@@ -216,6 +223,13 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         seed_base=700,
     )
     pack_shift_archive(s_bad, inbox / "shifts" / "shift_3_poison.zip", worker_id="w_bad", shift_id="shift_3_poison")
+    compat_r3 = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="unit_test_reviewer",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="unit_test_continuous_train_r3",
+        allowed_specimen_ids=compat_r2.allowed_specimen_ids | frozenset({f"bad_{i}" for i in range(1, 9)}),
+    )
     r3 = run_continuous_training(
         prod_model_path=prod_model,
         state_dir=state_dir,
@@ -225,6 +239,7 @@ def test_continuous_train_promotes_archives_and_respects_no_regression_gate(tmp_
         report_md_path=report_md,
         max_drop_pp=0.0,
         prefer_torch=False,
+        worker_compatibility=compat_r3,
     )
     # Prod Gen 2 stays untouched when candidate degrades on locked test specimens
     assert r3["promoted"] is False

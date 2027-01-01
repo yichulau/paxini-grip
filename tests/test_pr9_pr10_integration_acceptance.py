@@ -14,7 +14,6 @@ Covers:
 """
 from __future__ import annotations
 
-import functools
 import json
 from pathlib import Path
 import shutil
@@ -28,7 +27,7 @@ from paxini_grip.blind_classifier import (
     AsyncOnlineLearningWorker,
     OnlineRecursiveAdapter,
     TacNet91Hz,
-    merge_and_export_colab_bundle as _merge_and_export_colab_bundle,
+    merge_and_export_colab_bundle,
 )
 from paxini_grip.cli import build_parser
 from paxini_grip.dataset_recorder import (
@@ -57,6 +56,7 @@ from paxini_grip.worker_lifecycle import (
     WorkerPaths,
     provision_worker,
 )
+from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from paxini_grip.worker_mode import (
     AudioFeedback,
     PendingSyncQueue,
@@ -67,22 +67,7 @@ from paxini_grip.worker_mode import (
     _handle_shift_correction,
     _handle_shift_undo,
 )
-from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
-from scripts.continuous_train import run_continuous_training as _run_continuous_training
-
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_pr9_pr10_integration_acceptance",
-    allow_all_in_scope=True,
-)
-merge_and_export_colab_bundle = functools.partial(
-    _merge_and_export_colab_bundle, worker_compatibility=_TEST_WORKER_COMPAT
-)
-run_continuous_training = functools.partial(
-    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
-)
+from scripts.continuous_train import run_continuous_training
 
 FINGERS_2 = ("Ring-Tip", "Little-Tip")
 REAL_MODEL_NPZ = Path("models/paper_bag_tacnet.npz")
@@ -176,6 +161,17 @@ def _record_n_eligible_episodes(
         assert meta["data_quality_status"]["status"] == "GOLD", f"Expected GOLD for {ep_id}: {meta['data_quality_status']}"
         saved.append(meta)
     return saved
+
+
+def _scoped_compat_for_batches(count: int, *, evidence: str) -> WorkerCompatibilityConfirmation:
+    n_batches = max(1, (int(count) + 4) // 5)
+    return WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_pr9_pr10",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence=evidence,
+        allowed_batch_ids=frozenset(f"B_{i:03d}" for i in range(n_batches)),
+    )
 
 
 def _make_hw_frame(t: float, fz_val: float, z_lsb: int) -> HardwareFrameSample:
@@ -480,7 +476,8 @@ class TestIncrementalSyncReconciliation:
         assert pull1["reconciled_count"] == 1
         unpacked1 = unpack_shift_archives(pull1["shift_zips"], unpack_dir)
         merged1_zip = tmp_path / "merged_20.zip"
-        m1 = merge_and_export_colab_bundle(unpacked1, merged1_zip)
+        compat_200 = _scoped_compat_for_batches(200, evidence="test_same_filename_20_to_200")
+        m1 = merge_and_export_colab_bundle(unpacked1, merged1_zip, worker_compatibility=compat_200)
         assert m1["total_episodes"] == 20
         assert m1["skipped_duplicates"] == 0
 
@@ -522,7 +519,7 @@ class TestIncrementalSyncReconciliation:
 
         unpacked2 = unpack_shift_archives(pull2["shift_zips"], unpack_dir)
         merged2_zip = tmp_path / "merged_200.zip"
-        m2 = merge_and_export_colab_bundle(unpacked2, merged2_zip)
+        m2 = merge_and_export_colab_bundle(unpacked2, merged2_zip, worker_compatibility=compat_200)
 
         # Assertions: ALL 200 eligible episodes present, ZERO duplicates, ZERO missing!
         assert m2["total_episodes"] == 200
@@ -583,6 +580,7 @@ class TestIncrementalSyncReconciliation:
         state_dir = tmp_path / "cloud_state"
         inbox_dir = tmp_path / "cloud_inbox"
         prod_model = tmp_path / "cloud_models" / "paper_bag_tacnet.npz"
+        compat_inc = _scoped_compat_for_batches(200, evidence="test_incremental_sync_20_to_200")
         train1 = run_continuous_training(
             prod_model_path=prod_model,
             state_dir=state_dir,
@@ -600,6 +598,7 @@ class TestIncrementalSyncReconciliation:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            worker_compatibility=compat_inc,
         )
         assert train1["skipped_duplicate"] is False
         assert train1["merge_summary"]["total_episodes"] == 20
@@ -622,6 +621,7 @@ class TestIncrementalSyncReconciliation:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            worker_compatibility=compat_inc,
         )
         assert train1_dup["skipped_duplicate"] is True
         assert train1_dup["decision_code"] == "SKIPPED_DUPLICATE"
@@ -653,6 +653,7 @@ class TestIncrementalSyncReconciliation:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            worker_compatibility=compat_inc,
         )
         assert train2["skipped_duplicate"] is False
         assert train2["merge_summary"]["total_episodes"] == 200
@@ -687,6 +688,7 @@ class TestIncrementalSyncReconciliation:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            worker_compatibility=compat_inc,
         )
         assert train2_dup["skipped_duplicate"] is True
         assert train2_dup["decision_code"] == "SKIPPED_DUPLICATE"
@@ -732,9 +734,11 @@ class TestIncrementalSyncReconciliation:
             role=CredentialRole.CENTRAL_TRAINING,
             api_client=staging,
         )
+        compat_int = _scoped_compat_for_batches(200, evidence="test_interrupted_upload_download_200")
         m1 = merge_and_export_colab_bundle(
             unpack_shift_archives(pull1["shift_zips"], unpack_dir),
             tmp_path / "m20.zip",
+            worker_compatibility=compat_int,
         )
         assert m1["total_episodes"] == 20
 
@@ -807,6 +811,7 @@ class TestIncrementalSyncReconciliation:
         m_final = merge_and_export_colab_bundle(
             unpack_shift_archives(pull_retry["shift_zips"], unpack_dir),
             tmp_path / "m200.zip",
+            worker_compatibility=compat_int,
         )
         assert m_final["total_episodes"] == 200
         assert m_final["skipped_duplicates"] == 20
@@ -867,6 +872,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
         summary = merge_and_export_colab_bundle(
             unpack_shift_archives(pulled["shift_zips"], tmp_path / "unpacked"),
             merged_zip,
+            worker_compatibility=_scoped_compat_for_batches(6, evidence="test_undo_before_sync"),
         )
         assert summary["total_episodes"] == 5
         assert summary["skipped_unverified"] == 1
@@ -921,9 +927,11 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
             role=CredentialRole.CENTRAL_TRAINING,
             api_client=staging,
         )
+        compat_ua = _scoped_compat_for_batches(8, evidence="test_undo_after_sync")
         m1 = merge_and_export_colab_bundle(
             unpack_shift_archives(p1["shift_zips"], unpacked_root),
             tmp_path / "m1.zip",
+            worker_compatibility=compat_ua,
         )
         assert m1["total_episodes"] == 8
 
@@ -960,6 +968,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
         m2 = merge_and_export_colab_bundle(
             unpack_shift_archives(p2["shift_zips"], unpacked_root),
             merged2,
+            worker_compatibility=compat_ua,
         )
         # UA_ep_0003 MUST be excluded (never resurrected from archive #1!), zero duplicates!
         assert m2["total_episodes"] == 7
@@ -1048,6 +1057,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
         summary = merge_and_export_colab_bundle(
             unpack_shift_archives(pulled["shift_zips"], tmp_path / "unpacked"),
             merged_zip,
+            worker_compatibility=_scoped_compat_for_batches(4, evidence="test_supervisor_corr_before_sync"),
         )
         assert summary["total_episodes"] == 4
         assert summary["skipped_duplicates"] == 0
@@ -1124,6 +1134,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
         state_dir = tmp_path / "cloud_state"
         inbox_dir = tmp_path / "cloud_inbox"
         prod_model = tmp_path / "cloud_models" / "paper_bag_tacnet.npz"
+        compat_ca = _scoped_compat_for_batches(20, evidence="test_supervisor_corr_after_sync")
         t1 = run_continuous_training(
             prod_model_path=prod_model,
             state_dir=state_dir,
@@ -1141,6 +1152,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            worker_compatibility=compat_ca,
         )
         assert t1["skipped_duplicate"] is False
         assert t1["merge_summary"]["total_episodes"] == 20
@@ -1211,6 +1223,7 @@ class TestGroundTruthCorrectionAndUndoIntegrity:
             model_repo=model_repo,
             api_client=staging,
             enforce_group_dimensions=("physical_specimen_id",),
+            worker_compatibility=compat_ca,
         )
         assert t2["skipped_duplicate"] is False
         assert t2["merge_summary"]["total_episodes"] == 20
@@ -1383,7 +1396,11 @@ class TestRepairCycle1ReviewFixes:
         (ds_dir / "episodes" / "CM_ep_0001_meta.json").unlink()
 
         merged_zip = tmp_path / "merged_cm.zip"
-        summary = merge_and_export_colab_bundle([ds_dir], merged_zip)
+        summary = merge_and_export_colab_bundle(
+            [ds_dir],
+            merged_zip,
+            worker_compatibility=_scoped_compat_for_batches(3, evidence="test_corrupt_meta_fail_closed"),
+        )
         assert summary["total_episodes"] == 1
         assert summary["skipped_unverified"] == 2
         with zipfile.ZipFile(merged_zip, "r") as zf:
@@ -1565,6 +1582,10 @@ class TestRepairCycle1ReviewFixes:
         unpacked = unpack_shift_archives([z1, z2], tmp_path / "nit3_unpacked")
         assert len(unpacked) == 2
         assert unpacked[0] != unpacked[1]
-        merged_nit3 = merge_and_export_colab_bundle(unpacked, tmp_path / "nit3_merged.zip")
+        merged_nit3 = merge_and_export_colab_bundle(
+            unpacked,
+            tmp_path / "nit3_merged.zip",
+            worker_compatibility=_scoped_compat_for_batches(4, evidence="test_clean_nits_unpack"),
+        )
         assert merged_nit3["total_episodes"] == 4
 
