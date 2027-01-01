@@ -2129,6 +2129,7 @@ class WorkerHudSnapshot:
     sync_last_error: str = ""
     paused: bool = False
     batch_complete: bool = False
+    awaiting_bread_change: bool = False
     alerts: Tuple[str, ...] = ()
     diagnostics: Dict[str, object] = _dc_field(default_factory=dict)
     # Section 6 Collection-First Pilot Mode (safe defaults: experimental feedback only)
@@ -2280,21 +2281,22 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
         ("🔢", t("hud_specimen", lang), f"`{s.next_specimen_id}`" if s.next_specimen_id else none),
     ]
     if s.piece_id and s.touch_index is not None and s.touches_per_piece > 0:
-        age_str = f"{float(s.age_hours or 0.0):g}"
-        rows.append(
-            (
-                "🥖",
-                t("hud_piece_progress", lang),
-                t(
-                    "piece_touch_progress",
-                    lang,
-                    piece=s.piece_id,
-                    age_h=age_str,
-                    touch=s.touch_index,
-                    touches_target=s.touches_per_piece,
-                ),
+        if s.age_hours is None:
+            piece_val = (
+                f"{s.piece_id} ({t('storage_age_unknown', lang)}) · "
+                f"{s.touch_index}/{s.touches_per_piece}"
             )
-        )
+        else:
+            age_str = f"{float(s.age_hours):g}"
+            piece_val = t(
+                "piece_touch_progress",
+                lang,
+                piece=s.piece_id,
+                age_h=age_str,
+                touch=s.touch_index,
+                touches_target=s.touches_per_piece,
+            )
+        rows.append(("🥖", t("hud_piece_progress", lang), piece_val))
     saved_cnt = s.accepted if s.saved is None else int(s.saved)
     elig_cnt = s.accepted if s.training_eligible is None else int(s.training_eligible)
     today_saved_cnt = s.today_accepted if s.today_saved is None else int(s.today_saved)
@@ -2827,7 +2829,7 @@ class WorkerRerunHud:
                 rr.log("worker/banner", _image_entity(rr, render_worker_banner(s, width=bw, height=bh)), static=True)
                 self._last_banner_key = key
         if self.controls_enabled:
-            ckey = (s.lang, s.paused, s.language_selection)
+            ckey = (s.lang, s.paused, s.language_selection, s.awaiting_bread_change)
             if ckey != self._last_controls_key:
                 self._paint_controls(s)
                 self._last_controls_key = ckey
@@ -2845,7 +2847,7 @@ class WorkerRerunHud:
             "recalibrate": t("button_recalibrate", s.lang),
             "pause": t("button_resume" if s.paused else "button_pause", s.lang),
             "language": f"{t('button_language', s.lang)} (L)",  # cycle key; direct tiles are below
-            "confirm": t("button_confirm", s.lang),
+            "confirm": t("button_changed_bread" if s.awaiting_bread_change else "button_confirm", s.lang),
         }
         for key in WORKER_CONTROL_KEYS:
             self._button(key, labels[key], primary=(key == "confirm"))

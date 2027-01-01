@@ -121,53 +121,55 @@ def _ensure_worker_dirs(worker_home: Path) -> None:
 
 
 def _seed_bundled_config(app_root: Path, worker_home: Path) -> None:
-    """Seed optional private-build config/credentials/tasks from resources/seed_config/.
+    """Seed approved task schedule and optional private-build config/credentials on install & upgrade.
 
-    Public GitHub CI builds do not ship a seed_config directory (no-op). Local/private
-    one-click pilot installers may bundle pre-provisioned config/tasks/credentials so a
-    worker only double-clicks a single .exe with zero separate scripts.
+    - Always provisions or restores ``config/batch_tasks.json`` from ``resources/seed_config/batch_tasks.json``
+      (if bundled) or ``resources/default_batch_tasks.json`` on fresh install AND upgrade whenever the
+      schedule is missing, unreadable, empty, or older than the bundled ``schedule_version`` — WITHOUT
+      touching existing batch progress, specimen hierarchy, or recordings in ``state/`` and ``data/``.
+    - Public GitHub CI builds do not ship private ``seed_config`` credentials.
     """
     seed_dir = app_root / "resources" / "seed_config"
-    if not seed_dir.is_dir():
-        return
-
-    src_cfg = seed_dir / "worker_config.json"
-    dst_cfg = worker_home / "config" / "worker_config.json"
-    if src_cfg.is_file():
-        need_cfg = not dst_cfg.is_file()
-        if not need_cfg:
-            try:
-                existing = json.loads(dst_cfg.read_text(encoding="utf-8"))
-                if not isinstance(existing, dict) or not str(existing.get("hf_dataset_repo", "")).strip():
+    if seed_dir.is_dir():
+        src_cfg = seed_dir / "worker_config.json"
+        dst_cfg = worker_home / "config" / "worker_config.json"
+        if src_cfg.is_file():
+            need_cfg = not dst_cfg.is_file()
+            if not need_cfg:
+                try:
+                    existing = json.loads(dst_cfg.read_text(encoding="utf-8"))
+                    if not isinstance(existing, dict) or not str(existing.get("hf_dataset_repo", "")).strip():
+                        need_cfg = True
+                except Exception:
                     need_cfg = True
-            except Exception:
-                need_cfg = True
-        if need_cfg:
-            try:
-                cfg_data = json.loads(src_cfg.read_text(encoding="utf-8"))
-                if isinstance(cfg_data, dict):
-                    raw_dev = str(cfg_data.get("device_id", "")).strip()
-                    if raw_dev in ("", "__AUTO_COMPUTERNAME__"):
-                        host = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "01"
-                        safe_host = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in host).strip("_-")
-                        cfg_data["device_id"] = f"glove_win_{safe_host or '01'}"
-                    dst_cfg.parent.mkdir(parents=True, exist_ok=True)
-                    dst_cfg.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
-            except Exception:
-                pass
+            if need_cfg:
+                try:
+                    cfg_data = json.loads(src_cfg.read_text(encoding="utf-8"))
+                    if isinstance(cfg_data, dict):
+                        raw_dev = str(cfg_data.get("device_id", "")).strip()
+                        if raw_dev in ("", "__AUTO_COMPUTERNAME__"):
+                            host = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "01"
+                            safe_host = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in host).strip("_-")
+                            cfg_data["device_id"] = f"glove_win_{safe_host or '01'}"
+                        dst_cfg.parent.mkdir(parents=True, exist_ok=True)
+                        dst_cfg.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+                except Exception:
+                    pass
 
-    src_cred = seed_dir / "credentials.json"
-    dst_cred = worker_home / "secrets" / "credentials.json"
-    if src_cred.is_file():
-        need_cred = (not dst_cred.is_file()) or (dst_cred.stat().st_size == 0)
-        if need_cred:
-            try:
-                dst_cred.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_cred, dst_cred)
-            except Exception:
-                pass
+        src_cred = seed_dir / "credentials.json"
+        dst_cred = worker_home / "secrets" / "credentials.json"
+        if src_cred.is_file():
+            need_cred = (not dst_cred.is_file()) or (dst_cred.stat().st_size == 0)
+            if need_cred:
+                try:
+                    dst_cred.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_cred, dst_cred)
+                except Exception:
+                    pass
 
     src_tasks = seed_dir / "batch_tasks.json"
+    if not src_tasks.is_file():
+        src_tasks = app_root / "resources" / "default_batch_tasks.json"
     dst_tasks = worker_home / "config" / "batch_tasks.json"
     if src_tasks.is_file():
         need_tasks = not dst_tasks.is_file()
@@ -175,10 +177,15 @@ def _seed_bundled_config(app_root: Path, worker_home: Path) -> None:
             try:
                 src_j = json.loads(src_tasks.read_text(encoding="utf-8"))
                 dst_j = json.loads(dst_tasks.read_text(encoding="utf-8"))
-                src_ver = (int(src_j.get("schedule_version", 0)), str(src_j.get("date", "")))
-                dst_ver = (int(dst_j.get("schedule_version", 0)), str(dst_j.get("date", "")))
-                if src_ver > dst_ver:
+                src_list = src_j.get("tasks", []) if isinstance(src_j, dict) else (src_j if isinstance(src_j, list) else [])
+                dst_list = dst_j.get("tasks", []) if isinstance(dst_j, dict) else (dst_j if isinstance(dst_j, list) else [])
+                if not isinstance(dst_list, list) or (len(dst_list) == 0 and len(src_list) > 0):
                     need_tasks = True
+                elif isinstance(src_j, dict) and isinstance(dst_j, dict):
+                    src_ver = (int(src_j.get("schedule_version", 0)), str(src_j.get("date", "")))
+                    dst_ver = (int(dst_j.get("schedule_version", 0)), str(dst_j.get("date", "")))
+                    if src_ver > dst_ver:
+                        need_tasks = True
             except Exception:
                 need_tasks = True
         if need_tasks:

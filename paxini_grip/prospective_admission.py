@@ -1032,7 +1032,7 @@ class ParsedSpecimenIdentity:
     pack_id: str
     loaf_id: str
     slice_id: str
-    age_hours: float
+    age_hours: Optional[float]
     pinch_index: int
     loaf_group_key: str
     batch_group_key: str
@@ -1291,17 +1291,25 @@ def extract_specimen_identity(
         or kv.get("batch_id")
         or str(meta.get("production_batch_id") or meta.get("batch_id") or hierarchy.get("production_batch_id") or "").strip()
     )
-    age_raw: Any = kv.get("storage_duration_hours")
-    if age_raw is None:
-        age_raw = kv.get("age_h")
-    if age_raw is None:
-        age_raw = kv.get("age_hours")
-    if age_raw is None:
-        age_raw = meta.get("storage_duration_hours")
-    if age_raw is None:
-        age_raw = meta.get("age_hours")
-    if age_raw is None:
-        age_raw = hierarchy.get("age_hours", 0.0)
+    age_unknown_flag = (
+        str(meta.get("storage_age_status") or "").strip().lower() == "unknown"
+        or meta.get("storage_age_known") is False
+        or str(hierarchy.get("storage_age_status") or "").strip().lower() == "unknown"
+        or hierarchy.get("storage_age_known") is False
+    )
+    age_raw: Any = None
+    if not age_unknown_flag:
+        age_raw = kv.get("storage_duration_hours")
+        if age_raw is None:
+            age_raw = kv.get("age_h")
+        if age_raw is None:
+            age_raw = kv.get("age_hours")
+        if age_raw is None:
+            age_raw = meta.get("storage_duration_hours")
+        if age_raw is None:
+            age_raw = meta.get("age_hours")
+        if age_raw is None:
+            age_raw = hierarchy.get("storage_duration_hours", hierarchy.get("age_hours"))
     pinch_raw = (
         kv.get("pinch_index")
         or kv.get("pinch")
@@ -1340,7 +1348,7 @@ def extract_specimen_identity(
         if batch_raw
         else normalize_batch_id(f"{bakery_id}_default_batch")
     )
-    age_hours = normalize_age_hours(age_raw if age_raw is not None else 0.0)
+    age_hours: Optional[float] = None if age_raw is None else normalize_age_hours(age_raw)
     try:
         pinch_index = max(1, int(pinch_raw))
     except (TypeError, ValueError):
@@ -3908,7 +3916,8 @@ def admit_prospective_cohort(
                 "production_batch_id": str(r.get("production_batch_id") or ""),
                 "pack_id": str(r.get("pack_id") or ""),
                 "loaf_id": str(r.get("loaf_id") or ""),
-                "age_hours": float(r.get("age_hours", 0.0)),
+                "age_hours": (None if r.get("age_hours") is None else float(r["age_hours"])),
+                "storage_duration_hours": (None if r.get("age_hours") is None else float(r["age_hours"])),
                 "pinch_index": int(r.get("pinch_index", 1)),
                 "finger_names": list(r.get("finger_names") or []),
                 "source_provenance": r.get("source_provenance"),

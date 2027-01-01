@@ -149,13 +149,18 @@ begin
     end;
     if FileExists(sDstProv) or FileExists(sDownloadsProv) then
       bHasProv := True;
-    if bHasProv then
+    sCliExe := ExpandConstant('{app}\PaxiniGripCLI.exe');
+    if FileExists(sCliExe) then
     begin
-      sCliExe := ExpandConstant('{app}\PaxiniGripCLI.exe');
-      if FileExists(sCliExe) then
+      if bHasProv then
       begin
-        { Import one-time paxini_provision.json, delete it, and flush queued shifts immediately }
+        { Import one-time paxini_provision.json, provision/restore approved schedule, delete drop file, and flush queued shifts }
         Exec(sCliExe, 'worker-sync', '', SW_HIDE, ewWaitUntilTerminated, iResultCode);
+      end
+      else
+      begin
+        { Provision or restore approved batch_tasks.json on fresh install and upgrade without clobbering existing progress }
+        Exec(sCliExe, '--print-effective-config', '', SW_HIDE, ewWaitUntilTerminated, iResultCode);
       end;
     end;
   end;

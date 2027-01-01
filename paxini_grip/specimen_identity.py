@@ -207,8 +207,10 @@ def validate_exploration_action(raw: Optional[str]) -> str:
     return canon
 
 
-def format_age_tag(age_hours: float) -> str:
-    """Deterministic filesystem-safe age tag, e.g. ``0.0 -> 'H000'``, ``24.0 -> 'H024'``, ``2.5 -> 'H002p5'``."""
+def format_age_tag(age_hours: Optional[float]) -> str:
+    """Deterministic filesystem-safe age tag, e.g. ``0.0 -> 'H000'``, ``24.0 -> 'H024'``, ``None -> 'HUNK'``."""
+    if age_hours is None:
+        return "HUNK"
     h = normalize_age_hours(age_hours)
     whole = int(math.floor(h + 1e-9))
     frac = round(h - whole, 2)
@@ -218,11 +220,14 @@ def format_age_tag(age_hours: float) -> str:
     return f"H{whole:03d}p{frac_str}"
 
 
-def parse_age_tag(tag: str) -> float:
+def parse_age_tag(tag: str) -> Optional[float]:
     """Inverse of :func:`format_age_tag`."""
-    m = _AGE_TAG_RE.match(str(tag or "").strip())
+    raw = str(tag or "").strip()
+    if raw == "HUNK":
+        return None
+    m = _AGE_TAG_RE.match(raw)
     if not m:
-        raise SpecimenIdentityError(f"Invalid age tag {tag!r}; expected e.g. 'H000' or 'H024'.")
+        raise SpecimenIdentityError(f"Invalid age tag {tag!r}; expected e.g. 'H000', 'H024', or 'HUNK'.")
     whole = int(m.group(1))
     frac = m.group(2)
     return normalize_age_hours(float(f"{whole}.{frac}") if frac else float(whole))
@@ -291,7 +296,7 @@ class SpecimenIdentity:
     bakery_id: str
     batch_id: str
     physical_piece_id: str
-    age_hours: float = 0.0
+    age_hours: Optional[float] = 0.0
     touch_index: int = 1
     pack_id: str = "BKG01"
     loaf_id: str = "L01"
@@ -300,7 +305,7 @@ class SpecimenIdentity:
     def __post_init__(self) -> None:
         bk = normalize_bakery_id(self.bakery_id)
         bid = normalize_batch_id(self.batch_id)
-        age_h = normalize_age_hours(self.age_hours)
+        age_h = None if self.age_hours is None else normalize_age_hours(self.age_hours)
         try:
             t_idx = int(self.touch_index)
         except (TypeError, ValueError) as exc:
@@ -345,7 +350,7 @@ class SpecimenIdentity:
         return self.physical_piece_id
 
     @property
-    def storage_duration_hours(self) -> float:
+    def storage_duration_hours(self) -> Optional[float]:
         return self.age_hours
 
     @property
@@ -517,7 +522,13 @@ class SpecimenIdentity:
     def from_dict(cls, raw: Mapping[str, Any]) -> "SpecimenIdentity":
         phys = str(raw.get("physical_specimen_id") or raw.get("physical_piece_id") or "").strip()
         batch = str(raw.get("production_batch_id") or raw.get("batch_id") or "").strip()
-        age = raw.get("storage_duration_hours", raw.get("age_hours", 0.0))
+        if "storage_duration_hours" in raw:
+            age_raw = raw["storage_duration_hours"]
+        elif "age_hours" in raw:
+            age_raw = raw["age_hours"]
+        else:
+            age_raw = 0.0
+        age_val: Optional[float] = None if age_raw is None else float(age_raw)
         pinch = raw.get("pinch_index", raw.get("touch_index", 1))
         if phys.count("-") == 3:
             bk, pk, lf, sl = parse_physical_bag_id(phys)
@@ -527,7 +538,7 @@ class SpecimenIdentity:
                 bakery_id=bk,
                 batch_id=batch,
                 physical_piece_id=phys,
-                age_hours=float(age),
+                age_hours=age_val,
                 touch_index=int(pinch),
                 pack_id=str(raw.get("pack_id") or pk),
                 loaf_id=str(raw.get("loaf_id") or lf),
@@ -537,7 +548,7 @@ class SpecimenIdentity:
             bakery_id=str(raw["bakery_id"]),
             batch_id=batch,
             physical_piece_id=phys,
-            age_hours=float(age),
+            age_hours=age_val,
             touch_index=int(pinch),
             pack_id=str(raw.get("pack_id") or "BKG01"),
             loaf_id=str(raw.get("loaf_id") or "L01"),
@@ -1025,7 +1036,7 @@ class HierarchicalCollectionStateMachine:
         pack_id: str,
         loaf_id: str,
         slice_id: str,
-        age_hours: float,
+        age_hours: Optional[float],
         at: str,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         phys_id = format_physical_bag_id(bakery_id, pack_id, loaf_id, slice_id)
@@ -1044,12 +1055,13 @@ class HierarchicalCollectionStateMachine:
                 "checkpoints": {},
             }
         piece = pieces[phys_id]
-        age_tag = format_age_tag(age_hours)
+        age_val: Optional[float] = None if age_hours is None else normalize_age_hours(age_hours)
+        age_tag = format_age_tag(age_val)
         ckpts = piece.setdefault("checkpoints", {})
         if age_tag not in ckpts:
             ckpts[age_tag] = {
-                "storage_duration_hours": normalize_age_hours(age_hours),
-                "age_hours": normalize_age_hours(age_hours),
+                "storage_duration_hours": age_val,
+                "age_hours": age_val,
                 "age_tag": age_tag,
                 "accepted_touches": 0,
                 "rejected_touches": 0,
@@ -1058,7 +1070,7 @@ class HierarchicalCollectionStateMachine:
                 "episode_ids": [],
                 "operators": [],
             }
-        piece["last_age_hours"] = normalize_age_hours(age_hours)
+        piece["last_age_hours"] = age_val
         return piece, ckpts[age_tag]
 
     def _recompute_batch_completion(self, st: Dict[str, Any], bkey: str, age_tag: str) -> bool:
@@ -1141,7 +1153,11 @@ class HierarchicalCollectionStateMachine:
             pack_id = normalize_pack_id(str(p.get("pack_id") or st.get("active_pack_id") or "BKG01"))
             loaf_id = normalize_loaf_id(str(p.get("loaf_id") or st.get("active_loaf_id") or "L01"))
             slice_id = normalize_slice_id(str(p["slice_id"]))
-            age_h = normalize_age_hours(p.get("age_hours", st.get("active_age_hours", 0.0)))
+            raw_age_p = p.get("age_hours", st.get("active_age_hours", 0.0)) if "age_hours" in p else st.get("active_age_hours", 0.0)
+            age_known = bool(p.get("age_known", raw_age_p is not None))
+            age_h: Optional[float] = (
+                None if (not age_known or raw_age_p is None) else normalize_age_hours(raw_age_p)
+            )
             piece, ck = self._ensure_piece_checkpoint(
                 st,
                 bakery_id=bakery_id,
@@ -1159,6 +1175,8 @@ class HierarchicalCollectionStateMachine:
             st["active_slice_id"] = slice_id
             st["active_piece_id"] = piece["physical_specimen_id"]
             st["active_age_hours"] = age_h
+            piece["storage_age_known"] = age_known
+            st["active_age_known"] = age_known
             st["pending_age_required_bag_id"] = None
             if p.get("explicit_age"):
                 unresolved = st.setdefault("unresolved_age_required_bags", [])
@@ -1334,7 +1352,11 @@ class HierarchicalCollectionStateMachine:
         pk = str(self._state.get("active_pack_id") or "BKG01")
         lf = str(self._state.get("active_loaf_id") or "L01")
         sl = str(self._state.get("active_slice_id") or "P01")
-        age_h = normalize_age_hours(self._state.get("active_age_hours", 0.0))
+        raw_age = self._state.get("active_age_hours", 0.0)
+        age_known = bool(self._state.get("active_age_known", raw_age is not None))
+        age_h: Optional[float] = (
+            None if (not age_known or raw_age is None) else normalize_age_hours(raw_age)
+        )
         piece = self._state.get("pieces", {}).get(phys_id)
         nxt = 1
         if piece:
@@ -1365,7 +1387,7 @@ class HierarchicalCollectionStateMachine:
     def accepted_touches_for_piece_in_session(
         self,
         physical_specimen_id: str,
-        age_hours: float,
+        age_hours: Optional[float],
         *,
         session_id: Optional[str] = None,
     ) -> int:
@@ -1384,7 +1406,14 @@ class HierarchicalCollectionStateMachine:
     def summary(self) -> Dict[str, Any]:
         b = self.active_batch()
         ident = self.active_identity()
-        age_h = float(self._state.get("active_age_hours", 0.0))
+        raw_age = self._state.get("active_age_hours", 0.0)
+        piece_obj = self._state.get("pieces", {}).get(ident.physical_specimen_id) if ident else None
+        age_known = bool(
+            piece_obj.get("storage_age_known", self._state.get("active_age_known", raw_age is not None))
+            if isinstance(piece_obj, Mapping)
+            else self._state.get("active_age_known", raw_age is not None)
+        )
+        age_h: Optional[float] = None if (not age_known or raw_age is None) else float(raw_age)
         age_tag = format_age_tag(age_h)
         accepted_on_ckpt = 0
         accepted_in_session = 0
@@ -1415,6 +1444,8 @@ class HierarchicalCollectionStateMachine:
             "physical_piece_id": self._state.get("active_piece_id"),
             "storage_duration_hours": age_h,
             "age_hours": age_h,
+            "storage_age_known": age_known,
+            "storage_age_status": ("known" if age_known else "unknown"),
             "age_tag": age_tag,
             "next_pinch_index": ident.pinch_index if ident else None,
             "next_touch_index": ident.touch_index if ident else None,
@@ -1564,6 +1595,7 @@ class HierarchicalCollectionStateMachine:
         slice_id: Optional[str] = None,
         age_hours: Optional[float] = None,
         storage_duration_hours: Optional[float] = None,
+        allow_unknown_age: bool = False,
     ) -> SpecimenIdentity:
         """Explicitly select a physical specimen (new, different slice/loaf/pack, or paired-ageing revisit).
 
@@ -1602,6 +1634,7 @@ class HierarchicalCollectionStateMachine:
 
         target_phys_id = format_physical_bag_id(b["bakery_id"], eff_pk, eff_lf, eff_sl)
         explicit_age_given = raw_age is not None
+        age_known = True
         if explicit_age_given:
             eff_age = normalize_age_hours(raw_age)
         else:
@@ -1624,29 +1657,36 @@ class HierarchicalCollectionStateMachine:
                 )
             existing_piece = self._state.get("pieces", {}).get(target_phys_id)
             if isinstance(existing_piece, Mapping):
-                # Re-selecting the SAME physical specimen keeps THAT specimen's own recorded age.
-                if existing_piece.get("last_age_hours") is not None:
+                # Re-selecting the SAME physical specimen keeps THAT specimen's own recorded age (or None if unknown).
+                age_known = bool(existing_piece.get("storage_age_known", True))
+                if not age_known and existing_piece.get("last_age_hours") is None:
+                    eff_age: Optional[float] = None
+                elif existing_piece.get("last_age_hours") is not None:
                     eff_age = normalize_age_hours(existing_piece["last_age_hours"])
                 else:
                     ckpts = existing_piece.get("checkpoints") or {}
                     ckpt_ages = [
-                        float(ck.get("age_hours", 0.0))
+                        float(ck["age_hours"])
                         for ck in ckpts.values()
-                        if isinstance(ck, Mapping)
+                        if isinstance(ck, Mapping) and ck.get("age_hours") is not None
                     ]
-                    eff_age = normalize_age_hours(max(ckpt_ages) if ckpt_ages else 0.0)
+                    eff_age = normalize_age_hours(max(ckpt_ages)) if ckpt_ages else (None if not age_known else 0.0)
             else:
                 # New specimen with no explicit AGE_H:
                 # 1. If the active batch itself carries an explicit paired-ageing age (> 0h), use it.
-                # 2. If the active batch is verified_stale OR the active checkpoint in this batch is
-                #    at an aged checkpoint (> 0h) without a batch-level age, REFUSE and require AGE_H
-                #    (never silently label a stale/aged specimen as 0h/fresh!).
-                # 3. Otherwise (no active aged/stale batch), default cleanly to 0.0 (0h).
+                # 2. If allow_unknown_age is True (preassigned task without an assigned age), NEVER
+                #    fabricate 0h or 24h — record age_hours=None and checkpoint HUNK!
+                # 3. Otherwise, if verified_stale or active checkpoint > 0h, REFUSE and require AGE_H.
+                # 4. Otherwise (fresh batch), default cleanly to 0.0 (0h).
                 batch_explicit_age = b.get("batch_age_hours")
                 batch_cond = str(b.get("verified_condition") or "").strip().lower()
-                active_age_h = float(self._state.get("active_age_hours", 0.0) or 0.0)
+                raw_active_age = self._state.get("active_age_hours")
+                active_age_h = float(raw_active_age) if raw_active_age is not None else 0.0
                 if batch_explicit_age is not None and float(batch_explicit_age) > 0.0:
                     eff_age = normalize_age_hours(batch_explicit_age)
+                elif allow_unknown_age:
+                    eff_age = None
+                    age_known = False
                 elif batch_cond == "verified_stale" or active_age_h > 0.0:
                     # Durably deactivate the previous active piece and persist the missing-age block
                     # BEFORE raising so restarts, batch rescans, undo, etc. cannot fall back to the old piece.
@@ -1676,6 +1716,7 @@ class HierarchicalCollectionStateMachine:
                 "piece_index": piece_index,
                 "age_hours": eff_age,
                 "explicit_age": explicit_age_given,
+                "age_known": age_known,
             },
         )
         ident = self.active_identity()
@@ -1698,10 +1739,16 @@ class HierarchicalCollectionStateMachine:
         loaf_id: Optional[str] = None,
         slice_id: Optional[str] = None,
         age_hours: Optional[float] = None,
+        allow_unknown_age: bool = False,
     ) -> SpecimenIdentity:
         """Explicitly advance to a new physical slice/loaf/pack (NEVER called automatically on accept)."""
         return self.select_piece(
-            None, pack_id=pack_id, loaf_id=loaf_id, slice_id=slice_id, age_hours=age_hours
+            None,
+            pack_id=pack_id,
+            loaf_id=loaf_id,
+            slice_id=slice_id,
+            age_hours=age_hours,
+            allow_unknown_age=allow_unknown_age,
         )
 
     def begin_touch(self) -> SpecimenIdentity:

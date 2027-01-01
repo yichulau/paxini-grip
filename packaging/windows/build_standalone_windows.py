@@ -579,6 +579,9 @@ def build_windows_installer(
     shutil.copy2(src_dir / "packaging" / "windows" / "launcher" / "paxini_app_launcher.py", res_dir / "launcher" / "paxini_app_launcher.py")
     shutil.copy2(src_dir / "packaging" / "windows" / "pilot_config.env", res_dir / "pilot_config.env")
     shutil.copy2(src_dir / "packaging" / "windows" / "pilot_config.id-ID.env", res_dir / "pilot_config.id-ID.env")
+    default_tasks_src = src_dir / "packaging" / "windows" / "default_batch_tasks.json"
+    if default_tasks_src.is_file():
+        shutil.copy2(default_tasks_src, res_dir / "default_batch_tasks.json")
     shutil.copy2(src_dir / "LICENSE", res_dir / "LICENSE.txt")
 
     model_src = src_dir / "models" / "paper_bag_tacnet.npz"

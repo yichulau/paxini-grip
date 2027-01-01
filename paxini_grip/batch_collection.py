@@ -293,6 +293,7 @@ class BatchTask:
     site_id: str = ""
     notes: str = ""
     source: str = "manual"
+    storage_duration_hours: Optional[float] = None
 
     def __post_init__(self) -> None:
         bid = str(self.batch_id).strip()
@@ -312,6 +313,11 @@ class BatchTask:
             raise ValueError(f"target_specimens must be within 1..{MAX_TARGET_SPECIMENS}, got {target}")
         object.__setattr__(self, "target_specimens", target)
         object.__setattr__(self, "task_id", str(self.task_id or "").strip())
+        if self.storage_duration_hours is not None:
+            age_f = float(self.storage_duration_hours)
+            if age_f < 0.0:
+                raise ValueError(f"storage_duration_hours must be >= 0, got {self.storage_duration_hours!r}")
+            object.__setattr__(self, "storage_duration_hours", round(age_f, 2))
 
     @property
     def product_identity(self) -> str:
@@ -322,7 +328,7 @@ class BatchTask:
         return self.verified_condition.value
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "batch_id": self.batch_id,
             "task_id": self.task_id,
             "product_identity": self.product.product_id,
@@ -336,6 +342,9 @@ class BatchTask:
             "notes": self.notes,
             "source": self.source,
         }
+        if self.storage_duration_hours is not None:
+            out["storage_duration_hours"] = float(self.storage_duration_hours)
+        return out
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any], *, source: str = "manual") -> "BatchTask":
@@ -357,6 +366,13 @@ class BatchTask:
         if cond_raw is None:
             raise BatchCodeError("Batch code is missing the independently verified condition (COND=...)")
         product = ProductIdentity.parse(product_raw, display_name=str(pick("product_name", "name", default="") or ""))
+        raw_age = pick("storage_duration_hours", "age_hours", "age_h", default=None)
+        parsed_age: Optional[float] = None
+        if raw_age is not None and str(raw_age).strip() != "":
+            try:
+                parsed_age = float(raw_age)
+            except (TypeError, ValueError) as exc:
+                raise BatchCodeError(f"Invalid storage_duration_hours {raw_age!r}") from exc
         try:
             return cls(
                 batch_id=str(batch_raw),
@@ -372,6 +388,7 @@ class BatchTask:
                 site_id=str(pick("site_id", "site", default="") or ""),
                 notes=str(pick("notes", "note", default="") or ""),
                 source=str(pick("source", default=source) or source),
+                storage_duration_hours=parsed_age,
             )
         except BatchCodeError:
             raise

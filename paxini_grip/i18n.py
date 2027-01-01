@@ -167,25 +167,34 @@ _EN: Dict[str, str] = {
     ),
     "piece_touch_limit_reached": "Piece limit reached ({limit}/{limit}). Switch piece.",
     "piece_touch_limit_detail": (
-        "Piece {piece} reached {limit} touches this session. Scan the next bag ID to continue."
+        "Piece {piece} reached {limit} touches this session. Switch bread and confirm to continue."
     ),
-    "specimen_age_required": "Age required (AGE_H). Scan bag with AGE_H.",
+    "change_bread_prompt": "Switch to the next bread.",
+    "change_bread_detail": "{limit}/{limit} pinches done. Switch bread, then press 'Bread changed'.",
+    "bread_changed_ready": "Bread changed. Ready to pinch.",
+    "specimen_age_required": "Age required (AGE_H). Enter AGE_H.",
     "specimen_age_required_detail": (
-        "Cannot record {piece} without AGE_H for a stale or aged batch. Scan with AGE_H=24/48/72."
+        "Cannot record {piece} without AGE_H for a stale or aged batch. Provide AGE_H=24/48/72."
     ),
+    "storage_age_unknown": "unknown",
+    "schedule_missing_supervisor": "No task schedule. Ask your supervisor.",
+    "schedule_missing_supervisor_detail": (
+        "Collection is blocked to prevent mislabelled data. Ask your supervisor to install the task schedule."
+    ),
+    "all_tasks_complete": "All tasks complete!",
     "alert_recalibration_refused_under_load": (
         "Recalibration refused: the glove is under pressure. Open your hand and release the bread first."
     ),
     # ---- Batch selection prompts ----
     "batch_none_selected": "No batch selected.",
-    "batch_scan_prompt": "Scan the batch QR code or barcode to begin.",
-    "batch_select_prompt": "Scan a batch code, or press N for the next assigned task.",
-    "batch_selected": "Batch {batch_id} selected: {product}.",
-    "batch_resumed": "Batch {batch_id} resumed at specimen {index}.",
-    "batch_complete": "Batch complete! {target} specimens recorded. Scan the next batch.",
-    "batch_invalid_code": "Batch code not recognised. Please scan again or ask your supervisor.",
+    "batch_scan_prompt": "No task schedule. Ask your supervisor.",
+    "batch_select_prompt": "Press 'Next task' to begin.",
+    "batch_selected": "Task {batch_id} ready: {product}.",
+    "batch_resumed": "Task {batch_id} resumed at sample {index}.",
+    "batch_complete": "Task complete! Press Next task.",
+    "batch_invalid_code": "Batch code not recognised. Ask your supervisor.",
     "batch_conflict": "This batch code conflicts with the verified batch record. Ask your supervisor.",
-    "batch_not_ready_no_record": "Sample not recorded: scan a batch first.",
+    "batch_not_ready_no_record": "Sample not recorded: press 'Next task' first.",
     "task_unknown": "Task {task_id} is not in today's schedule.",
     "no_assigned_tasks": "No assigned tasks are left. Ask your supervisor.",
     # ---- Quality / error guidance ----
@@ -210,7 +219,7 @@ _EN: Dict[str, str] = {
     "paused": "Paused. Press P to continue.",
     "resumed": "Continuing.",
     "language_switched": "Language: {language}",
-    "shortcuts_help": "S scan · N next task · U undo · R recalibrate · P pause · L language",
+    "shortcuts_help": "N next task · C bread changed · U undo · R recalibrate · P pause · L language",
     # ---- Audio cue labels ----
     "audio_connected": "Glove connected sound",
     "audio_calibrated": "Calibration complete sound",
@@ -235,7 +244,7 @@ _EN: Dict[str, str] = {
     "button_resume": "Resume",
     "button_language": "Language",
     "button_confirm": "Confirm",
-    "scan_manual_prompt": "Scan or type the batch code, then press Enter: ",
+    "button_changed_bread": "Bread changed",
     # ---- Section 6 Collection-First Pilot Mode banner / experimental feedback ----
     "pilot_banner_title": "🧪 PILOT DATA COLLECTION MODE",
     "pilot_banner_objective": (
@@ -343,19 +352,26 @@ _ZH: Dict[str, str] = {
     "protocol_rotation_prompt": "请在不同场次间轮换手套（{gloves}）、操作员和面包店。",
     "single_class_interleave_warning": "同一类别已连续录制 {count} 次。请穿插其他面包种类或新鲜度。",
     "piece_touch_limit_reached": "该样品已达 {limit}/{limit} 次上限，请更换样品。",
-    "piece_touch_limit_detail": "样品 {piece} 本场已达 {limit} 次触碰上限。请扫描下一个袋号继续。",
-    "specimen_age_required": "需要填写存放时长（AGE_H）。请带 AGE_H 重新扫描。",
-    "specimen_age_required_detail": "陈化或熟成批次必须提供 AGE_H 才能录制 {piece}。请使用 AGE_H=24/48/72 扫描。",
+    "piece_touch_limit_detail": "样品 {piece} 本场已达 {limit} 次触碰上限。请更换面包并确认继续。",
+    "change_bread_prompt": "请换到下一个面包。",
+    "change_bread_detail": "当前面包已完成 {limit}/{limit} 次按压。换好后请按“已更换面包”。",
+    "bread_changed_ready": "已更换面包，请继续采集。",
+    "specimen_age_required": "需要填写存放时长（AGE_H）。",
+    "specimen_age_required_detail": "陈化或熟成批次必须提供 AGE_H 才能录制 {piece}（如 AGE_H=24/48/72）。",
+    "storage_age_unknown": "未知",
+    "schedule_missing_supervisor": "未找到任务计划。请联系主管。",
+    "schedule_missing_supervisor_detail": "为防止标签错误，已阻止采集。请让主管安装任务计划。",
+    "all_tasks_complete": "所有任务已完成！",
     "alert_recalibration_refused_under_load": "已拒绝重新校准：手套正在受压。请先张开手并松开面包。",
     "batch_none_selected": "尚未选择批次。",
-    "batch_scan_prompt": "请扫描批次二维码或条形码以开始。",
-    "batch_select_prompt": "请扫描批次码，或按 N 选择下一个已分配任务。",
-    "batch_selected": "已选择批次 {batch_id}：{product}。",
-    "batch_resumed": "批次 {batch_id} 已从第 {index} 个样品继续。",
-    "batch_complete": "批次完成！已记录 {target} 个样品。请扫描下一个批次。",
-    "batch_invalid_code": "无法识别批次码。请重新扫描或询问主管。",
+    "batch_scan_prompt": "未找到任务计划。请联系主管。",
+    "batch_select_prompt": "请按“下一个任务”开始。",
+    "batch_selected": "已选择任务 {batch_id}：{product}。",
+    "batch_resumed": "任务 {batch_id} 已从第 {index} 个样品继续。",
+    "batch_complete": "任务完成！请按“下一个任务”。",
+    "batch_invalid_code": "无法识别批次码。请询问主管。",
     "batch_conflict": "该批次码与已验证的批次记录冲突。请询问主管。",
-    "batch_not_ready_no_record": "样本未记录：请先扫描批次。",
+    "batch_not_ready_no_record": "样本未记录：请先按“下一个任务”。",
     "task_unknown": "任务 {task_id} 不在今日计划中。",
     "no_assigned_tasks": "没有剩余的已分配任务。请询问主管。",
     "sample_saved_degraded": "已保存（训练前需审核）。",
@@ -378,7 +394,7 @@ _ZH: Dict[str, str] = {
     "paused": "已暂停。按 P 继续。",
     "resumed": "继续。",
     "language_switched": "语言：{language}",
-    "shortcuts_help": "S 扫描 · N 下一个任务 · U 撤销 · R 重新校准 · P 暂停 · L 语言",
+    "shortcuts_help": "N 下一个任务 · C 已更换面包 · U 撤销 · R 重新校准 · P 暂停 · L 语言",
     "audio_connected": "手套连接提示音",
     "audio_calibrated": "校准完成提示音",
     "audio_sample_accepted": "样本接受提示音",
@@ -400,7 +416,7 @@ _ZH: Dict[str, str] = {
     "button_resume": "继续",
     "button_language": "语言",
     "button_confirm": "确认",
-    "scan_manual_prompt": "请扫描或输入批次码，然后按回车：",
+    "button_changed_bread": "已更换面包",
     "pilot_banner_title": "🧪 试点数据采集模式",
     "pilot_banner_objective": "当前目标：采集干净、经独立标注的真实物理记录。",
     "pilot_banner_disclaimer": "实时模型预测仅为实验性反馈，绝不能用于生产合格/不合格质量判定。",
@@ -516,24 +532,33 @@ _MS: Dict[str, str] = {
     ),
     "piece_touch_limit_reached": "Had kepingan dicapai ({limit}/{limit}). Tukar kepingan.",
     "piece_touch_limit_detail": (
-        "Kepingan {piece} telah mencapai had {limit} sentuhan sesi ini. Imbas ID beg seterusnya."
+        "Kepingan {piece} telah mencapai had {limit} sentuhan sesi ini. Tukar roti dan sahkan untuk teruskan."
     ),
-    "specimen_age_required": "Umur diperlukan (AGE_H). Imbas beg dengan AGE_H.",
+    "change_bread_prompt": "Tukar ke roti seterusnya.",
+    "change_bread_detail": "Sudah {limit}/{limit} cubitan. Tukar roti, lalu tekan 'Sudah tukar roti'.",
+    "bread_changed_ready": "Roti telah ditukar. Sedia untuk mencubit.",
+    "specimen_age_required": "Umur diperlukan (AGE_H). Masukkan AGE_H.",
     "specimen_age_required_detail": (
-        "Tidak boleh merekod {piece} tanpa AGE_H untuk kelompok basi/berumur. Imbas dengan AGE_H=24/48/72."
+        "Tidak boleh merekod {piece} tanpa AGE_H untuk kelompok basi/berumur. Berikan AGE_H=24/48/72."
     ),
+    "storage_age_unknown": "tidak diketahui",
+    "schedule_missing_supervisor": "Tiada jadual tugasan. Hubungi penyelia.",
+    "schedule_missing_supervisor_detail": (
+        "Pengumpulan disekat bagi mengelakkan salah label. Minta penyelia memasang jadual tugasan."
+    ),
+    "all_tasks_complete": "Semua tugasan selesai!",
     "alert_recalibration_refused_under_load": (
         "Kalibrasi semula ditolak: sarung tangan sedang ditekan. Buka tangan dan lepaskan roti dahulu."
     ),
     "batch_none_selected": "Tiada kelompok dipilih.",
-    "batch_scan_prompt": "Imbas kod QR atau kod bar kelompok untuk bermula.",
-    "batch_select_prompt": "Imbas kod kelompok, atau tekan N untuk tugasan seterusnya.",
-    "batch_selected": "Kelompok {batch_id} dipilih: {product}.",
-    "batch_resumed": "Kelompok {batch_id} disambung semula pada spesimen {index}.",
-    "batch_complete": "Kelompok selesai! {target} spesimen direkodkan. Imbas kelompok seterusnya.",
-    "batch_invalid_code": "Kod kelompok tidak dikenali. Sila imbas semula atau tanya penyelia anda.",
+    "batch_scan_prompt": "Tiada jadual tugasan. Hubungi penyelia.",
+    "batch_select_prompt": "Tekan 'Tugasan seterusnya' untuk bermula.",
+    "batch_selected": "Tugasan {batch_id} dipilih: {product}.",
+    "batch_resumed": "Tugasan {batch_id} disambung semula pada spesimen {index}.",
+    "batch_complete": "Tugasan selesai! Tekan Tugasan seterusnya.",
+    "batch_invalid_code": "Kod kelompok tidak dikenali. Tanya penyelia anda.",
     "batch_conflict": "Kod kelompok ini bercanggah dengan rekod kelompok yang disahkan. Tanya penyelia anda.",
-    "batch_not_ready_no_record": "Sampel tidak direkodkan: imbas kelompok dahulu.",
+    "batch_not_ready_no_record": "Sampel tidak direkodkan: tekan 'Tugasan seterusnya' dahulu.",
     "task_unknown": "Tugasan {task_id} tiada dalam jadual hari ini.",
     "no_assigned_tasks": "Tiada lagi tugasan yang ditetapkan. Tanya penyelia anda.",
     "sample_saved_degraded": "Disimpan (perlu semakan latihan).",
@@ -556,7 +581,7 @@ _MS: Dict[str, str] = {
     "paused": "Dijeda. Tekan P untuk meneruskan.",
     "resumed": "Diteruskan.",
     "language_switched": "Bahasa: {language}",
-    "shortcuts_help": "S imbas · N tugasan seterusnya · U batal · R kalibrasi semula · P jeda · L bahasa",
+    "shortcuts_help": "N tugasan seterusnya · C sudah tukar roti · U batal · R kalibrasi semula · P jeda · L bahasa",
     "audio_connected": "Bunyi sarung tangan disambungkan",
     "audio_calibrated": "Bunyi kalibrasi selesai",
     "audio_sample_accepted": "Bunyi sampel diterima",
@@ -578,7 +603,7 @@ _MS: Dict[str, str] = {
     "button_resume": "Teruskan",
     "button_language": "Bahasa",
     "button_confirm": "Sahkan",
-    "scan_manual_prompt": "Imbas atau taip kod kelompok, kemudian tekan Enter: ",
+    "button_changed_bread": "Sudah tukar roti",
     "pilot_banner_title": "🧪 MOD PENGUMPULAN DATA PERINTIS",
     "pilot_banner_objective": (
         "Objektif: kumpul rakaman fizikal yang bersih dan dilabel secara bebas."
@@ -702,25 +727,34 @@ _ID: Dict[str, str] = {
     ),
     "piece_touch_limit_reached": "Batas {limit}/{limit} tercapai. Ganti roti.",
     "piece_touch_limit_detail": (
-        "Potongan {piece} sudah {limit} sentuhan di sesi ini. Pindai ID bungkus lain untuk lanjut."
+        "Potongan {piece} sudah {limit} sentuhan. Ganti roti lalu tekan 'Sudah ganti roti'."
     ),
-    "specimen_age_required": "Umur wajib diisi (AGE_H). Pindai ulang.",
+    "change_bread_prompt": "Ganti ke roti berikutnya.",
+    "change_bread_detail": "Sudah {limit}/{limit} cubitan. Ganti roti lalu tekan 'Sudah ganti roti'.",
+    "bread_changed_ready": "Roti sudah diganti. Silakan cubit.",
+    "specimen_age_required": "Umur wajib diisi (AGE_H). Isi AGE_H.",
     "specimen_age_required_detail": (
-        "Tidak bisa merekam {piece} tanpa AGE_H untuk batch basi/berumur. Pindai dengan AGE_H=24/48/72."
+        "Tidak bisa merekam {piece} tanpa AGE_H untuk batch basi/berumur. Isi AGE_H=24/48/72."
     ),
+    "storage_age_unknown": "belum diketahui",
+    "schedule_missing_supervisor": "Belum ada jadwal tugas. Hubungi supervisor.",
+    "schedule_missing_supervisor_detail": (
+        "Pengumpulan diblokir agar data tidak salah label. Minta supervisor memasang jadwal tugas."
+    ),
+    "all_tasks_complete": "Semua tugas selesai!",
     "alert_recalibration_refused_under_load": (
         "Kalibrasi ulang belum bisa: sarung tangan tertekan. Buka tangan, lepaskan roti dulu."
     ),
     # ---- Batch selection prompts ----
     "batch_none_selected": "Belum ada batch yang dipilih.",
-    "batch_scan_prompt": "Pindai kode QR atau barcode batch untuk mulai.",
-    "batch_select_prompt": "Pindai kode batch, atau tekan N untuk tugas berikutnya.",
-    "batch_selected": "Batch {batch_id} dipilih: {product}.",
-    "batch_resumed": "Batch {batch_id} dilanjutkan dari sampel {index}.",
-    "batch_complete": "Batch selesai! {target} sampel sudah direkam. Pindai batch berikutnya.",
-    "batch_invalid_code": "Kode batch tidak dikenali. Pindai lagi atau tanya supervisor.",
-    "batch_conflict": "Kode batch ini tidak cocok dengan catatan batch. Tanya supervisor.",
-    "batch_not_ready_no_record": "Sampel tidak direkam: pindai batch dulu.",
+    "batch_scan_prompt": "Belum ada jadwal tugas. Hubungi supervisor.",
+    "batch_select_prompt": "Tekan 'Tugas berikutnya' untuk mulai.",
+    "batch_selected": "Tugas {batch_id} siap: {product}.",
+    "batch_resumed": "Tugas {batch_id} dilanjutkan dari sampel {index}.",
+    "batch_complete": "Tugas selesai! Tekan Tugas berikutnya.",
+    "batch_invalid_code": "Kode batch tidak dikenali. Hubungi supervisor.",
+    "batch_conflict": "Kode batch ini tidak cocok dengan catatan batch. Hubungi supervisor.",
+    "batch_not_ready_no_record": "Sampel tidak direkam: tekan 'Tugas berikutnya'.",
     "task_unknown": "Tugas {task_id} tidak ada di jadwal hari ini.",
     "no_assigned_tasks": "Tidak ada tugas lagi. Tanya supervisor.",
     # ---- Quality / error guidance ----
@@ -745,7 +779,7 @@ _ID: Dict[str, str] = {
     "paused": "Dijeda. Tekan P untuk melanjutkan.",
     "resumed": "Dilanjutkan.",
     "language_switched": "Bahasa: {language}",
-    "shortcuts_help": "S pindai · N tugas berikutnya · U batal · R kalibrasi ulang · P jeda · L bahasa",
+    "shortcuts_help": "N tugas berikutnya · C sudah ganti roti · U batal · R kalibrasi ulang · P jeda · L bahasa",
     # ---- Audio cue labels ----
     "audio_connected": "Bunyi sarung tangan terhubung",
     "audio_calibrated": "Bunyi kalibrasi berhasil",
@@ -770,7 +804,7 @@ _ID: Dict[str, str] = {
     "button_resume": "Lanjutkan",
     "button_language": "Bahasa",
     "button_confirm": "Konfirmasi",
-    "scan_manual_prompt": "Pindai atau ketik kode batch, lalu tekan Enter: ",
+    "button_changed_bread": "Sudah ganti roti",
     # ---- Collection-First Pilot Mode banner / experimental feedback ----
     "pilot_banner_title": "🧪 MODE PENGUMPULAN DATA UJI COBA",
     "pilot_banner_objective": (
