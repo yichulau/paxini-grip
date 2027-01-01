@@ -56,6 +56,12 @@ THUMB_FOUR_SENSOR_GLOVE_FINGERS: Tuple[str, ...] = (
     "Middle-Tip",
     "Ring-Tip",
 )
+THUMB_LITTLE_FOUR_SENSOR_GLOVE_FINGERS: Tuple[str, ...] = (
+    "Thumb-Tip",
+    "Index-Tip",
+    "Middle-Tip",
+    "Little-Tip",
+)
 TWO_FINGER_PINCH_GLOVE_FINGERS: Tuple[str, ...] = (
     "Thumb-Tip",
     "Index-Tip",
@@ -63,10 +69,12 @@ TWO_FINGER_PINCH_GLOVE_FINGERS: Tuple[str, ...] = (
 VERIFIED_FOUR_SENSOR_LAYOUTS: Tuple[Tuple[str, ...], ...] = (
     DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
     THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+    THUMB_LITTLE_FOUR_SENSOR_GLOVE_FINGERS,
 )
 VERIFIED_GLOVE_LAYOUTS: Tuple[Tuple[str, ...], ...] = (
     DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
     THUMB_FOUR_SENSOR_GLOVE_FINGERS,
+    THUMB_LITTLE_FOUR_SENSOR_GLOVE_FINGERS,
     TWO_FINGER_PINCH_GLOVE_FINGERS,
 )
 
@@ -1672,6 +1680,7 @@ __all__ = [
     "SensorHealthLevel",
     "SensorHealthMonitor",
     "THUMB_FOUR_SENSOR_GLOVE_FINGERS",
+    "THUMB_LITTLE_FOUR_SENSOR_GLOVE_FINGERS",
     "TWO_FINGER_PINCH_GLOVE_FINGERS",
     "VERIFIED_FOUR_SENSOR_LAYOUTS",
     "VERIFIED_GLOVE_LAYOUTS",
