@@ -350,13 +350,16 @@ def test_windows_installer_provisions_and_upgrades_schedule_without_clobbering_p
     worker_home = tmp_path / "worker_home"
     monkeypatch.setenv("COMPUTERNAME", "STATION-01")
 
-    # 1. Fresh install provisions approved schedule automatically
+    # 1. Fresh install provisions approved 12-task schedule (T101..T112) with zero fabricated age
     launcher._ensure_worker_dirs(worker_home)
     launcher._seed_bundled_config(app_root, worker_home)
     dst_tasks = worker_home / "config" / "batch_tasks.json"
     assert dst_tasks.is_file()
     sched = load_task_schedule(dst_tasks)
-    assert len(sched.tasks) >= 2
+    assert len(sched.tasks) == 12
+    assert sched.tasks[0].task_id == "T101"
+    assert sched.tasks[0].batch_id == "B20261229-WHITE-STALE-1"
+    assert all(task.storage_duration_hours is None for task in sched.tasks)
     assert all("__DEV__" not in task.batch_id for task in sched.tasks)
 
     # 2. Simulate existing worker progress + existing custom schedule of same version
