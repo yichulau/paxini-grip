@@ -22,7 +22,8 @@
     "champion_preserved": true,
     "active_champion": "models/bakery_tacnet_v2.npz (Gen 5)",
     "yc_approval_required_for_promotion": true,
-    "gen5_historical_val_overlap_disclosure": "358/475 (75.4%) historical independent_val episodes precede Gen 5 cutoff; all 890 historical splits['train'] recordings also precede Gen 5 cutoff."
+    "gen5_historical_val_overlap_disclosure": "PLAIN DISCLOSURE: Gen 5's training set included these historical recordings (358/475 [75.4%] historical independent_val overlap + all 890 historical splits['train'] recordings from which staging_train and staging_dev_val are copied). Therefore staging_gpu_candidate (initialized from Gen 5 weights) is contaminated by pre-training overlap on staging_dev_val and its promotion verdict MUST be INCONCLUSIVE_PRETRAIN_OVERLAP until evaluated on clean post-cutoff prospective data.",
+    "gate_verdict_reevaluation_note": "Gate verdicts and overlap disclosures in this report were re-evaluated under the overlap-aware champion-vs-challenger rule (PR #35 G6 review fix) while keeping all measured L4 GPU metrics, parity results, checkpoint SHAs, and artifact checksums 100% intact."
   },
   "dataset_and_idempotency_proof": {
     "schema": "paxini_clp_staging_ingest_proof_v1",
@@ -238,7 +239,7 @@
     "models": {
       "gen5_champion": {
         "model_id": "gen5_champion",
-        "overlap_disclosure": "DISCLOSURE: Frozen production champion Gen 5 has 358/475 (75.4%) pre-cutoff overlap on historical independent_val, and all 890 historical TRAIN recordings (source of staging DEV_VAL) are pre-Gen5-cutoff.",
+        "overlap_disclosure": "DISCLOSURE: Frozen production champion Gen 5's training set included these historical recordings (358/475 [75.4%] historical independent_val overlap + all 890 historical splits['train'] recordings, from which staging_dev_val is copied).",
         "episode_level": {
           "n": 133,
           "joint_6class_acc": 0.8872,
@@ -496,7 +497,8 @@
           "mean": 5.158,
           "p50": 5.109,
           "p95": 5.42
-        }
+        },
+        "init_weights_overlap_eval_cohort": true
       },
       "b_prime_finetune": {
         "model_id": "b_prime_finetune",
@@ -758,7 +760,8 @@
           "mean": 5.186,
           "p50": 5.161,
           "p95": 5.367
-        }
+        },
+        "init_weights_overlap_eval_cohort": true
       },
       "c_prime_finetune": {
         "model_id": "c_prime_finetune",
@@ -1020,7 +1023,8 @@
           "mean": 5.184,
           "p50": 5.169,
           "p95": 5.432
-        }
+        },
+        "init_weights_overlap_eval_cohort": true
       },
       "e_prime_finetune": {
         "model_id": "e_prime_finetune",
@@ -1282,7 +1286,8 @@
           "mean": 5.323,
           "p50": 5.212,
           "p95": 5.955
-        }
+        },
+        "init_weights_overlap_eval_cohort": true
       },
       "mechanical_baseline": {
         "model_id": "mechanical_baseline",
@@ -1544,11 +1549,12 @@
           "mean": 0.069,
           "p50": 0.067,
           "p95": 0.079
-        }
+        },
+        "init_weights_overlap_eval_cohort": false
       },
       "staging_gpu_candidate": {
         "model_id": "staging_gpu_candidate",
-        "overlap_disclosure": "STAGING_TRAIN_ONLY_FINETUNE: Fine-tuned from Gen 5 weights strictly on 624 staging TRAIN specimens (0 staging DEV_VAL or staging LOCKED_EVAL specimens seen during fine-tuning; note Gen 5 init weights predate the staging split).",
+        "overlap_disclosure": "CONTAMINATED_PRETRAIN_OVERLAP: Gen 5's training set included these historical recordings (358/475 [75.4%] historical independent_val overlap + all 890 historical splits['train'] recordings, from which staging_train and staging_dev_val are copied). Any candidate initialized from Gen 5 weights evaluated on staging_dev_val is contaminated by pre-training overlap and CANNOT establish promotion eligibility; verdict MUST be INCONCLUSIVE_PRETRAIN_OVERLAP until evaluated on clean post-cutoff prospective data.",
         "episode_level": {
           "n": 133,
           "joint_6class_acc": 0.9323,
@@ -1806,7 +1812,8 @@
           "mean": 5.144,
           "p50": 5.14,
           "p95": 5.311
-        }
+        },
+        "init_weights_overlap_eval_cohort": true
       },
       "inferior_shuffled_candidate": {
         "model_id": "inferior_shuffled_candidate",
@@ -2068,36 +2075,93 @@
           "mean": 5.252,
           "p50": 5.249,
           "p95": 5.42
-        }
+        },
+        "init_weights_overlap_eval_cohort": false
       }
     }
   },
   "promotion_gate_decisions": {
     "staging_gpu_candidate": {
       "model_id": "staging_gpu_candidate",
-      "decision": "ELIGIBLE_PENDING_YC_APPROVAL",
-      "failed_gates": [],
+      "decision": "INCONCLUSIVE_PRETRAIN_OVERLAP",
+      "promotion_eligible": false,
+      "pretrain_overlap_detected": true,
+      "overlap_disclosure": "CONTAMINATED_PRETRAIN_OVERLAP: Gen 5's training set included these historical recordings (358/475 [75.4%] historical independent_val overlap + all 890 historical splits['train'] recordings, from which staging_train and staging_dev_val are copied). Any candidate initialized from Gen 5 weights evaluated on staging_dev_val is contaminated by pre-training overlap and CANNOT establish promotion eligibility; verdict MUST be INCONCLUSIVE_PRETRAIN_OVERLAP until evaluated on clean post-cutoff prospective data.",
+      "failed_gates": [
+        "no_pretrain_eval_cohort_overlap"
+      ],
+      "technical_failed_gates": [],
       "checks": {
         "parity_under_1e5": true,
         "joint_acc_above_floor_0.70": true,
         "macro_f1_above_floor_0.65": true,
         "freshness_acc_above_floor_0.75": true,
         "ece_below_0.25": true,
-        "beats_or_matches_mech_baseline_minus_0.02": true
+        "beats_or_matches_mech_baseline_minus_0.02": true,
+        "beats_or_matches_champion_joint_acc": true,
+        "beats_or_matches_champion_macro_f1": true,
+        "no_pretrain_eval_cohort_overlap": false
       },
-      "reason": "Passed all staging quality & parity gates; frozen Gen 5 champion preserved pending YC sign-off.",
+      "champion_comparison": {
+        "champion_model_id": "gen5_champion",
+        "candidate_joint_6class_acc": 0.9323,
+        "champion_joint_6class_acc": 0.8872,
+        "joint_6class_acc_delta": 0.0451,
+        "candidate_product_acc": 0.9549,
+        "champion_product_acc": 0.8872,
+        "product_acc_delta": 0.0677,
+        "candidate_freshness_acc": 0.9624,
+        "champion_freshness_acc": 0.9398,
+        "freshness_acc_delta": 0.0226,
+        "candidate_macro_f1": 0.929,
+        "champion_macro_f1": 0.8614,
+        "macro_f1_delta": 0.0676,
+        "candidate_ece_10bin": 0.08691,
+        "champion_ece_10bin": 0.09527,
+        "ece_10bin_delta": -0.00836,
+        "candidate_sim2f_index_middle_joint_acc": 0.8797,
+        "champion_sim2f_index_middle_joint_acc": 0.7218,
+        "sim2f_index_middle_joint_acc_delta": 0.1579,
+        "non_regression_passed": true
+      },
+      "mechanical_baseline_comparison": {
+        "baseline_model_id": "mechanical_baseline",
+        "candidate_joint_6class_acc": 0.9323,
+        "baseline_joint_6class_acc": 0.594,
+        "joint_6class_acc_delta": 0.3383,
+        "candidate_macro_f1": 0.929,
+        "baseline_macro_f1": 0.5789,
+        "macro_f1_delta": 0.3501
+      },
+      "reason": "Passed technical parity, floor, mechanical-baseline, and Gen 5 champion-delta checks on staging_dev_val, HOWEVER candidate init weights overlap the evaluation cohort because Gen 5's training set included these historical recordings (358/475 historical independent_val overlap + 890 historical splits['train']). Verdict is INCONCLUSIVE_PRETRAIN_OVERLAP (never ELIGIBLE_PENDING_YC_APPROVAL); clean post-cutoff prospective evaluation is required before YC promotion review.",
       "auto_promoted": false,
-      "yc_approval_required": true
+      "yc_approval_required": true,
+      "reevaluated_under_overlap_aware_rule": true,
+      "reevaluation_note": "Re-evaluated from prior ELIGIBLE_PENDING_YC_APPROVAL under the overlap-aware promotion gate rule without modifying any measured L4 GPU metrics or artifact checksums."
     },
     "inferior_shuffled_candidate": {
       "model_id": "inferior_shuffled_candidate",
       "decision": "REJECT",
+      "promotion_eligible": false,
+      "pretrain_overlap_detected": false,
+      "overlap_disclosure": null,
       "failed_gates": [
         "joint_acc_above_floor_0.70",
         "macro_f1_above_floor_0.65",
         "freshness_acc_above_floor_0.75",
         "ece_below_0.25",
-        "beats_or_matches_mech_baseline_minus_0.02"
+        "beats_or_matches_mech_baseline_minus_0.02",
+        "beats_or_matches_champion_joint_acc",
+        "beats_or_matches_champion_macro_f1"
+      ],
+      "technical_failed_gates": [
+        "joint_acc_above_floor_0.70",
+        "macro_f1_above_floor_0.65",
+        "freshness_acc_above_floor_0.75",
+        "ece_below_0.25",
+        "beats_or_matches_mech_baseline_minus_0.02",
+        "beats_or_matches_champion_joint_acc",
+        "beats_or_matches_champion_macro_f1"
       ],
       "checks": {
         "parity_under_1e5": true,
@@ -2105,11 +2169,47 @@
         "macro_f1_above_floor_0.65": false,
         "freshness_acc_above_floor_0.75": false,
         "ece_below_0.25": false,
-        "beats_or_matches_mech_baseline_minus_0.02": false
+        "beats_or_matches_mech_baseline_minus_0.02": false,
+        "beats_or_matches_champion_joint_acc": false,
+        "beats_or_matches_champion_macro_f1": false,
+        "no_pretrain_eval_cohort_overlap": true
       },
-      "reason": "Failed automated staging gates: joint_acc_above_floor_0.70, macro_f1_above_floor_0.65, freshness_acc_above_floor_0.75, ece_below_0.25, beats_or_matches_mech_baseline_minus_0.02",
+      "champion_comparison": {
+        "champion_model_id": "gen5_champion",
+        "candidate_joint_6class_acc": 0.1429,
+        "champion_joint_6class_acc": 0.8872,
+        "joint_6class_acc_delta": -0.7443,
+        "candidate_product_acc": 0.2857,
+        "champion_product_acc": 0.8872,
+        "product_acc_delta": -0.6015,
+        "candidate_freshness_acc": 0.4962,
+        "champion_freshness_acc": 0.9398,
+        "freshness_acc_delta": -0.4436,
+        "candidate_macro_f1": 0.1299,
+        "champion_macro_f1": 0.8614,
+        "macro_f1_delta": -0.7315,
+        "candidate_ece_10bin": 0.58898,
+        "champion_ece_10bin": 0.09527,
+        "ece_10bin_delta": 0.49371,
+        "candidate_sim2f_index_middle_joint_acc": 0.1729,
+        "champion_sim2f_index_middle_joint_acc": 0.7218,
+        "sim2f_index_middle_joint_acc_delta": -0.5489,
+        "non_regression_passed": false
+      },
+      "mechanical_baseline_comparison": {
+        "baseline_model_id": "mechanical_baseline",
+        "candidate_joint_6class_acc": 0.1429,
+        "baseline_joint_6class_acc": 0.594,
+        "joint_6class_acc_delta": -0.4511,
+        "candidate_macro_f1": 0.1299,
+        "baseline_macro_f1": 0.5789,
+        "macro_f1_delta": -0.449
+      },
+      "reason": "Failed automated staging gates: joint_acc_above_floor_0.70, macro_f1_above_floor_0.65, freshness_acc_above_floor_0.75, ece_below_0.25, beats_or_matches_mech_baseline_minus_0.02, beats_or_matches_champion_joint_acc, beats_or_matches_champion_macro_f1",
       "auto_promoted": false,
-      "yc_approval_required": true
+      "yc_approval_required": true,
+      "reevaluated_under_overlap_aware_rule": true,
+      "reevaluation_note": "Re-evaluated under the overlap-aware + champion-delta promotion gate rule without modifying any measured L4 GPU metrics or artifact checksums."
     }
   },
   "worker_collection_guidance_bahasa_indonesia": {

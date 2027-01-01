@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
 import os
 import shutil
 import sys
@@ -73,6 +74,27 @@ FORBIDDEN_SPLIT_BUCKETS: Tuple[str, ...] = (
     "quarantined_3f_hardware_confound",
 )
 
+STAGING_BUCKETS: Tuple[str, ...] = (
+    "staging_train",
+    "staging_dev_val",
+    "staging_locked_eval",
+)
+
+FORBIDDEN_STAGING_ROOT_SEGMENTS: Tuple[str, ...] = (
+    "paxini_ces_ws_d",
+    "unpacked_shifts",
+)
+
+GEN5_PRETRAIN_OVERLAP_DISCLOSURE = (
+    "CONTAMINATED_PRETRAIN_OVERLAP: Gen 5's training set included these historical "
+    "recordings (358/475 [75.4%] historical independent_val overlap + all 890 historical "
+    "splits['train'] recordings, from which staging_train and staging_dev_val are copied). "
+    "Any candidate initialized from Gen 5 weights evaluated on staging_dev_val is "
+    "contaminated by pre-training overlap and CANNOT establish promotion eligibility; "
+    "verdict MUST be INCONCLUSIVE_PRETRAIN_OVERLAP until evaluated on clean post-cutoff "
+    "prospective data."
+)
+
 
 # ---------------------------------------------------------------------------
 # Generic hashing, atomic I/O, and canonical dataset fingerprinting
@@ -92,6 +114,49 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def validate_staging_root_isolated(
+    staging_root: Path,
+    *,
+    protected_dirs: Sequence[Path] = (),
+) -> Path:
+    """Fail-closed guard ensuring --staging-root is strictly outside WS-D / source shifts."""
+    staging_resolved = Path(staging_root).expanduser().resolve()
+    if staging_resolved == staging_resolved.parent:
+        raise ValueError(f"FAIL-CLOSED: --staging-root cannot be filesystem root: {staging_resolved}")
+    if staging_resolved == Path.home().resolve():
+        raise ValueError(f"FAIL-CLOSED: --staging-root cannot be home directory: {staging_resolved}")
+
+    lowered_parts = {part.lower() for part in staging_resolved.parts}
+    for seg in FORBIDDEN_STAGING_ROOT_SEGMENTS:
+        if seg in lowered_parts:
+            raise ValueError(
+                f"FAIL-CLOSED: --staging-root ({staging_resolved}) lies inside forbidden "
+                f"WS-D / source shift path segment '{seg}'."
+            )
+
+    canonical_protected: List[Path] = [
+        Path("/content/paxini_ces_ws_d"),
+        Path("/content/unpacked_shifts"),
+        REPO_ROOT,
+    ]
+    for p in protected_dirs:
+        if p is not None:
+            canonical_protected.append(Path(p))
+
+    for prot in canonical_protected:
+        prot_resolved = prot.expanduser().resolve()
+        if (
+            staging_resolved == prot_resolved
+            or staging_resolved.is_relative_to(prot_resolved)
+            or prot_resolved.is_relative_to(staging_resolved)
+        ):
+            raise ValueError(
+                f"FAIL-CLOSED: --staging-root ({staging_resolved}) overlaps protected "
+                f"directory ({prot_resolved}); refusing any write or rmtree."
+            )
+    return staging_resolved
 
 
 def compute_dataset_fingerprint(records: Sequence[Mapping[str, Any]]) -> str:
@@ -409,64 +474,137 @@ def ingest_staging_shift_into_registry(
     }
 
 
+def _hash_threshold_bucket(
+    specimen_id: str,
+    joint_class: str,
+    *,
+    salt: str = "paxini_clp_staging_split_v1",
+    train_frac: float = 0.70,
+    dev_val_frac: float = 0.15,
+) -> str:
+    """Assign a specimen independently via fixed SHA-256 hash threshold.
+
+    u = int(sha256(f"{salt}|{joint_class}|{specimen_id}")[:8], 16) / 2**32
+      - u < train_frac                  -> staging_train       (default < 0.70)
+      - u < train_frac + dev_val_frac   -> staging_dev_val     (default < 0.85)
+      - else                            -> staging_locked_eval (default >= 0.85)
+    """
+    key = f"{salt}|{joint_class}|{specimen_id}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    u = int(digest[:8], 16) / float(2**32)
+    if u < train_frac:
+        return "staging_train"
+    if u < round(train_frac + dev_val_frac, 12):
+        return "staging_dev_val"
+    return "staging_locked_eval"
+
+
 def deterministic_staging_partition(
     records: Sequence[Mapping[str, Any]],
     *,
     train_frac: float = 0.70,
     dev_val_frac: float = 0.15,
     salt: str = "paxini_clp_staging_split_v1",
+    assignments_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Deterministically partition admitted staging records ~70/15/15 by physical_specimen_id.
+    """Deterministically partition admitted staging records via fixed hash thresholds
+    and persist immutable append-only assignments in ``partition_assignments.json``.
 
-    Stratified by ``joint_class``; groups all episodes sharing a ``physical_specimen_id``
-    together so zero physical specimens leak across TRAIN, DEV_VAL, and LOCKED_EVAL.
-    Executed strictly BEFORE any model training or evaluation.
+    Groups all episodes sharing a ``physical_specimen_id`` together so zero physical
+    specimens leak across TRAIN, DEV_VAL, and LOCKED_EVAL. Because assignment uses
+    fixed hash thresholds AND honors all previously persisted assignments, adding new
+    specimens can NEVER move any existing specimen across partitions (especially
+    ``staging_locked_eval``). Executed strictly BEFORE any model training or evaluation.
     """
-    by_class_spec: Dict[str, Dict[str, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    if not (0.0 < train_frac < 1.0 and 0.0 < dev_val_frac < 1.0 and (train_frac + dev_val_frac) < 1.0):
+        raise ValueError(
+            f"Invalid split thresholds: train_frac={train_frac}, dev_val_frac={dev_val_frac}"
+        )
+
+    spec_to_records: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    spec_to_class: Dict[str, str] = {}
     for r in records:
-        by_class_spec[str(r["joint_class"])][str(r["physical_specimen_id"])].append(dict(r))
+        sid = str(r["physical_specimen_id"]).strip()
+        cls = str(r["joint_class"]).strip()
+        if sid in spec_to_class and spec_to_class[sid] != cls:
+            raise ValueError(
+                f"FAIL-CLOSED PARTITION: conflicting joint_class for specimen {sid}: "
+                f"{spec_to_class[sid]} vs {cls}"
+            )
+        spec_to_class[sid] = cls
+        spec_to_records[sid].append(dict(r))
+
+    persisted_assignments: Dict[str, str] = {}
+    persisted_classes: Dict[str, str] = {}
+    if assignments_path is not None and assignments_path.exists():
+        existing = json.loads(assignments_path.read_text(encoding="utf-8"))
+        raw_assign = existing.get("assignments", {})
+        raw_classes = existing.get("specimen_classes", {})
+        if not isinstance(raw_assign, dict):
+            raise ValueError(f"FAIL-CLOSED PARTITION: malformed assignments in {assignments_path}")
+        for sid, bucket in raw_assign.items():
+            if bucket not in STAGING_BUCKETS:
+                raise ValueError(
+                    f"FAIL-CLOSED PARTITION: invalid persisted bucket {bucket!r} for specimen {sid}"
+                )
+            persisted_assignments[str(sid)] = str(bucket)
+        if isinstance(raw_classes, dict):
+            for sid, cls in raw_classes.items():
+                persisted_classes[str(sid)] = str(cls)
 
     splits: Dict[str, List[Dict[str, Any]]] = {
         "staging_train": [],
         "staging_dev_val": [],
         "staging_locked_eval": [],
     }
-    per_class_counts: Dict[str, Dict[str, int]] = {}
-
-    for cls in CLASSES_6:
-        spec_map = by_class_spec.get(cls, {})
-        ordered_specs = sorted(
-            spec_map.keys(),
-            key=lambda sid: hashlib.sha256(
-                f"{salt}|{cls}|{spec_map[sid][0].get('batch_id', '')}|{sid}".encode("utf-8")
-            ).hexdigest(),
-        )
-        n_s = len(ordered_specs)
-        n_dev = int(round(n_s * dev_val_frac))
-        n_lock = int(round(n_s * (1.0 - train_frac - dev_val_frac)))
-        n_tr = n_s - n_dev - n_lock
-
-        tr_specs = ordered_specs[:n_tr]
-        dev_specs = ordered_specs[n_tr : n_tr + n_dev]
-        lock_specs = ordered_specs[n_tr + n_dev :]
-
-        for sid in tr_specs:
-            splits["staging_train"].extend(spec_map[sid])
-        for sid in dev_specs:
-            splits["staging_dev_val"].extend(spec_map[sid])
-        for sid in lock_specs:
-            splits["staging_locked_eval"].extend(spec_map[sid])
-
-        per_class_counts[cls] = {
-            "total_specimens": n_s,
-            "staging_train_specimens": len(tr_specs),
-            "staging_dev_val_specimens": len(dev_specs),
-            "staging_locked_eval_specimens": len(lock_specs),
+    per_class_spec_counts: Dict[str, Dict[str, int]] = {
+        cls: {
+            "total_specimens": 0,
+            "staging_train_specimens": 0,
+            "staging_dev_val_specimens": 0,
+            "staging_locked_eval_specimens": 0,
         }
+        for cls in CLASSES_6
+    }
+
+    for sid in sorted(spec_to_records.keys()):
+        cls = spec_to_class[sid]
+        if sid in persisted_assignments:
+            if sid in persisted_classes and persisted_classes[sid] != cls:
+                raise ValueError(
+                    f"FAIL-CLOSED PARTITION: persisted specimen {sid} changed joint_class "
+                    f"({persisted_classes[sid]} -> {cls})"
+                )
+            bucket = persisted_assignments[sid]
+        else:
+            bucket = _hash_threshold_bucket(
+                sid,
+                cls,
+                salt=salt,
+                train_frac=train_frac,
+                dev_val_frac=dev_val_frac,
+            )
+            persisted_assignments[sid] = bucket
+        persisted_classes[sid] = cls
+
+        ordered_eps = sorted(
+            spec_to_records[sid],
+            key=lambda ep: str(ep.get("raw_tactile_sha256", "")),
+        )
+        splits[bucket].extend(ordered_eps)
+
+        if cls not in per_class_spec_counts:
+            per_class_spec_counts[cls] = {
+                "total_specimens": 0,
+                "staging_train_specimens": 0,
+                "staging_dev_val_specimens": 0,
+                "staging_locked_eval_specimens": 0,
+            }
+        per_class_spec_counts[cls]["total_specimens"] += 1
+        per_class_spec_counts[cls][f"{bucket}_specimens"] += 1
 
     # Hard disjointness verification across all 3 staging buckets
-    bucket_names = ("staging_train", "staging_dev_val", "staging_locked_eval")
-    for a, b in itertools.combinations(bucket_names, 2):
+    for a, b in itertools.combinations(STAGING_BUCKETS, 2):
         s_a = {r["physical_specimen_id"] for r in splits[a]}
         s_b = {r["physical_specimen_id"] for r in splits[b]}
         h_a = {r["raw_tactile_sha256"] for r in splits[a]}
@@ -474,13 +612,38 @@ def deterministic_staging_partition(
         assert len(s_a & s_b) == 0, f"Specimen overlap between {a} and {b}!"
         assert len(h_a & h_b) == 0, f"Hash overlap between {a} and {b}!"
 
+    if assignments_path is not None:
+        atomic_write_json(
+            assignments_path,
+            {
+                "schema": "paxini_clp_partition_assignments_v1",
+                "immutable_append_only": True,
+                "assignment_method": "fixed_sha256_hash_threshold_v1",
+                "salt": salt,
+                "thresholds": {
+                    "staging_train_lt": train_frac,
+                    "staging_dev_val_lt": round(train_frac + dev_val_frac, 10),
+                },
+                "n_assigned_specimens": len(persisted_assignments),
+                "assignments": dict(sorted(persisted_assignments.items())),
+                "specimen_classes": dict(sorted(persisted_classes.items())),
+            },
+        )
+
     return {
-        "schema": "paxini_clp_staging_split_v1",
+        "schema": "paxini_clp_staging_split_v2",
+        "assignment_method": "fixed_sha256_hash_threshold_v1",
         "salt": salt,
-        "ratios_target": {"staging_train": train_frac, "staging_dev_val": dev_val_frac, "staging_locked_eval": round(1.0 - train_frac - dev_val_frac, 4)},
+        "assignments_path": str(assignments_path) if assignments_path is not None else None,
+        "persisted_assignments_count": len(persisted_assignments),
+        "ratios_target": {
+            "staging_train": train_frac,
+            "staging_dev_val": dev_val_frac,
+            "staging_locked_eval": round(1.0 - train_frac - dev_val_frac, 4),
+        },
         "summary_counts": {k: len(v) for k, v in splits.items()},
         "unique_specimens": {k: len({r["physical_specimen_id"] for r in v}) for k, v in splits.items()},
-        "per_class_counts": per_class_counts,
+        "per_class_counts": per_class_spec_counts,
         "zero_cross_split_leakage_verified": True,
         "splits": splits,
     }
@@ -496,6 +659,10 @@ def stage_isolated_dataset(
     force_rebuild: bool = False,
 ) -> Dict[str, Any]:
     """Step 1: Seed isolated staging shifts strictly from verified historical TRAIN bucket."""
+    staging_root = validate_staging_root_isolated(
+        staging_root,
+        protected_dirs=[unpacked_shifts_dir, split_manifest_path.parent],
+    )
     manifest, verified_sha = load_verified_partition_manifest(split_manifest_path, expected_split_sha256)
     forbidden = collect_forbidden_identities(manifest)
 
@@ -514,6 +681,7 @@ def stage_isolated_dataset(
     shift_dup_manifest = shift_dup_dir / "manifest.json"
     registry_path = staging_root / "registry" / "staging_registry.json"
     staging_split_path = staging_root / "splits" / "staging_split_v1.json"
+    partition_assignments_path = staging_root / "splits" / "partition_assignments.json"
     staging_cache_path = staging_root / "cache" / "staging_features_v1.npz"
     staging_proof_path = staging_root / "registry" / "staging_ingest_proof.json"
 
@@ -579,7 +747,10 @@ def stage_isolated_dataset(
 
     # Create physical DUPLICATE re-upload shift directory to prove idempotency
     if shift_dup_dir.exists():
-        shutil.rmtree(shift_dup_dir)
+        dup_resolved = shift_dup_dir.resolve()
+        if dup_resolved == staging_root or not dup_resolved.is_relative_to(staging_root):
+            raise RuntimeError(f"FAIL-CLOSED: refusing rmtree outside staging_root: {dup_resolved}")
+        shutil.rmtree(dup_resolved)
     shutil.copytree(shift_001_dir, shift_dup_dir)
     dup_manifest_data = json.loads(shift_dup_manifest.read_text(encoding="utf-8"))
     dup_manifest_data["shift_id"] = "shift_staging_001_duplicate"
@@ -605,8 +776,12 @@ def stage_isolated_dataset(
 
     atomic_write_json(registry_path, registry)
 
-    # Deterministic ~70/15/15 split BEFORE any model training or evaluation
-    staging_split = deterministic_staging_partition(registry["records"])
+    # Fixed hash-threshold ~70/15/15 split with immutable persisted assignments
+    # BEFORE any model training or evaluation
+    staging_split = deterministic_staging_partition(
+        registry["records"],
+        assignments_path=partition_assignments_path,
+    )
     atomic_write_json(staging_split_path, staging_split)
 
     # Extract shortcut-defended tensors STRICTLY for staging_train + staging_dev_val ONLY
@@ -673,6 +848,9 @@ def stage_isolated_dataset(
         "initial_ingest": ingest_initial,
         "duplicate_reupload_ingest": ingest_duplicate,
         "staging_partition_summary": {
+            "assignment_method": staging_split["assignment_method"],
+            "partition_assignments_path": str(partition_assignments_path),
+            "partition_assignments_sha256": file_sha256(partition_assignments_path),
             "summary_counts": staging_split["summary_counts"],
             "unique_specimens": staging_split["unique_specimens"],
             "per_class_counts": staging_split["per_class_counts"],
@@ -966,6 +1144,70 @@ def _export_tacnet_v2_artifact(
     }
 
 
+def capture_rng_states(*, torch_module: Any = None) -> Dict[str, Any]:
+    """Capture NumPy and PyTorch (CPU + CUDA) RNG states for deterministic resume."""
+    states: Dict[str, Any] = {
+        "numpy_rng_state": np.random.get_state(),
+    }
+    if torch_module is not None:
+        states["torch_cpu_rng_state"] = torch_module.get_rng_state()
+        if torch_module.cuda.is_available():
+            states["torch_cuda_rng_state_all"] = torch_module.cuda.get_rng_state_all()
+    return states
+
+
+def restore_rng_states(rng_states: Mapping[str, Any], *, torch_module: Any = None) -> None:
+    """Restore NumPy and PyTorch (CPU + CUDA) RNG states saved in a checkpoint."""
+    if not isinstance(rng_states, Mapping) or "numpy_rng_state" not in rng_states:
+        raise ValueError("FAIL-CLOSED RESUME: checkpoint missing numpy_rng_state")
+    np.random.set_state(rng_states["numpy_rng_state"])
+    if torch_module is not None:
+        if "torch_cpu_rng_state" not in rng_states:
+            raise ValueError("FAIL-CLOSED RESUME: checkpoint missing torch_cpu_rng_state")
+        cpu_state = rng_states["torch_cpu_rng_state"]
+        if hasattr(cpu_state, "cpu"):
+            cpu_state = cpu_state.cpu()
+        torch_module.set_rng_state(cpu_state)
+        if torch_module.cuda.is_available() and rng_states.get("torch_cuda_rng_state_all") is not None:
+            cuda_states = [
+                s.cpu() if hasattr(s, "cpu") else s
+                for s in rng_states["torch_cuda_rng_state_all"]
+            ]
+            torch_module.cuda.set_rng_state_all(cuda_states)
+
+
+def validate_checkpoint_resume_metadata(
+    ckpt: Mapping[str, Any],
+    *,
+    dataset_fingerprint: str,
+    epochs: int,
+    lr: float,
+    seed: int,
+    init_model_sha256: str,
+) -> None:
+    """Fail-closed validation of dataset fingerprint and hyperparameters on --resume."""
+    mismatches: List[str] = []
+    if ckpt.get("dataset_fingerprint") != dataset_fingerprint:
+        mismatches.append(
+            f"dataset_fingerprint (ckpt={ckpt.get('dataset_fingerprint')!r} != current={dataset_fingerprint!r})"
+        )
+    if ckpt.get("epochs_total") != int(epochs):
+        mismatches.append(f"epochs (ckpt={ckpt.get('epochs_total')!r} != current={int(epochs)!r})")
+    ckpt_lr = ckpt.get("lr")
+    if ckpt_lr is None or not math.isclose(float(ckpt_lr), float(lr), rel_tol=1e-9, abs_tol=1e-12):
+        mismatches.append(f"lr (ckpt={ckpt_lr!r} != current={float(lr)!r})")
+    if ckpt.get("seed") != int(seed):
+        mismatches.append(f"seed (ckpt={ckpt.get('seed')!r} != current={int(seed)!r})")
+    if ckpt.get("init_model_sha256") != init_model_sha256:
+        mismatches.append(
+            f"init_model_sha256 (ckpt={ckpt.get('init_model_sha256')!r} != current={init_model_sha256!r})"
+        )
+    if mismatches:
+        raise ValueError(
+            "FAIL-CLOSED RESUME: checkpoint metadata mismatch: " + "; ".join(mismatches)
+        )
+
+
 def train_staging_gpu_candidate_with_resume(
     *,
     init_model_npz: Path,
@@ -984,14 +1226,19 @@ def train_staging_gpu_candidate_with_resume(
     resume: bool = False,
 ) -> Dict[str, Any]:
     """Train TacNetV2 on Colab GPU with atomic checkpoint save and WAITING_FOR_GPU resume."""
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = checkpoint_dir / "staging_gpu_candidate_latest.pt"
+    state_json = checkpoint_dir / "staging_gpu_candidate_state.json"
+
+    if resume and not ckpt_path.exists():
+        raise FileNotFoundError(
+            f"FAIL-CLOSED RESUME: --resume was requested but no checkpoint exists at {ckpt_path}"
+        )
+
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
     from paxini_grip.tacnet_v2 import TacNetV2
-
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_path = checkpoint_dir / "staging_gpu_candidate_latest.pt"
-    state_json = checkpoint_dir / "staging_gpu_candidate_state.json"
 
     if not torch.cuda.is_available():
         atomic_write_json(
@@ -1011,8 +1258,11 @@ def train_staging_gpu_candidate_with_resume(
     device = torch.device("cuda")
 
     torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
     np.random.seed(seed)
 
+    init_model_sha256 = file_sha256(init_model_npz)
     g5_np = TacNetV2.load(init_model_npz)
     model, stats = load_folded_tacnet_into_torch(g5_np)
     model = model.to(device)
@@ -1045,12 +1295,16 @@ def train_staging_gpu_candidate_with_resume(
     resumed_from_checkpoint = False
     resumed_epoch = 0
 
-    if resume and ckpt_path.exists():
+    if resume:
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-        if ckpt.get("dataset_fingerprint") != dataset_fingerprint:
-            raise ValueError(
-                "FAIL-CLOSED RESUME: checkpoint dataset_fingerprint does not match current staging dataset!"
-            )
+        validate_checkpoint_resume_metadata(
+            ckpt,
+            dataset_fingerprint=dataset_fingerprint,
+            epochs=epochs,
+            lr=lr,
+            seed=seed,
+            init_model_sha256=init_model_sha256,
+        )
         model.load_state_dict(ckpt["model_state_dict"])
         opt.load_state_dict(ckpt["optimizer_state_dict"])
         sched.load_state_dict(ckpt["scheduler_state_dict"])
@@ -1058,9 +1312,10 @@ def train_staging_gpu_candidate_with_resume(
         swa_n = int(ckpt.get("swa_n", 0))
         start_epoch = int(ckpt["next_epoch"])
         history = list(ckpt.get("history", []))
+        restore_rng_states(ckpt.get("rng_states", {}), torch_module=torch)
         resumed_from_checkpoint = True
         resumed_epoch = start_epoch
-        print(f"[train] Resumed from {ckpt_path} at epoch {start_epoch}/{epochs} (history len={len(history)})")
+        print(f"[train] Resumed from {ckpt_path} at epoch {start_epoch}/{epochs} (history len={len(history)}, RNG states restored)")
 
     n_tot = len(y_tr)
     t0 = time.time()
@@ -1070,7 +1325,10 @@ def train_staging_gpu_candidate_with_resume(
         torch.save(
             {
                 "next_epoch": next_ep,
-                "epochs_total": epochs,
+                "epochs_total": int(epochs),
+                "lr": float(lr),
+                "seed": int(seed),
+                "init_model_sha256": init_model_sha256,
                 "dataset_fingerprint": dataset_fingerprint,
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": opt.state_dict(),
@@ -1078,6 +1336,7 @@ def train_staging_gpu_candidate_with_resume(
                 "swa_state": swa_state,
                 "swa_n": swa_n,
                 "history": history,
+                "rng_states": capture_rng_states(torch_module=torch),
             },
             tmp_pt,
         )
@@ -1089,10 +1348,14 @@ def train_staging_gpu_candidate_with_resume(
                 "status": status,
                 "reason": reason,
                 "completed_epochs": next_ep,
-                "epochs_total": epochs,
+                "epochs_total": int(epochs),
+                "lr": float(lr),
+                "seed": int(seed),
+                "init_model_sha256": init_model_sha256,
                 "dataset_fingerprint": dataset_fingerprint,
                 "checkpoint_path": str(ckpt_path),
                 "checkpoint_sha256": c_sha,
+                "rng_states_saved": True,
                 "resumed_from_checkpoint": resumed_from_checkpoint,
                 "resumed_epoch": resumed_epoch,
                 "updated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -1182,8 +1445,13 @@ def train_staging_gpu_candidate_with_resume(
         model.load_state_dict({k: v.to(model.state_dict()[k].dtype) for k, v in swa_state.items()})
     model.eval()
 
-    # Estimate temperature strictly inside staging_train (20% internal stratified holdout
-    # quick calibration proxy so staging_dev_val is NEVER touched during training/calibration)
+    # NOTE (honest disclosure): This 20% stratified slice is an IN-SAMPLE subsample of
+    # `staging_train` — NOT a held-out calibration split, because all specimens in
+    # `y_train` were already used for gradient updates above. Because in-sample logits
+    # are overconfident and bias NLL-fitted temperature downward, we apply a conservative
+    # heuristic floor (>= 1.15) rather than peeking at `staging_dev_val`. Production
+    # post-hoc temperature calibration should use a genuinely held-out calibration fold
+    # disjoint from both training and evaluation cohorts.
     cal_rng = np.random.default_rng(seed + 77)
     cal_idx: List[int] = []
     for c in range(len(CLASSES_6)):
@@ -1196,8 +1464,6 @@ def train_staging_gpu_candidate_with_resume(
         model, stats, view_arrays[0][0], view_arrays[0][1], view_arrays[0][2], device
     )
     centroids, inv_cov, ood_thr = fit_mahalanobis_ood(z_tr_all, y_train, len(CLASSES_6), percentile=98.0)
-    # Use conservative temperature floor >= 1.0 calibrated on internal staging_train slice
-    # (prevents overconfident logits without peeking at staging_dev_val)
     raw_temp = fit_temperature_scalar(lg_tr_all[cal_idx_arr], y_train[cal_idx_arr])
     temperature = float(max(raw_temp, 1.15))
 
@@ -1214,10 +1480,15 @@ def train_staging_gpu_candidate_with_resume(
         n_train_specimens=int(n_base),
         extra_meta={
             "init_from": str(init_model_npz.name),
+            "init_model_sha256": init_model_sha256,
             "epochs": epochs,
             "swa_start": swa_start,
             "swa_snapshots": swa_n,
             "temperature_used": round(temperature, 4),
+            "temperature_calibration_note": (
+                "Heuristic floor >= 1.15 over 20% in-sample staging_train subsample "
+                "(not a held-out calibration split; staging_dev_val untouched)."
+            ),
             "resumed_from_checkpoint": resumed_from_checkpoint,
             "resumed_epoch": resumed_epoch,
         },
@@ -1572,6 +1843,7 @@ def evaluate_single_model(
     specimen_ids: Sequence[str],
     empty_probes: Sequence[Tuple[str, np.ndarray, np.ndarray, np.ndarray]],
     overlap_disclosure: str,
+    init_weights_overlap_eval_cohort: bool = False,
 ) -> Dict[str, Any]:
     n = len(y_ev)
     # Warmup 3 episodes for accurate CPU latency measurement
@@ -1626,6 +1898,7 @@ def evaluate_single_model(
 
     return {
         "model_id": model_id,
+        "init_weights_overlap_eval_cohort": bool(init_weights_overlap_eval_cohort),
         "overlap_disclosure": overlap_disclosure,
         "episode_level": ep_metrics,
         "specimen_level": sp_metrics,
@@ -1651,11 +1924,25 @@ def evaluate_promotion_gate(
     *,
     baseline_report: Mapping[str, Any],
     parity_report: Mapping[str, Any],
+    champion_report: Optional[Mapping[str, Any]] = None,
+    init_weights_overlap_eval_cohort: bool = False,
+    overlap_disclosure: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Automated champion-vs-challenger staging gate (never auto-promotes without YC)."""
+    """Automated champion-vs-challenger staging gate (fail-closed on pre-training overlap).
+
+    Never auto-promotes without YC approval, and NEVER returns
+    ``ELIGIBLE_PENDING_YC_APPROVAL`` when the candidate's init weights overlap the
+    evaluation cohort (must return ``INCONCLUSIVE_PRETRAIN_OVERLAP`` when technical
+    gates pass under overlap, or ``REJECT`` if any technical/champion gate fails).
+    """
     sp = candidate_report["specimen_level"]
     base_sp = baseline_report["specimen_level"]
-    checks = {
+    has_pretrain_overlap = bool(
+        init_weights_overlap_eval_cohort
+        or candidate_report.get("init_weights_overlap_eval_cohort", False)
+    )
+
+    checks: Dict[str, bool] = {
         "parity_under_1e5": bool(parity_report.get("passed", False)),
         "joint_acc_above_floor_0.70": sp["joint_6class_acc"] >= 0.70,
         "macro_f1_above_floor_0.65": sp["macro_f1"] >= 0.65,
@@ -1663,18 +1950,95 @@ def evaluate_promotion_gate(
         "ece_below_0.25": sp["ece_10bin"] <= 0.25,
         "beats_or_matches_mech_baseline_minus_0.02": sp["joint_6class_acc"] >= (base_sp["joint_6class_acc"] - 0.02),
     }
+
+    champion_comparison: Optional[Dict[str, Any]] = None
+    if champion_report is not None:
+        champ_sp = champion_report["specimen_level"]
+        cand_sim2f = candidate_report.get("sim2f_index_middle_joint_acc")
+        champ_sim2f = champion_report.get("sim2f_index_middle_joint_acc")
+        sim2f_delta = (
+            round(float(cand_sim2f - champ_sim2f), 4)
+            if cand_sim2f is not None and champ_sim2f is not None
+            else None
+        )
+        checks["beats_or_matches_champion_joint_acc"] = sp["joint_6class_acc"] >= champ_sp["joint_6class_acc"]
+        checks["beats_or_matches_champion_macro_f1"] = sp["macro_f1"] >= champ_sp["macro_f1"]
+        champion_comparison = {
+            "champion_model_id": champion_report.get("model_id", "gen5_champion"),
+            "candidate_joint_6class_acc": sp["joint_6class_acc"],
+            "champion_joint_6class_acc": champ_sp["joint_6class_acc"],
+            "joint_6class_acc_delta": round(float(sp["joint_6class_acc"] - champ_sp["joint_6class_acc"]), 4),
+            "candidate_product_acc": sp["product_acc"],
+            "champion_product_acc": champ_sp["product_acc"],
+            "product_acc_delta": round(float(sp["product_acc"] - champ_sp["product_acc"]), 4),
+            "candidate_freshness_acc": sp["freshness_acc"],
+            "champion_freshness_acc": champ_sp["freshness_acc"],
+            "freshness_acc_delta": round(float(sp["freshness_acc"] - champ_sp["freshness_acc"]), 4),
+            "candidate_macro_f1": sp["macro_f1"],
+            "champion_macro_f1": champ_sp["macro_f1"],
+            "macro_f1_delta": round(float(sp["macro_f1"] - champ_sp["macro_f1"]), 4),
+            "candidate_ece_10bin": sp["ece_10bin"],
+            "champion_ece_10bin": champ_sp["ece_10bin"],
+            "ece_10bin_delta": round(float(sp["ece_10bin"] - champ_sp["ece_10bin"]), 5),
+            "candidate_sim2f_index_middle_joint_acc": cand_sim2f,
+            "champion_sim2f_index_middle_joint_acc": champ_sim2f,
+            "sim2f_index_middle_joint_acc_delta": sim2f_delta,
+            "non_regression_passed": bool(
+                checks["beats_or_matches_champion_joint_acc"]
+                and checks["beats_or_matches_champion_macro_f1"]
+            ),
+        }
+
+    mechanical_baseline_comparison = {
+        "baseline_model_id": baseline_report.get("model_id", "mechanical_baseline"),
+        "candidate_joint_6class_acc": sp["joint_6class_acc"],
+        "baseline_joint_6class_acc": base_sp["joint_6class_acc"],
+        "joint_6class_acc_delta": round(float(sp["joint_6class_acc"] - base_sp["joint_6class_acc"]), 4),
+        "candidate_macro_f1": sp["macro_f1"],
+        "baseline_macro_f1": base_sp["macro_f1"],
+        "macro_f1_delta": round(float(sp["macro_f1"] - base_sp["macro_f1"]), 4),
+    }
+
+    technical_failed = [k for k, ok in checks.items() if not ok]
+    checks["no_pretrain_eval_cohort_overlap"] = not has_pretrain_overlap
     failed = [k for k, ok in checks.items() if not ok]
-    if failed:
+
+    effective_disclosure = (
+        overlap_disclosure
+        or (GEN5_PRETRAIN_OVERLAP_DISCLOSURE if has_pretrain_overlap else None)
+    )
+
+    if technical_failed:
         decision = "REJECT"
-        reason = f"Failed automated staging gates: {', '.join(failed)}"
+        reason = f"Failed automated staging gates: {', '.join(technical_failed)}"
+    elif has_pretrain_overlap:
+        decision = "INCONCLUSIVE_PRETRAIN_OVERLAP"
+        reason = (
+            "Passed technical parity, floor, mechanical-baseline, and Gen 5 champion-delta "
+            "checks on staging_dev_val, HOWEVER candidate init weights overlap the evaluation "
+            "cohort because Gen 5's training set included these historical recordings "
+            "(358/475 historical independent_val overlap + 890 historical splits['train']). "
+            "Verdict is INCONCLUSIVE_PRETRAIN_OVERLAP (never ELIGIBLE_PENDING_YC_APPROVAL); "
+            "clean post-cutoff prospective evaluation is required before YC promotion review."
+        )
     else:
         decision = "ELIGIBLE_PENDING_YC_APPROVAL"
-        reason = "Passed all staging quality & parity gates; frozen Gen 5 champion preserved pending YC sign-off."
+        reason = (
+            "Passed all clean-cohort quality, parity, mechanical-baseline, and champion-delta "
+            "staging gates with zero pre-training overlap; frozen Gen 5 champion preserved pending YC sign-off."
+        )
+
     return {
         "model_id": candidate_report["model_id"],
         "decision": decision,
+        "promotion_eligible": decision == "ELIGIBLE_PENDING_YC_APPROVAL",
+        "pretrain_overlap_detected": has_pretrain_overlap,
+        "overlap_disclosure": effective_disclosure,
         "failed_gates": failed,
+        "technical_failed_gates": technical_failed,
         "checks": checks,
+        "champion_comparison": champion_comparison,
+        "mechanical_baseline_comparison": mechanical_baseline_comparison,
         "reason": reason,
         "auto_promoted": False,
         "yc_approval_required": True,
@@ -1789,6 +2153,10 @@ def run_staging_e2e(args: argparse.Namespace) -> Dict[str, Any]:
     staging_root = Path(args.staging_root)
     split_manifest_path = Path(args.split_manifest)
     unpacked_shifts_dir = Path(args.unpacked_shifts_dir)
+    staging_root = validate_staging_root_isolated(
+        staging_root,
+        protected_dirs=[unpacked_shifts_dir, split_manifest_path.parent],
+    )
     models_dir = Path(args.models_dir)
     artifacts_dir = staging_root / "artifacts"
     checkpoints_dir = staging_root / "checkpoints"
@@ -1960,55 +2328,61 @@ def run_staging_e2e(args: argparse.Namespace) -> Dict[str, Any]:
         dataset_fingerprint=dataset_fp,
     )
 
-    # 5. Evaluate ALL 7 models on exact same staging DEV_VAL (133 episodes / 133 physical specimens)
+    # 5. Evaluate ALL 7 models on exact same staging DEV_VAL
     empty_probes = build_empty_pinch_probes(n_probes=20, seed=1234)
     models_to_eval = [
         (
             "gen5_champion",
             TacNetV2.load(gen5_path),
-            "DISCLOSURE: Frozen production champion Gen 5 has 358/475 (75.4%) pre-cutoff overlap on historical "
-            "independent_val, and all 890 historical TRAIN recordings (source of staging DEV_VAL) are pre-Gen5-cutoff.",
+            "DISCLOSURE: Frozen production champion Gen 5's training set included these historical "
+            "recordings (358/475 [75.4%] historical independent_val overlap + all 890 historical "
+            "splits['train'] recordings, from which staging_dev_val is copied).",
+            True,
         ),
         (
             "b_prime_finetune",
             TacNetV2.load(b_prime_path),
             "DISCLOSURE: Historical WS-D Round 2 model trained on all 890 historical splits['train'] episodes "
-            "(which include the 133 staging DEV_VAL specimens); included for side-by-side staging parity.",
+            "(which include the staging DEV_VAL specimens) and initialized from Gen 5; included for side-by-side staging parity.",
+            True,
         ),
         (
             "c_prime_finetune",
             TacNetV2.load(c_prime_path),
             "DISCLOSURE: Historical WS-D Round 2 model trained on all 890 historical splits['train'] episodes "
-            "(which include the 133 staging DEV_VAL specimens); included for side-by-side staging parity.",
+            "(which include the staging DEV_VAL specimens) and initialized from Gen 5; included for side-by-side staging parity.",
+            True,
         ),
         (
             "e_prime_finetune",
             TacNetV2.load(e_prime_path),
             "DISCLOSURE: Historical WS-D Round 2 model trained on all 890 historical splits['train'] episodes "
-            "(which include the 133 staging DEV_VAL specimens); included for side-by-side staging parity.",
+            "(which include the staging DEV_VAL specimens) and initialized from Gen 5; included for side-by-side staging parity.",
+            True,
         ),
         (
             "mechanical_baseline",
             mech_model,
-            "ZERO_OVERLAP_WITH_STAGING_DEV_VAL: Trained strictly on 624 staging TRAIN physical specimens only.",
+            "ZERO_OVERLAP_WITH_STAGING_DEV_VAL: Trained from scratch strictly on staging TRAIN physical specimens only.",
+            False,
         ),
         (
             "staging_gpu_candidate",
             seg2["model_numpy"],
-            "STAGING_TRAIN_ONLY_FINETUNE: Fine-tuned from Gen 5 weights strictly on 624 staging TRAIN specimens "
-            "(0 staging DEV_VAL or staging LOCKED_EVAL specimens seen during fine-tuning; note Gen 5 init weights "
-            "predate the staging split).",
+            GEN5_PRETRAIN_OVERLAP_DISCLOSURE,
+            True,
         ),
         (
             "inferior_shuffled_candidate",
             inf_res["model_numpy"],
-            "ZERO_OVERLAP_DELIBERATELY_INFERIOR: Trained from scratch on 624 staging TRAIN specimens with "
+            "ZERO_OVERLAP_DELIBERATELY_INFERIOR: Trained from scratch on staging TRAIN specimens with "
             "shuffled labels; MUST be automatically REJECTED.",
+            False,
         ),
     ]
 
     eval_results: Dict[str, Any] = {}
-    for mid, mobj, disc in models_to_eval:
+    for mid, mobj, disc, overlap_flag in models_to_eval:
         print(f"[eval] Scoring {mid} on {len(y_dv)} staging DEV_VAL episodes...")
         eval_results[mid] = evaluate_single_model(
             mid,
@@ -2023,18 +2397,27 @@ def run_staging_e2e(args: argparse.Namespace) -> Dict[str, Any]:
             specimen_ids=dv_spec_ids,
             empty_probes=empty_probes,
             overlap_disclosure=disc,
+            init_weights_overlap_eval_cohort=overlap_flag,
         )
 
-    # 6. Automated champion-vs-challenger promotion gates (prove inferior candidate is REJECTED)
+    # 6. Automated champion-vs-challenger promotion gates (fail-closed on pretrain overlap)
     gate_staging_cand = evaluate_promotion_gate(
         eval_results["staging_gpu_candidate"],
         baseline_report=eval_results["mechanical_baseline"],
         parity_report=cand_parity,
+        champion_report=eval_results["gen5_champion"],
+        init_weights_overlap_eval_cohort=True,
+        overlap_disclosure=GEN5_PRETRAIN_OVERLAP_DISCLOSURE,
+    )
+    assert gate_staging_cand["decision"] != "ELIGIBLE_PENDING_YC_APPROVAL", (
+        "CRITICAL: Pre-training-overlapped staging candidate must NEVER be marked ELIGIBLE_PENDING_YC_APPROVAL!"
     )
     gate_inferior = evaluate_promotion_gate(
         eval_results["inferior_shuffled_candidate"],
         baseline_report=eval_results["mechanical_baseline"],
         parity_report=inf_parity,
+        champion_report=eval_results["gen5_champion"],
+        init_weights_overlap_eval_cohort=False,
     )
     assert gate_inferior["decision"] == "REJECT", "CRITICAL: Deliberately inferior candidate was NOT rejected!"
 
@@ -2075,7 +2458,14 @@ def run_staging_e2e(args: argparse.Namespace) -> Dict[str, Any]:
             "champion_preserved": True,
             "active_champion": "models/bakery_tacnet_v2.npz (Gen 5)",
             "yc_approval_required_for_promotion": True,
-            "gen5_historical_val_overlap_disclosure": "358/475 (75.4%) historical independent_val episodes precede Gen 5 cutoff; all 890 historical splits['train'] recordings also precede Gen 5 cutoff.",
+            "gen5_historical_val_overlap_disclosure": (
+                "PLAIN DISCLOSURE: Gen 5's training set included these historical recordings "
+                "(358/475 [75.4%] historical independent_val overlap + all 890 historical "
+                "splits['train'] recordings from which staging_train and staging_dev_val are copied). "
+                "Therefore staging_gpu_candidate (initialized from Gen 5 weights) is contaminated by "
+                "pre-training overlap on staging_dev_val and its promotion verdict MUST be "
+                "INCONCLUSIVE_PRETRAIN_OVERLAP until evaluated on clean post-cutoff prospective data."
+            ),
         },
         "dataset_and_idempotency_proof": ingest_proof,
         "checkpoint_resume_proof": {
