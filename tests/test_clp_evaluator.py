@@ -76,6 +76,12 @@ MALAY_FALSE_FRIENDS = (
 )
 
 
+@pytest.fixture
+def case_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Neutral temporary directory whose path never contains test-function holdout tokens."""
+    return tmp_path_factory.mktemp("case")
+
+
 @pytest.fixture(scope="module")
 def staging_bundle(tmp_path_factory: pytest.TempPathFactory):
     root = tmp_path_factory.mktemp("clp_staging_fixture")
@@ -188,7 +194,7 @@ def test_mechanical_feature_loading_phase_only_crackle():
     assert f_spikes[crackle_idx] == 0.0
 
 
-def test_mechanical_baseline_trains_fast_exports_npz_and_evaluates_full_metrics(staging_bundle, tmp_path: Path):
+def test_mechanical_baseline_trains_fast_exports_npz_and_evaluates_full_metrics(staging_bundle, case_dir: Path):
     t0 = time.perf_counter()
     model = MechanicalFeatureBaseline.fit_from_episodes(
         staging_bundle["train_bread"],
@@ -198,7 +204,7 @@ def test_mechanical_baseline_trains_fast_exports_npz_and_evaluates_full_metrics(
     elapsed_s = time.perf_counter() - t0
     assert elapsed_s < 2.0, f"Mechanical baseline took too long: {elapsed_s:.2f}s"
 
-    npz_path = tmp_path / "mech_baseline.npz"
+    npz_path = case_dir / "mech_baseline.npz"
     w_p, m_p = model.save(npz_path)
     assert w_p.exists() and m_p.exists()
 
@@ -283,11 +289,11 @@ def test_mechanical_baseline_trains_fast_exports_npz_and_evaluates_full_metrics(
 # ---------------------------------------------------------------------------
 
 
-def test_inferior_candidate_rejected_and_champion_never_overwritten(staging_bundle, tmp_path: Path):
+def test_inferior_candidate_rejected_and_champion_never_overwritten(staging_bundle, case_dir: Path):
     good_model = MechanicalFeatureBaseline.fit_from_episodes(
         staging_bundle["train_bread"], class_names=CANONICAL_6_CLASSES, l2_reg=1.0
     )
-    good_path = tmp_path / "champion_good.npz"
+    good_path = case_dir / "champion_good.npz"
     good_model.save(good_path)
 
     # Build deliberately inferior shuffled-label candidate
@@ -298,7 +304,7 @@ def test_inferior_candidate_rejected_and_champion_never_overwritten(staging_bund
     bad_model = MechanicalFeatureBaseline.fit_from_episodes(
         shuf_eps, class_names=CANONICAL_6_CLASSES, l2_reg=50.0
     )
-    bad_path = tmp_path / "challenger_shuffled_bad.npz"
+    bad_path = case_dir / "challenger_shuffled_bad.npz"
     bad_model.save(bad_path)
 
     # Also build a collapsed single-class candidate (all weights zero, huge bias on class 0)
@@ -309,10 +315,10 @@ def test_inferior_candidate_rejected_and_champion_never_overwritten(staging_bund
         feat_std=good_model.feat_std,
         class_names=CANONICAL_6_CLASSES,
     )
-    collapsed_path = tmp_path / "challenger_collapsed.npz"
+    collapsed_path = case_dir / "challenger_collapsed.npz"
     collapsed_model.save(collapsed_path)
 
-    reg = CLPModelRegistry(tmp_path / "clp_model_registry.json")
+    reg = CLPModelRegistry(case_dir / "clp_model_registry.json")
 
     comp_bad = compare_champion_and_challenger(
         champion_model=good_model,
@@ -358,7 +364,7 @@ def test_inferior_candidate_rejected_and_champion_never_overwritten(staging_bund
     assert any("class_collapse" in r for r in comp_col["promotion_gate"]["reasons"])
 
     # Promising / equal challenger registers WITHOUT replacing champion
-    good_chall_path = tmp_path / "challenger_good_copy.npz"
+    good_chall_path = case_dir / "challenger_good_copy.npz"
     good_model.save(good_chall_path)
     comp_ok = compare_champion_and_challenger(
         champion_model=good_model,
@@ -466,7 +472,7 @@ def test_promotion_gate_rejects_mismatched_eval_sets(staging_bundle):
 
 
 def test_worker_collection_only_stays_intact_without_blocking_offline_eval(
-    staging_bundle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    staging_bundle, case_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setenv("PAXINI_PILOT_COLLECTION_ONLY", "1")
     iso = verify_collection_only_isolation()
@@ -480,7 +486,7 @@ def test_worker_collection_only_stays_intact_without_blocking_offline_eval(
     m = MechanicalFeatureBaseline.fit_from_episodes(
         staging_bundle["train_bread"], class_names=CANONICAL_6_CLASSES
     )
-    p = tmp_path / "offline_candidate.npz"
+    p = case_dir / "offline_candidate.npz"
     m.save(p)
     rep = evaluate_model_on_dev_val(m, staging_bundle["dev_bread"], n_bootstrap=50)
     assert rep["episode_level"]["six_class_accuracy"]["point"] > 0.5
@@ -491,7 +497,7 @@ def test_worker_collection_only_stays_intact_without_blocking_offline_eval(
 # ---------------------------------------------------------------------------
 
 
-def test_gen5_overlap_disclosure_358_of_475_in_report_and_registry(staging_bundle, tmp_path: Path):
+def test_gen5_overlap_disclosure_358_of_475_in_report_and_registry(staging_bundle, case_dir: Path):
     assert GEN5_ABS_PATH.exists(), f"Expected frozen Gen 5 checkpoint at {GEN5_ABS_PATH}"
     g5_model = load_clp_model(GEN5_ABS_PATH)
 
@@ -510,7 +516,7 @@ def test_gen5_overlap_disclosure_358_of_475_in_report_and_registry(staging_bundl
     assert disc["historical_validation_total"] == GEN5_HISTORICAL_VALIDATION_TOTAL == 475
     assert "358/475" in disc["disclosure"]
 
-    reg = CLPModelRegistry(tmp_path / "gen5_registry.json")
+    reg = CLPModelRegistry(case_dir / "gen5_registry.json")
     entry = reg.register_initial_champion(
         model_id="gen5_frozen_bakery_tacnet_v2",
         model_family="gen5_frozen",
@@ -643,7 +649,7 @@ def test_bahasa_indonesia_active_learning_balanced_and_leak_free(staging_bundle)
 # ---------------------------------------------------------------------------
 
 
-def test_clp_eval_cli_help_and_self_test_staging(tmp_path: Path):
+def test_clp_eval_cli_help_and_self_test_staging(case_dir: Path):
     help_text = build_clp_eval_parser().format_help()
     for flag in (
         "--manifest",
@@ -658,9 +664,9 @@ def test_clp_eval_cli_help_and_self_test_staging(tmp_path: Path):
     ):
         assert flag in help_text
 
-    out_rep = tmp_path / "staging_report.json"
-    out_tasks = tmp_path / "staging_worker_tasks_id.json"
-    reg_p = tmp_path / "staging_registry.json"
+    out_rep = case_dir / "staging_report.json"
+    out_tasks = case_dir / "staging_worker_tasks_id.json"
+    reg_p = case_dir / "staging_registry.json"
 
     rc = clp_eval_main(
         [
@@ -686,11 +692,11 @@ def test_clp_eval_cli_help_and_self_test_staging(tmp_path: Path):
     assert len(tasks_data["bahasa_indonesia_instructions"]) >= 7
 
 
-def test_clp_eval_cli_manifest_mode_with_gen5_and_mechanical_baseline(staging_bundle, tmp_path: Path):
-    reg_p = tmp_path / "cli_registry.json"
-    mech_p = tmp_path / "cli_mech.npz"
-    out_rep = tmp_path / "cli_report.json"
-    out_tasks = tmp_path / "cli_tasks.json"
+def test_clp_eval_cli_manifest_mode_with_gen5_and_mechanical_baseline(staging_bundle, case_dir: Path):
+    reg_p = case_dir / "cli_registry.json"
+    mech_p = case_dir / "cli_mech.npz"
+    out_rep = case_dir / "cli_report.json"
+    out_tasks = case_dir / "cli_tasks.json"
 
     rc = clp_eval_main(
         [
@@ -721,7 +727,7 @@ def test_clp_eval_cli_manifest_mode_with_gen5_and_mechanical_baseline(staging_bu
 
 
 def test_p1_1_holdout_lockout_all_path_keys_and_post_resolution_hash_guard(
-    staging_bundle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    staging_bundle, case_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """P1-1: Verify ALL path keys + post-resolution fallback search, symlink & SHA-256 hash guards."""
     sample_ep = {
@@ -759,7 +765,7 @@ def test_p1_1_holdout_lockout_all_path_keys_and_post_resolution_hash_guard(
     src_npz = Path(staging_bundle["dev_bread"][0]["resolved_npz_path"])
 
     # B. Fallback subfolder rglob bypass MUST be blocked BEFORE np.load is ever called
-    shifts_dir = tmp_path / "shifts"
+    shifts_dir = case_dir / "shifts"
     locked_dir = shifts_dir / "locked_final_evaluation"
     locked_dir.mkdir(parents=True)
     locked_npz = locked_dir / "secret_ep_001.npz"
@@ -774,7 +780,7 @@ def test_p1_1_holdout_lockout_all_path_keys_and_post_resolution_hash_guard(
 
     monkeypatch.setattr(np, "load", _tracking_np_load)
 
-    rglob_manifest = tmp_path / "rglob_bypass_manifest.json"
+    rglob_manifest = case_dir / "rglob_bypass_manifest.json"
     rglob_manifest.write_text(
         json.dumps(
             {
@@ -794,16 +800,16 @@ def test_p1_1_holdout_lockout_all_path_keys_and_post_resolution_hash_guard(
     assert loaded_paths == [], f"np.load must NEVER be called on holdout files, got {loaded_paths}"
 
     # C. Symlink from innocent episodes/ folder into untouched_final_holdout/ MUST be blocked
-    untouched_dir = tmp_path / "untouched_final_holdout"
+    untouched_dir = case_dir / "untouched_final_holdout"
     untouched_dir.mkdir(parents=True)
     untouched_npz = untouched_dir / "real_holdout_ep.npz"
     shutil.copy2(src_npz, untouched_npz)
-    ep_dir = tmp_path / "episodes"
+    ep_dir = case_dir / "episodes"
     ep_dir.mkdir(parents=True)
     symlink_npz = ep_dir / "disguised_symlink.npz"
     symlink_npz.symlink_to(untouched_npz)
 
-    symlink_manifest = tmp_path / "symlink_bypass_manifest.json"
+    symlink_manifest = case_dir / "symlink_bypass_manifest.json"
     symlink_manifest.write_text(
         json.dumps(
             {
@@ -826,7 +832,7 @@ def test_p1_1_holdout_lockout_all_path_keys_and_post_resolution_hash_guard(
     # D. Copied-and-renamed file matching locked holdout SHA-256 hash MUST be blocked before np.load
     copied_npz = ep_dir / "copied_innocent_name.npz"
     shutil.copy2(locked_npz, copied_npz)
-    hash_manifest = tmp_path / "hash_bypass_manifest.json"
+    hash_manifest = case_dir / "hash_bypass_manifest.json"
     hash_manifest.write_text(
         json.dumps(
             {
@@ -854,23 +860,23 @@ def test_p1_1_holdout_lockout_all_path_keys_and_post_resolution_hash_guard(
 
 
 def test_p1_2_promotion_weights_integrity_and_mechanical_out_protection(
-    staging_bundle, tmp_path: Path
+    staging_bundle, case_dir: Path
 ):
     """P1-2: Verify SHA-256 check on promote_challenger & champion reload + --mechanical-out guard."""
     champ_model = MechanicalFeatureBaseline.fit_from_episodes(
         staging_bundle["train_bread"], class_names=CANONICAL_6_CLASSES, l2_reg=1.0
     )
-    champ_path = tmp_path / "active_champion.npz"
+    champ_path = case_dir / "active_champion.npz"
     champ_model.save(champ_path)
     champ_orig_sha = _sha256_file(champ_path)
 
     chall_model = MechanicalFeatureBaseline.fit_from_episodes(
         staging_bundle["train_bread"], class_names=CANONICAL_6_CLASSES, l2_reg=0.8
     )
-    chall_path = tmp_path / "shadow_challenger.npz"
+    chall_path = case_dir / "shadow_challenger.npz"
     chall_model.save(chall_path)
 
-    reg_path = tmp_path / "p1_2_registry.json"
+    reg_path = case_dir / "p1_2_registry.json"
     reg = CLPModelRegistry(reg_path)
     reg.register_initial_champion(
         model_id="active_champ_v1",
@@ -933,14 +939,14 @@ def test_p1_2_promotion_weights_integrity_and_mechanical_out_protection(
 
 
 def test_p1_3_compare_gen5_never_overrides_active_non_gen5_champion(
-    staging_bundle, tmp_path: Path
+    staging_bundle, case_dir: Path
 ):
     """P1-3: --compare-gen5 must report Gen 5 as reference only when another champion is active."""
     # Strong trained active champion (NOT Gen 5)
     active_champ = MechanicalFeatureBaseline.fit_from_episodes(
         staging_bundle["train_bread"], class_names=CANONICAL_6_CLASSES, l2_reg=1.0
     )
-    champ_path = tmp_path / "real_active_champion.npz"
+    champ_path = case_dir / "real_active_champion.npz"
     active_champ.save(champ_path)
 
     # Inferior shuffled-label candidate
@@ -951,10 +957,10 @@ def test_p1_3_compare_gen5_never_overrides_active_non_gen5_champion(
     inferior_cand = MechanicalFeatureBaseline.fit_from_episodes(
         shuf_eps, class_names=CANONICAL_6_CLASSES, l2_reg=50.0
     )
-    cand_path = tmp_path / "inferior_cand.npz"
+    cand_path = case_dir / "inferior_cand.npz"
     inferior_cand.save(cand_path)
 
-    reg_path = tmp_path / "p1_3_registry.json"
+    reg_path = case_dir / "p1_3_registry.json"
     reg = CLPModelRegistry(reg_path)
     reg.register_initial_champion(
         model_id="active_non_gen5_champ",
@@ -966,7 +972,7 @@ def test_p1_3_compare_gen5_never_overrides_active_non_gen5_champion(
         thresholds={},
     )
 
-    out_rep = tmp_path / "p1_3_report.json"
+    out_rep = case_dir / "p1_3_report.json"
     rc = clp_eval_main(
         [
             "--manifest", str(staging_bundle["manifest_path"]),
@@ -999,13 +1005,13 @@ def test_p1_3_compare_gen5_never_overrides_active_non_gen5_champion(
 
 
 def test_p1_4_mechanical_baseline_zero_train_serve_skew_and_shadow_cli(
-    staging_bundle, tmp_path: Path
+    staging_bundle, case_dir: Path
 ):
     """P1-4: Zero train/serve skew between fit, eval harness, and predict(); valid shadow commands."""
     model = MechanicalFeatureBaseline.fit_from_episodes(
         staging_bundle["train_bread"], class_names=CANONICAL_6_CLASSES, l2_reg=1.0
     )
-    mech_path = tmp_path / "mech_parity.npz"
+    mech_path = case_dir / "mech_parity.npz"
     model.save(mech_path)
     reloaded = load_clp_model(mech_path)
     assert isinstance(reloaded, MechanicalFeatureBaseline)
@@ -1044,7 +1050,7 @@ def test_p1_4_mechanical_baseline_zero_train_serve_skew_and_shadow_cli(
         challenger_model_id="mechanical_feature_baseline",
         challenger_weights_path=mech_path,
         manifest_path=staging_bundle["manifest_path"],
-        registry_path=tmp_path / "reg.json",
+        registry_path=case_dir / "reg.json",
         champion_family="gen5_frozen",
         challenger_family="mechanical_baseline",
     )
@@ -1055,16 +1061,16 @@ def test_p1_4_mechanical_baseline_zero_train_serve_skew_and_shadow_cli(
 
 
 def test_p2_registry_state_hash_concurrency_and_staging_guard(
-    staging_bundle, tmp_path: Path
+    staging_bundle, case_dir: Path
 ):
     """P2 (a)-(d): SHADOW_READY-only promotion, state hash tampering, thread-safe locking & staging guard."""
     m = MechanicalFeatureBaseline.fit_from_episodes(
         staging_bundle["train_bread"], class_names=CANONICAL_6_CLASSES, l2_reg=1.0
     )
-    w_path = tmp_path / "model_p2.npz"
+    w_path = case_dir / "model_p2.npz"
     m.save(w_path)
 
-    reg_path = tmp_path / "p2_registry.json"
+    reg_path = case_dir / "p2_registry.json"
     reg = CLPModelRegistry(reg_path)
     c_entry = reg.register_initial_champion(
         model_id="champ_p2",
@@ -1127,15 +1133,167 @@ def test_p2_registry_state_hash_concurrency_and_staging_guard(
     assert len(set(eids)) == 8
     assert len(reg.load()["entries"]) == 3 + 8
     assert reg.verify_append_only_chain() is True
-    assert list(tmp_path.glob("*.tmp.*")) == []
+    assert list(case_dir.glob("*.tmp.*")) == []
 
     # P2-(d): --self-test-staging refuses non-staging / real registry paths
-    real_reg = tmp_path / "clp_model_registry.json"
+    real_reg = case_dir / "clp_model_registry.json"
     with pytest.raises(RegistryImmutabilityError, match="staging"):
         clp_eval_main(["--self-test-staging", "--registry", str(real_reg)])
     assert not real_reg.exists()
 
-    prod_reg = tmp_path / "prod_registry.json"
+    prod_reg = case_dir / "prod_registry.json"
     with pytest.raises(RegistryImmutabilityError, match="staging"):
         run_self_test_staging(registry_path=prod_reg)
     assert not prod_reg.exists()
+
+
+def test_b1_test_prefixed_holdout_dirs_are_always_blocked(
+    staging_bundle, case_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """B1 regression: test_* folder-name exception removed; /data/test_final_holdout/... always blocked."""
+    sample_ep = {
+        k: v
+        for k, v in staging_bundle["dev_bread"][0].items()
+        if k not in HOLDOUT_PATH_KEYS and k != "raw_tactile_measurements"
+    }
+    sample_ep["split_role"] = SPLIT_ROLE_DEVELOPMENT_VALIDATION
+
+    for forbidden_path, expected_tok in (
+        ("/data/test_final_holdout/ep.npz", "final_holdout"),
+        ("/data/shifts/test_untouched_final_holdout/ep.npz", "untouched_final_holdout"),
+    ):
+        bad_ep = {**sample_ep, "episode_id": "b1_test_dir_leak", "npz_path": forbidden_path}
+        with pytest.raises(HoldoutLeakageError, match=expected_tok):
+            assert_no_holdout_leakage([bad_ep], require_dev_val_role=True)
+
+    # Also verify real on-disk test_final_holdout & test_untouched_final_holdout dirs block before np.load
+    src_npz = Path(staging_bundle["dev_bread"][0]["resolved_npz_path"])
+    loaded_paths: list[str] = []
+    real_np_load = np.load
+
+    def _tracking_np_load(file, *args, **kwargs):
+        loaded_paths.append(str(file))
+        return real_np_load(file, *args, **kwargs)
+
+    monkeypatch.setattr(np, "load", _tracking_np_load)
+
+    for rel_dir, expected_tok in (
+        ("test_final_holdout", "final_holdout"),
+        ("shifts/test_untouched_final_holdout", "untouched_final_holdout"),
+    ):
+        h_dir = case_dir / rel_dir
+        h_dir.mkdir(parents=True, exist_ok=True)
+        ep_file = h_dir / "ep.npz"
+        shutil.copy2(src_npz, ep_file)
+        m_path = case_dir / f"manifest_{rel_dir.replace('/', '_')}.json"
+        m_path.write_text(
+            json.dumps(
+                {
+                    "episodes": [
+                        {
+                            "episode_id": "b1_ep",
+                            "npz_path": f"{rel_dir}/ep.npz",
+                            "split_role": SPLIT_ROLE_DEVELOPMENT_VALIDATION,
+                            "label": "croissant|verified_fresh",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(HoldoutLeakageError, match=expected_tok):
+            load_prospective_manifest(m_path)
+    assert loaded_paths == [], f"np.load must NEVER be called on test_* holdout files, got {loaded_paths}"
+
+
+def test_b2_tampered_registry_json_fails_promote_challenger_and_clp_eval(
+    staging_bundle, case_dir: Path
+):
+    """B2 regression: verify_append_only_chain() raises IntegrityError on tampered registry JSON."""
+    model = MechanicalFeatureBaseline.fit_from_episodes(
+        staging_bundle["train_bread"], class_names=CANONICAL_6_CLASSES, l2_reg=1.0
+    )
+    champ_path = case_dir / "champ_b2.npz"
+    chall_path = case_dir / "chall_b2.npz"
+    model.save(champ_path)
+    model.save(chall_path)
+
+    reg_path = case_dir / "b2_registry.json"
+    reg = CLPModelRegistry(reg_path)
+    reg.register_initial_champion(
+        model_id="champ_b2_v1",
+        model_family="mechanical_baseline",
+        weights_path=champ_path,
+        dataset_manifest=str(staging_bundle["manifest_path"]),
+        dataset_fingerprint="fp_b2",
+        preprocessing_metadata={},
+        thresholds={},
+    )
+    sr_entry = reg.register_challenger(
+        model_id="chall_b2_shadow",
+        model_family="mechanical_baseline",
+        weights_path=chall_path,
+        promotion_status=STATUS_SHADOW_READY,
+        dataset_manifest=str(staging_bundle["manifest_path"]),
+        dataset_fingerprint="fp_b2",
+        preprocessing_metadata={},
+        thresholds={},
+    )
+    reg_entry = reg.register_challenger(
+        model_id="chall_b2_non_shadow",
+        model_family="mechanical_baseline",
+        weights_path=chall_path,
+        promotion_status=STATUS_CHALLENGER_REGISTERED,
+        dataset_manifest=str(staging_bundle["manifest_path"]),
+        dataset_fingerprint="fp_b2",
+        preprocessing_metadata={},
+        thresholds={},
+    )
+
+    valid_raw = json.loads(reg_path.read_text(encoding="utf-8"))
+
+    # Case A: Forge a CHALLENGER_REGISTERED entry to SHADOW_READY in registry JSON -> promote_challenger fails
+    forged_status = json.loads(json.dumps(valid_raw))
+    forged_status["entries"][2]["promotion_status"] = STATUS_SHADOW_READY
+    reg_path.write_text(json.dumps(forged_status, indent=2), encoding="utf-8")
+    with pytest.raises(IntegrityError, match="append-only chain"):
+        reg.promote_challenger(
+            reg_entry["entry_id"],
+            yc_approval=True,
+            approver="YC",
+            approval_note="Must fail due to forged promotion_status in JSON",
+        )
+    assert len(reg.load()["entries"]) == 3
+
+    # Case B: Tamper top-level champion pointer in registry JSON -> promote_challenger AND clp_eval both fail
+    tampered_ptr = json.loads(json.dumps(valid_raw))
+    tampered_ptr["current_champion_model_id"] = "hijacked_model"
+    reg_path.write_text(json.dumps(tampered_ptr, indent=2), encoding="utf-8")
+    with pytest.raises(IntegrityError, match="append-only chain"):
+        reg.promote_challenger(
+            sr_entry["entry_id"],
+            yc_approval=True,
+            approver="YC",
+            approval_note="Must fail due to tampered registry pointer",
+        )
+    with pytest.raises(IntegrityError, match="append-only chain"):
+        clp_eval_main(
+            [
+                "--manifest", str(staging_bundle["manifest_path"]),
+                "--registry", str(reg_path),
+                "--candidate", str(chall_path),
+                "--n-bootstrap", "50",
+            ]
+        )
+    assert len(reg.load()["entries"]) == 3
+
+    # Control: Restore untampered JSON -> promote_challenger succeeds cleanly
+    reg_path.write_text(json.dumps(valid_raw, indent=2), encoding="utf-8")
+    promoted = reg.promote_challenger(
+        sr_entry["entry_id"],
+        yc_approval=True,
+        approver="YC",
+        approval_note="Untampered registry promotes cleanly",
+    )
+    assert promoted["promotion_status"] == STATUS_CHAMPION
+    assert reg.verify_append_only_chain() is True

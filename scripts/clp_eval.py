@@ -426,6 +426,25 @@ def _validate_staging_registry_path(registry_path: Path) -> Path:
     return resolved
 
 
+def _verify_non_empty_registry_chain(registry: CLPModelRegistry) -> None:
+    """Verify append-only cryptographic chain before loading or mutating a non-empty registry."""
+    if not registry.registry_path.exists():
+        return
+    reg_state = registry.load()
+    has_state = bool(
+        reg_state.get("entries")
+        or reg_state.get("current_champion_entry_id")
+        or reg_state.get("current_champion_model_id")
+        or reg_state.get("promotion_events")
+        or "registry_state_sha256" in reg_state
+    )
+    if has_state and not registry.verify_append_only_chain():
+        raise IntegrityError(
+            f"Registry append-only chain verification failed for {registry.registry_path}: "
+            "refusing to load or mutate a tampered or corrupted registry."
+        )
+
+
 def _assert_mechanical_out_not_champion_weights(
     mechanical_out: Path,
     registry: CLPModelRegistry,
@@ -530,6 +549,7 @@ def run_self_test_staging(
         # 3. Immutable registry + Champion-vs-Challenger comparison
         reg_p = validated_reg_p if validated_reg_p is not None else (td_p / "clp_staging_registry.json")
         registry = CLPModelRegistry(reg_p)
+        _verify_non_empty_registry_chain(registry)
         comparison = compare_champion_and_challenger(
             champion_model=valid_model,
             champion_id="staging_mech_champion_v1",
@@ -756,6 +776,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_batches = {str(r.get("production_batch_id") or "") for r in train_bread if r.get("production_batch_id")}
     eval_fp = compute_eval_set_fingerprint(dev_bread, dev_neg)
     registry = CLPModelRegistry(args.registry if args.registry is not None else DEFAULT_REGISTRY_PATH)
+    _verify_non_empty_registry_chain(registry)
 
     evaluations: Dict[str, Any] = {}
     comparisons: List[Dict[str, Any]] = []

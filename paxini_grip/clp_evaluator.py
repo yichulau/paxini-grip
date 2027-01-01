@@ -470,11 +470,8 @@ def _check_path_holdout_violation(
     if not raw_s:
         return None
     parts = Path(raw_s.replace("\\", "/")).parts
-    for idx, part in enumerate(parts):
+    for part in parts:
         norm_part = part.lower().replace("-", "_").replace(" ", "_")
-        # Avoid false-positive match on pytest tmp_path parent dir names like `test_..._locked_final_evaluation0`
-        if idx < len(parts) - 1 and norm_part.startswith("test_"):
-            continue
         for tok in FORBIDDEN_PATH_TOKENS:
             if tok in norm_part:
                 return f"forbidden path reference in {key}={raw_s!r} (matched {tok!r})"
@@ -1654,9 +1651,11 @@ class CLPModelRegistry:
 
         Enforces:
           1. Explicit YC approval (``yc_approval=True``, non-empty ``approver`` & ``approval_note``).
-          2. Target entry strictly has ``promotion_status == STATUS_SHADOW_READY`` (rejects
+          2. Registry append-only cryptographic chain integrity via ``verify_append_only_chain()``
+             (raises ``IntegrityError`` if the registry JSON has been tampered with).
+          3. Target entry strictly has ``promotion_status == STATUS_SHADOW_READY`` (rejects
              ``CHAMPION``, ``CHALLENGER_REGISTERED``, and ``REJECTED_REGRESSION``).
-          3. On-disk weights file SHA-256 strictly matches the entry's evaluated ``weights_sha256``
+          4. On-disk weights file SHA-256 strictly matches the entry's evaluated ``weights_sha256``
              (raises ``IntegrityError`` on any mismatch or missing file).
         """
         if not yc_approval or not str(approver).strip() or not str(approval_note).strip():
@@ -1665,6 +1664,11 @@ class CLPModelRegistry:
                 "(e.g. 'YC'), and non-empty approval_note."
             )
         with _cross_platform_file_lock(self.registry_path):
+            if not self.verify_append_only_chain():
+                raise IntegrityError(
+                    f"Registry append-only chain verification failed for {self.registry_path}: "
+                    "refusing to promote challenger on a tampered or corrupted registry."
+                )
             reg = self.load()
             target = next((e for e in reg["entries"] if e.get("entry_id") == entry_id), None)
             if target is None:
@@ -1717,7 +1721,11 @@ class CLPModelRegistry:
         for idx, entry in enumerate(entries, start=1):
             if not isinstance(entry, Mapping):
                 return False
-            if int(entry.get("entry_index", -1)) != idx:
+            try:
+                entry_idx = int(entry.get("entry_index", -1))
+            except (TypeError, ValueError):
+                return False
+            if entry_idx != idx:
                 return False
             if entry.get("prev_entry_chain_sha256") != prev:
                 return False
