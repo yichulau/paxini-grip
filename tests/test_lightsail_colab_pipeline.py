@@ -12,11 +12,19 @@ from scripts import lightsail_colab_pipeline as lcp
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int = 200, json_data: Any = None, content: bytes = b"", text: str = ""):
+    def __init__(
+        self,
+        status_code: int = 200,
+        json_data: Any = None,
+        content: bytes = b"",
+        text: str = "",
+        headers: Dict[str, str] | None = None,
+    ):
         self.status_code = status_code
         self._json = json_data
         self.content = content
         self.text = text or (json.dumps(json_data) if json_data is not None else "")
+        self.headers = dict(headers or {"content-type": "application/json"})
 
     def json(self) -> Any:
         return self._json
@@ -232,3 +240,36 @@ def test_run_pipeline_tick_handles_needs_oauth_and_idle(tmp_path: Path, monkeypa
     assert rc2 == 0
     st2 = json.loads(state_p.read_text(encoding="utf-8"))
     assert st2["status"] == "idle_no_new_hf_commit"
+
+
+def test_colab_mcp_client_parses_sse_event_stream(tmp_path: Path):
+    oauth_p = tmp_path / "colab_oauth.json"
+    oauth_p.write_text(
+        json.dumps(
+            {
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+                "access_token": "valid_tok",
+                "expires_at": 9999999999,
+                "gcp_project": "helical-sol-376115",
+            }
+        ),
+        encoding="utf-8",
+    )
+    sse_body = (
+        ": keepalive\n\n"
+        'event: message\n'
+        'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
+        'event: message\n'
+        'data: {"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"stdout":"SMOKE_OK NVIDIA L4"}}}\n\n'
+    )
+    sess = _FakeSession(
+        post_responses=[
+            _FakeResponse(200, text=sse_body, headers={"content-type": "text/event-stream; charset=utf-8"})
+        ]
+    )
+    client = lcp.ColabMCPClient(oauth_path=oauth_p, session=sess)
+    res = client.execute_code("runtimes/r-1/sessions/s-1", "print('hi')")
+    assert res["stdout"] == "SMOKE_OK NVIDIA L4"
+

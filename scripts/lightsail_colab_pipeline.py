@@ -279,11 +279,56 @@ class ColabMCPClient:
             "Accept": "application/json, text/event-stream",
         }
 
+    @staticmethod
+    def _parse_mcp_response(resp: requests.Response, req_id: int) -> Dict[str, Any]:
+        ctype = str(resp.headers.get("content-type") or "").lower()
+        raw_text = resp.text or ""
+        if "text/event-stream" in ctype or raw_text.lstrip().startswith(("event:", "data:", ":")):
+            matched: Optional[Dict[str, Any]] = None
+            last_obj: Optional[Dict[str, Any]] = None
+            data_buf: List[str] = []
+
+            def _flush() -> None:
+                nonlocal matched, last_obj
+                if not data_buf:
+                    return
+                blob = "\n".join(data_buf).strip()
+                data_buf.clear()
+                if not blob or blob == "[DONE]":
+                    return
+                try:
+                    parsed = json.loads(blob)
+                except Exception:
+                    return
+                if isinstance(parsed, Mapping):
+                    d = dict(parsed)
+                    if "result" in d or "error" in d:
+                        last_obj = d
+                        if d.get("id") == req_id:
+                            matched = d
+
+            for line in raw_text.splitlines():
+                if not line.strip():
+                    _flush()
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("data:"):
+                    data_buf.append(line[5:].lstrip(" "))
+            _flush()
+            if matched is not None:
+                return matched
+            if last_obj is not None:
+                return last_obj
+            raise ColabMCPError(f"Empty or unparseable SSE response from Colab MCP: {raw_text[:300]}")
+        return resp.json()
+
     def rpc(self, method: str, params: Mapping[str, Any], *, timeout: int = 180) -> Dict[str, Any]:
         self._rpc_id += 1
+        req_id = self._rpc_id
         payload = {
             "jsonrpc": "2.0",
-            "id": self._rpc_id,
+            "id": req_id,
             "method": method,
             "params": dict(params),
         }
@@ -297,7 +342,7 @@ class ColabMCPClient:
             )
         if resp.status_code != 200:
             raise ColabMCPError(f"Colab MCP HTTP {resp.status_code} on {method}: {resp.text[:500]}")
-        body = resp.json()
+        body = self._parse_mcp_response(resp, req_id)
         if "error" in body and body["error"] is not None:
             raise ColabMCPError(f"Colab MCP RPC error on {method}: {body['error']}")
         return dict(body.get("result") or {})
