@@ -29,7 +29,7 @@ from pathlib import Path
 import sys
 from functools import lru_cache
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -2442,6 +2442,44 @@ class WorkerRerunHud:
 
     def close(self) -> None:
         self._closing.set()
+
+
+def model_comparison_views(rrb, primary_label: str, challenger_label: str):
+    """Side-by-side Gen 5 vs challenger panel for the challenge blueprint."""
+    return rrb.Vertical(
+        rrb.TextDocumentView(origin="challenge/compare/card", name=f"7 · {primary_label} vs {challenger_label}"),
+        rrb.BarChartView(origin="challenge/compare/challenger", name=f"{challenger_label} Class Probabilities (%)"),
+        row_shares=[0.55, 0.45],
+    )
+
+
+def format_model_comparison_markdown(
+    rows: Sequence[Tuple[str, str, str, float, str]],
+    *,
+    agree: bool,
+    summary: Mapping[str, Any],
+) -> str:
+    """rows: (model label, verdict, top class display name, confidence 0..1, QA status)."""
+    lines = ["| Model | Verdict | Top class | Conf | QA |", "| :--- | :--- | :--- | ---: | :---: |"]
+    for label, verdict, top, conf, qa in rows:
+        lines.append(f"| **{label}** | `{verdict}` | {top} | {conf * 100:.0f}% | `{qa}` |")
+    lines.append("")
+    lines.append("**AGREE**" if agree else "**DISAGREE**")
+    n = int(summary.get("trials", 0))
+    if n:
+        lines.append(f"Agreement: `{summary.get('agree', 0)}/{n}`")
+    lab = int(summary.get("labelled", 0))
+    if lab:
+        lines.append(
+            f"Labelled `{lab}`: primary correct `{summary.get('primary_correct', 0)}` · "
+            f"challenger correct `{summary.get('challenger_correct', 0)}`"
+        )
+    return "\n".join(lines)
+
+
+def log_model_comparison(rr, markdown: str, challenger_probs_pct: Sequence[float]) -> None:
+    rr.log("challenge/compare/card", rr.TextDocument(markdown, media_type="text/markdown"))
+    rr.log("challenge/compare/challenger", rr.BarChart(np.asarray(challenger_probs_pct, dtype=np.float32)))
 
 
 if __name__ == "__main__":

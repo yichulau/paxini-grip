@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -40,12 +40,22 @@ from .blind_classifier import (
     get_exploration_plan,
 )
 from .dataset_recorder import VisuoTactileDatasetRecorder
+from .demo_models import (
+    ComparisonTracker,
+    bread_envelopes_for,
+    fuse_trial_predictions,
+    load_model_spec,
+    verdict_of,
+)
 from .rerun_ui import (
     _connect_or_spawn_rerun,
     _import_rerun,
     compute_contact_metrics,
     compute_dome_normals,
+    format_model_comparison_markdown,
     log_finger_frame,
+    log_model_comparison,
+    model_comparison_views,
     resolve_surface_coords,
 )
 from .tactile_mapper import _BoardWorker, _open_boards
@@ -372,6 +382,7 @@ def _append_challenge_telemetry_jsonl(
     is_not_bread: bool = False,
     abstention_reasons: Sequence[str] = (),
     class_ood_threshold: Optional[float] = None,
+    extra: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     """Append one structured JSONL telemetry record per squeeze for offline/field audit."""
     per_finger_peak_fz: Dict[str, float] = {}
@@ -419,6 +430,8 @@ def _append_challenge_telemetry_jsonl(
         "probabilities_pct": {k: round(float(v) * 100.0, 2) for k, v in pred.probabilities.items()},
         "physics_summary": {k: round(float(v), 4) for k, v in pred.summary.items()},
     }
+    if extra:
+        row.update(extra)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(row) + "\n")
@@ -818,6 +831,7 @@ class _TerminalKeyReader:
 
 def build_challenge_blueprint(
     finger_specs: Optional[Sequence[Tuple[str, str]]] = None,
+    comparison_labels: Optional[Tuple[str, str]] = None,
 ):
     """Build the dedicated 6-panel 100% Rerun Blueprint for the Paper-Bag Blindfold Challenge.
 
@@ -890,6 +904,15 @@ def build_challenge_blueprint(
         ),
         row_shares=[0.38, 0.34, 0.28],
     )
+    if comparison_labels is not None:
+        right_col = rrb.Vertical(
+            rrb.TimeSeriesView(
+                origin="challenge/signals",
+                name="5 · 91 Hz Force, Shear & Crackle Strip",
+            ),
+            model_comparison_views(rrb, *comparison_labels),
+            row_shares=[0.35, 0.65],
+        )
 
     return rrb.Blueprint(
         rrb.Horizontal(left_col, center_col, right_col, column_shares=[0.28, 0.44, 0.28]),
@@ -1316,6 +1339,7 @@ class _CapturedEpisode:
     metrics_seq: List[List[Tuple[float, float, float]]]
     keyframes_bgr: Dict[str, Optional[np.ndarray]]
     tensors: EpisodeTensors
+    challenger_pred: Optional[BlindPrediction] = None
 
 
 def _save_captured_episode(
@@ -2404,8 +2428,23 @@ def run_paper_bag_challenge(
     record_verified: bool = False,
     operator_id: str = "",
     shift_id: str = "",
+    challenger_path: Optional[Path | str] = None,
+    frame_sources: Optional[Tuple] = None,
+    clock: Optional[Callable[[], float]] = None,
+    announcer: Optional[SpeechAnnouncer] = None,
+    rrd_out: Optional[Path] = None,
+    class_ood_caps: bool = True,
 ) -> int:
-    """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
+    """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware.
+
+    ``challenger_path`` runs a second frozen model in shadow on every touch and shows it side by
+    side with the primary model; the primary model alone drives the verdict and audio. A
+    challenger that fails to load or predict is dropped with a warning and the run continues.
+    ``frame_sources`` replaces ``_open_boards`` with already-open frame sources (recorded replay),
+    ``clock`` replaces ``time.monotonic``, ``rrd_out`` saves the Rerun stream to a file instead
+    of connecting to a viewer. ``class_ood_caps=False`` keeps only the global OOD threshold and
+    the physics NOT_BREAD limits (drops the per-class Mahalanobis caps).
+    """
     eval_tracker = None
     game = game_view = None
     if game_mode:
@@ -2435,12 +2474,30 @@ def run_paper_bag_challenge(
             "(pass --model <path> to an existing TacNetV2 or TacNet91Hz .npz checkpoint; "
             "silent bootstrap fallback is disabled)"
         )
-    from .tacnet_v2 import load_tactile_model
-
     try:
-        backbone = load_tactile_model(model_p)
+        primary = load_model_spec(model_p)
     except Exception as exc:
         raise ValueError(f"Invalid or unreadable tactile model checkpoint '{model_p}': {exc}") from exc
+    if primary.kind == "adapter" and not is_eval_mode:
+        raise ValueError(f"Adapter model {model_p} runs frozen only; pass --frozen-eval.")
+    backbone = primary.backbone
+    primary_envelopes = bread_envelopes_for(primary, class_ood_caps=class_ood_caps)
+    challenger = None
+    challenger_envelopes = None
+    compare_tracker: Optional[ComparisonTracker] = None
+    if challenger_path is not None:
+        try:
+            challenger = load_model_spec(challenger_path)
+            challenger_envelopes = bread_envelopes_for(challenger, class_ood_caps=class_ood_caps)
+            compare_tracker = ComparisonTracker(primary.label, challenger.label)
+            print(
+                f"[COMPARE] Challenger {challenger.label} ({challenger.kind}, sha256 {challenger.sha256[:12]}) "
+                f"runs in shadow; {primary.label} drives verdicts & audio."
+            )
+        except Exception as exc:
+            print(f"[COMPARE] WARNING: challenger {challenger_path} failed to load ({exc}); running {primary.label} only.")
+            challenger = None
+    _clock = clock or time.monotonic
 
     adapter = OnlineRecursiveAdapter(backbone, shadow_mode=is_eval_mode)
     if is_eval_mode:
@@ -2477,12 +2534,15 @@ def run_paper_bag_challenge(
 
     workers: List[_BoardWorker] = []
     cam_worker: Optional[WebcamVisionWorker] = None
-    announcer = SpeechAnnouncer(enabled=audio)
+    announcer = announcer or SpeechAnnouncer(enabled=audio)
     state_dirty = False
     live_saved = 0
 
     try:
-        workers, finger_specs, finger_binding, n_pts_by_name = _open_boards(ports, baud, calibrate)
+        if frame_sources is not None:
+            workers, finger_specs, finger_binding, n_pts_by_name = frame_sources
+        else:
+            workers, finger_specs, finger_binding, n_pts_by_name = _open_boards(ports, baud, calibrate)
         coords_by_name: Dict[str, np.ndarray] = {}
         normals_by_name: Dict[str, np.ndarray] = {}
         for name, _ in finger_specs:
@@ -2515,13 +2575,20 @@ def run_paper_bag_challenge(
             print("No webcam passed (--camera omitted) — 0% vision input (pure touch mode).")
 
         metrics_by_name: Dict[str, Dict[str, float]] = {}
+        comparison_labels = (primary.label, challenger.label) if challenger is not None else None
         if rr is not None:
             if game_mode:
                 game = GameSession(DEFAULT_CHALLENGE_LOG_DIR, adapter.class_names, EvaluationSessionTracker())
                 game_view = GameViewer(rr, finger_specs, game, adapter.display_names, build_challenge_blueprint)
             else:
-                _connect_or_spawn_rerun(rr, "paxini_paper_bag_challenge", spawn=spawn, no_viewer=False)
-                rr.send_blueprint(build_challenge_blueprint(finger_specs), make_active=True, make_default=True)
+                if rrd_out is not None:
+                    rr.init("paxini_paper_bag_challenge", spawn=False)
+                    rr.save(str(rrd_out))
+                else:
+                    _connect_or_spawn_rerun(rr, "paxini_paper_bag_challenge", spawn=spawn, no_viewer=False)
+                rr.send_blueprint(
+                    build_challenge_blueprint(finger_specs, comparison_labels), make_active=True, make_default=True
+                )
             rr.set_time("session_s", duration=0.0)
 
             # Static signal styles
@@ -2704,10 +2771,10 @@ def run_paper_bag_challenge(
         last_seqs = [-1] * len(workers)
         live_sample_seq = 0
 
-        t0 = time.monotonic()
+        t0 = _clock()
         with _TerminalKeyReader() as key_reader:
             while True:
-                now = time.monotonic()
+                now = _clock()
                 t_now = now - t0
 
                 # 1. Poll 1-key live feedback controls
@@ -2836,6 +2903,8 @@ def run_paper_bag_challenge(
                                     exploration_id=last_exploration_id,
                                 )
                                 last_feedback_applied = True
+                                if compare_tracker is not None:
+                                    compare_tracker.label_last(lbl)
                                 es = eval_tracker.summary()
                                 status_banner = (
                                     f"🧪 Eval scored CORRECT (**{disp}**) · "
@@ -2910,6 +2979,8 @@ def run_paper_bag_challenge(
                                     exploration_id=last_exploration_id,
                                 )
                                 last_feedback_applied = True
+                                if compare_tracker is not None:
+                                    compare_tracker.label_last(target_cls)
                                 es = eval_tracker.summary()
                                 tag_ok = "CORRECT" if (target_cls == eff_pred_lbl and not eff_abstained_eval) else "MISS"
                                 status_banner = (
@@ -3030,6 +3101,9 @@ def run_paper_bag_challenge(
                             f"Paxini board {w.port} stopped streaming: {w.error}\n"
                             "Unplug & replug the Paxini USB cable for 2 seconds and retry."
                         )
+                if any(getattr(w, "replay_exhausted", False) for w in workers):
+                    print("\n[challenge] Recorded replay finished.")
+                    break
                 snaps = [w.snapshot() for w in workers]
                 if all(s[0] == prev for s, prev in zip(snaps, last_seqs)):
                     time.sleep(0.005)
@@ -3338,6 +3412,12 @@ def run_paper_bag_challenge(
 
                     # Mode B: Blindfolded Tactile Classification (Active Exploration or Multi-Touch / Single-Touch)
                     raw_pred = adapter.predict_frozen(ep) if is_eval_mode else adapter.predict(ep)
+                    if challenger is not None:
+                        try:
+                            cap.challenger_pred = challenger.backbone.predict(ep)
+                        except Exception as exc:
+                            print(f"  [COMPARE] WARNING: challenger predict failed ({exc}); dropping challenger.")
+                            challenger = None
                     latest_faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
 
                     if explorer is not None:
@@ -3365,6 +3445,7 @@ def run_paper_bag_challenge(
                             interim_area = float(np.mean(interim_areas)) if interim_areas else None
                             interim_abst = evaluate_bread_abstention(
                                 exp_status.fused_prediction,
+                                envelopes=primary_envelopes,
                                 min_confidence=min_confidence,
                                 min_margin_pp=min_margin_pp,
                                 peak_area_mm2=interim_area,
@@ -3450,6 +3531,7 @@ def run_paper_bag_challenge(
                             )
                             vote_abst = evaluate_bread_abstention(
                                 raw_pred,
+                                envelopes=primary_envelopes,
                                 min_confidence=min_confidence,
                                 min_margin_pp=min_margin_pp,
                                 peak_area_mm2=vote_area,
@@ -3548,6 +3630,7 @@ def run_paper_bag_challenge(
                         ep_max_area = None
                     abstention = evaluate_bread_abstention(
                         pred,
+                        envelopes=primary_envelopes,
                         min_confidence=min_confidence,
                         min_margin_pp=min_margin_pp,
                         peak_area_mm2=ep_max_area,
@@ -3568,6 +3651,59 @@ def run_paper_bag_challenge(
                     pending_uncertain = is_uncertain
                     last_captured = cap
                     last_feedback_applied = False
+                    compare_extra: Optional[Dict[str, object]] = None
+                    ch_preds = (
+                        [c.challenger_pred for c, _, _ in last_exploration_caps if c.challenger_pred is not None]
+                        if challenger is not None and compare_tracker is not None
+                        else []
+                    )
+                    if ch_preds:
+                        ch_pred = fuse_trial_predictions(ch_preds, challenger.backbone)
+                        ch_abst = evaluate_bread_abstention(
+                            ch_pred,
+                            min_confidence=min_confidence,
+                            min_margin_pp=min_margin_pp,
+                            peak_area_mm2=ep_max_area,
+                            envelopes=challenger_envelopes,
+                        )
+                        p_verdict = verdict_of(pred, abstention)
+                        c_verdict = verdict_of(ch_pred, ch_abst)
+                        compare_tracker.record(p_verdict, c_verdict)
+                        cmp_sum = compare_tracker.summary()
+                        compare_extra = {
+                            "compare": {
+                                "primary_label": primary.label,
+                                "primary_verdict": p_verdict,
+                                "challenger_label": challenger.label,
+                                "challenger_verdict": c_verdict,
+                                "challenger_top": ch_pred.predicted_class,
+                                "challenger_confidence_pct": round(float(ch_pred.confidence) * 100.0, 2),
+                                "challenger_probabilities_pct": {
+                                    k: round(float(v) * 100.0, 2) for k, v in ch_pred.probabilities.items()
+                                },
+                                "agree": p_verdict == c_verdict,
+                            }
+                        }
+                        print(
+                            f"  [COMPARE] {primary.label}={p_verdict} ({pred.confidence * 100:.0f}%) | "
+                            f"{challenger.label}={c_verdict} ({ch_pred.confidence * 100:.0f}%) | "
+                            f"{'AGREE' if p_verdict == c_verdict else 'DISAGREE'} "
+                            f"({cmp_sum['agree']}/{cmp_sum['trials']})"
+                        )
+                        if rr is not None:
+                            rr.set_time("session_s", duration=t_now)
+                            log_model_comparison(
+                                rr,
+                                format_model_comparison_markdown(
+                                    [
+                                        (primary.label, p_verdict, pred.display_name, pred.confidence, pred.qa_status),
+                                        (challenger.label, c_verdict, ch_pred.display_name, ch_pred.confidence, ch_pred.qa_status),
+                                    ],
+                                    agree=p_verdict == c_verdict,
+                                    summary=cmp_sum,
+                                ),
+                                [float(ch_pred.probabilities.get(c, 0.0)) * 100.0 for c in adapter.class_names],
+                            )
                     if game and not game.dev:
                         game.reveal(
                             pred,
@@ -3594,6 +3730,7 @@ def run_paper_bag_challenge(
                         ep_metrics=ep_metrics,
                         sensor_faults=latest_faults,
                         vote_count=v_req,
+                        extra=compare_extra,
                     )
 
                     # Cross-modal SILVER auto-verification ONLY in Learning Mode when camera is live & NOT blind
@@ -3729,6 +3866,13 @@ def run_paper_bag_challenge(
     except KeyboardInterrupt:
         print("\n[challenge] Interrupted by user.")
     finally:
+        if compare_tracker is not None and compare_tracker.rows:
+            cs = compare_tracker.summary()
+            print(
+                f"\n=== {compare_tracker.primary_label} vs {compare_tracker.challenger_label} === "
+                f"trials={cs['trials']} agree={cs['agree']} labelled={cs['labelled']} "
+                f"primary_correct={cs['primary_correct']} challenger_correct={cs['challenger_correct']}"
+            )
         if eval_tracker is not None and eval_tracker.records:
             es = eval_tracker.summary()
             print("\n=== Frozen Evaluation Summary ===")

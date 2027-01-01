@@ -490,6 +490,67 @@ def cmd_challenge(a):
         sys.exit(rc)
 
 
+def cmd_glove_demo(a):
+    """Frozen-eval demo launcher: Gen 5 by default, optional side-by-side challenger, Gen 5 fallback."""
+    from . import challenge_runner
+    from .demo_models import GEN5_SHA256, load_with_gen5_fallback
+
+    primary, warning = load_with_gen5_fallback(a.model)
+    if warning:
+        print("!" * 78 + f"\n[DEMO] {warning}\n" + "!" * 78)
+    gen5_note = "verified Gen 5" if primary.is_gen5 else f"NOT Gen 5 (Gen 5 sha256 {GEN5_SHA256[:12]})"
+    print(f"[DEMO] Primary model: {primary.label} | {primary.path} | sha256 {primary.sha256[:12]} | {gen5_note}")
+    print("[DEMO] Rollback to Gen 5: rerun this command without --model (or with --model gen5).")
+
+    frame_sources = clock = None
+    if a.replay:
+        from .demo_replay import (
+            TWO_FINGER_NAMES,
+            RecordedReplayBoard,
+            load_episode_npz,
+            load_fixture_episodes,
+            replay_frame_sources,
+            select_fingers,
+        )
+
+        eps = []
+        for item in a.replay:
+            eps.extend(load_fixture_episodes(item) if item.is_dir() else [load_episode_npz(item)])
+        if a.replay_fingers == "2f":
+            eps = [select_fingers(e, TWO_FINGER_NAMES) for e in eps]
+        board = RecordedReplayBoard(eps)
+        frame_sources, clock = replay_frame_sources(board), (None if a.replay_realtime else board.clock)
+        print(f"[DEMO] RECORDED REPLAY of {len(eps)} episode(s), fingers={board.modules} (no hardware)")
+
+    ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
+    try:
+        rc = challenge_runner.run_paper_bag_challenge(
+            model_path=primary.path,
+            ports=ports,
+            baud=a.baud,
+            calibrate=a.calibrate,
+            audio=not a.no_audio,
+            spawn=a.spawn,
+            no_viewer=a.no_viewer,
+            votes=a.votes,
+            telemetry_log_path=a.telemetry_log,
+            mode="eval",
+            frozen_eval=True,
+            explore=a.explore,
+            game_mode=a.game,
+            require_both_fingers=a.pinch,
+            challenger_path=a.challenger,
+            frame_sources=frame_sources,
+            clock=clock,
+            rrd_out=a.rrd,
+            class_ood_caps=not a.no_class_ood_caps,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        sys.exit(f"ERROR: {exc}")
+    if rc:
+        sys.exit(rc)
+
+
 def cmd_factory_setup(a):
     from .hf_sync import bootstrap_private_repos, load_hf_repo_config
 
@@ -1417,6 +1478,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--record-verified", action="store_true", help="save verified GOLD .npz episodes in --game mode for continuous training while keeping weights frozen")
     p.add_argument("--operator", "--operator-id", dest="operator", default="", help="operator/worker name saved into verified episode metadata")
     p.set_defaults(func=cmd_challenge)
+
+    p = sub.add_parser(
+        "glove-demo",
+        help="frozen-eval glove demo launcher: Gen 5 default, optional side-by-side challenger, recorded replay",
+    )
+    p.add_argument("--model", default="gen5",
+                   help="primary model: gen5 (default), a TacNet .npz, a challenger manifest .json or adapter .py; "
+                        "falls back to Gen 5 if it fails to load")
+    p.add_argument("--challenger", default=None,
+                   help="second model shown side by side (shadow only; never drives the verdict or audio)")
+    p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--calibrate", action="store_true", help="zero all connected boards before streaming (hand open, no load)")
+    p.add_argument("--no-audio", action="store_true", help="disable chimes and spoken verdicts")
+    p.add_argument("--pinch", action="store_true", help="require both fingertips in contact (ignores 1-finger taps)")
+    p.add_argument("--votes", type=int, default=1, help="squeezes averaged per verdict")
+    p.add_argument("--explore", action="store_true", help="multi-touch active exploration")
+    p.add_argument("--game", action="store_true", help="Game view (challenger comparison then shows in console/telemetry only)")
+    p.add_argument("--no-class-ood-caps", action="store_true",
+                   help="drop Gen 5 per-class OOD caps; keep global OOD + physics NOT_BREAD limits (fewer false NOT_BREAD on 2 fingers)")
+    p.add_argument("--telemetry-log", type=Path, default=None, help="per-squeeze JSONL (includes the challenger comparison)")
+    p.add_argument("--rrd", type=Path, default=None, help="save the Rerun stream to this .rrd instead of opening a viewer")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
+    p.add_argument("--no-viewer", action="store_true", help="no Rerun at all")
+    p.add_argument("--replay", type=Path, nargs="+", default=None,
+                   help="rehearse on REAL recorded episodes (.npz files or a fixture folder with manifest.json) instead of the glove")
+    p.add_argument("--replay-fingers", choices=["2f", "4f"], default="2f", help="replay as Index+Middle (2f, default) or all 4 fingers")
+    p.add_argument("--replay-realtime", action="store_true", help="pace the replay at the recorded 91 Hz wall-clock rate")
+    p.set_defaults(func=cmd_glove_demo)
 
     p = sub.add_parser(
         "factory-setup",
