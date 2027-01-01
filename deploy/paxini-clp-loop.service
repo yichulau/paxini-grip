@@ -1,0 +1,42 @@
+[Unit]
+Description=Paxini Durable CLP Training Queue & Auto-Fallback Loop ($0 Lightsail Controller)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=paxini
+Group=paxini
+WorkingDirectory=/opt/paxini-grip
+Restart=no
+
+# Bounded host resources (aligned with Lightsail 4 GiB deployment limits, $0 incremental cost)
+MemoryHigh=512M
+MemoryMax=1G
+CPUQuota=100%
+TimeoutStartSec=1500
+RuntimeMaxSec=1500
+
+# Candidate-only & worker protection guardrails (never promotes champion or weakens pilot guards)
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/paxini-grip
+Environment=PAXINI_ALLOW_AUTO_PROMOTE=0
+Environment=PAXINI_CLP_CANDIDATE_ONLY=1
+EnvironmentFile=-/etc/paxini/clp-loop.env
+
+# Single-flight flock prevents overlapping 30-minute timer ticks (distinct lock file from internal clp_loop.lock)
+ExecStart=/usr/bin/flock -n /var/lib/paxini/state/clp_service.lock \
+  /opt/paxini-grip/.venv/bin/python /opt/paxini-grip/scripts/clp_loop.py \
+  --state-dir /var/lib/paxini/clp \
+  --shifts-dir /var/lib/paxini/data/inbox \
+  --sync-state /var/lib/paxini/state/sync_state.json \
+  --dashboard-out /var/lib/paxini/clp/dashboard.json \
+  --trigger-min-specimens 30
+
+# Service hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paxini /var/log/paxini
+StandardOutput=journal
+StandardError=journal

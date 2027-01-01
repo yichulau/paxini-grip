@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Paxini Durable CLP Loop every 30 minutes (Persistent, $0)
+
+[Timer]
+OnCalendar=*-*-* *:00/30:00
+Persistent=true
+AccuracySec=1min
+Unit=paxini-clp-loop.service
+
+[Install]
+WantedBy=timers.target
