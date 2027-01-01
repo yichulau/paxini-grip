@@ -42,6 +42,7 @@ Provides:
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -49,8 +50,10 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+import uuid
 
 import numpy as np
 from scipy.optimize import minimize, minimize_scalar
@@ -204,6 +207,10 @@ class RegistryImmutabilityError(RuntimeError):
     """Raised when an operation attempts to mutate or overwrite immutable registry entries."""
 
 
+class IntegrityError(RegistryImmutabilityError):
+    """Raised when model weights or registry metadata fail cryptographic SHA-256 integrity checks."""
+
+
 class ApprovalRequiredError(PermissionError):
     """Raised when champion promotion is attempted without explicit YC approval."""
 
@@ -215,6 +222,88 @@ class EvalSetMismatchError(ValueError):
 # ---------------------------------------------------------------------------
 # Utility Helpers
 # ---------------------------------------------------------------------------
+
+_PROCESS_FILE_LOCKS_GUARD = threading.Lock()
+_PROCESS_FILE_LOCKS: Dict[str, threading.RLock] = {}
+_THREAD_LOCK_STATE = threading.local()
+
+
+def _get_process_rlock(lock_key: str) -> threading.RLock:
+    with _PROCESS_FILE_LOCKS_GUARD:
+        rlock = _PROCESS_FILE_LOCKS.get(lock_key)
+        if rlock is None:
+            rlock = threading.RLock()
+            _PROCESS_FILE_LOCKS[lock_key] = rlock
+        return rlock
+
+
+@contextmanager
+def _cross_platform_file_lock(target_path: Path) -> Iterable[None]:
+    """Cross-platform (POSIX flock + Windows msvcrt) & thread-safe reentrant file lock."""
+    p = Path(target_path).resolve()
+    lock_path = p.with_name(f".{p.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = str(lock_path)
+    rlock = _get_process_rlock(lock_key)
+    depths: Optional[Dict[str, int]] = getattr(_THREAD_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _THREAD_LOCK_STATE.depths = depths
+
+    with rlock:
+        cur_depth = depths.get(lock_key, 0)
+        if cur_depth > 0:
+            depths[lock_key] = cur_depth + 1
+            try:
+                yield
+            finally:
+                depths[lock_key] -= 1
+            return
+
+        fh = lock_path.open("a+b")
+        os_locked = False
+        try:
+            if os.name == "nt":
+                import msvcrt  # type: ignore[import-not-found]
+
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                        os_locked = True
+                        break
+                    except OSError:
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                os_locked = True
+
+            depths[lock_key] = 1
+            try:
+                yield
+            finally:
+                depths[lock_key] = 0
+        finally:
+            if os_locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt  # type: ignore[import-not-found]
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            fh.close()
 
 
 def _utc_now_iso() -> str:
@@ -232,7 +321,7 @@ def _sha256_file(path: Path) -> str:
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}")
+    tmp = p.with_name(f".{p.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
     try:
         with tmp.open("w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -339,7 +428,119 @@ def _extract_split_tokens(record: Mapping[str, Any]) -> List[str]:
     return tokens
 
 
-def _check_record_holdout_violation(record: Mapping[str, Any]) -> Optional[str]:
+HOLDOUT_PATH_KEYS: Tuple[str, ...] = (
+    "npz_path",
+    "path",
+    "file",
+    "source_path",
+    "dataset_dir",
+    "manifest_source",
+    "data_ref",
+    "episode_path",
+    "resolved_npz_path",
+)
+
+HOLDOUT_HASH_KEYS: Tuple[str, ...] = (
+    "raw_tactile_sha256",
+    "content_sha256",
+    "sha256",
+    "file_sha256",
+)
+
+FORBIDDEN_PATH_TOKENS: Tuple[str, ...] = (
+    "untouched_final_holdout",
+    "untouched_holdout",
+    "locked_final_evaluation",
+    "locked_final_eval",
+    "locked_holdout",
+    "final_holdout",
+    "blind_holdout",
+)
+
+
+def _check_path_holdout_violation(
+    path_val: Optional[Union[str, Path]],
+    *,
+    key: str = "path",
+) -> Optional[str]:
+    """Return a violation reason if a path references a locked/untouched holdout directory or file."""
+    if path_val is None:
+        return None
+    raw_s = str(path_val).strip()
+    if not raw_s:
+        return None
+    parts = Path(raw_s.replace("\\", "/")).parts
+    for idx, part in enumerate(parts):
+        norm_part = part.lower().replace("-", "_").replace(" ", "_")
+        # Avoid false-positive match on pytest tmp_path parent dir names like `test_..._locked_final_evaluation0`
+        if idx < len(parts) - 1 and norm_part.startswith("test_"):
+            continue
+        for tok in FORBIDDEN_PATH_TOKENS:
+            if tok in norm_part:
+                return f"forbidden path reference in {key}={raw_s!r} (matched {tok!r})"
+    return None
+
+
+def _extract_record_path_entries(record: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    """Collect all path-bearing fields across top-level, metadata, and raw_tactile_measurements."""
+    entries: List[Tuple[str, str]] = []
+
+    def _scan_mapping(mapping: Mapping[str, Any], prefix: str) -> None:
+        for path_key in HOLDOUT_PATH_KEYS:
+            val = mapping.get(path_key)
+            if val is not None and str(val).strip():
+                entries.append((f"{prefix}{path_key}", str(val).strip()))
+        raw_meas = mapping.get("raw_tactile_measurements")
+        if isinstance(raw_meas, Mapping):
+            for path_key in HOLDOUT_PATH_KEYS:
+                val = raw_meas.get(path_key)
+                if val is not None and str(val).strip():
+                    entries.append((f"{prefix}raw_tactile_measurements.{path_key}", str(val).strip()))
+        elif isinstance(raw_meas, (list, tuple)):
+            for i, elem in enumerate(raw_meas):
+                if isinstance(elem, Mapping):
+                    for path_key in HOLDOUT_PATH_KEYS:
+                        val = elem.get(path_key)
+                        if val is not None and str(val).strip():
+                            entries.append(
+                                (f"{prefix}raw_tactile_measurements[{i}].{path_key}", str(val).strip())
+                            )
+
+    _scan_mapping(record, "")
+    meta = record.get("metadata")
+    if isinstance(meta, Mapping):
+        _scan_mapping(meta, "metadata.")
+    return entries
+
+
+def _extract_record_hashes(record: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    """Collect all SHA-256 hash fields declared on a record (top-level, metadata, raw_tactile_measurements)."""
+    hashes: List[Tuple[str, str]] = []
+
+    def _scan_mapping(mapping: Mapping[str, Any], prefix: str) -> None:
+        for h_key in HOLDOUT_HASH_KEYS:
+            val = mapping.get(h_key)
+            if val is not None and str(val).strip():
+                hashes.append((f"{prefix}{h_key}", str(val).strip().lower()))
+        raw_meas = mapping.get("raw_tactile_measurements")
+        if isinstance(raw_meas, Mapping):
+            for h_key in HOLDOUT_HASH_KEYS:
+                val = raw_meas.get(h_key)
+                if val is not None and str(val).strip():
+                    hashes.append((f"{prefix}raw_tactile_measurements.{h_key}", str(val).strip().lower()))
+
+    _scan_mapping(record, "")
+    meta = record.get("metadata")
+    if isinstance(meta, Mapping):
+        _scan_mapping(meta, "metadata.")
+    return hashes
+
+
+def _check_record_holdout_violation(
+    record: Mapping[str, Any],
+    *,
+    forbidden_sha256s: Optional[Set[str]] = None,
+) -> Optional[str]:
     """Return a violation reason if a record belongs to locked/untouched holdout, else None."""
     for flag_key in (
         "is_locked_final_evaluation",
@@ -369,13 +570,45 @@ def _check_record_holdout_violation(record: Mapping[str, Any]) -> Optional[str]:
         if "LOCKED_FINAL" in tok or "UNTOUCHED_FINAL_HOLDOUT" in tok or "UNTOUCHED_HOLDOUT" in tok:
             return f"forbidden split substring in '{tok}'"
 
-    for path_key in ("npz_path", "path", "file", "source_path", "dataset_dir", "manifest_source"):
-        raw_p = str(record.get(path_key) or "").lower()
-        if not raw_p and isinstance(meta, Mapping):
-            raw_p = str(meta.get(path_key) or "").lower()
-        if "untouched_final_holdout" in raw_p or "locked_final_evaluation" in raw_p:
-            return f"forbidden path reference in {path_key}={raw_p!r}"
+    for key_label, raw_p in _extract_record_path_entries(record):
+        p_viol = _check_path_holdout_violation(raw_p, key=key_label)
+        if p_viol is not None:
+            return p_viol
+
+    if forbidden_sha256s:
+        for key_label, h_val in _extract_record_hashes(record):
+            if h_val in forbidden_sha256s:
+                return f"forbidden holdout hash match in {key_label}={h_val!r}"
     return None
+
+
+def _check_resolved_file_holdout_violation(
+    record: Mapping[str, Any],
+    npz_path: Path,
+    *,
+    forbidden_sha256s: Optional[Set[str]] = None,
+) -> Tuple[Optional[str], Path, str]:
+    """Re-run holdout path & SHA-256 hash guard AFTER resolving final file path, before loading arrays."""
+    raw_p = Path(npz_path)
+    resolved_p = raw_p.resolve()
+    p_viol = _check_path_holdout_violation(raw_p, key="resolved_npz_path") or _check_path_holdout_violation(
+        resolved_p, key="resolved_npz_path"
+    )
+    file_sha = _sha256_file(resolved_p).lower() if resolved_p.exists() and resolved_p.is_file() else ""
+    if p_viol is not None:
+        return p_viol, resolved_p, file_sha
+    if forbidden_sha256s and file_sha and file_sha in forbidden_sha256s:
+        return (
+            f"resolved file SHA-256 {file_sha!r} ({resolved_p}) matches a locked/untouched holdout episode",
+            resolved_p,
+            file_sha,
+        )
+    rec_check = dict(record)
+    rec_check["resolved_npz_path"] = str(resolved_p)
+    if file_sha and not rec_check.get("raw_tactile_sha256"):
+        rec_check["raw_tactile_sha256"] = file_sha
+    rec_viol = _check_record_holdout_violation(rec_check, forbidden_sha256s=forbidden_sha256s)
+    return rec_viol, resolved_p, file_sha
 
 
 def assert_no_holdout_leakage(
@@ -383,6 +616,7 @@ def assert_no_holdout_leakage(
     *,
     require_dev_val_role: bool = True,
     context: str = "CLP development evaluation",
+    forbidden_sha256s: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Fail-closed guard: HARD-REJECT any LOCKED_FINAL_EVALUATION or untouched_final_holdout episode.
 
@@ -390,10 +624,11 @@ def assert_no_holdout_leakage(
     episode carries an explicit eligible ``DEVELOPMENT_VALIDATION`` split role (preventing
     accidental evaluation on TRAINING or untagged records).
     """
+    forb_set = {str(h).strip().lower() for h in (forbidden_sha256s or ()) if str(h).strip()}
     violations: List[str] = []
     for idx, rec in enumerate(episodes):
         ep_id = str(rec.get("episode_id") or f"index_{idx}")
-        reason = _check_record_holdout_violation(rec)
+        reason = _check_record_holdout_violation(rec, forbidden_sha256s=forb_set or None)
         if reason is not None:
             violations.append(f"{ep_id}: {reason}")
             continue
@@ -417,6 +652,20 @@ def assert_no_holdout_leakage(
     }
 
 
+def _collect_holdout_hashes_from_records(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    extra_hashes: Optional[Iterable[str]] = None,
+) -> Set[str]:
+    """Gather all SHA-256 hashes associated with locked/untouched holdout records."""
+    out: Set[str] = {str(h).strip().lower() for h in (extra_hashes or ()) if str(h).strip()}
+    for rec in records:
+        if _check_record_holdout_violation(rec) is not None:
+            for _, h_val in _extract_record_hashes(rec):
+                out.add(h_val)
+    return out
+
+
 def _is_negative_record(rec: Mapping[str, Any]) -> bool:
     if bool(rec.get("is_negative_control", False)) or rec.get("is_bread") is False:
         return True
@@ -431,11 +680,14 @@ def _is_negative_record(rec: Mapping[str, Any]) -> bool:
 
 def select_eligible_dev_val_episodes(
     all_episodes: Sequence[Mapping[str, Any]],
+    *,
+    forbidden_sha256s: Optional[Iterable[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Filter a manifest strictly to eligible DEVELOPMENT_VALIDATION bread & negative episodes.
 
     Excludes TRAINING, LOCKED_FINAL_EVALUATION, untouched_final_holdout, and excluded/rejected records.
     """
+    forb_set = _collect_holdout_hashes_from_records(all_episodes, extra_hashes=forbidden_sha256s)
     dev_bread: List[Dict[str, Any]] = []
     dev_neg: List[Dict[str, Any]] = []
     excluded_locked = 0
@@ -443,7 +695,7 @@ def select_eligible_dev_val_episodes(
     excluded_other = 0
 
     for rec in all_episodes:
-        if _check_record_holdout_violation(rec) is not None:
+        if _check_record_holdout_violation(rec, forbidden_sha256s=forb_set or None) is not None:
             excluded_locked += 1
             continue
         if bool(rec.get("excluded", False)) or str(rec.get("qc_status", "")).upper() in ("REJECTED", "INVALIDATED"):
@@ -462,8 +714,18 @@ def select_eligible_dev_val_episodes(
             excluded_other += 1
 
     # Re-verify fail-closed on selected outputs
-    assert_no_holdout_leakage(dev_bread, require_dev_val_role=True, context="selected DEVELOPMENT_VALIDATION bread")
-    assert_no_holdout_leakage(dev_neg, require_dev_val_role=True, context="selected DEVELOPMENT_VALIDATION negatives")
+    assert_no_holdout_leakage(
+        dev_bread,
+        require_dev_val_role=True,
+        context="selected DEVELOPMENT_VALIDATION bread",
+        forbidden_sha256s=forb_set,
+    )
+    assert_no_holdout_leakage(
+        dev_neg,
+        require_dev_val_role=True,
+        context="selected DEVELOPMENT_VALIDATION negatives",
+        forbidden_sha256s=forb_set,
+    )
 
     audit = {
         "total_manifest_episodes": len(all_episodes),
@@ -478,8 +740,11 @@ def select_eligible_dev_val_episodes(
 
 def select_eligible_train_episodes(
     all_episodes: Sequence[Mapping[str, Any]],
+    *,
+    forbidden_sha256s: Optional[Iterable[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Filter a manifest strictly to eligible TRAINING episodes (never DEV_VAL or LOCKED_FINAL_EVAL)."""
+    forb_set = _collect_holdout_hashes_from_records(all_episodes, extra_hashes=forbidden_sha256s)
     tr_bread: List[Dict[str, Any]] = []
     tr_neg: List[Dict[str, Any]] = []
     excluded_locked = 0
@@ -487,7 +752,7 @@ def select_eligible_train_episodes(
     excluded_other = 0
 
     for rec in all_episodes:
-        if _check_record_holdout_violation(rec) is not None:
+        if _check_record_holdout_violation(rec, forbidden_sha256s=forb_set or None) is not None:
             excluded_locked += 1
             continue
         if bool(rec.get("excluded", False)) or str(rec.get("qc_status", "")).upper() in ("REJECTED", "INVALIDATED"):
@@ -546,124 +811,24 @@ def extract_mechanical_features_from_raw(
     metrics_seq: Optional[Sequence[Any] | np.ndarray] = None,
     *,
     contact_threshold_n: float = 0.20,
+    finger_names: Optional[Sequence[str]] = None,
 ) -> np.ndarray:
-    """Extract the 12 interpretable physical contact features directly from raw 91 Hz arrays.
+    """Extract the 12 interpretable physical contact features via the canonical EpisodeTensors path.
 
-    Loading stiffness and crust micro-fracture crackle drops are strictly computed on
-    the loading segment ``0..argmax(fz)`` (never on the release ramp).
+    Delegates directly to ``extract_episode_tensors`` + ``extract_mechanical_features_from_tensors``
+    so training, evaluation, and ``MechanicalFeatureBaseline.predict(ep)`` share bit-identical
+    features with zero train/serve skew. Loading stiffness and crust micro-fracture crackle drops
+    are strictly computed on the loading segment ``0..argmax(fz)`` (never on the release ramp).
     """
     ep = extract_episode_tensors(
         timestamps_s,
         taxels_seq,
         wrench_seq,
         metrics_seq,
+        finger_names=finger_names,
         contact_threshold_n=contact_threshold_n,
     )
-    ts = np.nan_to_num(np.asarray(timestamps_s, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
-    wr = np.nan_to_num(np.asarray(wrench_seq, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
-    tax = np.nan_to_num(np.asarray(taxels_seq, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
-
-    if ts.ndim != 1 or wr.ndim != 3 or tax.ndim != 4 or ts.shape[0] < 3:
-        return extract_mechanical_features_from_tensors(ep)
-
-    t_len = min(ts.shape[0], wr.shape[0], tax.shape[0])
-    ts = ts[:t_len] - ts[0]
-    fz_f = np.clip(wr[:t_len, :, 2], 0.0, None)  # (T, F)
-    fx_f = wr[:t_len, :, 0]
-    fy_f = wr[:t_len, :, 1]
-    fxy_f = np.hypot(fx_f, fy_f)
-
-    finger_peaks = np.max(fz_f, axis=0)
-    max_fp = float(np.max(finger_peaks)) if finger_peaks.size else 0.0
-    if max_fp <= 1e-6:
-        return extract_mechanical_features_from_tensors(ep)
-
-    active_mask = finger_peaks >= max(0.15 * max_fp, 0.05)
-    if not np.any(active_mask):
-        active_mask[int(np.argmax(finger_peaks))] = True
-    fz_agg = np.mean(fz_f[:, active_mask], axis=1)
-    fxy_agg = np.mean(fxy_f[:, active_mask], axis=1)
-    peak_fz = float(np.max(fz_agg))
-
-    thr = max(0.08 * peak_fz, min(contact_threshold_n, 0.08 * peak_fz), 0.04)
-    in_c = np.flatnonzero(fz_agg >= thr)
-    if in_c.size >= 2:
-        c0, c1 = int(in_c[0]), int(in_c[-1])
-    else:
-        c0, c1 = 0, t_len - 1
-
-    t_seg = ts[c0 : c1 + 1] - ts[c0]
-    fz_seg = fz_agg[c0 : c1 + 1]
-    fxy_seg = fxy_agg[c0 : c1 + 1]
-    duration_s = float(max(t_seg[-1] - t_seg[0], 1e-3))
-
-    # Strict loading phase: 0..argmax(fz)
-    t_pk_idx = int(np.argmax(fz_seg))
-    load_t = t_seg[: max(2, t_pk_idx + 1)]
-    load_fz = fz_seg[: max(2, t_pk_idx + 1)]
-    rise_dt = float(max(load_t[-1] - load_t[0], 1e-3))
-    contact_stiffness = float((load_fz[-1] - load_fz[0]) / rise_dt)
-
-    # Loading-phase-only crust crackle drop count
-    drop_thr = max(0.04 * peak_fz, 0.03)
-    crackle_drops = float(len(count_drops(load_fz, drop_thr))) if len(load_fz) >= 3 else 0.0
-
-    # Hysteresis energy ratio: compare integrated force energy during loading vs unloading
-    unload_t = t_seg[t_pk_idx:]
-    unload_fz = fz_seg[t_pk_idx:]
-    if len(load_t) >= 2:
-        e_load = float(np.trapezoid(load_fz, load_t)) if hasattr(np, "trapezoid") else float(np.trapz(load_fz, load_t))
-    else:
-        e_load = 0.0
-    if len(unload_t) >= 2:
-        e_unload = float(np.trapezoid(unload_fz, unload_t)) if hasattr(np, "trapezoid") else float(np.trapz(unload_fz, unload_t))
-    else:
-        e_unload = 0.0
-    hyst_ratio = float(np.clip((e_load - e_unload) / (e_load + e_unload + 1e-6), -1.0, 1.0))
-
-    # Stress-relaxation decay over post-peak plateau / early release window
-    if len(unload_fz) >= 4:
-        mid_idx = max(1, min(len(unload_fz) - 1, len(unload_fz) // 2))
-        relax_decay = float(np.clip((peak_fz - float(unload_fz[mid_idx])) / (peak_fz + 1e-6), 0.0, 1.0))
-    else:
-        relax_decay = float(np.clip(ep.x_phys[12] / 100.0, 0.0, 1.0))
-
-    # Shear-to-normal ratio
-    shear_ratio = float(np.mean(fxy_seg / (fz_seg + 0.15)))
-
-    # Active sensor balance: 1.0 = perfectly balanced multi-finger force, 0.0 = single-finger dominated
-    n_act = int(np.sum(active_mask))
-    if n_act >= 2:
-        act_peaks = finger_peaks[active_mask]
-        cv = float(np.std(act_peaks) / (float(np.mean(act_peaks)) + 1e-6))
-        sensor_balance = float(np.clip(1.0 / (1.0 + cv), 0.0, 1.0))
-    else:
-        sensor_balance = 0.0
-
-    # Remaining interpretable scalars from EpisodeTensors (consistent with TacNet physics)
-    peak_compliance = float(ep.x_phys[1])
-    springback_ratio = float(np.clip(ep.x_phys[11] / 100.0, 0.0, 1.5))
-    active_taxel_frac = float(np.clip(ep.x_phys[20], 0.0, 1.0))
-    peak_kpa_per_n = float(ep.x_phys[19])
-
-    feats = np.array(
-        [
-            peak_fz,
-            contact_stiffness,
-            hyst_ratio,
-            relax_decay,
-            shear_ratio,
-            duration_s,
-            sensor_balance,
-            crackle_drops,
-            peak_compliance,
-            springback_ratio,
-            active_taxel_frac,
-            peak_kpa_per_n,
-        ],
-        dtype=np.float32,
-    )
-    return np.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
+    return extract_mechanical_features_from_tensors(ep)
 
 
 def extract_mechanical_features_from_tensors(ep: EpisodeTensors) -> np.ndarray:
@@ -1033,7 +1198,7 @@ class MechanicalFeatureBaseline:
             "l2_reg": np.array([self.l2_reg], dtype=np.float32),
             "model_generation": np.array([self.model_generation], dtype=np.int32),
         }
-        tmp_w = w_path.with_name(f".{w_path.stem}.tmp.{os.getpid()}.npz")
+        tmp_w = w_path.with_name(f".{w_path.stem}.tmp.{os.getpid()}.{uuid.uuid4().hex}.npz")
         try:
             with tmp_w.open("wb") as fh:
                 np.savez(fh, **arrays)
@@ -1111,6 +1276,56 @@ def is_mechanical_baseline_checkpoint(npz_path: Union[Path, str]) -> bool:
 
 
 CLPEvaluableModel = Union[TacNetV2, TacNet91Hz, MechanicalFeatureBaseline]
+
+
+def verify_entry_weights_integrity(entry: Mapping[str, Any]) -> Path:
+    """Verify an on-disk registry entry's weights (and metadata, if recorded) match its SHA-256.
+
+    Raises ``IntegrityError`` if the file is missing or its current SHA-256 differs from the
+    evaluated ``weights_sha256`` (or ``meta_sha256``).
+    """
+    entry_id = str(entry.get("entry_id") or "<unknown>")
+    model_id = str(entry.get("model_id") or "<unknown>")
+    raw_w = entry.get("weights_path")
+    expected_sha = str(entry.get("weights_sha256") or "").strip().lower()
+    if not raw_w or not str(raw_w).strip():
+        raise IntegrityError(f"Registry entry {entry_id} ({model_id}) is missing weights_path.")
+    if not expected_sha:
+        raise IntegrityError(f"Registry entry {entry_id} ({model_id}) is missing evaluated weights_sha256.")
+    w_path = Path(str(raw_w))
+    if not w_path.exists() or not w_path.is_file():
+        raise IntegrityError(
+            f"Registered weights file missing on disk for entry {entry_id} ({model_id}): {w_path}"
+        )
+    actual_sha = _sha256_file(w_path).lower()
+    if actual_sha != expected_sha:
+        raise IntegrityError(
+            f"Weights SHA-256 integrity mismatch for entry {entry_id} ({model_id}) at {w_path}: "
+            f"expected {expected_sha}, got {actual_sha}"
+        )
+    raw_m = entry.get("meta_path")
+    expected_m_sha = str(entry.get("meta_sha256") or "").strip().lower()
+    if raw_m and expected_m_sha:
+        m_path = Path(str(raw_m))
+        if not m_path.exists() or not m_path.is_file():
+            raise IntegrityError(
+                f"Registered metadata file missing on disk for entry {entry_id} ({model_id}): {m_path}"
+            )
+        actual_m_sha = _sha256_file(m_path).lower()
+        if actual_m_sha != expected_m_sha:
+            raise IntegrityError(
+                f"Metadata SHA-256 integrity mismatch for entry {entry_id} ({model_id}) at {m_path}: "
+                f"expected {expected_m_sha}, got {actual_m_sha}"
+            )
+    return w_path
+
+
+def load_verified_registry_model(entry: Mapping[str, Any]) -> Tuple[CLPEvaluableModel, Path]:
+    """Verify a registry entry's on-disk SHA-256 strictly matches its recorded hash, then load it."""
+    w_path = verify_entry_weights_integrity(entry)
+    raw_m = entry.get("meta_path")
+    meta_p = Path(str(raw_m)) if raw_m else None
+    return load_clp_model(w_path, meta_path=meta_p), w_path
 
 
 def load_clp_model(
@@ -1219,6 +1434,23 @@ class CLPModelRegistry:
         canonical = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hashlib.sha256(f"{prev_hash}:{canonical}".encode("utf-8")).hexdigest()
 
+    def _registry_state_hash(
+        self,
+        *,
+        last_entry_chain_sha256: str,
+        current_champion_entry_id: Optional[str],
+        current_champion_model_id: Optional[str],
+        promotion_events: Sequence[Mapping[str, Any]],
+    ) -> str:
+        state_payload = {
+            "last_entry_chain_sha256": last_entry_chain_sha256,
+            "current_champion_entry_id": current_champion_entry_id,
+            "current_champion_model_id": current_champion_model_id,
+            "promotion_events": list(promotion_events),
+        }
+        canonical = json.dumps(state_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
     def _append_entry(
         self,
         *,
@@ -1247,83 +1479,97 @@ class CLPModelRegistry:
         m_path = _resolve_meta_path(w_path)
         m_sha = _sha256_file(m_path) if m_path.exists() else None
 
-        reg = self.load()
-        entries: List[Dict[str, Any]] = list(reg.get("entries", []))
-        prev_champ = self.current_champion()
+        with _cross_platform_file_lock(self.registry_path):
+            reg = self.load()
+            entries: List[Dict[str, Any]] = list(reg.get("entries", []))
+            prev_champ = self.current_champion()
 
-        if rollback_reference is None:
-            if prev_champ is not None:
-                rollback_reference = {
-                    "entry_id": prev_champ["entry_id"],
-                    "model_id": prev_champ["model_id"],
-                    "weights_path": prev_champ["weights_path"],
-                    "weights_sha256": prev_champ["weights_sha256"],
+            if rollback_reference is None:
+                if prev_champ is not None:
+                    rollback_reference = {
+                        "entry_id": prev_champ["entry_id"],
+                        "model_id": prev_champ["model_id"],
+                        "weights_path": prev_champ["weights_path"],
+                        "weights_sha256": prev_champ["weights_sha256"],
+                    }
+                else:
+                    rollback_reference = {
+                        "entry_id": None,
+                        "model_id": None,
+                        "weights_path": None,
+                        "weights_sha256": None,
+                    }
+
+            seq_num = len(entries) + 1
+            entry_id = f"clp_entry_{seq_num:04d}"
+            prev_chain_hash = entries[-1]["entry_chain_sha256"] if entries else "genesis"
+
+            overlap_disclosure = (
+                build_gen5_overlap_disclosure(model_path=w_path, weights_sha256=w_sha)
+                if is_gen5_model(
+                    model_path=w_path,
+                    model_family=model_family,
+                    model_id=model_id,
+                    weights_sha256=w_sha,
+                )
+                else {
+                    "applies": False,
+                    "historical_overlap_episodes": 0,
+                    "historical_validation_total": 0,
+                    "disclosure": "No known Gen 5 historical pretraining overlap.",
                 }
-            else:
-                rollback_reference = {
-                    "entry_id": None,
-                    "model_id": None,
-                    "weights_path": None,
-                    "weights_sha256": None,
-                }
-
-        seq_num = len(entries) + 1
-        entry_id = f"clp_entry_{seq_num:04d}"
-        prev_chain_hash = entries[-1]["entry_chain_sha256"] if entries else "genesis"
-
-        overlap_disclosure = (
-            build_gen5_overlap_disclosure(model_path=w_path, weights_sha256=w_sha)
-            if is_gen5_model(
-                model_path=w_path,
-                model_family=model_family,
-                model_id=model_id,
-                weights_sha256=w_sha,
             )
-            else {
-                "applies": False,
-                "historical_overlap_episodes": 0,
-                "historical_validation_total": 0,
-                "disclosure": "No known Gen 5 historical pretraining overlap.",
+
+            next_champ_entry_id = entry_id if set_as_champion else reg.get("current_champion_entry_id")
+            next_champ_model_id = str(model_id) if set_as_champion else reg.get("current_champion_model_id")
+            event_copy = dict(promotion_event) if promotion_event is not None else None
+
+            entry_body: Dict[str, Any] = {
+                "entry_id": entry_id,
+                "entry_index": seq_num,
+                "model_id": str(model_id),
+                "model_family": str(model_family),
+                "weights_path": str(w_path),
+                "weights_sha256": w_sha,
+                "meta_path": str(m_path) if m_path.exists() else None,
+                "meta_sha256": m_sha,
+                "dataset_manifest": str(dataset_manifest),
+                "dataset_fingerprint": str(dataset_fingerprint),
+                "preprocessing_metadata": dict(preprocessing_metadata),
+                "thresholds": dict(thresholds),
+                "rollback_reference": dict(rollback_reference),
+                "promotion_status": promotion_status,
+                "effective_champion_entry_id": next_champ_entry_id,
+                "promotion_event": event_copy,
+                "historical_overlap_disclosure": overlap_disclosure,
+                "evaluation_summary": dict(evaluation_summary or {}),
+                "git_commit": get_git_commit_sha(),
+                "created_at_utc": _utc_now_iso(),
+                "notes": str(notes),
+                "prev_entry_chain_sha256": prev_chain_hash,
             }
-        )
+            entry_body["entry_chain_sha256"] = self._entry_chain_hash(prev_chain_hash, entry_body)
 
-        entry_body: Dict[str, Any] = {
-            "entry_id": entry_id,
-            "entry_index": seq_num,
-            "model_id": str(model_id),
-            "model_family": str(model_family),
-            "weights_path": str(w_path),
-            "weights_sha256": w_sha,
-            "meta_path": str(m_path) if m_path.exists() else None,
-            "meta_sha256": m_sha,
-            "dataset_manifest": str(dataset_manifest),
-            "dataset_fingerprint": str(dataset_fingerprint),
-            "preprocessing_metadata": dict(preprocessing_metadata),
-            "thresholds": dict(thresholds),
-            "rollback_reference": dict(rollback_reference),
-            "promotion_status": promotion_status,
-            "historical_overlap_disclosure": overlap_disclosure,
-            "evaluation_summary": dict(evaluation_summary or {}),
-            "git_commit": get_git_commit_sha(),
-            "created_at_utc": _utc_now_iso(),
-            "notes": str(notes),
-            "prev_entry_chain_sha256": prev_chain_hash,
-        }
-        entry_body["entry_chain_sha256"] = self._entry_chain_hash(prev_chain_hash, entry_body)
+            entries.append(entry_body)
+            reg["schema"] = CLP_REGISTRY_SCHEMA
+            reg["append_only"] = True
+            reg["entries"] = entries
+            reg["updated_at_utc"] = entry_body["created_at_utc"]
+            reg["current_champion_entry_id"] = next_champ_entry_id
+            reg["current_champion_model_id"] = next_champ_model_id
+            promo_events: List[Dict[str, Any]] = list(reg.get("promotion_events") or [])
+            if event_copy is not None:
+                promo_events.append(event_copy)
+            reg["promotion_events"] = promo_events
+            reg["registry_state_sha256"] = self._registry_state_hash(
+                last_entry_chain_sha256=entry_body["entry_chain_sha256"],
+                current_champion_entry_id=next_champ_entry_id,
+                current_champion_model_id=next_champ_model_id,
+                promotion_events=promo_events,
+            )
 
-        entries.append(entry_body)
-        reg["schema"] = CLP_REGISTRY_SCHEMA
-        reg["append_only"] = True
-        reg["entries"] = entries
-        reg["updated_at_utc"] = entry_body["created_at_utc"]
-        if set_as_champion:
-            reg["current_champion_entry_id"] = entry_id
-            reg["current_champion_model_id"] = str(model_id)
-        if promotion_event is not None:
-            reg.setdefault("promotion_events", []).append(dict(promotion_event))
-
-        _atomic_write_json(self.registry_path, reg)
-        return entry_body
+            _atomic_write_json(self.registry_path, reg)
+            return entry_body
 
     def register_initial_champion(
         self,
@@ -1339,26 +1585,27 @@ class CLPModelRegistry:
         notes: str = "",
     ) -> Dict[str, Any]:
         """Register the initial champion (e.g., frozen Gen 5). Refuses to overwrite an existing champion."""
-        existing = self.current_champion()
-        if existing is not None:
-            raise RegistryImmutabilityError(
-                f"Champion already exists ({existing['entry_id']} / {existing['model_id']}); "
-                "cannot overwrite via register_initial_champion. Use register_challenger() and "
-                "explicit YC-approved promote_challenger() instead."
+        with _cross_platform_file_lock(self.registry_path):
+            existing = self.current_champion()
+            if existing is not None:
+                raise RegistryImmutabilityError(
+                    f"Champion already exists ({existing['entry_id']} / {existing['model_id']}); "
+                    "cannot overwrite via register_initial_champion. Use register_challenger() and "
+                    "explicit YC-approved promote_challenger() instead."
+                )
+            return self._append_entry(
+                model_id=model_id,
+                model_family=model_family,
+                weights_path=weights_path,
+                promotion_status=STATUS_CHAMPION,
+                dataset_manifest=dataset_manifest,
+                dataset_fingerprint=dataset_fingerprint,
+                preprocessing_metadata=preprocessing_metadata,
+                thresholds=thresholds,
+                evaluation_summary=evaluation_summary,
+                notes=notes,
+                set_as_champion=True,
             )
-        return self._append_entry(
-            model_id=model_id,
-            model_family=model_family,
-            weights_path=weights_path,
-            promotion_status=STATUS_CHAMPION,
-            dataset_manifest=dataset_manifest,
-            dataset_fingerprint=dataset_fingerprint,
-            preprocessing_metadata=preprocessing_metadata,
-            thresholds=thresholds,
-            evaluation_summary=evaluation_summary,
-            notes=notes,
-            set_as_champion=True,
-        )
 
     def register_challenger(
         self,
@@ -1380,19 +1627,20 @@ class CLPModelRegistry:
                 "register_challenger cannot assign CHAMPION status; explicit YC approval via "
                 "promote_challenger(yc_approval=True, approver=..., approval_note=...) is required."
             )
-        return self._append_entry(
-            model_id=model_id,
-            model_family=model_family,
-            weights_path=weights_path,
-            promotion_status=promotion_status,
-            dataset_manifest=dataset_manifest,
-            dataset_fingerprint=dataset_fingerprint,
-            preprocessing_metadata=preprocessing_metadata,
-            thresholds=thresholds,
-            evaluation_summary=evaluation_summary,
-            notes=notes,
-            set_as_champion=False,
-        )
+        with _cross_platform_file_lock(self.registry_path):
+            return self._append_entry(
+                model_id=model_id,
+                model_family=model_family,
+                weights_path=weights_path,
+                promotion_status=promotion_status,
+                dataset_manifest=dataset_manifest,
+                dataset_fingerprint=dataset_fingerprint,
+                preprocessing_metadata=preprocessing_metadata,
+                thresholds=thresholds,
+                evaluation_summary=evaluation_summary,
+                notes=notes,
+                set_as_champion=False,
+            )
 
     def promote_challenger(
         self,
@@ -1402,48 +1650,73 @@ class CLPModelRegistry:
         approver: str = "",
         approval_note: str = "",
     ) -> Dict[str, Any]:
-        """Promote an existing non-rejected challenger ONLY with explicit YC approval (append-only)."""
+        """Promote an existing SHADOW_READY challenger ONLY with explicit YC approval (append-only).
+
+        Enforces:
+          1. Explicit YC approval (``yc_approval=True``, non-empty ``approver`` & ``approval_note``).
+          2. Target entry strictly has ``promotion_status == STATUS_SHADOW_READY`` (rejects
+             ``CHAMPION``, ``CHALLENGER_REGISTERED``, and ``REJECTED_REGRESSION``).
+          3. On-disk weights file SHA-256 strictly matches the entry's evaluated ``weights_sha256``
+             (raises ``IntegrityError`` on any mismatch or missing file).
+        """
         if not yc_approval or not str(approver).strip() or not str(approval_note).strip():
             raise ApprovalRequiredError(
                 "Champion promotion is blocked: requires yc_approval=True, non-empty approver "
                 "(e.g. 'YC'), and non-empty approval_note."
             )
-        reg = self.load()
-        target = next((e for e in reg["entries"] if e.get("entry_id") == entry_id), None)
-        if target is None:
-            raise KeyError(f"Registry entry_id not found: {entry_id}")
-        if target.get("promotion_status") == STATUS_REJECTED_REGRESSION:
-            raise RegistryImmutabilityError(
-                f"Cannot promote REJECTED_REGRESSION entry {entry_id} ({target.get('model_id')})."
+        with _cross_platform_file_lock(self.registry_path):
+            reg = self.load()
+            target = next((e for e in reg["entries"] if e.get("entry_id") == entry_id), None)
+            if target is None:
+                raise KeyError(f"Registry entry_id not found: {entry_id}")
+            target_status = target.get("promotion_status")
+            if target_status != STATUS_SHADOW_READY:
+                raise RegistryImmutabilityError(
+                    f"Cannot promote entry {entry_id} ({target.get('model_id')}) with status "
+                    f"{target_status!r}: only {STATUS_SHADOW_READY!r} entries may be promoted."
+                )
+            # Verify on-disk file SHA-256 strictly matches evaluated weights_sha256 before promotion
+            verify_entry_weights_integrity(target)
+
+            prev_champ = self.current_champion()
+            event = {
+                "promoted_from_entry_id": entry_id,
+                "previous_champion_entry_id": prev_champ["entry_id"] if prev_champ else None,
+                "approver": str(approver).strip(),
+                "approval_note": str(approval_note).strip(),
+                "approved_at_utc": _utc_now_iso(),
+            }
+            return self._append_entry(
+                model_id=target["model_id"],
+                model_family=target["model_family"],
+                weights_path=target["weights_path"],
+                promotion_status=STATUS_CHAMPION,
+                dataset_manifest=target["dataset_manifest"],
+                dataset_fingerprint=target["dataset_fingerprint"],
+                preprocessing_metadata=target["preprocessing_metadata"],
+                thresholds=target["thresholds"],
+                evaluation_summary=target.get("evaluation_summary"),
+                notes=f"Promoted from {entry_id} by {approver}: {approval_note}",
+                set_as_champion=True,
+                promotion_event=event,
             )
-        prev_champ = self.current_champion()
-        event = {
-            "promoted_from_entry_id": entry_id,
-            "previous_champion_entry_id": prev_champ["entry_id"] if prev_champ else None,
-            "approver": str(approver).strip(),
-            "approval_note": str(approval_note).strip(),
-            "approved_at_utc": _utc_now_iso(),
-        }
-        return self._append_entry(
-            model_id=target["model_id"],
-            model_family=target["model_family"],
-            weights_path=target["weights_path"],
-            promotion_status=STATUS_CHAMPION,
-            dataset_manifest=target["dataset_manifest"],
-            dataset_fingerprint=target["dataset_fingerprint"],
-            preprocessing_metadata=target["preprocessing_metadata"],
-            thresholds=target["thresholds"],
-            evaluation_summary=target.get("evaluation_summary"),
-            notes=f"Promoted from {entry_id} by {approver}: {approval_note}",
-            set_as_champion=True,
-            promotion_event=event,
-        )
 
     def verify_append_only_chain(self) -> bool:
-        """Verify cryptographic chain integrity across all append-only registry entries."""
+        """Verify cryptographic chain integrity across entries, champion pointer & promotion_events."""
         reg = self.load()
+        entries = reg.get("entries", [])
+        promo_events = reg.get("promotion_events", [])
+        if not isinstance(entries, list) or not isinstance(promo_events, list):
+            return False
+
         prev = "genesis"
-        for idx, entry in enumerate(reg.get("entries", []), start=1):
+        expected_champ_entry_id: Optional[str] = None
+        expected_champ_model_id: Optional[str] = None
+        expected_promo_events: List[Dict[str, Any]] = []
+
+        for idx, entry in enumerate(entries, start=1):
+            if not isinstance(entry, Mapping):
+                return False
             if int(entry.get("entry_index", -1)) != idx:
                 return False
             if entry.get("prev_entry_chain_sha256") != prev:
@@ -1453,7 +1726,34 @@ class CLPModelRegistry:
             expected = self._entry_chain_hash(prev, body)
             if recorded_hash != expected:
                 return False
+
+            if entry.get("promotion_status") == STATUS_CHAMPION:
+                expected_champ_entry_id = entry.get("entry_id")
+                expected_champ_model_id = entry.get("model_id")
+            if "effective_champion_entry_id" in entry:
+                if entry.get("effective_champion_entry_id") != expected_champ_entry_id:
+                    return False
+            if entry.get("promotion_event") is not None:
+                expected_promo_events.append(entry["promotion_event"])
+
             prev = recorded_hash
+
+        if reg.get("current_champion_entry_id") != expected_champ_entry_id:
+            return False
+        if reg.get("current_champion_model_id") != expected_champ_model_id:
+            return False
+        if promo_events != expected_promo_events:
+            return False
+
+        if entries or "registry_state_sha256" in reg:
+            expected_state_hash = self._registry_state_hash(
+                last_entry_chain_sha256=prev,
+                current_champion_entry_id=reg.get("current_champion_entry_id"),
+                current_champion_model_id=reg.get("current_champion_model_id"),
+                promotion_events=promo_events,
+            )
+            if reg.get("registry_state_sha256") != expected_state_hash:
+                return False
         return True
 
 
@@ -1463,17 +1763,19 @@ class CLPModelRegistry:
 
 
 def _episode_mechanical_features(rec: Mapping[str, Any]) -> np.ndarray:
-    if "mechanical_features" in rec and rec["mechanical_features"] is not None:
-        return np.asarray(rec["mechanical_features"], dtype=np.float32)
+    """Canonical mechanical feature extractor shared identically by training, eval & predict()."""
+    if "tensors" in rec and isinstance(rec["tensors"], EpisodeTensors):
+        return extract_mechanical_features_from_tensors(rec["tensors"])
     if all(k in rec for k in ("timestamps_s", "tactile_taxels", "resultant_wrench")):
         return extract_mechanical_features_from_raw(
             rec["timestamps_s"],
             rec["tactile_taxels"],
             rec["resultant_wrench"],
             rec.get("contact_metrics"),
+            finger_names=rec.get("finger_names"),
         )
-    if "tensors" in rec and isinstance(rec["tensors"], EpisodeTensors):
-        return extract_mechanical_features_from_tensors(rec["tensors"])
+    if "mechanical_features" in rec and rec["mechanical_features"] is not None:
+        return np.asarray(rec["mechanical_features"], dtype=np.float32)
     raise ValueError(f"Episode {rec.get('episode_id')} has neither `tensors` nor raw tactile arrays.")
 
 
@@ -1491,8 +1793,20 @@ def _episode_tensors(rec: Mapping[str, Any]) -> EpisodeTensors:
     raise ValueError(f"Episode {rec.get('episode_id')} is missing `tensors` and raw arrays.")
 
 
-def _load_npz_into_record(rec: Dict[str, Any], npz_path: Path) -> Dict[str, Any]:
-    with np.load(npz_path, allow_pickle=False) as data:
+def _load_npz_into_record(
+    rec: Dict[str, Any],
+    npz_path: Path,
+    *,
+    forbidden_sha256s: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    post_viol, resolved_p, file_sha = _check_resolved_file_holdout_violation(
+        rec, npz_path, forbidden_sha256s=forbidden_sha256s
+    )
+    if post_viol is not None:
+        raise HoldoutLeakageError(
+            f"Refused to load arrays for episode {rec.get('episode_id') or npz_path.name}: {post_viol}"
+        )
+    with np.load(resolved_p, allow_pickle=False) as data:
         ts = np.array(data["timestamps_s"])
         tax = np.array(data["tactile_taxels"])
         wr = np.array(data["resultant_wrench"])
@@ -1501,14 +1815,14 @@ def _load_npz_into_record(rec: Dict[str, Any], npz_path: Path) -> Dict[str, Any]
     if isinstance(fnames, str):
         fnames = [x.strip() for x in fnames.split(",") if x.strip()]
     ep = extract_episode_tensors(ts, tax, wr, met, finger_names=fnames)
-    mech = extract_mechanical_features_from_raw(ts, tax, wr, met)
+    mech = extract_mechanical_features_from_tensors(ep)
     out = dict(rec)
     out["tensors"] = ep
     out["mechanical_features"] = mech
     out["finger_count"] = int(wr.shape[1]) if wr.ndim == 3 else len(ep.finger_names)
     if not out.get("raw_tactile_sha256"):
-        out["raw_tactile_sha256"] = _sha256_file(npz_path)
-    out["resolved_npz_path"] = str(npz_path)
+        out["raw_tactile_sha256"] = file_sha or _sha256_file(resolved_p)
+    out["resolved_npz_path"] = str(resolved_p)
     return out
 
 
@@ -1522,6 +1836,7 @@ def _resolve_episode_npz_path(
         rec.get("npz_path"),
         rec.get("file"),
         rec.get("path"),
+        rec.get("source_path"),
         rec.get("data_ref"),
         rec.get("episode_path"),
     ]
@@ -1529,6 +1844,7 @@ def _resolve_episode_npz_path(
     if isinstance(raw_meas, Mapping):
         raw_candidates.append(raw_meas.get("path"))
         raw_candidates.append(raw_meas.get("file"))
+        raw_candidates.append(raw_meas.get("npz_path"))
 
     ep_id = str(rec.get("episode_id") or "")
     for cand in raw_candidates:
@@ -1551,7 +1867,7 @@ def _resolve_episode_npz_path(
 
     if ep_id:
         for sd in shifts_dirs:
-            for hit in Path(sd).rglob(f"{ep_id}.npz"):
+            for hit in sorted(Path(sd).rglob(f"{ep_id}.npz")):
                 return hit
     return None
 
@@ -1578,13 +1894,59 @@ def _normalize_episode_label(rec: Mapping[str, Any]) -> str:
     return ""
 
 
+def _record_claims_eligible_dev_or_train(rec: Mapping[str, Any]) -> bool:
+    tokens = _extract_split_tokens(rec)
+    return any(
+        tok in ELIGIBLE_DEV_VAL_SPLIT_TOKENS or tok in ELIGIBLE_TRAIN_SPLIT_TOKENS
+        for tok in tokens
+    )
+
+
+def _collect_holdout_dir_hashes(base_dirs: Sequence[Path]) -> Set[str]:
+    """Hash raw bytes (no np.load) of any .npz files residing in explicit holdout subfolders."""
+    hashes: Set[str] = set()
+    holdout_dir_names = (
+        "locked_final_evaluation",
+        "untouched_final_holdout",
+        "locked_holdout",
+        "untouched_holdout",
+    )
+    seen_dirs: Set[Path] = set()
+    for base in base_dirs:
+        b = Path(base)
+        if not b.exists() or not b.is_dir():
+            continue
+        for h_name in holdout_dir_names:
+            cand_dir = (b / h_name).resolve()
+            if cand_dir in seen_dirs or not cand_dir.exists() or not cand_dir.is_dir():
+                continue
+            seen_dirs.add(cand_dir)
+            for npz_f in cand_dir.rglob("*.npz"):
+                if npz_f.is_file():
+                    try:
+                        hashes.add(_sha256_file(npz_f).lower())
+                    except OSError:
+                        pass
+    return hashes
+
+
 def load_prospective_manifest(
     manifest_path: Union[Path, str],
     *,
     shifts_dirs: Sequence[Union[Path, str]] = (),
     load_arrays: bool = True,
+    forbidden_sha256s: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
-    """Load a prospective manifest JSON and resolve episode tensors from disk."""
+    """Load a prospective manifest JSON and resolve episode tensors from disk.
+
+    Fail-closed holdout lockout:
+      - Checks ALL path keys (``npz_path``, ``path``, ``file``, ``source_path``, ``dataset_dir``,
+        ``manifest_source``, ``data_ref``, ``episode_path``, ``raw_tactile_measurements.path``)
+        and SHA-256 hashes before path resolution.
+      - Re-runs the holdout/locked-eval path & SHA-256 hash guard AFTER resolving the final file
+        path (including symlink targets and fallback subfolder ``rglob`` search) BEFORE loading
+        any NumPy arrays.
+    """
     m_path = Path(manifest_path)
     if not m_path.exists():
         raise FileNotFoundError(f"Prospective manifest not found: {m_path}")
@@ -1599,22 +1961,69 @@ def load_prospective_manifest(
         raise ValueError(f"Unsupported manifest structure in {m_path}")
 
     s_dirs = [Path(d) for d in shifts_dirs if d]
-    loaded: List[Dict[str, Any]] = []
-    missing_files: List[str] = []
 
+    # Pass 1: Collect forbidden holdout SHA-256 hashes (bytes-only, NEVER calling np.load)
+    forb_hashes: Set[str] = {str(h).strip().lower() for h in (forbidden_sha256s or ()) if str(h).strip()}
+    for meta_h_key in ("locked_holdout_sha256s", "holdout_sha256s", "locked_final_evaluation_sha256s"):
+        vals = manifest_meta.get(meta_h_key)
+        if isinstance(vals, (list, tuple, set)):
+            for h in vals:
+                if str(h).strip():
+                    forb_hashes.add(str(h).strip().lower())
+    forb_hashes |= _collect_holdout_dir_hashes([m_path.parent, *s_dirs])
+
+    normalized_raw: List[Dict[str, Any]] = []
     for rec in raw_eps:
         if not isinstance(rec, Mapping):
             continue
         item = dict(rec)
         item["label"] = _normalize_episode_label(item)
-        # Never even load NPZ arrays for LOCKED_FINAL_EVALUATION / untouched_final_holdout
+        normalized_raw.append(item)
         if _check_record_holdout_violation(item) is not None:
+            for _, h_val in _extract_record_hashes(item):
+                forb_hashes.add(h_val)
+            locked_p = _resolve_episode_npz_path(item, manifest_dir=m_path.parent, shifts_dirs=s_dirs)
+            if locked_p is not None and locked_p.exists() and locked_p.is_file():
+                try:
+                    forb_hashes.add(_sha256_file(locked_p.resolve()).lower())
+                except OSError:
+                    pass
+
+    # Pass 2: Resolve and load non-holdout records with pre- and post-resolution guards
+    loaded: List[Dict[str, Any]] = []
+    missing_files: List[str] = []
+
+    for item in normalized_raw:
+        pre_viol = _check_record_holdout_violation(item, forbidden_sha256s=forb_hashes or None)
+        if pre_viol is not None:
+            if _record_claims_eligible_dev_or_train(item):
+                raise HoldoutLeakageError(
+                    f"Refused manifest episode {item.get('episode_id')}: claims eligible split "
+                    f"but failed holdout lockout guard ({pre_viol})"
+                )
+            # Legitimately tagged locked holdout entry in unified manifest: never load arrays
             loaded.append(item)
             continue
+
         if load_arrays and "tensors" not in item:
             npz_p = _resolve_episode_npz_path(item, manifest_dir=m_path.parent, shifts_dirs=s_dirs)
             if npz_p is not None:
-                item = _load_npz_into_record(item, npz_p)
+                post_viol, resolved_p, file_sha = _check_resolved_file_holdout_violation(
+                    item, npz_p, forbidden_sha256s=forb_hashes or None
+                )
+                if post_viol is not None:
+                    if _record_claims_eligible_dev_or_train(item):
+                        raise HoldoutLeakageError(
+                            f"Refused manifest episode {item.get('episode_id')}: post-resolution "
+                            f"holdout lockout violation ({post_viol})"
+                        )
+                    item["resolved_npz_path"] = str(resolved_p)
+                    if file_sha:
+                        item["raw_tactile_sha256"] = file_sha
+                    item["is_locked_holdout"] = True
+                    loaded.append(item)
+                    continue
+                item = _load_npz_into_record(item, resolved_p, forbidden_sha256s=forb_hashes or None)
             else:
                 missing_files.append(str(item.get("episode_id") or item.get("npz_path") or "<unknown>"))
         loaded.append(item)
@@ -1625,6 +2034,7 @@ def load_prospective_manifest(
         "manifest_meta": manifest_meta,
         "episodes": loaded,
         "missing_files": missing_files,
+        "forbidden_holdout_sha256s": sorted(forb_hashes),
     }
 
 
@@ -1926,11 +2336,7 @@ def _predict_record(
 ) -> Tuple[BlindPrediction, EpisodeTensors, float]:
     ep = _episode_tensors(rec)
     t0 = time.perf_counter()
-    if isinstance(model, MechanicalFeatureBaseline):
-        x_mech = _episode_mechanical_features(rec)
-        pred = model.predict_features(x_mech, summary=ep.summary)
-    else:
-        pred = model.predict(ep)
+    pred = model.predict(ep)
     latency_ms = (time.perf_counter() - t0) * 1000.0
     return pred, ep, latency_ms
 
@@ -2492,6 +2898,18 @@ def evaluate_clp_promotion_gate(
     }
 
 
+def _is_mechanical_model_ref(
+    weights_path: Union[str, Path],
+    model_family: str = "",
+    model_id: str = "",
+) -> bool:
+    if is_mechanical_baseline_checkpoint(weights_path):
+        return True
+    fam = str(model_family or "").strip().lower()
+    mid = str(model_id or "").strip().lower()
+    return "mechanical" in fam or fam == MECHANICAL_BASELINE_ARCH or "mechanical" in mid
+
+
 def build_shadow_evaluation_config(
     *,
     champion_model_id: str,
@@ -2501,27 +2919,54 @@ def build_shadow_evaluation_config(
     manifest_path: Union[str, Path],
     registry_path: Union[str, Path],
     shadow_output_dir: Union[str, Path] = Path("data/shadow_eval"),
+    champion_family: str = "",
+    challenger_family: str = "",
 ) -> Dict[str, Any]:
-    """Generate isolated shadow evaluation config and exact physical comparison CLI commands."""
+    """Generate isolated shadow evaluation config and exact comparison CLI commands.
+
+    Neural checkpoints (TacNetV2 / TacNet91Hz) use ``paxini-grip challenge --model ...`` for
+    physical shadow runs, whereas ``MechanicalFeatureBaseline`` checkpoints use
+    ``scripts/clp_eval.py`` so generated commands never crash ``paxini-grip challenge``.
+    """
     champ_p = str(champion_weights_path)
     chall_p = str(challenger_weights_path)
     man_p = str(manifest_path)
     reg_p = str(registry_path)
     out_dir = str(Path(shadow_output_dir) / f"{champion_model_id}_vs_{challenger_model_id}")
 
+    champ_is_mech = _is_mechanical_model_ref(champion_weights_path, champion_family, champion_model_id)
+    chall_is_mech = _is_mechanical_model_ref(challenger_weights_path, challenger_family, challenger_model_id)
+    champ_is_gen5 = is_gen5_model(
+        model_path=champion_weights_path,
+        model_family=champion_family,
+        model_id=champion_model_id,
+    )
+
+    gen5_flag = " --compare-gen5" if champ_is_gen5 else ""
+    champ_cmd = (
+        f"python scripts/clp_eval.py --manifest {man_p} --registry {reg_p} "
+        f"--candidate {champ_p} --candidate-name {champion_model_id} "
+        f"--out-report {out_dir}/champion_eval_report.json"
+        if champ_is_mech
+        else f"paxini-grip challenge --model {champ_p} --calibrate --min-confidence 0.50 --min-margin 10.0"
+    )
+    chall_cmd = (
+        f"python scripts/clp_eval.py --manifest {man_p} --registry {reg_p} "
+        f"--candidate {chall_p} --candidate-name {challenger_model_id} "
+        f"--out-report {out_dir}/challenger_shadow_report.json"
+        if chall_is_mech
+        else f"paxini-grip challenge --model {chall_p} --calibrate --min-confidence 0.50 --min-margin 10.0"
+    )
+
     cli_commands = {
         "offline_dev_val_comparison": (
             f"python scripts/clp_eval.py --manifest {man_p} --registry {reg_p} "
-            f"--candidate {chall_p} --compare-gen5 "
+            f"--candidate {chall_p}{gen5_flag} "
             f"--out-report {out_dir}/comparison_report.json "
             f"--out-worker-tasks {out_dir}/worker_tasks_id.json"
         ),
-        "physical_champion_run": (
-            f"paxini-grip challenge --model {champ_p} --calibrate --min-confidence 0.50 --min-margin 10.0"
-        ),
-        "physical_challenger_shadow_run": (
-            f"paxini-grip challenge --model {chall_p} --calibrate --min-confidence 0.50 --min-margin 10.0"
-        ),
+        "physical_champion_run": champ_cmd,
+        "physical_challenger_shadow_run": chall_cmd,
     }
     return {
         "schema": "paxini_clp_shadow_eval_v1",
@@ -2531,10 +2976,12 @@ def build_shadow_evaluation_config(
         "champion": {
             "model_id": champion_model_id,
             "weights_path": champ_p,
+            "runner": "scripts/clp_eval.py" if champ_is_mech else "paxini-grip challenge",
         },
         "challenger": {
             "model_id": challenger_model_id,
             "weights_path": chall_p,
+            "runner": "scripts/clp_eval.py" if chall_is_mech else "paxini-grip challenge",
         },
         "shadow_log_dir": out_dir,
         "comparison_cli_commands": cli_commands,
@@ -2688,6 +3135,8 @@ def compare_champion_and_challenger(
         challenger_weights_path=challenger_weights_path,
         manifest_path=manifest_path,
         registry_path=registry.registry_path if registry is not None else Path("clp_model_registry.json"),
+        champion_family=champion_family,
+        challenger_family=challenger_family,
     )
 
     gen5_disclosure = (
@@ -2729,7 +3178,10 @@ __all__ = [
     "GEN5_DEFAULT_MODEL_PATH",
     "GEN5_HISTORICAL_OVERLAP_EPISODES",
     "GEN5_HISTORICAL_VALIDATION_TOTAL",
+    "HOLDOUT_HASH_KEYS",
+    "HOLDOUT_PATH_KEYS",
     "HoldoutLeakageError",
+    "IntegrityError",
     "MECHANICAL_BASELINE_ARCH",
     "MECHANICAL_BASELINE_SCHEMA",
     "MECHANICAL_FEATURE_DIM",
@@ -2761,7 +3213,9 @@ __all__ = [
     "is_mechanical_baseline_checkpoint",
     "load_clp_model",
     "load_prospective_manifest",
+    "load_verified_registry_model",
     "select_eligible_dev_val_episodes",
     "select_eligible_train_episodes",
     "verify_collection_only_isolation",
+    "verify_entry_weights_integrity",
 ]

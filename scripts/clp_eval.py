@@ -40,15 +40,19 @@ from paxini_grip.active_learning import (
     format_active_learning_markdown,
     generate_active_learning_plan,
 )
+from paxini_grip.blind_classifier import _resolve_meta_path
 from paxini_grip.clp_evaluator import (
     CANONICAL_6_CLASSES,
     CLPModelRegistry,
     CLPPromotionPolicyConfig,
     GEN5_DEFAULT_MODEL_PATH,
+    IntegrityError,
     MechanicalFeatureBaseline,
+    RegistryImmutabilityError,
     SPLIT_ROLE_DEVELOPMENT_VALIDATION,
     SPLIT_ROLE_LOCKED_FINAL_EVALUATION,
     SPLIT_ROLE_TRAINING,
+    STATUS_CHAMPION,
     STATUS_REJECTED_REGRESSION,
     _atomic_write_json,
     _sha256_file,
@@ -58,12 +62,17 @@ from paxini_grip.clp_evaluator import (
     evaluate_model_on_dev_val,
     extract_model_preprocessing_metadata,
     extract_model_thresholds,
+    is_gen5_model,
     load_clp_model,
     load_prospective_manifest,
+    load_verified_registry_model,
     select_eligible_dev_val_episodes,
     select_eligible_train_episodes,
     verify_collection_only_isolation,
 )
+
+DEFAULT_REGISTRY_PATH = Path("clp_model_registry.json")
+_STAGING_FILENAME_TOKENS: Tuple[str, ...] = ("staging", "self_test", "selftest")
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +386,90 @@ def _write_worker_tasks_output(plan: Mapping[str, Any], out_path: Path) -> None:
         md_p.write_text(format_active_learning_markdown(plan), encoding="utf-8")
 
 
+def _validate_staging_registry_path(registry_path: Path) -> Path:
+    """Refuse to let --self-test-staging write into a real/non-staging registry path."""
+    p = Path(registry_path)
+    resolved = p.resolve()
+    forbidden_defaults = {
+        (_REPO_ROOT / DEFAULT_REGISTRY_PATH).resolve(),
+        DEFAULT_REGISTRY_PATH.resolve(),
+    }
+    if resolved in forbidden_defaults:
+        raise RegistryImmutabilityError(
+            f"--self-test-staging refused to write into production/default registry path: {p}"
+        )
+    fname = resolved.name.lower()
+    if not any(tok in fname for tok in _STAGING_FILENAME_TOKENS):
+        raise RegistryImmutabilityError(
+            f"--self-test-staging refused to write into non-staging registry path {p!r}: "
+            f"filename must explicitly include one of {_STAGING_FILENAME_TOKENS}."
+        )
+    if resolved.exists():
+        try:
+            existing = json.loads(resolved.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RegistryImmutabilityError(
+                f"--self-test-staging refused to touch unreadable existing registry {p}: {exc}"
+            ) from exc
+        entries = existing.get("entries") if isinstance(existing, dict) else None
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                mid = str(entry.get("model_id") or "").lower()
+                fam = str(entry.get("model_family") or "").lower()
+                if fam == "gen5_frozen" or (mid and not mid.startswith("staging_")):
+                    raise RegistryImmutabilityError(
+                        f"--self-test-staging refused to write into existing registry {p} "
+                        f"containing non-staging entry {entry.get('entry_id')} ({entry.get('model_id')})."
+                    )
+    return resolved
+
+
+def _assert_mechanical_out_not_champion_weights(
+    mechanical_out: Path,
+    registry: CLPModelRegistry,
+    *,
+    gen5_path: Optional[Path] = None,
+) -> None:
+    """Refuse to overwrite an existing champion's (or frozen Gen 5's) weights/metadata path."""
+    target_w = Path(mechanical_out).resolve()
+    target_m = _resolve_meta_path(mechanical_out).resolve()
+
+    if gen5_path is not None:
+        g5_w = Path(gen5_path).resolve()
+        g5_m = _resolve_meta_path(gen5_path).resolve()
+        if target_w in (g5_w, g5_m) or target_m in (g5_w, g5_m):
+            raise IntegrityError(
+                f"Refused --mechanical-out={mechanical_out}: would overwrite frozen Gen 5 weights at {gen5_path}."
+            )
+
+    reg_data = registry.load()
+    protected_entries: List[Mapping[str, Any]] = []
+    cur_champ = registry.current_champion()
+    if cur_champ is not None:
+        protected_entries.append(cur_champ)
+    for entry in reg_data.get("entries", []):
+        if isinstance(entry, Mapping) and entry.get("promotion_status") == STATUS_CHAMPION:
+            protected_entries.append(entry)
+
+    for entry in protected_entries:
+        raw_w = entry.get("weights_path")
+        raw_m = entry.get("meta_path")
+        protected_paths: List[Path] = []
+        if raw_w:
+            pw = Path(str(raw_w)).resolve()
+            protected_paths.append(pw)
+            protected_paths.append(_resolve_meta_path(pw).resolve())
+        if raw_m:
+            protected_paths.append(Path(str(raw_m)).resolve())
+        if target_w in protected_paths or target_m in protected_paths:
+            raise IntegrityError(
+                f"Refused --mechanical-out={mechanical_out}: would overwrite existing champion "
+                f"weights/metadata owned by {entry.get('entry_id')} ({entry.get('model_id')})."
+            )
+
+
 def run_self_test_staging(
     *,
     registry_path: Optional[Path] = None,
@@ -386,14 +479,23 @@ def run_self_test_staging(
     compare_gen5: bool = False,
 ) -> Dict[str, Any]:
     """Run full end-to-end staging self-test proving inferior candidate rejection & Bahasa Indonesia tasks."""
+    validated_reg_p: Optional[Path] = None
+    if registry_path is not None:
+        validated_reg_p = _validate_staging_registry_path(Path(registry_path))
+
     with tempfile.TemporaryDirectory(prefix="paxini_clp_staging_") as td:
         td_p = Path(td)
         manifest_path = build_staging_prospective_manifest(td_p / "staging_data")
         loaded = load_prospective_manifest(manifest_path)
         all_eps = loaded["episodes"]
+        forb_hashes = loaded.get("forbidden_holdout_sha256s")
 
-        train_bread, train_neg, train_audit = select_eligible_train_episodes(all_eps)
-        dev_bread, dev_neg, dev_audit = select_eligible_dev_val_episodes(all_eps)
+        train_bread, train_neg, train_audit = select_eligible_train_episodes(
+            all_eps, forbidden_sha256s=forb_hashes
+        )
+        dev_bread, dev_neg, dev_audit = select_eligible_dev_val_episodes(
+            all_eps, forbidden_sha256s=forb_hashes
+        )
 
         assert dev_audit["excluded_locked_holdout"] >= 7, "Locked holdout episodes must be excluded!"
 
@@ -426,7 +528,7 @@ def run_self_test_staging(
         inferior_model.save(inferior_path)
 
         # 3. Immutable registry + Champion-vs-Challenger comparison
-        reg_p = Path(registry_path) if registry_path is not None else (td_p / "clp_model_registry.json")
+        reg_p = validated_reg_p if validated_reg_p is not None else (td_p / "clp_staging_registry.json")
         registry = CLPModelRegistry(reg_p)
         comparison = compare_champion_and_challenger(
             champion_model=valid_model,
@@ -537,7 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--registry",
         type=Path,
-        default=Path("clp_model_registry.json"),
+        default=None,
         help="Path to append-only Champion/Challenger model registry JSON (default: clp_model_registry.json).",
     )
     ap.add_argument(
@@ -606,7 +708,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.self_test_staging:
         res = run_self_test_staging(
-            registry_path=args.registry if args.registry != Path("clp_model_registry.json") else None,
+            registry_path=args.registry,
             out_report=args.out_report,
             out_worker_tasks=args.out_worker_tasks,
             gen5_path=args.gen5_path,
@@ -638,8 +740,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     loaded = load_prospective_manifest(args.manifest, shifts_dirs=args.shifts_dir)
     all_eps = loaded["episodes"]
-    train_bread, train_neg, train_audit = select_eligible_train_episodes(all_eps)
-    dev_bread, dev_neg, dev_audit = select_eligible_dev_val_episodes(all_eps)
+    forb_hashes = loaded.get("forbidden_holdout_sha256s")
+    train_bread, train_neg, train_audit = select_eligible_train_episodes(
+        all_eps, forbidden_sha256s=forb_hashes
+    )
+    dev_bread, dev_neg, dev_audit = select_eligible_dev_val_episodes(
+        all_eps, forbidden_sha256s=forb_hashes
+    )
     if not dev_bread:
         print("ERROR: No eligible DEVELOPMENT_VALIDATION bread episodes found in manifest.", file=sys.stderr)
         return 2
@@ -648,18 +755,69 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_ops = {str(r.get("operator_id") or "") for r in train_bread if r.get("operator_id")}
     train_batches = {str(r.get("production_batch_id") or "") for r in train_bread if r.get("production_batch_id")}
     eval_fp = compute_eval_set_fingerprint(dev_bread, dev_neg)
-    registry = CLPModelRegistry(args.registry)
+    registry = CLPModelRegistry(args.registry if args.registry is not None else DEFAULT_REGISTRY_PATH)
 
     evaluations: Dict[str, Any] = {}
     comparisons: List[Dict[str, Any]] = []
+    gen5_reference_eval: Optional[Dict[str, Any]] = None
     champion_model = None
     champion_id = ""
     champion_family = ""
     champion_path: Optional[Path] = None
 
-    # Resolve champion: existing registry champion OR frozen Gen 5 if --compare-gen5
+    # Resolve champion: ALWAYS compare against the registry's actual current champion when present.
+    # Only use frozen Gen 5 as champion when Gen 5 IS the current champion or the registry is empty.
     existing_champ = registry.current_champion()
-    if args.compare_gen5:
+    if existing_champ is not None:
+        champion_model, champion_path = load_verified_registry_model(existing_champ)
+        champion_id = str(existing_champ["model_id"])
+        champion_family = str(existing_champ["model_family"])
+        champ_is_gen5 = is_gen5_model(
+            model_path=champion_path,
+            model_family=champion_family,
+            model_id=champion_id,
+            weights_sha256=existing_champ.get("weights_sha256"),
+        )
+        if args.compare_gen5:
+            if not Path(args.gen5_path).exists():
+                print(f"ERROR: Gen 5 checkpoint not found at {args.gen5_path}", file=sys.stderr)
+                return 2
+            if champ_is_gen5 and champion_path.resolve() == Path(args.gen5_path).resolve():
+                g5_eval = evaluate_model_on_dev_val(
+                    champion_model,
+                    dev_bread,
+                    negative_episodes=dev_neg,
+                    model_id=champion_id,
+                    model_family=champion_family,
+                    weights_path=champion_path,
+                    weights_sha256=_sha256_file(champion_path),
+                    train_bakeries=train_bakeries,
+                    train_operators=train_ops,
+                    train_batches=train_batches,
+                    n_bootstrap=args.n_bootstrap,
+                )
+                evaluations["gen5_frozen"] = g5_eval
+                gen5_reference_eval = g5_eval
+            else:
+                # Active champion is NOT Gen 5: evaluate Gen 5 strictly as an additional reference
+                # without overriding the active champion or champion gate verdict.
+                g5_model = load_clp_model(args.gen5_path)
+                g5_eval = evaluate_model_on_dev_val(
+                    g5_model,
+                    dev_bread,
+                    negative_episodes=dev_neg,
+                    model_id="gen5_frozen_bakery_tacnet_v2",
+                    model_family="gen5_frozen",
+                    weights_path=args.gen5_path,
+                    weights_sha256=_sha256_file(args.gen5_path),
+                    train_bakeries=train_bakeries,
+                    train_operators=train_ops,
+                    train_batches=train_batches,
+                    n_bootstrap=args.n_bootstrap,
+                )
+                gen5_reference_eval = g5_eval
+                evaluations["gen5_frozen_reference"] = g5_eval
+    elif args.compare_gen5:
         if not Path(args.gen5_path).exists():
             print(f"ERROR: Gen 5 checkpoint not found at {args.gen5_path}", file=sys.stderr)
             return 2
@@ -678,36 +836,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             n_bootstrap=args.n_bootstrap,
         )
         evaluations["gen5_frozen"] = g5_eval
-        if existing_champ is None:
-            registry.register_initial_champion(
-                model_id="gen5_frozen_bakery_tacnet_v2",
-                model_family="gen5_frozen",
-                weights_path=args.gen5_path,
-                dataset_manifest=str(args.manifest),
-                dataset_fingerprint=eval_fp,
-                preprocessing_metadata=extract_model_preprocessing_metadata(g5_model),
-                thresholds=extract_model_thresholds(g5_model),
-                evaluation_summary={
-                    "episode_6class_acc": g5_eval["episode_level"]["six_class_accuracy"]["point"],
-                    "specimen_6class_acc": g5_eval["specimen_level"]["six_class_accuracy"]["point"],
-                },
-                notes="Initial frozen Gen 5 champion (358/475 historical validation overlap disclosed).",
-            )
+        gen5_reference_eval = g5_eval
+        registry.register_initial_champion(
+            model_id="gen5_frozen_bakery_tacnet_v2",
+            model_family="gen5_frozen",
+            weights_path=args.gen5_path,
+            dataset_manifest=str(args.manifest),
+            dataset_fingerprint=eval_fp,
+            preprocessing_metadata=extract_model_preprocessing_metadata(g5_model),
+            thresholds=extract_model_thresholds(g5_model),
+            evaluation_summary={
+                "episode_6class_acc": g5_eval["episode_level"]["six_class_accuracy"]["point"],
+                "specimen_6class_acc": g5_eval["specimen_level"]["six_class_accuracy"]["point"],
+            },
+            notes="Initial frozen Gen 5 champion (358/475 historical validation overlap disclosed).",
+        )
         champion_model = g5_model
         champion_id = "gen5_frozen_bakery_tacnet_v2"
         champion_family = "gen5_frozen"
         champion_path = Path(args.gen5_path)
-    elif existing_champ is not None and Path(existing_champ["weights_path"]).exists():
-        champion_path = Path(existing_champ["weights_path"])
-        champion_model = load_clp_model(champion_path)
-        champion_id = str(existing_champ["model_id"])
-        champion_family = str(existing_champ["model_family"])
 
     # Train & evaluate MechanicalFeatureBaseline if requested
     if args.train_mechanical_baseline:
         if not train_bread:
             print("ERROR: --train-mechanical-baseline requires eligible TRAINING episodes in manifest.", file=sys.stderr)
             return 2
+        _assert_mechanical_out_not_champion_weights(
+            args.mechanical_out,
+            registry,
+            gen5_path=args.gen5_path if args.compare_gen5 else None,
+        )
         mech = MechanicalFeatureBaseline.fit_from_episodes(
             train_bread,
             class_names=CANONICAL_6_CLASSES,
@@ -814,11 +972,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "split_role": SPLIT_ROLE_DEVELOPMENT_VALIDATION,
         "holdout_leakage_checked": True,
         "eval_set_fingerprint": eval_fp,
+        "active_champion": (
+            {
+                "model_id": champion_id,
+                "model_family": champion_family,
+                "weights_path": str(champion_path),
+            }
+            if champion_path is not None
+            else None
+        ),
         "train_audit": train_audit,
         "dev_val_audit": dev_audit,
+        "gen5_reference_eval": gen5_reference_eval,
         "gen5_pretraining_overlap_disclosure": (
-            evaluations["gen5_frozen"]["gen5_pretraining_overlap_disclosure"]
-            if "gen5_frozen" in evaluations
+            gen5_reference_eval["gen5_pretraining_overlap_disclosure"]
+            if gen5_reference_eval is not None
             else build_gen5_overlap_disclosure(model_path=args.gen5_path)
         ),
         "evaluations": evaluations,
