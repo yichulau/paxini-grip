@@ -1,6 +1,16 @@
 {
   "schema": "paxini_clp_staging_l4_proof_v1",
   "generated_at_utc": "2027-01-01T03:08:46.694418+00:00",
+  "proof_provenance_disclosure": {
+    "executed_on_pre_fix_code": true,
+    "pre_fix_reference": "Executed before commit 3ee249d (on commit 3f47794)",
+    "partition_produced_by_superseded_rank_quota_splitter": true,
+    "partition_assignments_json_written_during_run": false,
+    "resume_checkpoint_saved_torch_numpy_rng_states": false,
+    "fresh_l4_rerun_required_for_live_p1_2_and_p2_evidence": true,
+    "offline_unit_tests_verify_p1_2_and_p2": true,
+    "summary": "PLAIN PROVENANCE DISCLOSURE: This L4 staging proof run was executed on the pre-fix code (before commit 3ee249d). Its 624/133/133 partition was produced by the superseded rank-quota splitter, no partition_assignments.json file was written during this run, and its resume checkpoint did not yet save Torch/NumPy RNG states. A fresh L4 rerun is required before a proof JSON counts as live runtime evidence for P1-2 (hash-threshold persistence) and P2 (RNG resume), while unit tests in tests/test_clp_colab_train.py verify those paths offline."
+  },
   "runtime_environment": {
     "colab_runtime": "runtimes/ws-b4-gen5-repro-l4",
     "staging_root": "/content/paxini_clp_staging",

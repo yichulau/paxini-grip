@@ -225,6 +225,31 @@ def test_committed_l4_proof_report_consistent_with_overlap_aware_gate():
     assert recorded_inf["champion_comparison"]["non_regression_passed"] is False
 
 
+def test_committed_l4_proof_report_discloses_pre_fix_provenance():
+    report = json.loads(PROOF_REPORT_PATH.read_text(encoding="utf-8"))
+    assert "proof_provenance_disclosure" in report
+    prov = report["proof_provenance_disclosure"]
+
+    assert prov["executed_on_pre_fix_code"] is True
+    assert "3ee249d" in prov["pre_fix_reference"]
+    assert prov["partition_produced_by_superseded_rank_quota_splitter"] is True
+    assert prov["partition_assignments_json_written_during_run"] is False
+    assert prov["resume_checkpoint_saved_torch_numpy_rng_states"] is False
+    assert prov["fresh_l4_rerun_required_for_live_p1_2_and_p2_evidence"] is True
+    assert prov["offline_unit_tests_verify_p1_2_and_p2"] is True
+
+    summary = prov["summary"]
+    assert "3ee249d" in summary
+    assert "624/133/133" in summary
+    assert "rank-quota" in summary
+    assert "partition_assignments.json" in summary
+    assert "RNG" in summary
+    assert "Torch" in summary and "NumPy" in summary
+    assert "fresh L4 rerun" in summary
+    assert "P1-2" in summary and "P2" in summary
+    assert "offline" in summary
+
+
 # ---------------------------------------------------------------------------
 # P1-2: Immutable hash-threshold partitioning + partition_assignments.json
 # ---------------------------------------------------------------------------
