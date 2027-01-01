@@ -273,3 +273,47 @@ def test_colab_mcp_client_parses_sse_event_stream(tmp_path: Path):
     res = client.execute_code("runtimes/r-1/sessions/s-1", "print('hi')")
     assert res["stdout"] == "SMOKE_OK NVIDIA L4"
 
+
+def test_colab_mcp_client_reattaches_on_300s_chunked_encoding_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    oauth_p = tmp_path / "colab_oauth.json"
+    oauth_p.write_text(
+        json.dumps(
+            {
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+                "access_token": "valid_tok",
+                "expires_at": 9999999999,
+                "gcp_project": "helical-sol-376115",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(lcp.time, "sleep", lambda _s: None)
+
+    class _FlakySession(_FakeSession):
+        def post(self, url: str, headers=None, json=None, timeout=None):
+            self.posts.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+            if len(self.posts) == 1:
+                raise lcp.requests.exceptions.ChunkedEncodingError("Response ended prematurely")
+            return self.post_responses.pop(0)
+
+    sess = _FlakySession(
+        post_responses=[
+            _FakeResponse(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "result": {"structuredContent": {"stdout": "COLAB_TRAIN_DONE"}},
+                },
+            )
+        ]
+    )
+    client = lcp.ColabMCPClient(oauth_path=oauth_p, session=sess)
+    res = client.execute_code("runtimes/r-1/sessions/s-1", "train()")
+    assert res["stdout"] == "COLAB_TRAIN_DONE"
+    assert len(sess.posts) == 2
+    assert sess.posts[0]["json"]["params"]["arguments"]["executionId"] == sess.posts[1]["json"]["params"]["arguments"]["executionId"]
+
+

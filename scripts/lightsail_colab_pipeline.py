@@ -445,7 +445,7 @@ class ColabMCPClient:
             raise ColabMCPError(f"create_session returned no session name: {res}")
         return name
 
-    def execute_code(self, session_name: str, code: str, *, max_reattaches: int = 3) -> Dict[str, Any]:
+    def execute_code(self, session_name: str, code: str, *, max_reattaches: int = 6) -> Dict[str, Any]:
         exec_id = str(uuid.uuid4())
         args = {"session": session_name, "executionId": exec_id, "code": code}
         for attempt in range(max_reattaches + 1):
@@ -454,9 +454,33 @@ class ColabMCPClient:
                 if res.get("executionError"):
                     raise ColabMCPError(f"Colab kernel executionError: {res['executionError']}")
                 return res
+            except (
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ReadTimeout,
+            ) as exc:
+                if attempt < max_reattaches:
+                    print(
+                        f"[colab-pipeline] stream closed ({type(exc).__name__}), "
+                        f"reattaching executionId={exec_id[:8]} ({attempt + 1}/{max_reattaches})...",
+                        flush=True,
+                    )
+                    time.sleep(2.0)
+                    continue
+                raise
             except ColabMCPError as exc:
                 msg = str(exc)
-                if ("DEADLINE_EXCEEDED" in msg or "UNAVAILABLE" in msg) and attempt < max_reattaches:
+                if (
+                    "DEADLINE_EXCEEDED" in msg
+                    or "UNAVAILABLE" in msg
+                    or "Empty or unparseable SSE" in msg
+                ) and attempt < max_reattaches:
+                    print(
+                        f"[colab-pipeline] transient MCP error, "
+                        f"reattaching executionId={exec_id[:8]} ({attempt + 1}/{max_reattaches})...",
+                        flush=True,
+                    )
+                    time.sleep(2.0)
                     continue
                 raise
         raise ColabMCPError("execute_code exceeded max_reattaches.")
