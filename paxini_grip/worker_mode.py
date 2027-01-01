@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from uuid import uuid4
 
 import numpy as np
 
@@ -59,7 +60,28 @@ from .batch_collection import (
 from .episode_qc import SourceProvenance, normalize_source_provenance
 from .features import count_drops
 from .i18n import DEFAULT_LANGUAGE, next_language, normalize_language, prompt_overrides_for, t
+from .negative_collection import (
+    NegativeCollectionError,
+    NegativeCollectionSession,
+    is_negative_label,
+    validate_negative_label,
+)
 from .rerun_ui import WORKER_LANGUAGE_CHOICES, WorkerHudSnapshot
+from .sensor_health import (
+    DEFAULT_FOUR_SENSOR_GLOVE_FINGERS,
+    PreShiftSensorGateResult,
+    SensorHealthLevel,
+    SensorHealthMonitor,
+    evaluate_pre_shift_sensor_gate,
+)
+from .specimen_identity import (
+    HierarchicalCollectionStateMachine,
+    MissingSpecimenAgeError,
+    SpecimenIdentity,
+    SpecimenIdentityError,
+    parse_physical_bag_id,
+    validate_exploration_action,
+)
 from .voice_guidance import VOICE_CUE_KEYS, SpokenGuidance
 from .voxel_map import is_fingertip_contact
 from .worker_hardware import (
@@ -410,6 +432,85 @@ class PendingSyncQueue:
                 continue
         return ep_count, (h.hexdigest() if ep_count > 0 else "")
 
+    @staticmethod
+    def negative_dir_fingerprint(neg_dir: Path) -> Tuple[int, str]:
+        """Return ``(eligible_negative_count, deterministic_digest)`` for training-eligible negatives."""
+        import hashlib
+        import json
+
+        root = Path(neg_dir)
+        if not root.exists() or not root.is_dir():
+            return 0, ""
+        eligible_files: List[Path] = []
+        for mp in sorted(p for p in root.rglob("NEG-*_meta.json") if p.is_file()):
+            if any(part.lower() == "quarantine" for part in mp.relative_to(root).parts):
+                continue
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+                dq = raw.get("data_quality_status") if isinstance(raw.get("data_quality_status"), dict) else {}
+                qst = str(raw.get("qc_status") or dq.get("status") or "").upper()
+                elig = bool(raw.get("training_eligible", dq.get("training_eligible", qst in ("GOLD", "SILVER"))))
+                if elig and qst in ("GOLD", "SILVER"):
+                    eligible_files.append(mp)
+            except (OSError, ValueError):
+                continue
+        if not eligible_files:
+            return 0, ""
+        h = hashlib.sha256()
+        for mp in eligible_files:
+            rel = mp.relative_to(root).as_posix()
+            try:
+                raw_bytes = mp.read_bytes()
+                h.update(rel.encode("utf-8"))
+                h.update(b":")
+                h.update(hashlib.sha256(raw_bytes).hexdigest().encode("utf-8"))
+                h.update(b"\n")
+            except OSError:
+                continue
+        return len(eligible_files), h.hexdigest()
+
+    def enqueue_untracked_negatives(self, negatives_root: Path) -> int:
+        """Discover and enqueue negative-control shift directories separately from bread shifts."""
+        root = Path(negatives_root)
+        if not root.exists() or not root.is_dir():
+            return 0
+        added_total = 0
+        with self._lock:
+            changed = False
+            for cand in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
+                qkey = f"negatives:{cand.name}"
+                if qkey in self._shifts and int(self._shifts[qkey].get("pending", 0)) > 0:
+                    continue
+                ep_count, fp = self.negative_dir_fingerprint(cand)
+                if ep_count <= 0 or not fp:
+                    continue
+                if self._synced_fingerprints.get(qkey) == fp:
+                    continue
+                self._shifts[qkey] = {
+                    "dir": str(cand),
+                    "pending": int(ep_count),
+                    "kind": "negatives",
+                    "shift_id": cand.name,
+                }
+                added_total += int(ep_count)
+                changed = True
+            if changed:
+                self._save()
+        return added_total
+
+    def add_negative(self, shift_id: str, neg_dir: Path, n: int = 1) -> None:
+        qkey = f"negatives:{shift_id}"
+        with self._lock:
+            entry = self._shifts.setdefault(
+                qkey,
+                {"dir": str(neg_dir), "pending": 0, "kind": "negatives", "shift_id": str(shift_id)},
+            )
+            entry["dir"] = str(neg_dir)
+            entry["kind"] = "negatives"
+            entry["shift_id"] = str(shift_id)
+            entry["pending"] = int(entry["pending"]) + int(n)
+            self._save()
+
     def enqueue_untracked_shifts(self, shifts_root: Path) -> int:
         """Discover and enqueue shift directories recorded offline / before provisioning."""
         root = Path(shifts_root)
@@ -505,6 +606,16 @@ class PendingSyncQueue:
         with self._lock:
             return [(k, Path(v["dir"]), int(v["pending"])) for k, v in self._shifts.items()]
 
+    def items_with_kind(self) -> List[Tuple[str, str, str, Path, int]]:
+        """Return ``(queue_key, kind, shift_id, dir_path, pending)`` for bread shifts & negative shifts."""
+        with self._lock:
+            out: List[Tuple[str, str, str, Path, int]] = []
+            for k, v in self._shifts.items():
+                kind = str(v.get("kind") or ("negatives" if k.startswith("negatives:") else "shift"))
+                sid = str(v.get("shift_id") or (k[len("negatives:") :] if k.startswith("negatives:") else k))
+                out.append((k, kind, sid, Path(v["dir"]), int(v["pending"])))
+            return out
+
 
 # ---------------------------------------------------------------------------
 # Hands-free Worker Mode controller (pure logic; no hardware, no Rerun)
@@ -557,6 +668,7 @@ class CapturedPinch:
     raw_forces: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
     raw_taxels: List[Dict[str, Tuple[Tuple[int, int, int], ...]]] = field(default_factory=list)
     cal_forces: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
+    cal_taxels: List[Dict[str, Tuple[Tuple[int, int, int], ...]]] = field(default_factory=list)
     metrics: List[Dict[str, Tuple[float, float, float]]] = field(default_factory=list)
     contact_fingers: Set[str] = field(default_factory=set)
     sensor_faults: Set[str] = field(default_factory=set)
@@ -810,6 +922,13 @@ class WorkerModeController:
         language_selection_timeout_s: float = 45.0,
         on_language_change: Optional[Callable[[str, str], None]] = None,
         on_hardware_rezero: Optional[Callable[[], bool]] = None,
+        sensor_health: Optional[SensorHealthMonitor] = None,
+        hierarchy: Optional[HierarchicalCollectionStateMachine] = None,
+        exploration_action: Optional[str] = None,
+        expected_fingers: Optional[Sequence[str]] = None,
+        enforce_pre_shift_gate: bool = False,
+        negative_session: Optional[NegativeCollectionSession] = None,
+        on_negative_recorded: Optional[Callable[[Any], None]] = None,
     ) -> None:
         self.session = session
         self.lang = normalize_language(lang)
@@ -838,6 +957,29 @@ class WorkerModeController:
         self.on_undo = on_undo
         self.validate_undo = validate_undo
         self.on_hardware_rezero = on_hardware_rezero
+        self.sensor_health = sensor_health or SensorHealthMonitor()
+        self.hierarchy = hierarchy
+        self.negative_session = negative_session
+        self.on_negative_recorded = on_negative_recorded
+        self.active_negative_label: Optional[str] = None
+        self._session_last_class: Optional[Tuple[str, str]] = None
+        self._session_class_streak: int = 0
+        self.expected_fingers: Optional[Tuple[str, ...]] = (
+            tuple(str(f).strip() for f in expected_fingers if str(f).strip())
+            if expected_fingers is not None
+            else None
+        )
+        self.enforce_pre_shift_gate: bool = bool(enforce_pre_shift_gate or self.expected_fingers is not None)
+        self.pre_shift_gate: Optional[PreShiftSensorGateResult] = None
+        self.pre_shift_blocked: bool = False
+        self._connect_glove_config_id: str = ""
+        self._connect_ports: Tuple[str, ...] = ()
+        self.exploration_action: Optional[str] = (
+            validate_exploration_action(exploration_action)
+            if exploration_action is not None and str(exploration_action).strip()
+            else None
+        )
+        self.sensor_health_status: str = SensorHealthLevel.HEALTHY.value
         self.admin_diagnostics = bool(admin_diagnostics)
         self.replay_mode = bool(replay_mode)
         self.allow_replay_online_learning = bool(allow_replay_online_learning)
@@ -887,6 +1029,8 @@ class WorkerModeController:
         names = list(pinch.finger_names)
         t_len = len(pinch.timestamps_s)
         n_f = len(names)
+        # Keep live feature extraction aligned with raw NPZ tensors consumed by offline trainers
+        # (calibrated qc_wrench_seq is strictly for episode QC, never for mutating raw features).
         n_tax = max((len(fr.get(n, ())) for fr in pinch.raw_taxels for n in names), default=85) or 85
         ts_arr = np.asarray(pinch.timestamps_s, dtype=np.float64)
         if t_len:
@@ -992,24 +1136,51 @@ class WorkerModeController:
         return cal is not None and cal.is_valid
 
     def _idle_phase(self) -> WorkerPhase:
-        if self.glove_status != "connected":
+        if self.pre_shift_blocked or self.glove_status != "connected":
             return WorkerPhase.DISCONNECTED
         if not self._calibrated():
             return WorkerPhase.CALIBRATING
+        if self.active_negative_label is not None:
+            return WorkerPhase.READY
         if self.session.active_task is None:
             return WorkerPhase.NEEDS_BATCH
         if self.session.progress().complete:
             return WorkerPhase.BATCH_COMPLETE
         return WorkerPhase.READY
 
+    @property
+    def _pending_age_required_bag_id(self) -> Optional[str]:
+        """Durable missing-age block backed by `HierarchicalCollectionStateMachine` (survives restarts)."""
+        if self.hierarchy is None:
+            return None
+        return self.hierarchy.pending_age_required_bag_id
+
     def _enter_idle(self) -> None:
         phase = self._idle_phase()
         self.phase = phase
         if phase == WorkerPhase.READY:
             self.calibration.prompt_pinch_bread()
-            prog = self.session.progress()
-            self._set_instruction("pinch_bread", "action")
-            self._set_feedback("info", "next_specimen", index=prog.next_specimen_index, target=prog.target)
+            if self.active_negative_label is not None:
+                self._set_instruction("pinch_bread", "action")
+                self._set_feedback("info", None)
+            elif self._pending_age_required_bag_id is not None:
+                self._set_instruction("specimen_age_required", "warning")
+                self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
+                self._set_feedback("info", None)
+            else:
+                if self.hierarchy is not None:
+                    hier_sum = self.hierarchy.summary()
+                    t_lim = int(hier_sum.get("touches_per_piece") or 0)
+                    t_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
+                    phys_id = hier_sum.get("physical_specimen_id")
+                    if t_lim > 0 and t_done >= t_lim and phys_id:
+                        self._set_instruction("piece_touch_limit_reached", "warning", limit=t_lim)
+                        self._set_guidance("piece_touch_limit_detail", piece=str(phys_id), limit=t_lim)
+                        self._set_feedback("info", None)
+                        return
+                self._set_instruction("pinch_bread", "action")
+                prog = self.session.progress()
+                self._set_feedback("info", "next_specimen", index=prog.next_specimen_index, target=prog.target)
         elif phase == WorkerPhase.NEEDS_BATCH:
             self._set_instruction("batch_select_prompt" if self.schedule else "batch_scan_prompt", "warning")
         elif phase == WorkerPhase.BATCH_COMPLETE:
@@ -1020,7 +1191,12 @@ class WorkerModeController:
         elif phase == WorkerPhase.CALIBRATING:
             self._set_instruction("hold_hand_open", "action")
         elif phase == WorkerPhase.DISCONNECTED:
-            self._set_instruction("connect_glove", "error")
+            if self.pre_shift_blocked and self.pre_shift_gate is not None:
+                missing_str = ", ".join(self.pre_shift_gate.unresponsive_fingers)
+                self._set_instruction("pre_shift_sensor_blocked", "error", sensors=missing_str)
+                self._set_guidance("pre_shift_sensor_blocked_detail", sensors=missing_str)
+            else:
+                self._set_instruction("connect_glove", "error")
 
     @property
     def calibration_status(self) -> str:
@@ -1033,6 +1209,28 @@ class WorkerModeController:
         return "ready"
 
     # ---- glove connection lifecycle -----------------------------------------
+    def _activate_connected_glove(self, now: float) -> None:
+        self.calibration.on_connected(
+            fingers=self.fingers,
+            glove_config_id=self._connect_glove_config_id,
+            ports=self._connect_ports,
+        )
+        self.sensor_health.set_fingers(self.fingers)
+        self.sensor_health_status = SensorHealthLevel.HEALTHY.value
+        self.glove_status = "connected"
+        self._contact = {n: False for n in self.fingers}
+        self.alerts.discard("alert_baseline_drift")
+        self.alerts.discard("alert_missing_finger")
+        self.alerts.discard("alert_stuck_baseline")
+        self.alerts.discard("alert_dead_taxel")
+        self.phase = WorkerPhase.CALIBRATING
+        self._cal_retry_after = now
+        self._set_feedback("success", "glove_connected")
+        self._set_guidance(None)
+        self._set_instruction("hold_hand_open", "action")
+        self.audio.play("connected")
+        self._event(f"glove connected fingers={list(self.fingers)} ports={list(self._connect_ports)}")
+
     def on_glove_connected(
         self,
         fingers: Sequence[str],
@@ -1040,24 +1238,79 @@ class WorkerModeController:
         glove_config_id: str = "",
         ports: Sequence[str] = (),
         now: float = 0.0,
+        probe_frames: Sequence[HardwareFrameSample] = (),
+        require_probe_frames: bool = False,
     ) -> None:
-        """Glove (re)connected: always perform a fresh hands-free open-hand calibration."""
+        """Glove (re)connected: enforce pre-shift named-sensor gate before calibration & recording."""
         self._last_t = now
         self.fingers = tuple(fingers)
-        self.calibration.on_connected(fingers=self.fingers, glove_config_id=glove_config_id, ports=ports)
-        self.glove_status = "connected"
-        self._contact = {n: False for n in self.fingers}
+        self._connect_glove_config_id = str(glove_config_id or "")
+        self._connect_ports = tuple(ports)
         self._pinch = None
         self._drift = False
-        self.alerts.discard("alert_baseline_drift")
-        self.alerts.discard("alert_missing_finger")
-        self.phase = WorkerPhase.CALIBRATING
-        self._cal_retry_after = now
-        self._set_feedback("success", "glove_connected")
-        self._set_guidance(None)
-        self._set_instruction("hold_hand_open", "action")
-        self.audio.play("connected")
-        self._event(f"glove connected fingers={list(self.fingers)} ports={list(ports)}")
+        self.pre_shift_gate = None
+        self.pre_shift_blocked = False
+
+        if self.enforce_pre_shift_gate:
+            gate = evaluate_pre_shift_sensor_gate(
+                self.fingers,
+                expected_fingers=self.expected_fingers,
+                probe_frames=probe_frames,
+                require_probe_frames=require_probe_frames,
+            )
+            self.pre_shift_gate = gate
+            self.diagnostics["pre_shift_sensor_gate"] = gate.to_dict()
+            if not gate.passed:
+                self.pre_shift_blocked = True
+                self.glove_status = "connected"
+                self.sensor_health_status = SensorHealthLevel.FAULT.value
+                self.phase = WorkerPhase.DISCONNECTED
+                self.alerts.add("alert_missing_finger")
+                missing_str = ", ".join(gate.unresponsive_fingers)
+                self._set_instruction("pre_shift_sensor_blocked", "error", sensors=missing_str)
+                self._set_guidance("pre_shift_sensor_blocked_detail", sensors=missing_str)
+                self._set_feedback("error", "missing_finger")
+                self.audio.play("error")
+                self._event(f"pre-shift sensor gate REFUSED: {gate.message_en} | {gate.message_id}")
+                return
+
+        self._activate_connected_glove(now)
+
+    def reevaluate_pre_shift_gate(
+        self,
+        probe_frames: Sequence[HardwareFrameSample],
+        *,
+        now: Optional[float] = None,
+        require_probe_frames: bool = True,
+    ) -> PreShiftSensorGateResult:
+        """Re-evaluate the pre-shift named-sensor gate without requiring a USB replug.
+
+        Clears ``pre_shift_blocked`` ONLY after a fresh passing evaluation on real frames.
+        """
+        t_now = self._last_t if now is None else float(now)
+        self._last_t = t_now
+        gate = evaluate_pre_shift_sensor_gate(
+            self.fingers,
+            expected_fingers=self.expected_fingers,
+            probe_frames=probe_frames,
+            require_probe_frames=require_probe_frames,
+        )
+        self.pre_shift_gate = gate
+        self.diagnostics["pre_shift_sensor_gate"] = gate.to_dict()
+        if gate.passed:
+            was_blocked = self.pre_shift_blocked
+            self.pre_shift_blocked = False
+            if was_blocked:
+                self._event(f"pre-shift sensor gate PASSED on re-evaluation ({list(gate.expected_fingers)})")
+                self._activate_connected_glove(t_now)
+        else:
+            self.pre_shift_blocked = True
+            self.sensor_health_status = SensorHealthLevel.FAULT.value
+            self.phase = WorkerPhase.DISCONNECTED
+            missing_str = ", ".join(gate.unresponsive_fingers)
+            self._set_instruction("pre_shift_sensor_blocked", "error", sensors=missing_str)
+            self._set_guidance("pre_shift_sensor_blocked_detail", sensors=missing_str)
+        return gate
 
     def on_glove_disconnected(self, *, reconnecting: bool = True, now: float = 0.0) -> None:
         self._last_t = now
@@ -1065,6 +1318,7 @@ class WorkerModeController:
         self.calibration.on_disconnected()
         self._pinch = None
         self._recent_fz_history.clear()
+        self.pre_shift_blocked = False
         self.glove_status = "reconnecting" if reconnecting else "disconnected"
         self.phase = WorkerPhase.DISCONNECTED
         self._set_instruction("reconnecting_glove" if reconnecting else "connect_glove", "error")
@@ -1078,8 +1332,8 @@ class WorkerModeController:
     def process_frame(self, frame: HardwareFrameSample, now: Optional[float] = None) -> Optional[CalibratedReading]:
         t_now = float(frame.timestamp_s if now is None else now)
         self._last_t = t_now
-        if self.phase == WorkerPhase.DISCONNECTED or self.language_selection_pending:
-            return None  # calibration waits until the worker has chosen a language
+        if self.pre_shift_blocked or self.phase == WorkerPhase.DISCONNECTED or self.language_selection_pending:
+            return None  # blocked by pre-shift sensor gate, disconnected, or waiting for language choice
         self._last_frame = frame
         self._recent_fz_history.append({n: float(v[2]) for n, v in frame.forces_n.items()})
 
@@ -1094,8 +1348,21 @@ class WorkerModeController:
             return self.calibration.apply(frame)
 
         reading = self.calibration.apply(frame)
+        health_report = self.sensor_health.update(
+            raw_forces_n=reading.raw_forces_n,
+            raw_taxels_lsb=reading.raw_distributed_lsb,
+            calibrated_forces_n=reading.calibrated_forces_n,
+            calibrated_taxels_lsb=reading.calibrated_distributed_lsb,
+            faulted_fingers=frame.faulted_fingers,
+        )
+        self.sensor_health_status = health_report.status.value
+        for h_key in ("alert_stuck_baseline", "alert_dead_taxel"):
+            if h_key in health_report.alert_keys:
+                self.alerts.add(h_key)
+            else:
+                self.alerts.discard(h_key)
         self._update_diagnostics(frame, reading)
-        if reading.drift_detected and not self._drift:
+        if (reading.drift_detected or health_report.has_drift) and not self._drift:
             self._drift = True
             self.alerts.add("alert_baseline_drift")
             self._set_guidance("baseline_drift")
@@ -1165,6 +1432,9 @@ class WorkerModeController:
             p.raw_forces.append(dict(reading.raw_forces_n))
             p.raw_taxels.append(dict(reading.raw_distributed_lsb))
             p.cal_forces.append(dict(reading.calibrated_forces_n))
+            p.cal_taxels.append(
+                {n: tuple(pts) for n, pts in reading.calibrated_distributed_lsb.items()}
+            )
             p.metrics.append(
                 {
                     n: self.metrics_fn(
@@ -1212,8 +1482,17 @@ class WorkerModeController:
         if out.completed:
             self._drift = False
             self.alerts.discard("alert_baseline_drift")
+            self.alerts.discard("alert_stuck_baseline")
             self.alerts.discard("alert_recalibration_refused_under_load")
-            self._set_guidance(None)
+            if out.calibration is not None:
+                self.sensor_health.on_calibrated(out.calibration.baseline_forces_n)
+            self._session_last_class = None
+            self._session_class_streak = 0
+            self.sensor_health_status = SensorHealthLevel.HEALTHY.value
+            if self._pending_age_required_bag_id is not None:
+                self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
+            else:
+                self._set_guidance("protocol_interleave_prompt")
             self.audio.play("calibrated")
             self._event(f"calibration complete {out.calibration.calibration_id if out.calibration else ''}")
             if self.on_calibrated is not None and out.calibration is not None:
@@ -1277,6 +1556,8 @@ class WorkerModeController:
     @staticmethod
     def _qc_reason_to_guidance(reason_codes: Sequence[str], pinch: CapturedPinch, cfg: WorkerQualityConfig) -> str:
         reasons = set(str(r) for r in reason_codes)
+        if "incomplete_release" in reasons:
+            return "quality_incomplete_release"
         if "insufficient_contact" in reasons or "accidental_touches" in reasons:
             return "quality_too_light"
         if "unusable_contact_duration" in reasons:
@@ -1320,6 +1601,73 @@ class WorkerModeController:
         self._pinch = None
         self._release_t = None
         assert pinch is not None
+        if self.pre_shift_blocked:
+            self.audio.play("error")
+            self._event("pinch refused (pre-shift named-sensor gate blocked)")
+            return
+
+        # Isolated non-bread negative-class path: saves raw 91 Hz tactile NPZ + phase_labels + aruco_uv
+        # under NEG-* ID with real episode QC (never hard-coded GOLD), NEVER mixes with bread
+        # physical_specimen_id and NEVER increments bread specimen counts.
+        if self.active_negative_label is not None:
+            is_air_pinch = self.active_negative_label == "negative|air_pinch"
+            accepted_neg, reason_neg, _summary_neg = assess_pinch_quality(pinch, self.cfg)
+            if is_air_pinch and reason_neg in ("quality_too_light", "quality_one_finger"):
+                accepted_neg, reason_neg = True, ""
+            if accepted_neg and self.negative_session is not None:
+                eff_neg_action = validate_exploration_action(self.exploration_action)
+                names = list(pinch.finger_names)
+                cal_wr_seq = (
+                    [[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.cal_forces]
+                    if len(pinch.cal_forces) == len(pinch.timestamps_s)
+                    else None
+                )
+                neg_rec = self.negative_session.record_negative_episode(
+                    self.active_negative_label,
+                    timestamps_s=pinch.timestamps_s,
+                    finger_names=names,
+                    raw_taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
+                    raw_wrench_seq=[[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces],
+                    metrics_seq=[[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics],
+                    qc_wrench_seq=cal_wr_seq,
+                    operator_id=self.session.worker_id or self.negative_session.operator_id,
+                    calibration_id=str(pinch.calibration_id or self.negative_session.calibration_id),
+                    calibration_valid=self._calibrated(),
+                    sensor_faults=sorted(pinch.sensor_faults),
+                    exploration_action=eff_neg_action,
+                )
+                if neg_rec.training_eligible:
+                    if self.on_negative_recorded is not None:
+                        try:
+                            self.on_negative_recorded(neg_rec)
+                        except Exception as exc:
+                            self._event(f"negative sync hook failed: {exc}")
+                    self.calibration.mark_sample_recorded()
+                    self.audio.play("sample_accepted")
+                    self._set_guidance(None)
+                    self._show_feedback("success", "sample_recorded", t_now)
+                    self._event(
+                        f"negative control recorded {neg_rec.negative_recording_id} "
+                        f"({neg_rec.negative_label}, qc={neg_rec.qc_status}) -> {neg_rec.data_ref}"
+                    )
+                else:
+                    neg_guidance = self._qc_reason_to_guidance(neg_rec.qc_reason_codes, pinch, self.cfg)
+                    self.calibration.mark_try_again(neg_guidance)
+                    self.audio.play("sample_rejected")
+                    self._set_guidance(neg_guidance)
+                    self._show_feedback("error", "try_again", t_now)
+                    self._event(
+                        f"negative control quarantined {neg_rec.negative_recording_id} "
+                        f"(qc={neg_rec.qc_status}: {list(neg_rec.qc_reason_codes)})"
+                    )
+            else:
+                self.calibration.mark_try_again(reason_neg)
+                self.audio.play("sample_rejected")
+                self._set_guidance(reason_neg or None)
+                self._show_feedback("error", "try_again", t_now)
+                self._event(f"negative control rejected ({reason_neg})")
+            return
+
         if not self.session.can_record:
             key = "batch_complete" if self.session.active_task is not None else "batch_not_ready_no_record"
             kwargs = {"target": self.session.progress().target} if key == "batch_complete" else {}
@@ -1328,6 +1676,45 @@ class WorkerModeController:
             self._show_feedback("warning", key, t_now, **kwargs)
             self._event(f"pinch ignored ({key})")
             return
+
+        # When specimen hierarchy is active (always true on live worker path), NEVER fall back to
+        # auto-incrementing progress.next_specimen_id: require an explicit toko-bungkus-loaf-potong
+        # physical identity before recording, and enforce the durable max-touches limit (3) per
+        # (physical_specimen_id, age_tag) across app restarts.
+        active_ident: Optional[SpecimenIdentity] = None
+        if self.hierarchy is not None:
+            pending_age_bag = self._pending_age_required_bag_id
+            if pending_age_bag is not None:
+                self.audio.play("error")
+                self._set_guidance("specimen_age_required_detail", piece=pending_age_bag)
+                self._show_feedback("warning", "specimen_age_required", t_now)
+                self._event(
+                    f"pinch refused (AGE_H required for new specimen {pending_age_bag}; do not record)"
+                )
+                return
+            active_ident = self.hierarchy.active_identity()
+            if active_ident is None:
+                self.audio.play("error")
+                self._set_guidance(None)
+                self._show_feedback("warning", "batch_not_ready_no_record", t_now)
+                self._event("pinch ignored (no active physical_specimen_id selected)")
+                return
+            hier_sum = self.hierarchy.summary()
+            touches_limit = int(hier_sum.get("touches_per_piece") or 0)
+            touches_done = int(hier_sum.get("accepted_touches_on_checkpoint") or 0)
+            if touches_limit > 0 and touches_done >= touches_limit:
+                self.audio.play("error")
+                self._set_guidance(
+                    "piece_touch_limit_detail",
+                    piece=active_ident.physical_specimen_id,
+                    limit=touches_limit,
+                )
+                self._show_feedback("warning", "piece_touch_limit_reached", t_now, limit=touches_limit)
+                self._event(
+                    f"pinch refused (piece {active_ident.physical_specimen_id} @ {active_ident.age_tag} "
+                    f"reached {touches_done}/{touches_limit} persistent touch limit; awaiting operator piece switch)"
+                )
+                return
 
         accepted, reason, summary = assess_pinch_quality(pinch, self.cfg)
         prediction: Optional[Dict[str, Any]] = None
@@ -1354,22 +1741,48 @@ class WorkerModeController:
             if eff_is_replay
             else (pinch.source_provenance or SourceProvenance.ORIGINAL_PHYSICAL.value)
         )
+        eff_action = validate_exploration_action(
+            self.exploration_action
+            if self.exploration_action is not None
+            else (self.hierarchy.active_exploration_action if self.hierarchy is not None else None)
+        )
         if accepted and self.episode_sink is not None:
             task = self.session.active_task
             assert task is not None
+            hier_meta: Dict[str, Any] = {}
+            if self.hierarchy is not None and active_ident is not None:
+                hier_meta = active_ident.to_episode_metadata(
+                    session_id=self.hierarchy.session_id,
+                    operator_id=self.session.worker_id or self.hierarchy.worker_id,
+                    glove_id=self.hierarchy.glove_id,
+                    product_identity=task.product.product_id,
+                    verified_condition=task.verified_condition.value,
+                    label_source=task.label_provenance.value,
+                    calibration_id=str(pinch.calibration_id or self.hierarchy.calibration_id),
+                    exploration_action=eff_action,
+                    split_tag=str(self.hierarchy.summary().get("split_tag") or "train"),
+                )
+            base_spec_id = (
+                active_ident.physical_specimen_id
+                if active_ident is not None
+                else progress.next_specimen_id
+            )
             meta = {
                 **task.to_dict(),
-                "specimen_id": progress.next_specimen_id,
+                "specimen_id": base_spec_id,
                 "specimen_index": progress.next_specimen_index,
                 "ground_truth_label": task.ground_truth_label,
                 "quality": summary,
                 "model_prediction_before_update": prediction,
                 "calibration_id": pinch.calibration_id,
                 "worker_id": self.session.worker_id,
+                "exploration_action": eff_action,
+                "action_type": eff_action,
                 "is_replay": eff_is_replay,
                 "source_provenance": eff_prov,
                 "original_source_provenance": eff_prov,
                 "source_specimen_id": pinch.source_specimen_id,
+                **hier_meta,
                 **self.decision_policy.to_metadata(),
             }
             try:
@@ -1402,6 +1815,19 @@ class WorkerModeController:
         except BatchNotReadyError:
             self._show_feedback("warning", "batch_not_ready_no_record", t_now)
             return
+        if self.hierarchy is not None and active_ident is not None:
+            try:
+                self.hierarchy.complete_touch(
+                    accepted=accepted,
+                    episode_id=rec.episode_id,
+                    reject_reason=reason,
+                    qc_status=str(summary.get("qc_status") or ""),
+                    calibration_id=str(pinch.calibration_id or self.hierarchy.calibration_id),
+                    exploration_action=eff_action,
+                    metadata={"specimen_id": active_ident.physical_specimen_id},
+                )
+            except Exception as exc:
+                self._event(f"hierarchy touch sync skipped: {exc}")
         if accepted:
             qc_ok_for_tier1 = (
                 qc_info is None
@@ -1487,7 +1913,34 @@ class WorkerModeController:
             self.calibration.mark_sample_recorded()
             self.sync.mark_new_data(1)
             self.audio.play("sample_accepted")
-            self._set_guidance(None)
+            # Anti-shortcut-leakage tracking: warn if a calibration/session stays single-class
+            if self.session.active_task is not None:
+                cls_key = (
+                    self.session.active_task.product.product_id,
+                    self.session.active_task.verified_condition.value,
+                )
+                if cls_key == self._session_last_class:
+                    self._session_class_streak += 1
+                else:
+                    self._session_last_class = cls_key
+                    self._session_class_streak = 1
+            hit_piece_limit = False
+            if self.hierarchy is not None and active_ident is not None:
+                post_sum = self.hierarchy.summary()
+                t_lim = int(post_sum.get("touches_per_piece") or 0)
+                t_done = int(post_sum.get("accepted_touches_on_checkpoint") or 0)
+                if t_lim > 0 and t_done >= t_lim:
+                    hit_piece_limit = True
+                    self._set_guidance(
+                        "piece_touch_limit_detail",
+                        piece=active_ident.physical_specimen_id,
+                        limit=t_lim,
+                    )
+            if not hit_piece_limit:
+                if self._session_class_streak >= 3:
+                    self._set_guidance("single_class_interleave_warning", count=self._session_class_streak)
+                else:
+                    self._set_guidance(None)
             self._event(f"accepted {rec.specimen_id} peak={summary['peak_fz_n']}N")
             prog = self.session.progress()
             if prog.complete:
@@ -1512,11 +1965,204 @@ class WorkerModeController:
             self._event(f"rejected ({reason})")
 
     # ---- worker actions -----------------------------------------------------
+    def start_negative_collection(self, negative_label: str) -> str:
+        """Enter isolated non-bread negative-class mode (never touches bread specimen counts/IDs)."""
+        if self.negative_session is None:
+            raise RuntimeError("No NegativeCollectionSession configured on WorkerModeController.")
+        canon = validate_negative_label(negative_label)
+        self.active_negative_label = canon
+        if self.phase in (WorkerPhase.NEEDS_BATCH, WorkerPhase.BATCH_COMPLETE, WorkerPhase.READY):
+            self._enter_idle()
+        self._event(f"negative collection active: {canon}")
+        return canon
+
+    def stop_negative_collection(self) -> None:
+        """Exit isolated negative-class mode and return to normal bread workflow."""
+        self.active_negative_label = None
+        if self.phase in (WorkerPhase.READY, WorkerPhase.NEEDS_BATCH, WorkerPhase.BATCH_COMPLETE):
+            self._enter_idle()
+        self._event("negative collection stopped")
+
+    def set_exploration_action(self, action: Optional[str]) -> Optional[str]:
+        """Select exploration action (e.g. ``P1``, ``P2``, ``P3``, ``squeeze``, ``slide``)."""
+        if action is None or not str(action).strip():
+            self.exploration_action = None
+            if self.hierarchy is not None:
+                self.hierarchy.set_exploration_action(None)
+            return None
+        canon = validate_exploration_action(action)
+        self.exploration_action = canon
+        if self.hierarchy is not None:
+            self.hierarchy.set_exploration_action(canon)
+        self._event(f"exploration action set to {canon}")
+        return canon
+
+    def select_physical_bag(
+        self,
+        physical_bag_id: str,
+        *,
+        storage_duration_hours: Optional[float] = None,
+        exploration_action: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> Optional[SpecimenIdentity]:
+        """Explicitly select a physical specimen by ``toko-bungkus-loaf-potong`` bag ID."""
+        t_now = self._last_t if now is None else float(now)
+        if self.hierarchy is None:
+            return None
+        if self.phase == WorkerPhase.PINCHING:
+            self._pinch = None
+            self.phase = self._idle_phase()
+        try:
+            toko, bungkus, loaf, _potong = parse_physical_bag_id(physical_bag_id)
+        except SpecimenIdentityError as exc:
+            self.audio.play("error")
+            self._event(f"invalid physical bag ID: {exc}")
+            self._show_feedback("error", "batch_invalid_code", t_now)
+            return None
+
+        task = self.session.active_task
+        if task is None:
+            self.audio.play("error")
+            self._show_feedback("warning", "batch_not_ready_no_record", t_now)
+            return None
+
+        active_b = self.hierarchy.active_batch()
+        if (
+            active_b is None
+            or active_b.get("bakery_id") != toko
+            or active_b.get("batch_id") != task.batch_id
+        ):
+            # Preserve an explicit batch-level age if the same batch_id already carried one;
+            # NEVER turn a single piece's storage_duration_hours into a batch-wide age.
+            inherited_batch_age = (
+                active_b.get("batch_age_hours")
+                if active_b is not None and active_b.get("batch_id") == task.batch_id
+                else None
+            )
+            self.hierarchy.select_batch(
+                bakery_id=toko,
+                batch_id=task.batch_id,
+                pack_id=bungkus,
+                loaf_id=loaf,
+                product_identity=task.product.product_id,
+                verified_condition=task.verified_condition.value,
+                target_pieces=task.target_specimens,
+                label_provenance=task.label_provenance.value,
+                storage_duration_hours=inherited_batch_age,
+                start_first_piece=False,
+            )
+        try:
+            ident = self.hierarchy.select_physical_bag(
+                physical_bag_id, storage_duration_hours=storage_duration_hours
+            )
+        except MissingSpecimenAgeError as exc:
+            blocked_bag = self._pending_age_required_bag_id or str(physical_bag_id).strip()
+            self.audio.play("error")
+            self._set_guidance("specimen_age_required_detail", piece=blocked_bag)
+            self._show_feedback("warning", "specimen_age_required", t_now)
+            msg_en = t("specimen_age_required_detail", "en", piece=blocked_bag)
+            msg_id = t("specimen_age_required_detail", "id", piece=blocked_bag)
+            self._event(f"age required ({exc}) | EN: {msg_en} | ID: {msg_id}")
+            return None
+        if exploration_action is not None:
+            self.set_exploration_action(exploration_action)
+        if self.phase == WorkerPhase.READY:
+            self._enter_idle()
+        if self._session_class_streak >= 3 and self._session_last_class == (
+            task.product.product_id,
+            task.verified_condition.value,
+        ):
+            self._set_guidance("single_class_interleave_warning", count=self._session_class_streak)
+        elif self.instruction_key != "piece_touch_limit_reached":
+            self._set_guidance(None)
+        self.audio.play("scan")
+        self._event(f"physical specimen selected: {ident.physical_specimen_id} ({ident.age_tag})")
+        return ident
+
     def handle_scan(self, code: str, now: Optional[float] = None) -> Optional[BatchSelection]:
         t_now = self._last_t if now is None else float(now)
         if self.phase == WorkerPhase.PINCHING:
             self._pinch = None  # never mix two batches inside one episode
             self.phase = self._idle_phase()
+        raw_text = str(code or "").strip()
+        raw_lower = raw_text.lower()
+        # Worker-reachable isolated negative-control scan codes:
+        # e.g. "negative|table", "NEG=negative|laptop", or "NEG_EXIT" / "negative|stop" to return to bread.
+        if raw_lower in ("neg_exit", "exit_negative", "negative|stop", "negative|exit"):
+            self.stop_negative_collection()
+            self.audio.play("scan")
+            if self._pending_age_required_bag_id is not None:
+                self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
+                self._show_feedback("warning", "specimen_age_required", t_now)
+            else:
+                self._show_feedback("info", "resumed", t_now)
+            return None
+        neg_candidate: Optional[str] = None
+        if is_negative_label(raw_text):
+            neg_candidate = raw_text
+        elif raw_lower.startswith("neg="):
+            neg_candidate = raw_text.split("=", 1)[1].strip()
+        if neg_candidate is not None:
+            if self.negative_session is None:
+                self.audio.play("error")
+                self._show_feedback("error", "batch_invalid_code", t_now)
+                return None
+            try:
+                canon = self.start_negative_collection(neg_candidate)
+            except NegativeCollectionError as exc:
+                self.audio.play("error")
+                self._event(f"invalid negative scan code: {exc}")
+                self._show_feedback("error", "batch_invalid_code", t_now)
+                return None
+            self.audio.play("scan")
+            self._show_feedback("success", "batch_ready", t_now)
+            self._event(f"scanned negative control {canon}")
+            return None
+
+        # Any bread bag/batch scan automatically exits negative-control mode so IDs never mix.
+        if self.active_negative_label is not None:
+            self.stop_negative_collection()
+
+        # Support direct physical bag QR scans (toko-bungkus-loaf-potong or BAG=toko-bungkus-loaf-potong|...)
+        if self.hierarchy is not None and raw_text:
+            bag_candidate: Optional[str] = None
+            age_candidate: Optional[float] = None
+            action_candidate: Optional[str] = None
+            if "=" not in raw_text and raw_text.count("-") == 3:
+                try:
+                    parse_physical_bag_id(raw_text)
+                    bag_candidate = raw_text
+                except SpecimenIdentityError:
+                    bag_candidate = None
+            elif "=" in raw_text:
+                kv: Dict[str, str] = {}
+                for part in raw_text.replace(";", "|").split("|"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        kv[k.strip().lower()] = v.strip()
+                has_batch_def = any(k in kv for k in ("prod", "product", "product_id", "product_identity", "sku"))
+                bag_val = kv.get("bag") or kv.get("physical_specimen_id")
+                if bag_val and not has_batch_def:
+                    bag_candidate = bag_val
+                    raw_age_str = (
+                        kv.get("storage_duration_hours")
+                        if kv.get("storage_duration_hours") not in (None, "")
+                        else kv.get("age_h")
+                    )
+                    if raw_age_str not in (None, ""):
+                        try:
+                            age_candidate = float(raw_age_str)
+                        except ValueError:
+                            age_candidate = None
+                    action_candidate = kv.get("action") or kv.get("exploration_action")
+            if bag_candidate is not None:
+                self.select_physical_bag(
+                    bag_candidate,
+                    storage_duration_hours=age_candidate,
+                    exploration_action=action_candidate,
+                    now=t_now,
+                )
+                return None
         try:
             sel = self.session.select_from_code(code, schedule=self.schedule)
         except BatchConflictError as exc:
@@ -1529,12 +2175,84 @@ class WorkerModeController:
             self._event(f"invalid batch code: {exc}")
             self._show_feedback("error", "batch_invalid_code", t_now)
             return None
-        return self._after_selection(sel, t_now)
+        # If the batch QR also carried an explicit BAG=toko-bungkus-loaf-potong, bind it after batch selection.
+        bag_in_batch_qr: Optional[str] = None
+        age_in_batch_qr: Optional[float] = None
+        action_in_batch_qr: Optional[str] = None
+        if self.hierarchy is not None and "=" in raw_text:
+            kv2: Dict[str, str] = {}
+            for part in raw_text.replace(";", "|").split("|"):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    kv2[k.strip().lower()] = v.strip()
+            bag_in_batch_qr = kv2.get("bag") or kv2.get("physical_specimen_id")
+            raw_age_str2 = (
+                kv2.get("storage_duration_hours")
+                if kv2.get("storage_duration_hours") not in (None, "")
+                else kv2.get("age_h")
+            )
+            if raw_age_str2 not in (None, ""):
+                try:
+                    age_in_batch_qr = float(raw_age_str2)
+                except ValueError:
+                    age_in_batch_qr = None
+            action_in_batch_qr = kv2.get("action") or kv2.get("exploration_action")
+        out_sel = self._after_selection(
+            sel,
+            t_now,
+            batch_age_hours=(age_in_batch_qr if not bag_in_batch_qr else None),
+        )
+        if bag_in_batch_qr:
+            self.select_physical_bag(
+                bag_in_batch_qr,
+                storage_duration_hours=age_in_batch_qr,
+                exploration_action=action_in_batch_qr,
+                now=t_now,
+            )
+        elif action_in_batch_qr:
+            self.set_exploration_action(action_in_batch_qr)
+        return out_sel
 
-    def _after_selection(self, sel: BatchSelection, t_now: float) -> BatchSelection:
+    def _after_selection(
+        self,
+        sel: BatchSelection,
+        t_now: float,
+        *,
+        batch_age_hours: Optional[float] = None,
+    ) -> BatchSelection:
+        if self.hierarchy is not None:
+            task = sel.task
+            active_b = self.hierarchy.active_batch()
+            if (
+                active_b is None
+                or active_b.get("batch_id") != task.batch_id
+                or (batch_age_hours is not None and active_b.get("batch_age_hours") != batch_age_hours)
+            ):
+                try:
+                    self.hierarchy.select_batch(
+                        bakery_id=(
+                            active_b.get("bakery_id")
+                            if active_b is not None and active_b.get("batch_id") == task.batch_id
+                            else (task.site_id or "toko_default")
+                        ),
+                        batch_id=task.batch_id,
+                        product_identity=task.product.product_id,
+                        verified_condition=task.verified_condition.value,
+                        target_pieces=task.target_specimens,
+                        label_provenance=task.label_provenance.value,
+                        storage_duration_hours=batch_age_hours,
+                        start_first_piece=False,
+                    )
+                except Exception as exc:
+                    self._event(f"hierarchy batch sync skipped: {exc}")
         self.audio.play("scan")
-        self._say("batch_ready")
         self._event(f"batch {sel.task.batch_id} selected (resumed={sel.resumed})")
+        if self._pending_age_required_bag_id is not None:
+            # Never clear an active missing-age block on a bare batch QR rescan!
+            self._set_guidance("specimen_age_required_detail", piece=self._pending_age_required_bag_id)
+            self._show_feedback("warning", "specimen_age_required", t_now)
+            return sel
+        self._say("batch_ready")
         if sel.resumed:
             self._show_feedback("success", "batch_resumed", t_now, batch_id=sel.task.batch_id, index=sel.next_specimen_index)
         else:
@@ -1613,6 +2331,11 @@ class WorkerModeController:
         return res.undone
 
     def _undo_hook(self, ep: EpisodeRecord) -> None:
+        if self.hierarchy is not None:
+            try:
+                self.hierarchy.undo_last_touch(reason="worker_undo")
+            except Exception as exc:
+                self._event(f"hierarchy undo skipped: {exc}")
         if ep.status == "undone" and ep.specimen_id:
             self.sync.mark_removed(1)
             if self.online_worker is not None and ep.episode_id not in self._tier1_skipped_episode_ids:
@@ -1831,6 +2554,8 @@ class WorkerModeController:
             }
         self.diagnostics["per_finger"] = per
         self.diagnostics["calibration_id"] = cal.calibration_id if cal else None
+        if self.sensor_health.last_report is not None:
+            self.diagnostics["sensor_health"] = self.sensor_health.last_report.to_dict()
 
     def hud_snapshot(self) -> WorkerHudSnapshot:
         prog = self.session.progress()
@@ -1846,6 +2571,21 @@ class WorkerModeController:
             diag["recovered_events"] = self.session.recovered_events
             diag["fingers"] = list(self.fingers)
             diag.update(self.decision_policy.to_metadata())
+        hier_summary = self.hierarchy.summary() if self.hierarchy is not None else {}
+        hud_next_spec = (
+            hier_summary.get("physical_specimen_id")
+            if self.hierarchy is not None
+            else prog.next_specimen_id
+        )
+        hud_touches_limit = int(hier_summary.get("touches_per_piece") or 0)
+        hud_accepted_touches = int(hier_summary.get("accepted_touches_on_checkpoint") or 0)
+        hud_touch_count: Optional[int] = None
+        if hier_summary.get("physical_piece_id"):
+            hud_touch_count = (
+                min(hud_accepted_touches, hud_touches_limit)
+                if hud_touches_limit > 0
+                else hud_accepted_touches
+            )
         return WorkerHudSnapshot(
             lang=self.lang,
             instruction_key=self.instruction_key,
@@ -1858,13 +2598,18 @@ class WorkerModeController:
             feedback_kwargs=dict(self.feedback_kwargs),
             glove_status=self.glove_status,
             calibration_status=self.calibration_status,
+            sensor_health_status=self.sensor_health_status,
             product_name=prog.product_name,
             batch_id=prog.batch_id,
             verified_condition=prog.verified_condition,
             task_id=prog.task_id,
             task_done=prog.accepted,
             task_target=prog.target,
-            next_specimen_id=prog.next_specimen_id,
+            next_specimen_id=hud_next_spec,
+            piece_id=hier_summary.get("physical_piece_id"),
+            age_hours=hier_summary.get("age_hours") if hier_summary.get("physical_piece_id") else None,
+            touch_index=hud_touch_count,
+            touches_per_piece=hud_touches_limit,
             accepted=prog.accepted,
             rejected=prog.rejected,
             today_accepted=prog.today_accepted,
@@ -2151,23 +2896,32 @@ class WorkerDatasetSink:
             or "unlabelled"
         )
 
+        cal_wrench_seq = (
+            [[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.cal_forces]
+            if len(pinch.cal_forces) == len(pinch.timestamps_s)
+            else None
+        )
+        eff_phys_spec = meta.get("physical_specimen_id") or meta.get("specimen_id")
+        eff_operator_id = meta.get("operator_id") or meta.get("worker_id", "")
+        eff_session_id = meta.get("session_id") or self.session_id
         saved = rec.save_episode(
             timestamps_s=pinch.timestamps_s,
             taxels_seq=[[list(fr.get(n, ())) for n in names] for fr in pinch.raw_taxels],
             wrench_seq=[[fr.get(n, (0.0, 0.0, 0.0)) for n in names] for fr in pinch.raw_forces],
             metrics_seq=[[m.get(n, (0.0, 0.0, 0.0)) for n in names] for m in pinch.metrics],
+            qc_wrench_seq=cal_wrench_seq,
             metadata={
                 **meta,
                 "model_prediction_before_update": pred_obj,
                 **policy.to_metadata(),
                 "object_label": eff_object_label,
                 "product_id": eff_product_id,
-                "sample_id": meta.get("specimen_id"),
-                "physical_specimen_id": meta.get("specimen_id"),
-                "operator_id": meta.get("worker_id", ""),
+                "sample_id": eff_phys_spec,
+                "physical_specimen_id": eff_phys_spec,
+                "operator_id": eff_operator_id,
                 "device_id": self.device_id or meta.get("worker_id", "dev_worker"),
                 "site_id": self.site_id or meta.get("site_id", ""),
-                "session_id": self.session_id,
+                "session_id": eff_session_id,
                 "calibration_version": str(meta.get("calibration_id") or "cal_v1"),
                 "model_version": self.model_version,
                 "ground_truth_source": eff_gt_source,
@@ -2434,8 +3188,9 @@ def _flush_pending_sync_queue(
     extra_files: Sequence[Path],
     token: Optional[str],
     push_fn: Optional[Callable[..., Any]] = None,
+    push_negative_fn: Optional[Callable[..., Any]] = None,
 ) -> bool:
-    """Upload all queued or undo-dirty shifts; returns True when every queued shift synced."""
+    """Upload all queued or undo-dirty bread shifts AND isolated negative shifts; returns True when all synced."""
     if sync_queue.total() <= 0:
         return True
     if not sync.begin():
@@ -2444,31 +3199,48 @@ def _flush_pending_sync_queue(
         from .hf_sync import push_shift_dataset
 
         push_fn = push_shift_dataset
+    if push_negative_fn is None:
+        from .hf_sync import push_negative_dataset
+
+        push_negative_fn = push_negative_dataset
     failed = False
-    for q_shift, q_dir, q_pending in sync_queue.items():
+    for q_key, q_kind, q_shift, q_dir, q_pending in sync_queue.items_with_kind():
         if not q_dir.exists() or q_pending <= 0:
-            sync_queue.clear(q_shift, q_pending)
+            sync_queue.clear(q_key, q_pending)
             sync.mark_removed(q_pending)
             continue
-        rev = sync_queue.dirty_rev(q_shift)
-        _ep_cnt, dir_fp = PendingSyncQueue.shift_dir_fingerprint(q_dir)
+        rev = sync_queue.dirty_rev(q_key)
+        if q_kind == "negatives":
+            _ep_cnt, dir_fp = PendingSyncQueue.negative_dir_fingerprint(q_dir)
+        else:
+            _ep_cnt, dir_fp = PendingSyncQueue.shift_dir_fingerprint(q_dir)
         try:
-            push_fn(
-                q_dir,
-                dataset_repo=dataset_repo,
-                worker_id=worker_id,
-                shift_id=q_shift,
-                mode="worker_batch",
-                extra_files=extra_files,
-                token=token,
-            )
+            if q_kind == "negatives":
+                push_negative_fn(
+                    q_dir,
+                    dataset_repo=dataset_repo,
+                    worker_id=worker_id,
+                    shift_id=q_shift,
+                    mode="worker_negatives",
+                    token=token,
+                )
+            else:
+                push_fn(
+                    q_dir,
+                    dataset_repo=dataset_repo,
+                    worker_id=worker_id,
+                    shift_id=q_shift,
+                    mode="worker_batch",
+                    extra_files=extra_files,
+                    token=token,
+                )
             sync_queue.clear(
-                q_shift,
+                q_key,
                 q_pending,
                 expected_dirty_rev=rev,
                 synced_fingerprint=dir_fp or None,
             )
-            sync.record_upload(q_pending, note=f"shift {q_shift}")
+            sync.record_upload(q_pending, note=f"{q_kind} {q_shift}")
         except Exception as exc:
             sync.fail(exc)
             failed = True
@@ -2485,8 +3257,9 @@ def sync_worker_pending_shifts(
     dataset_repo: Optional[str] = None,
     token: Optional[str] = None,
     push_fn: Optional[Callable[..., Any]] = None,
+    push_negative_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Discover any offline/pre-provisioning shifts under ``worker_home`` and flush ``sync_queue.json``."""
+    """Discover offline bread shifts AND isolated negatives under ``worker_home`` and flush ``sync_queue.json``."""
     from .worker_lifecycle import WorkerPaths, load_worker_config, load_worker_secret_token
 
     paths = WorkerPaths.resolve(worker_home)
@@ -2505,22 +3278,25 @@ def sync_worker_pending_shifts(
     )
     sync_queue = PendingSyncQueue(paths.state_dir / "sync_queue.json")
     discovered_eps = sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
+    discovered_negs = sync_queue.enqueue_untracked_negatives(paths.shifts_dir.parent / "negatives")
     pending_before = sync_queue.total()
     if not resolved_repo:
         return {
             "ok": False,
             "reason": "No dataset repo configured (run provision-worker --dataset-repo ...)",
             "discovered_untracked_episodes": discovered_eps,
+            "discovered_untracked_negatives": discovered_negs,
             "pending_before": pending_before,
             "pending_after": pending_before,
         }
     resolved_token = token if token is not None else load_worker_secret_token(paths, config=cfg)
-    if push_fn is None and not resolved_token:
+    if push_fn is None and push_negative_fn is None and not resolved_token:
         return {
             "ok": False,
             "dataset_repo": resolved_repo,
             "worker_id": worker_id,
             "discovered_untracked_episodes": discovered_eps,
+            "discovered_untracked_negatives": discovered_negs,
             "pending_before": pending_before,
             "pending_after": pending_before,
             "status": "missing_token",
@@ -2545,6 +3321,7 @@ def sync_worker_pending_shifts(
         extra_files=extra_files,
         token=resolved_token,
         push_fn=push_fn,
+        push_negative_fn=push_negative_fn,
     )
     with sync._lock:
         sync_status = sync.status
@@ -2555,6 +3332,7 @@ def sync_worker_pending_shifts(
         "dataset_repo": resolved_repo,
         "worker_id": worker_id,
         "discovered_untracked_episodes": discovered_eps,
+        "discovered_untracked_negatives": discovered_negs,
         "pending_before": pending_before,
         "pending_after": sync_queue.total(),
         "status": sync_status,
@@ -2603,6 +3381,10 @@ def run_worker_mode(
     *,
     lang: Optional[str] = None,
     batch_qr: Optional[str] = None,
+    physical_bag_id: Optional[str] = None,
+    exploration_action: Optional[str] = None,
+    expected_fingers: Optional[Sequence[str]] = None,
+    session_id: Optional[str] = None,
     task_id: Optional[str] = None,
     task_schedule: Optional[Path] = None,
     admin_diagnostics: bool = False,
@@ -2721,6 +3503,51 @@ def run_worker_mode(
     except OSError as exc:
         print(f"[worker] Could not write session policy metadata: {exc}")
     session = BatchCollectionSession(paths.state_dir / "batch_collection", worker_id=worker_id)
+    hierarchy_session_id = (
+        str(session_id).strip()
+        if session_id is not None and str(session_id).strip()
+        else f"{shift_id}_{datetime.now().strftime('%H%M%S')}_{uuid4().hex[:6]}"
+    )
+    hierarchy = HierarchicalCollectionStateMachine(
+        paths.state_dir / "specimen_hierarchy",
+        worker_id=worker_id,
+        session_id=hierarchy_session_id,
+        glove_id=worker_id,
+    )
+    negative_session = NegativeCollectionSession(
+        paths.shifts_dir.parent / "negatives" / shift_id,
+        session_id=hierarchy_session_id,
+        operator_id=worker_id,
+        glove_id=worker_id,
+    )
+    # Precedence for pre-shift expected fingertips (B1/B2/B3):
+    #   1. Explicit CLI --expected-fingers / expected_fingers arg
+    #   2. Saved / provisioned per-glove expected set (worker_config.json) — MUST win over global env var!
+    #   3. Global PAXINI_EXPECTED_FINGERS environment variable
+    #   4. None -> evaluate live connected glove's named sensors against verified layouts
+    #      (Index/Middle/Ring/Little, Thumb/Index/Middle/Ring, or 2-finger Thumb/Index).
+    # NEVER read stale machine-level hardware_state.json as expected_fingers because gloves rotate
+    # across glove_win_01 / glove_win_02 / glove_win_03.
+    # Note: evaluate_pre_shift_sensor_gate strictly validates that any explicit set is itself a verified layout.
+    env_expected = os.environ.get("PAXINI_EXPECTED_FINGERS", "").strip()
+    provisioned_expected: Optional[Tuple[str, ...]] = None
+    if cfg is not None and getattr(cfg, "expected_fingers", None):
+        cand_cfg = tuple(str(f).strip() for f in getattr(cfg, "expected_fingers") if str(f).strip())
+        if cand_cfg:
+            provisioned_expected = cand_cfg
+
+    if expected_fingers is not None:
+        resolved_expected_fingers: Optional[Tuple[str, ...]] = tuple(
+            str(f).strip() for f in expected_fingers if str(f).strip()
+        )
+    elif provisioned_expected is not None:
+        resolved_expected_fingers = provisioned_expected
+    elif env_expected:
+        resolved_expected_fingers = tuple(
+            f.strip() for f in env_expected.split(",") if f.strip()
+        )
+    else:
+        resolved_expected_fingers = None
 
     # Local Tier-1 non-blocking online learning worker (strictly reconciled against active backbone).
     # Disabled cleanly when --disable-online-learning is set while keeping collection & read-only
@@ -2775,11 +3602,18 @@ def run_worker_mode(
     sync = SyncStatusTracker(enabled=sync_enabled)
     sync_queue = PendingSyncQueue(paths.state_dir / "sync_queue.json")
     sync_request = threading.Event()
+    neg_root = paths.shifts_dir.parent / "negatives"
+    neg_shift_dir = neg_root / shift_id
     if sync.enabled:
         sync_queue.enqueue_untracked_shifts(paths.shifts_dir)
+        sync_queue.enqueue_untracked_negatives(neg_root)
         if sync_queue.total() > 0:
             sync.mark_new_data(sync_queue.total())  # offline / pre-provisioning data from earlier launches
             sync_request.set()  # flush immediately on startup instead of waiting sync_interval_s
+
+    def _on_negative_recorded(_neg_rec: Any) -> None:
+        sync_queue.add_negative(shift_id, neg_shift_dir, 1)
+        sync.mark_new_data(1)
 
     class _QueuedSink:
         def __call__(self, pinch: CapturedPinch, meta: Dict[str, Any]) -> str:
@@ -2801,6 +3635,7 @@ def run_worker_mode(
         _handle_shift_undo(ep, sink=sink, sync_queue=sync_queue, sync=sync)
 
     def _persist_calibration(_meta: CalibrationMetadata) -> None:
+        hierarchy.calibration_id = str(_meta.calibration_id)
         supervisor.save_active_state()
 
     coords_by_name: Dict[str, np.ndarray] = {}
@@ -2830,6 +3665,12 @@ def run_worker_mode(
         admin_diagnostics=admin_diagnostics,
         pilot_collection=pilot_collection,
         model_production_certified=False,
+        hierarchy=hierarchy,
+        exploration_action=exploration_action,
+        expected_fingers=resolved_expected_fingers,
+        enforce_pre_shift_gate=True,
+        negative_session=negative_session,
+        on_negative_recorded=_on_negative_recorded,
     )
     controller.diagnostics.update(
         {
@@ -2850,6 +3691,12 @@ def run_worker_mode(
         controller.handle_scan(batch_qr, now=0.0)
     elif task_id:
         controller.handle_scan(str(task_id), now=0.0)
+    if physical_bag_id:
+        controller.select_physical_bag(
+            physical_bag_id,
+            exploration_action=exploration_action,
+            now=0.0,
+        )
 
     def _sync_loop() -> None:
         last = time.monotonic()
@@ -2906,6 +3753,41 @@ def run_worker_mode(
     last_viz_t = -1.0
     frames_seen = 0
     rate_t0 = 0.0
+    reprobe_frames: List[HardwareFrameSample] = []
+
+    def _collect_distinct_probe_frames(
+        target_count: int = 3,
+        wait_s: float = 1.5,
+    ) -> Tuple[List[HardwareFrameSample], List[int]]:
+        """Wait up to ``wait_s`` until each board delivers a real frame (frame_seq > 0)
+        and collect up to ``target_count`` distinct frames ONLY when ``frame_seq`` advances.
+        """
+        deadline = time.monotonic() + float(wait_s)
+        prev_seqs: List[int] = [0] * len(workers)
+        collected: List[HardwareFrameSample] = []
+        last_partial: Optional[HardwareFrameSample] = None
+        while len(collected) < target_count and time.monotonic() < deadline:
+            if any(w.error is not None for w in workers):
+                break
+            p_snaps = [(w, w.snapshot()) for w in workers]
+            p_seqs = [int(s[0]) for _, s in p_snaps]
+            if all(seq > 0 for seq in p_seqs) and p_seqs != prev_seqs:
+                prev_seqs = p_seqs
+                p_faults = {id(w): w.snapshot_faults() for w in workers}
+                t_sample = time.monotonic() - t0
+                collected.append(
+                    _frame_from_workers(p_snaps, finger_binding, t_sample, faults_by_worker=p_faults)
+                )
+            else:
+                if any(seq > 0 for seq in p_seqs):
+                    p_faults = {id(w): w.snapshot_faults() for w in workers}
+                    last_partial = _frame_from_workers(
+                        p_snaps, finger_binding, time.monotonic() - t0, faults_by_worker=p_faults
+                    )
+                time.sleep(0.005)
+        if not collected and last_partial is not None:
+            return [last_partial], prev_seqs
+        return collected, prev_seqs
 
     def _close_workers() -> None:
         for w in workers:
@@ -2972,10 +3854,21 @@ def run_worker_mode(
                             coords_by_name[name] = coords
                             normals_by_name[name] = compute_dome_normals(coords)
                         hud.set_fingers(finger_specs, coords_by_name)
-                        last_seqs = [-1] * len(workers)
+                        # Wait up to ~1.5 s until each board delivers real frames (frame_seq > 0)
+                        # and collect distinct snapshots only as frame_seq advances.
+                        probe_frames, probe_seqs = _collect_distinct_probe_frames(target_count=3, wait_s=1.5)
+                        last_seqs = probe_seqs if probe_frames else [0] * len(workers)
+                        reprobe_frames.clear()
                         controller.on_glove_connected(
-                            [n for n, _ in finger_specs], ports=[w.port for w in workers], now=now
+                            [n for n, _ in finger_specs],
+                            ports=[w.port for w in workers],
+                            now=time.monotonic() - t0,
+                            probe_frames=probe_frames,
+                            require_probe_frames=True,
                         )
+                        if controller.pre_shift_blocked and controller.pre_shift_gate is not None:
+                            print(f"[worker] PRE-SHIFT SENSOR GATE BLOCKED (EN): {controller.pre_shift_gate.message_en}", flush=True)
+                            print(f"[worker] PRE-SHIFT SENSOR GATE BLOCKED (ID): {controller.pre_shift_gate.message_id}", flush=True)
                         controller.diagnostics["ports"] = [w.port for w in workers]
                         controller.diagnostics["firmware"] = [w.firmware for w in workers]
                         had_connection = True
@@ -2995,13 +3888,24 @@ def run_worker_mode(
                     else:
                         snaps = [(w, w.snapshot()) for w in workers]
                         faults_by_worker = {id(w): w.snapshot_faults() for w in workers}
-                        seqs = [s[0] for _, s in snaps]
-                        if seqs != last_seqs:
+                        seqs = [int(s[0]) for _, s in snaps]
+                        if seqs != last_seqs and all(seq > 0 for seq in seqs):
                             last_seqs = seqs
                             new_data = True
                             frames_seen += 1
                             frame = _frame_from_workers(snaps, finger_binding, now, faults_by_worker=faults_by_worker)
-                            reading = controller.process_frame(frame, now)
+                            # Allow live pre-shift gate re-evaluation without requiring a USB replug,
+                            # clearing pre_shift_blocked ONLY after a fresh passing evaluation.
+                            if controller.pre_shift_blocked:
+                                reprobe_frames.append(frame)
+                                if len(reprobe_frames) >= 3:
+                                    gate_re = controller.reevaluate_pre_shift_gate(reprobe_frames, now=now)
+                                    reprobe_frames.clear()
+                                    if gate_re.passed:
+                                        print(f"[worker] PRE-SHIFT SENSOR GATE PASSED: {gate_re.message_en}", flush=True)
+                                reading = None
+                            else:
+                                reading = controller.process_frame(frame, now)
                             if reading is not None and now - last_viz_t >= 1.0 / viz_hz:
                                 last_viz_t = now
                                 for name, slug in finger_specs:

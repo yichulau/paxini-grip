@@ -963,6 +963,7 @@ def evaluate_episode_qc(
     taxels_seq: Sequence[Any] | np.ndarray,
     wrench_seq: Sequence[Any] | np.ndarray,
     metrics_seq: Optional[Sequence[Any] | np.ndarray] = None,
+    qc_wrench_seq: Optional[Sequence[Any] | np.ndarray] = None,
     ground_truth_label: Optional[str] = None,
     ground_truth_source: Optional[str] = None,
     calibration_valid: bool = True,
@@ -1039,12 +1040,22 @@ def evaluate_episode_qc(
         if max_gap_s > cfg.max_sampling_gap_s or min_dt < -1e-4:
             reasons.append(QC_REASON_ABNORMAL_SAMPLING_GAPS)
 
-    # Extract deterministic tensors & 6-phase boundaries
+    # Extract deterministic tensors & 6-phase boundaries.
+    # Raw `wr_clean` is preserved for content_sha256 and hardware saturation rail checks;
+    # when `qc_wrench_seq` (calibrated/tared wrench) is supplied, release/contact/jerk QC
+    # evaluates on calibrated forces so valid tared baselines do not trigger false incomplete_release.
+    wr_eval = wr_clean
+    if qc_wrench_seq is not None:
+        qc_wr_arr = np.nan_to_num(np.asarray(qc_wrench_seq, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        if qc_wr_arr.ndim == 3 and qc_wr_arr.shape == wr_clean.shape:
+            wr_eval = qc_wr_arr
+
     from .blind_classifier import extract_episode_tensors
 
-    ep = extract_episode_tensors(ts_clean, tax_clean, wr_clean, metrics_seq)
-    seg = segment_six_phases(ts_clean, wr_clean)
-    fz_per_frame = np.max(np.clip(wr_clean[:, :, 2], 0.0, None), axis=1) if wr_clean.shape[0] > 0 else np.zeros((1,))
+    ep = extract_episode_tensors(ts_clean, tax_clean, wr_eval, metrics_seq)
+    seg = segment_six_phases(ts_clean, wr_eval)
+    fz_per_frame = np.max(np.clip(wr_eval[:, :, 2], 0.0, None), axis=1) if wr_eval.shape[0] > 0 else np.zeros((1,))
+    raw_fz_per_frame = np.max(np.clip(wr_clean[:, :, 2], 0.0, None), axis=1) if wr_clean.shape[0] > 0 else np.zeros((1,))
     peak_fz = float(np.max(fz_per_frame)) if fz_per_frame.size else 0.0
 
     # Check pre-contact baseline offset for uncalibrated sensor drift
@@ -1085,6 +1096,7 @@ def evaluate_episode_qc(
     # 10. Incomplete release (tail frames remain heavily loaded instead of releasing cleanly)
     tail_k = max(1, min(3, len(fz_per_frame)))
     tail_fz = float(np.mean(fz_per_frame[-tail_k:]))
+    raw_tail_fz = float(np.mean(raw_fz_per_frame[-tail_k:]))
     if peak_fz >= eff_min_fz and tail_fz >= max(cfg.incomplete_release_min_n, cfg.incomplete_release_frac * peak_fz):
         reasons.append(QC_REASON_INCOMPLETE_RELEASE)
 
@@ -1144,6 +1156,8 @@ def evaluate_episode_qc(
             "peak_fz_n": round(peak_fz, 4),
             "active_taxels_peak": int(ep.active_taxels_peak),
             "tail_fz_n": round(tail_fz, 4),
+            "raw_tail_fz_n": round(raw_tail_fz, 4),
+            "used_calibrated_qc_wrench": bool(wr_eval is not wr_clean),
             "saturated_frame_frac": round(sat_frac, 4),
             "missing_frame_frac": round(missing_frac, 4),
             "max_sampling_gap_s": round(max_gap_s, 4),

@@ -69,7 +69,7 @@ PROMPT_KEYS: Dict[str, str] = {
         "A fingertip sensor is missing. Check the glove cables and please try again."
     ),
     "baseline_drift": (
-        "Sensor baseline has drifted. Open your hand with no bread and recalibrate."
+        "Sensor baseline has drifted. Stop immediately and call the supervisor. Do not recalibrate."
     ),
     "reconnecting_glove": "Glove disconnected. Reconnecting — please connect your glove.",
     "sampling_rate_warning": (
@@ -1595,8 +1595,8 @@ class SafeCalibrationManager:
                 steady = abs(fz - prev_fz) <= self.drift_steady_delta_n
                 delta_base = abs(fz - bz)
 
-                # Monitor drift only on steady resting frames below heavy press loads
-                if (not finger_contact) and steady and abs(fz) < 1.5 and delta_base >= self.drift_threshold_n:
+                # Monitor drift on steady unloaded frames, including resting force at or above 1.5 N.
+                if (not finger_contact) and steady and delta_base >= self.drift_threshold_n:
                     streak = self._drift_steady_streak.get(name, 0) + 1
                     self._drift_steady_streak[name] = streak
                     self._drift_max_n[name] = max(self._drift_max_n.get(name, 0.0), delta_base)

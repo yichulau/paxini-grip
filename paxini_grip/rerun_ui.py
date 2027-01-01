@@ -1425,6 +1425,7 @@ class WorkerHudSnapshot:
     feedback_kwargs: Dict[str, object] = _dc_field(default_factory=dict)
     glove_status: str = "disconnected"
     calibration_status: str = "required"
+    sensor_health_status: str = "healthy"
     product_name: str = ""
     batch_id: Optional[str] = None
     verified_condition: str = ""
@@ -1432,6 +1433,10 @@ class WorkerHudSnapshot:
     task_done: int = 0
     task_target: int = 0
     next_specimen_id: Optional[str] = None
+    piece_id: Optional[str] = None
+    age_hours: Optional[float] = None
+    touch_index: Optional[int] = None
+    touches_per_piece: int = 0
     accepted: int = 0
     rejected: int = 0
     today_accepted: int = 0
@@ -1526,6 +1531,20 @@ def format_worker_instruction_markdown(s: WorkerHudSnapshot) -> str:
     return "\n\n".join(lines)
 
 
+COLLECTION_ROTATION_GLOVES = "glove_win_01, glove_win_02, glove_win_03"
+
+
+def format_worker_protocol_markdown(lang: str) -> str:
+    """Anti-shortcut-leakage collection protocol reminder (interleaving + glove/operator/bakery rotation)."""
+    from .i18n import t
+
+    return "\n".join([
+        f"> **🧭 {t('hud_collection_protocol', lang)}**",
+        f"> - {t('protocol_interleave_prompt', lang)}",
+        f"> - {t('protocol_rotation_prompt', lang, gloves=COLLECTION_ROTATION_GLOVES)}",
+    ])
+
+
 def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
     """Primary worker status card: glove, calibration, product, batch, task, counts, sync.
 
@@ -1538,6 +1557,9 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
     none = t("value_none", lang)
     glove = f"{WORKER_GLOVE_BADGES.get(s.glove_status, '⚪')} {t('status_glove_' + s.glove_status, lang)}"
     cal = f"{WORKER_CAL_BADGES.get(s.calibration_status, '⚪')} {t('status_cal_' + s.calibration_status, lang)}"
+    health_badges = {"healthy": "🟢", "degraded": "🟡", "fault": "🔴"}
+    health_key = s.sensor_health_status if s.sensor_health_status in health_badges else "healthy"
+    health = f"{health_badges[health_key]} {t('status_health_' + health_key, lang)}"
     sync_txt = t("status_sync_" + s.sync_status, lang, count=s.sync_pending)
     sync = f"{WORKER_SYNC_BADGES.get(s.sync_status, '⚪')} {sync_txt}"
     cond = t("condition_" + s.verified_condition, lang) if s.verified_condition else none
@@ -1549,12 +1571,31 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
         task = none
     rows = [
         ("🧤", t("hud_glove_status", lang), glove),
+        ("🩺", t("hud_sensor_health", lang), health),
         ("🎯", t("hud_calibration_status", lang), cal),
         ("🍞", t("hud_product", lang), s.product_name or none),
         ("📦", t("hud_batch", lang), f"`{s.batch_id}`" if s.batch_id else f"🔴 {t('batch_none_selected', lang)}"),
         ("🔬", t("hud_condition", lang), cond),
         ("📋", t("hud_task", lang), task),
         ("🔢", t("hud_specimen", lang), f"`{s.next_specimen_id}`" if s.next_specimen_id else none),
+    ]
+    if s.piece_id and s.touch_index is not None and s.touches_per_piece > 0:
+        age_str = f"{float(s.age_hours or 0.0):g}"
+        rows.append(
+            (
+                "🥖",
+                t("hud_piece_progress", lang),
+                t(
+                    "piece_touch_progress",
+                    lang,
+                    piece=s.piece_id,
+                    age_h=age_str,
+                    touch=s.touch_index,
+                    touches_target=s.touches_per_piece,
+                ),
+            )
+        )
+    rows += [
         ("✅", t("hud_accepted", lang), f"**{s.accepted}**"),
         ("❌", t("hud_rejected", lang), f"**{s.rejected}**"),
         ("📅", t("hud_today", lang), t("today_progress", lang, accepted=s.today_accepted, rejected=s.today_rejected)),
@@ -1567,6 +1608,7 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
     banner = format_worker_pilot_banner_markdown(s)
     if banner:
         out += ["", banner, ""]
+    out += ["", format_worker_protocol_markdown(lang), ""]
     if s.paused:
         out.append(f"### ⏸️ {t('status_paused', lang)}")
     out += ["", "| | | |", "| :---: | :--- | :--- |"]
@@ -1607,6 +1649,26 @@ def format_worker_admin_markdown(s: WorkerHudSnapshot) -> str:
                 f"| {name} | {float(row.get('raw_fz_n', 0.0)):.3f} | {float(row.get('baseline_fz_n', 0.0)):.3f} | "
                 f"{float(row.get('drift_max_n', 0.0)):.3f} | {'⚠️' if row.get('drift') else '—'} | "
                 f"{float(row.get('taxel_var', 0.0)):.2f} |"
+            )
+    sensor_health = d.get("sensor_health") if isinstance(d.get("sensor_health"), dict) else None
+    if sensor_health and isinstance(sensor_health.get("per_finger"), dict) and sensor_health["per_finger"]:
+        lines += [
+            "",
+            f"**Sensor Health Diagnostics (`{sensor_health.get('status', 'healthy')}`)**",
+            "",
+            "| Finger | Status | Dead taxels | Stuck taxels | Drift (N) | Stuck baseline | Issues |",
+            "| :--- | :---: | ---: | ---: | ---: | :---: | :--- |",
+        ]
+        for name, frow in sensor_health["per_finger"].items():
+            dead_cnt = int(frow.get("dead_taxel_count", 0))
+            n_tax = int(frow.get("n_taxels", 85))
+            stuck_cnt = int(frow.get("stuck_constant_taxel_count", 0))
+            drift_v = float(frow.get("drift_n", 0.0))
+            stuck_b = f"⚠️ {float(frow.get('stuck_baseline_fz_n', 0.0)):.2f}N" if frow.get("stuck_baseline") else "—"
+            iss = ", ".join(str(x) for x in (frow.get("issues") or ())) or "ok"
+            lines.append(
+                f"| {name} | `{frow.get('status', 'healthy')}` | {dead_cnt}/{n_tax} | "
+                f"{stuck_cnt} | {drift_v:+.3f} | {stuck_b} | `{iss}` |"
             )
     sync_log = list(d.get("sync_log") or [])
     if sync_log:

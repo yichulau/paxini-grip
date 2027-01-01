@@ -225,7 +225,13 @@ class ProductIdentity:
     display_name: str = ""
 
     def __post_init__(self) -> None:
+        raw_str = str(self.product_id or "").strip().lower()
         pid = _slug(self.product_id)
+        if raw_str.startswith("negative|") or pid == "negative" or pid.startswith("negative_"):
+            raise ValueError(
+                f"product_identity {self.product_id!r} belongs to the non-bread 'negative|' namespace; "
+                "negative controls must never enter bread BatchCollectionSession."
+            )
         if not pid:
             raise ValueError("product_identity must be non-empty")
         tokens = set(pid.split("_"))
@@ -254,6 +260,11 @@ class ProductIdentity:
                 display_name=str(raw.get("display_name") or raw.get("product_name") or display_name or ""),
             )
         text = str(raw).strip()
+        if text.lower().startswith("negative|"):
+            raise ValueError(
+                f"product_identity {raw!r} belongs to the non-bread 'negative|' namespace; "
+                "negative controls must never enter bread BatchCollectionSession."
+            )
         slug = _slug(text)
         name = display_name or (KNOWN_PRODUCTS.get(slug) or (text if (" " in text or text[:1].isupper()) else ""))
         return cls(product_id=slug, display_name=name)

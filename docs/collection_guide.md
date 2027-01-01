@@ -1,3 +1,5 @@
+> This guide does not replace the pre-shift pilot protocol. During calibration or the pre-shift pilot, if any warning appears, stop immediately and call the supervisor. Do not retry, reset the baseline, or recalibrate.
+
 # Gen 4 collection guide
 
 Install the game and vision extras for the interactive Rerun controls. Launch

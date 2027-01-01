@@ -1,9 +1,11 @@
+> Saat uji coba sebelum shift, protokol uji coba yang berlaku didahulukan. Jika ada peringatan, berhenti segera dan panggil supervisor. Jangan kalibrasi ulang.
+
 # Paxini Grip — Panduan Cepat Pekerja (Bahasa Indonesia)
 
 > Versi cetak 1 halaman A4: [`quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf`](quick_start/Paxini-Grip-Panduan-Cepat-Pekerja-ID.pdf)
 
 Anda tidak perlu mengetik apa pun. Ikuti **satu instruksi besar** di layar dan **suara** dari komputer.
-**Hijau = berhasil.** **Kuning = periksa.** **Merah = coba lagi / tanya supervisor.**
+**Hijau = berhasil.** **Kuning = berhenti dan panggil supervisor.** **Merah = berhenti dan panggil supervisor.**
 
 ## 1. Hari pertama: pilih bahasa
 
@@ -26,7 +28,7 @@ supervisor dipakai otomatis setelah 45 detik. Ganti bahasa kapan saja dengan tom
 | 8 | **Sampel berhasil direkam.** | Layar hijau. Selesai untuk roti ini. |
 | 9 | **Lanjutkan ke roti berikutnya.** | Ambil roti berikutnya dan ulangi dari langkah 5. |
 
-Jika Anda mendengar **Silakan coba lagi.** (layar merah), ulangi cubitan pada roti yang sama.
+Jika Anda mendengar **Silakan coba lagi.** (layar oranye) saat uji coba: berhenti segera dan panggil supervisor. Jangan kalibrasi ulang.
 Saat batch penuh: **Batch selesai!** Saat semua tugas hari ini beres: **Pekerjaan hari ini selesai.**
 
 ## 3. Tombol di layar
@@ -35,7 +37,7 @@ Saat batch penuh: **Batch selesai!** Saat semua tugas hari ini beres: **Pekerjaa
 | :--- | :--- |
 | **Batal** | Hapus sampel terakhir (jika salah roti / salah cubit). |
 | **Jeda / Lanjutkan** | Istirahat sebentar, lalu lanjut. |
-| **Kalibrasi ulang** | Ulangi kalibrasi (buka tangan dulu, lepaskan roti). |
+| **Kalibrasi ulang** | Jangan gunakan saat uji coba. Berhenti dan panggil supervisor. |
 | **Bahasa** | Ganti bahasa. |
 | **Tugas berikutnya** | Pindah ke tugas berikutnya jika supervisor meminta. |
 
@@ -49,9 +51,10 @@ Saat internet kembali, data dikirim otomatis dan Anda mendengar **Semua data ber
 
 | Masalah | Periksa |
 | :--- | :--- |
-| **Sarung tangan terlepas.** | Periksa kabel USB-C. Colokkan lagi. Aplikasi menghubungkan ulang sendiri. |
-| Kalibrasi tidak berhasil | Buka tangan, jangan menyentuh roti atau meja, lalu tekan **Kalibrasi ulang**. |
-| Sering **Silakan coba lagi.** | Cubit lebih pelan dan tahan sampai mendengar **Lepaskan roti.** |
+| **Lepaskan roti.** / terdeteksi tekanan | Buka tangan penuh dan taruh roti. Jika muncul saat kalibrasi atau uji coba sebelum shift, berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
+| **Sarung tangan terlepas.** | Uji coba: berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
+| Kalibrasi tidak berhasil | Berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
+| Sering **Silakan coba lagi.** | Saat uji coba: berhenti segera dan panggil supervisor. Jangan kalibrasi ulang. |
 | Tidak ada suara | Periksa volume komputer. Instruksi tetap tampil besar di layar. |
 | Layar kuning / pesan aneh | Hentikan dan tanya supervisor. |
 

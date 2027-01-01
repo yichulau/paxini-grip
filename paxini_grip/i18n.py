@@ -92,7 +92,7 @@ _EN: Dict[str, str] = {
         "A fingertip sensor is missing. Check the glove cables and please try again."
     ),
     "baseline_drift": (
-        "Sensor baseline has drifted. Open your hand with no bread and recalibrate."
+        "Sensor baseline has drifted. Stop immediately and call the supervisor. Do not recalibrate."
     ),
     "reconnecting_glove": "Glove disconnected. Reconnecting — please connect your glove.",
     "sampling_rate_warning": (
@@ -117,15 +117,22 @@ _EN: Dict[str, str] = {
     "hud_today": "Today's progress",
     "hud_sync": "Cloud sync",
     "hud_last_result": "Last result",
+    "hud_sensor_health": "Sensor health",
+    "hud_piece_progress": "Piece & touch",
+    "hud_collection_protocol": "Collection protocol",
     "hud_shortcuts": "Shortcuts",
     "hud_language": "Language",
     "value_none": "—",
     "task_progress": "{done} / {target} specimens",
+    "piece_touch_progress": "Piece {piece} · {age_h}h · Touch {touch}/{touches_target}",
     "today_progress": "{accepted} accepted · {rejected} rejected today",
     # ---- Status badges ----
     "status_glove_connected": "Connected",
     "status_glove_reconnecting": "Reconnecting",
     "status_glove_disconnected": "Disconnected",
+    "status_health_healthy": "Healthy",
+    "status_health_degraded": "Check sensors",
+    "status_health_fault": "Sensor fault",
     "status_cal_ready": "Ready",
     "status_cal_calibrating": "Calibrating",
     "status_cal_drift_warning": "Drift warning",
@@ -139,6 +146,27 @@ _EN: Dict[str, str] = {
     "status_batch_complete": "Batch complete",
     "alert_missing_finger": "Fingertip missing",
     "alert_baseline_drift": "Baseline drift",
+    "alert_dead_taxel": "Weak finger sensor — check glove",
+    "alert_stuck_baseline": "Sensor not at zero — stop immediately and call the supervisor. Do not recalibrate",
+    "pre_shift_sensor_blocked": "Sensor missing: {sensors}.",
+    "pre_shift_sensor_blocked_detail": "Recording blocked until all sensors respond ({sensors}). Check glove cables.",
+    "protocol_interleave_prompt": (
+        "Mix bread types and freshness within each calibration and batch — do not record only one class."
+    ),
+    "protocol_rotation_prompt": (
+        "Rotate gloves ({gloves}), operators, and bakeries across sessions."
+    ),
+    "single_class_interleave_warning": (
+        "Same class repeated ({count}x). Interleave a different bread type or freshness next."
+    ),
+    "piece_touch_limit_reached": "Piece limit reached ({limit}/{limit}). Switch piece.",
+    "piece_touch_limit_detail": (
+        "Piece {piece} reached {limit} touches this session. Scan the next bag ID to continue."
+    ),
+    "specimen_age_required": "Age required (AGE_H). Scan bag with AGE_H.",
+    "specimen_age_required_detail": (
+        "Cannot record {piece} without AGE_H for a stale or aged batch. Scan with AGE_H=24/48/72."
+    ),
     "alert_recalibration_refused_under_load": (
         "Recalibration refused: the glove is under pressure. Open your hand and release the bread first."
     ),
@@ -161,6 +189,7 @@ _EN: Dict[str, str] = {
     "quality_too_long": "The pinch was too long. Pinch, then release within a few seconds.",
     "quality_too_hard": "The pinch was too hard. Please pinch more gently.",
     "quality_one_finger": "Only one fingertip touched. Pinch with all fingertips.",
+    "quality_incomplete_release": "Release the bread fully before the next pinch.",
     "quality_sensor_fault": "Sensor problem during the sample. Check the glove cables.",
     "next_specimen": "Next: specimen {index} of {target}.",
     # ---- Undo / correction / supervisor confirmations ----
@@ -244,7 +273,7 @@ _ZH: Dict[str, str] = {
     "hand_moved_retry": "校准期间手部移动。请张开手并保持不动，然后重试。",
     "sensor_fault_check": "检测到传感器故障。请检查手套线缆，然后重试。",
     "missing_finger": "缺少一个指尖传感器。请检查手套线缆，然后重试。",
-    "baseline_drift": "传感器基线已漂移。请张开手（不要拿面包）并重新校准。",
+    "baseline_drift": "传感器基线已漂移。请立即停止并呼叫主管。不要重新校准。",
     "reconnecting_glove": "手套已断开。正在重新连接——请连接您的手套。",
     "sampling_rate_warning": "手套数据速率超出预期范围。请检查 USB 数据线。",
     "app_title": "Paxini Grip · 工人模式",
@@ -265,14 +294,21 @@ _ZH: Dict[str, str] = {
     "hud_today": "今日进度",
     "hud_sync": "云同步",
     "hud_last_result": "上次结果",
+    "hud_sensor_health": "传感器状态",
+    "hud_piece_progress": "样品与触碰",
+    "hud_collection_protocol": "采集规范",
     "hud_shortcuts": "快捷键",
     "hud_language": "语言",
     "value_none": "—",
     "task_progress": "{done} / {target} 个样品",
+    "piece_touch_progress": "第 {piece} 个 · {age_h}小时 · 第 {touch}/{touches_target} 次",
     "today_progress": "今日已接受 {accepted} 个 · 已拒绝 {rejected} 个",
     "status_glove_connected": "已连接",
     "status_glove_reconnecting": "正在重新连接",
     "status_glove_disconnected": "未连接",
+    "status_health_healthy": "正常",
+    "status_health_degraded": "请检查传感器",
+    "status_health_fault": "传感器故障",
     "status_cal_ready": "就绪",
     "status_cal_calibrating": "正在校准",
     "status_cal_drift_warning": "漂移警告",
@@ -286,6 +322,17 @@ _ZH: Dict[str, str] = {
     "status_batch_complete": "批次已完成",
     "alert_missing_finger": "缺少指尖",
     "alert_baseline_drift": "基线漂移",
+    "alert_dead_taxel": "指尖传感器偏弱——请检查手套",
+    "alert_stuck_baseline": "传感器未归零——请立即停止并呼叫主管。不要重新校准",
+    "pre_shift_sensor_blocked": "缺少传感器：{sensors}。",
+    "pre_shift_sensor_blocked_detail": "所有预期传感器响应前已阻止录制（{sensors}）。请检查手套线缆。",
+    "protocol_interleave_prompt": "每次校准和每个批次请穿插不同面包种类与新鲜度，不要整批只录同一类别。",
+    "protocol_rotation_prompt": "请在不同场次间轮换手套（{gloves}）、操作员和面包店。",
+    "single_class_interleave_warning": "同一类别已连续录制 {count} 次。请穿插其他面包种类或新鲜度。",
+    "piece_touch_limit_reached": "该样品已达 {limit}/{limit} 次上限，请更换样品。",
+    "piece_touch_limit_detail": "样品 {piece} 本场已达 {limit} 次触碰上限。请扫描下一个袋号继续。",
+    "specimen_age_required": "需要填写存放时长（AGE_H）。请带 AGE_H 重新扫描。",
+    "specimen_age_required_detail": "陈化或熟成批次必须提供 AGE_H 才能录制 {piece}。请使用 AGE_H=24/48/72 扫描。",
     "alert_recalibration_refused_under_load": "已拒绝重新校准：手套正在受压。请先张开手并松开面包。",
     "batch_none_selected": "尚未选择批次。",
     "batch_scan_prompt": "请扫描批次二维码或条形码以开始。",
@@ -304,6 +351,7 @@ _ZH: Dict[str, str] = {
     "quality_too_long": "捏的时间太长。请捏住后在几秒内松开。",
     "quality_too_hard": "捏得太用力了。请更轻一些。",
     "quality_one_finger": "只有一个指尖接触到。请用所有指尖捏住。",
+    "quality_incomplete_release": "请先完全松开面包，然后再捏。",
     "quality_sensor_fault": "采样时传感器出现问题。请检查手套线缆。",
     "next_specimen": "下一个：第 {index} 个样品，共 {target} 个。",
     "confirm_saved": "样本已确认。",
@@ -379,7 +427,7 @@ _MS: Dict[str, str] = {
         "Satu sensor hujung jari tidak dikesan. Periksa kabel sarung tangan dan sila cuba lagi."
     ),
     "baseline_drift": (
-        "Garis dasar sensor telah berubah. Buka tangan anda tanpa roti dan kalibrasi semula."
+        "Garis dasar sensor telah berubah. Berhenti serta-merta dan panggil penyelia. Jangan kalibrasi semula."
     ),
     "reconnecting_glove": (
         "Sarung tangan terputus. Menyambung semula — sila sambungkan sarung tangan anda."
@@ -405,14 +453,21 @@ _MS: Dict[str, str] = {
     "hud_today": "Kemajuan hari ini",
     "hud_sync": "Penyegerakan awan",
     "hud_last_result": "Keputusan terakhir",
+    "hud_sensor_health": "Kesihatan sensor",
+    "hud_piece_progress": "Kepingan & sentuhan",
+    "hud_collection_protocol": "Protokol kutipan",
     "hud_shortcuts": "Pintasan",
     "hud_language": "Bahasa",
     "value_none": "—",
     "task_progress": "{done} / {target} spesimen",
+    "piece_touch_progress": "Kepingan {piece} · {age_h}j · Sentuhan {touch}/{touches_target}",
     "today_progress": "{accepted} diterima · {rejected} ditolak hari ini",
     "status_glove_connected": "Disambungkan",
     "status_glove_reconnecting": "Menyambung semula",
     "status_glove_disconnected": "Tidak disambungkan",
+    "status_health_healthy": "Sihat",
+    "status_health_degraded": "Semak sensor",
+    "status_health_fault": "Sensor rosak",
     "status_cal_ready": "Sedia",
     "status_cal_calibrating": "Sedang dikalibrasi",
     "status_cal_drift_warning": "Amaran anjakan",
@@ -426,6 +481,27 @@ _MS: Dict[str, str] = {
     "status_batch_complete": "Kelompok selesai",
     "alert_missing_finger": "Hujung jari tiada",
     "alert_baseline_drift": "Anjakan garis dasar",
+    "alert_dead_taxel": "Sensor jari lemah — semak sarung tangan",
+    "alert_stuck_baseline": "Sensor tidak sifar — berhenti serta-merta dan panggil penyelia. Jangan kalibrasi semula",
+    "pre_shift_sensor_blocked": "Sensor tiada: {sensors}.",
+    "pre_shift_sensor_blocked_detail": "Rakaman disekat sehingga semua sensor bertindak balas ({sensors}). Periksa kabel sarung tangan.",
+    "protocol_interleave_prompt": (
+        "Selang-selikan jenis roti dan kesegaran dalam setiap kalibrasi dan kelompok — jangan rekod satu kelas sahaja."
+    ),
+    "protocol_rotation_prompt": (
+        "Gilirkan sarung tangan ({gloves}), pengendali dan kedai roti antara sesi."
+    ),
+    "single_class_interleave_warning": (
+        "Kelas sama berulang ({count}x). Selang-selikan jenis roti atau kesegaran lain."
+    ),
+    "piece_touch_limit_reached": "Had kepingan dicapai ({limit}/{limit}). Tukar kepingan.",
+    "piece_touch_limit_detail": (
+        "Kepingan {piece} telah mencapai had {limit} sentuhan sesi ini. Imbas ID beg seterusnya."
+    ),
+    "specimen_age_required": "Umur diperlukan (AGE_H). Imbas beg dengan AGE_H.",
+    "specimen_age_required_detail": (
+        "Tidak boleh merekod {piece} tanpa AGE_H untuk kelompok basi/berumur. Imbas dengan AGE_H=24/48/72."
+    ),
     "alert_recalibration_refused_under_load": (
         "Kalibrasi semula ditolak: sarung tangan sedang ditekan. Buka tangan dan lepaskan roti dahulu."
     ),
@@ -446,6 +522,7 @@ _MS: Dict[str, str] = {
     "quality_too_long": "Picitan terlalu lama. Picit, kemudian lepaskan dalam beberapa saat.",
     "quality_too_hard": "Picitan terlalu kuat. Sila picit dengan lebih perlahan.",
     "quality_one_finger": "Hanya satu hujung jari menyentuh. Picit dengan semua hujung jari.",
+    "quality_incomplete_release": "Lepaskan roti sepenuhnya sebelum picitan seterusnya.",
     "quality_sensor_fault": "Masalah sensor semasa sampel. Periksa kabel sarung tangan.",
     "next_specimen": "Seterusnya: spesimen {index} daripada {target}.",
     "confirm_saved": "Sampel disahkan.",
@@ -531,7 +608,7 @@ _ID: Dict[str, str] = {
         "Satu sensor ujung jari tidak terbaca. Periksa kabel sarung tangan, lalu coba lagi."
     ),
     "baseline_drift": (
-        "Sensor perlu diatur ulang. Buka tangan tanpa roti, lalu kalibrasi ulang."
+        "Garis dasar sensor bergeser. Berhenti segera dan panggil supervisor. Jangan kalibrasi ulang."
     ),
     "reconnecting_glove": "Sarung tangan terlepas. Silakan hubungkan sarung tangan.",
     "sampling_rate_warning": "Data sarung tangan tidak lancar. Periksa kabel data USB.",
@@ -554,15 +631,22 @@ _ID: Dict[str, str] = {
     "hud_today": "Hasil hari ini",
     "hud_sync": "Kirim data",
     "hud_last_result": "Hasil terakhir",
+    "hud_sensor_health": "Kondisi sensor",
+    "hud_piece_progress": "Roti & sentuhan",
+    "hud_collection_protocol": "Aturan pengumpulan",
     "hud_shortcuts": "Tombol pintas",
     "hud_language": "Bahasa",
     "value_none": "—",
     "task_progress": "{done} / {target} sampel",
+    "piece_touch_progress": "Roti {piece} · {age_h} jam · Sentuhan {touch}/{touches_target}",
     "today_progress": "Hari ini: {accepted} diterima · {rejected} ditolak",
     # ---- Status badges ----
     "status_glove_connected": "Terhubung",
     "status_glove_reconnecting": "Menghubungkan ulang",
     "status_glove_disconnected": "Tidak terhubung",
+    "status_health_healthy": "Baik",
+    "status_health_degraded": "Periksa sensor",
+    "status_health_fault": "Sensor bermasalah",
     "status_cal_ready": "Siap",
     "status_cal_calibrating": "Sedang kalibrasi",
     "status_cal_drift_warning": "Peringatan: sensor bergeser",
@@ -576,6 +660,27 @@ _ID: Dict[str, str] = {
     "status_batch_complete": "Batch selesai",
     "alert_missing_finger": "Ujung jari tidak terbaca",
     "alert_baseline_drift": "Sensor bergeser",
+    "alert_dead_taxel": "Sensor jari melemah — periksa sarung tangan",
+    "alert_stuck_baseline": "Sensor tidak nol — berhenti segera dan panggil supervisor. Jangan kalibrasi ulang",
+    "pre_shift_sensor_blocked": "Sensor tidak terbaca: {sensors}.",
+    "pre_shift_sensor_blocked_detail": "Rekaman diblokir sampai semua sensor merespons ({sensors}). Periksa kabel sarung tangan.",
+    "protocol_interleave_prompt": (
+        "Campur jenis roti dan tingkat kesegaran di tiap kalibrasi serta sesi — jangan satu jenis saja."
+    ),
+    "protocol_rotation_prompt": (
+        "Gilir sarung tangan ({gloves}), operator, dan toko roti di tiap sesi."
+    ),
+    "single_class_interleave_warning": (
+        "Kelas sama berulang ({count}x). Campur jenis roti atau kesegaran lain sekarang."
+    ),
+    "piece_touch_limit_reached": "Batas {limit}/{limit} tercapai. Ganti roti.",
+    "piece_touch_limit_detail": (
+        "Potongan {piece} sudah {limit} sentuhan di sesi ini. Pindai ID bungkus lain untuk lanjut."
+    ),
+    "specimen_age_required": "Umur wajib diisi (AGE_H). Pindai ulang.",
+    "specimen_age_required_detail": (
+        "Tidak bisa merekam {piece} tanpa AGE_H untuk batch basi/berumur. Pindai dengan AGE_H=24/48/72."
+    ),
     "alert_recalibration_refused_under_load": (
         "Kalibrasi ulang belum bisa: sarung tangan tertekan. Buka tangan, lepaskan roti dulu."
     ),
@@ -598,6 +703,7 @@ _ID: Dict[str, str] = {
     "quality_too_long": "Cubitan terlalu lama. Cubit, lalu lepaskan dalam beberapa detik.",
     "quality_too_hard": "Cubitan terlalu keras. Cubit lebih lembut.",
     "quality_one_finger": "Hanya satu ujung jari yang menyentuh. Cubit dengan semua ujung jari.",
+    "quality_incomplete_release": "Lepaskan roti sepenuhnya, lalu coba lagi.",
     "quality_sensor_fault": "Sensor bermasalah saat merekam. Periksa kabel sarung tangan.",
     "next_specimen": "Berikutnya: sampel {index} dari {target}.",
     # ---- Undo / correction / supervisor confirmations ----

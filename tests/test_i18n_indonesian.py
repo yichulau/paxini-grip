@@ -50,7 +50,8 @@ KW = {
     "target": 50, "done": 49, "batch_id": "B20261225-01", "product": "Baguette", "index": 49,
     "specimen_id": "B20261225-01-S0049", "language": "Bahasa Indonesia", "task_id": "T-2026-12-26-01",
     "count": 128, "accepted": 120, "rejected": 8, "supervisor_id": "SPV-01", "label": "Terverifikasi: segar",
-    "confidence": 91,
+    "confidence": 91, "piece": "P0007", "age_h": "24", "touch": 2, "touches_target": 3,
+    "sensors": "Index-Tip", "gloves": "glove_win_01, glove_win_02, glove_win_03", "limit": 3,
 }
 
 # Bahasa Malaysia false friends that must NEVER appear in Indonesian worker strings.

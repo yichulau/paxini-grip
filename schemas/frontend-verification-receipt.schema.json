@@ -1,0 +1,332 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aevo.internal/schemas/frontend-verification-receipt.schema.json",
+  "title": "Aevo Frontend Verification Receipt",
+  "description": "Commit-bound, machine-readable frontend verification receipt recording structured frontend evidence, responsive viewport coverage, interactive state coverage, structured visual review findings, missing evidence disclosure, and all 7 mandatory frontend status gates.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "candidate_sha",
+    "components_affected",
+    "interactive_states_exercised",
+    "viewport_coverage",
+    "outstanding_findings",
+    "missing_evidence",
+    "gates"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "SemVer version of the frontend verification receipt schema (currently 1.0.0)."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$"
+    },
+    "candidate_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Exact 40-character lowercase git commit SHA evaluated. Must equal parent verification receipt candidate_sha and PR head_sha."
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "design_contract_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "design_contract_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional changed file paths used for deterministic frontend applicability and NOT_APPLICABLE auditing."
+    },
+    "components_affected": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "interactive_states_exercised": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      }
+    },
+    "viewport_coverage": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/viewport_coverage_entry" }
+    },
+    "outstanding_findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/visual_finding" }
+    },
+    "missing_evidence": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      }
+    },
+    "gates": {
+      "$ref": "#/$defs/frontend_gates"
+    }
+  },
+  "$defs": {
+    "evidence_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "viewport_coverage_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "status"],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "mobile",
+            "tablet",
+            "desktop",
+            "short_height",
+            "breakpoint_boundary",
+            "stress",
+            "other"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAIL", "INCOMPLETE"]
+        }
+      }
+    },
+    "visual_finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "screenshot",
+        "affected_element",
+        "description",
+        "severity",
+        "expected_behaviour",
+        "recommended_repair"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "screenshot": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path or artifact reference to the rendered screenshot exhibiting the defect."
+        },
+        "affected_element": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["critical", "high", "medium", "low"]
+        },
+        "expected_behaviour": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recommended_repair": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gate": {
+          "type": "string",
+          "enum": [
+            "design_system",
+            "geometry",
+            "responsive",
+            "visual_regression",
+            "interactive_states",
+            "accessibility",
+            "independent_visual_review"
+          ]
+        },
+        "blocking": {
+          "type": "boolean"
+        }
+      }
+    },
+    "frontend_gate_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAIL", "INCOMPLETE", "NOT_APPLICABLE"]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidence_item" }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": { "enum": ["INCOMPLETE", "NOT_APPLICABLE"] }
+            },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["reason"]
+          }
+        }
+      ]
+    },
+    "independent_visual_review_gate_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAIL", "INCOMPLETE", "NOT_APPLICABLE"]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/evidence_item" }
+        },
+        "reviewer_actor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "author_actor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review_mode": {
+          "type": "string",
+          "enum": ["visual_screenshots", "visual_and_code", "code_only"]
+        },
+        "reviewed_screenshots": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": { "enum": ["INCOMPLETE", "NOT_APPLICABLE"] }
+            },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["reason"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": { "const": "PASS" }
+            },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["reviewer_actor", "author_actor", "review_mode", "reviewed_screenshots"],
+            "properties": {
+              "review_mode": {
+                "enum": ["visual_screenshots", "visual_and_code"]
+              },
+              "reviewed_screenshots": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "frontend_gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "design_system",
+        "geometry",
+        "responsive",
+        "visual_regression",
+        "interactive_states",
+        "accessibility",
+        "independent_visual_review"
+      ],
+      "properties": {
+        "design_system": { "$ref": "#/$defs/frontend_gate_result" },
+        "geometry": { "$ref": "#/$defs/frontend_gate_result" },
+        "responsive": { "$ref": "#/$defs/frontend_gate_result" },
+        "visual_regression": { "$ref": "#/$defs/frontend_gate_result" },
+        "interactive_states": { "$ref": "#/$defs/frontend_gate_result" },
+        "accessibility": { "$ref": "#/$defs/frontend_gate_result" },
+        "independent_visual_review": { "$ref": "#/$defs/independent_visual_review_gate_result" }
+      }
+    }
+  }
+}
