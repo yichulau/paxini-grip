@@ -26,6 +26,7 @@ ExecStart=/usr/bin/flock -n /tmp/paxini-colab-pipeline.lock \
   --oauth-path /home/ubuntu/.paxini/colab_oauth.json \
   --state-path /home/ubuntu/.paxini/colab_pipeline_state.json \
   --runs-dir /home/ubuntu/.paxini/colab_runs \
+  --worker-compatibility-confirmation /home/ubuntu/.paxini/worker_compatibility_confirmation.json \
   --min-new-zips 3
 
 StandardOutput=journal
