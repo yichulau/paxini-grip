@@ -77,6 +77,10 @@ from .challenge_runner import (
     BreadPlausibilityEnvelope,
     evaluate_bread_abstention,
 )
+from .episode_qc import (
+    compute_active_contact_tactile_sha256,
+    compute_raw_tactile_sha256,
+)
 from .features import count_drops
 from .model_registry import get_git_commit_sha
 from .negative_collection import (
@@ -779,10 +783,16 @@ def select_eligible_train_episodes(
             excluded_dev_val += 1
             continue
         if any(tok in ELIGIBLE_TRAIN_SPLIT_TOKENS for tok in tokens):
+            hashes_verified = bool(rec.get("_hashes_verified_from_content", False))
+            verified_raw = str(rec.get("_computed_raw_tactile_sha256") or "").strip().lower() if hashes_verified else None
+            verified_act = str(rec.get("_computed_active_contact_tactile_sha256") or "").strip().lower() if hashes_verified else None
             compat_ok, _ = evaluate_prospective_worker_compatibility(
                 rec,
+                raw_tactile_sha256=verified_raw,
+                active_contact_tactile_sha256=verified_act,
                 trust_legacy_historical=False,
                 allow_staging_synthetic_fixture=bool(allow_staging_synthetic_fixture),
+                hashes_verified_from_content=hashes_verified,
                 confirmation=worker_compatibility,
             )
             if not compat_ok:
@@ -1857,6 +1867,11 @@ def _load_npz_into_record(
     out["tensors"] = ep
     out["mechanical_features"] = mech
     out["finger_count"] = int(wr.shape[1]) if wr.ndim == 3 else len(ep.finger_names)
+    computed_raw = compute_raw_tactile_sha256(tax, wr).lower()
+    computed_act = compute_active_contact_tactile_sha256(tax, wr).lower()
+    out["_computed_raw_tactile_sha256"] = computed_raw
+    out["_computed_active_contact_tactile_sha256"] = computed_act
+    out["_hashes_verified_from_content"] = True
     if not out.get("raw_tactile_sha256"):
         out["raw_tactile_sha256"] = file_sha or _sha256_file(resolved_p)
     out["resolved_npz_path"] = str(resolved_p)
@@ -1917,6 +1932,11 @@ def _load_npz_from_zip_into_record(
     out["tensors"] = ep
     out["mechanical_features"] = mech
     out["finger_count"] = int(wr.shape[1]) if wr.ndim == 3 else len(ep.finger_names)
+    computed_raw = compute_raw_tactile_sha256(tax, wr).lower()
+    computed_act = compute_active_contact_tactile_sha256(tax, wr).lower()
+    out["_computed_raw_tactile_sha256"] = computed_raw
+    out["_computed_active_contact_tactile_sha256"] = computed_act
+    out["_hashes_verified_from_content"] = True
     if not out.get("raw_tactile_sha256"):
         out["raw_tactile_sha256"] = member_sha
     out["resolved_npz_path"] = f"{resolved_zip}::{norm_member}"
@@ -2142,6 +2162,10 @@ def load_prospective_manifest(
         if not isinstance(rec, Mapping):
             continue
         item = dict(rec)
+        # Strip any internal content-hash verification markers so JSON cannot self-attest them
+        item.pop("_computed_raw_tactile_sha256", None)
+        item.pop("_computed_active_contact_tactile_sha256", None)
+        item.pop("_hashes_verified_from_content", None)
         item["label"] = _normalize_episode_label(item)
         normalized_raw.append(item)
         if _check_record_holdout_violation(item) is not None:

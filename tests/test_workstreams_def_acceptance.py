@@ -10,7 +10,6 @@ Verification Levels:
 """
 from __future__ import annotations
 
-import functools
 import json
 import os
 from pathlib import Path
@@ -25,7 +24,11 @@ from paxini_grip.blind_classifier import (
     OnlineRecursiveAdapter,
     TacNet91Hz,
     extract_episode_tensors,
-    merge_and_export_colab_bundle as _merge_and_export_colab_bundle,
+    merge_and_export_colab_bundle,
+)
+from paxini_grip.worker_compatibility import (
+    WORKER_COMPATIBILITY_CONFIRMATION_SCHEMA,
+    WorkerCompatibilityConfirmation,
 )
 from paxini_grip.dataset_recorder import (
     VisuoTactileDatasetRecorder,
@@ -95,25 +98,7 @@ from paxini_grip.validation import (
     compute_comprehensive_metrics,
     evaluate_promotion_gate,
 )
-from paxini_grip.worker_compatibility import (
-    WORKER_COMPATIBILITY_CONFIRMATION_SCHEMA,
-    WorkerCompatibilityConfirmation,
-)
-from scripts.continuous_train import TrainingRunLock, run_continuous_training as _run_continuous_training
-
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_workstreams_def_acceptance",
-    allow_all_in_scope=True,
-)
-merge_and_export_colab_bundle = functools.partial(
-    _merge_and_export_colab_bundle, worker_compatibility=_TEST_WORKER_COMPAT
-)
-run_continuous_training = functools.partial(
-    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
-)
+from scripts.continuous_train import TrainingRunLock, run_continuous_training
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FINGERS_4 = ("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip")
@@ -507,7 +492,18 @@ class TestEpisodeCollectionAndAutomatedQC:
         )
         assert m_good["data_quality_status"]["status"] == QC_STATUS_REJECTED  # caught dup!
         assert m_good2["data_quality_status"]["status"] == QC_STATUS_GOLD
-        summary = merge_and_export_colab_bundle([tmp_path / "quarantine_ds"], tmp_path / "merged.zip")
+        compat_good = WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="qa_test_workstreams",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_never_silently_discards",
+            allowed_specimen_ids=frozenset({"bun_good_2"}),
+        )
+        summary = merge_and_export_colab_bundle(
+            [tmp_path / "quarantine_ds"],
+            tmp_path / "merged.zip",
+            worker_compatibility=compat_good,
+        )
         assert summary["total_episodes"] == 1
         assert summary["skipped_unverified"] == 3
 
@@ -1034,6 +1030,13 @@ class TestAcceptanceE_FailureRecovery:
             touches_per_specimen=2,
             seed_base=88,
         )
+        compat_tiny = WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="qa_test_workstreams",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_training_lock_tiny_shift",
+            allowed_specimen_ids=frozenset({"bun_tiny_1", "bag_tiny_1"}),
+        )
         res = run_continuous_training(
             prod_model_path=tmp_path / "models" / "paper_bag_tacnet.npz",
             state_dir=tmp_path / "state",
@@ -1045,6 +1048,7 @@ class TestAcceptanceE_FailureRecovery:
             min_eval_episodes=10,
             min_eval_specimens=4,
             prefer_torch=False,
+            worker_compatibility=compat_tiny,
         )
         assert res["promoted"] is False
         assert res["decision_code"] == "HELD_INSUFFICIENT_DATA"
@@ -1102,6 +1106,18 @@ class TestAcceptanceE_FailureRecovery:
 
         # Central continuous trainer pulls from private dataset repo, trains, validates, registers 13 fields & publishes
         central_model = tmp_path / "central" / "paper_bag_tacnet.npz"
+        compat_e2e = WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="qa_test_workstreams",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_e2e_worker_sync_central_train",
+            allowed_specimen_ids=frozenset(
+                {
+                    "e2e_bun_1", "e2e_bun_2", "e2e_bun_3", "e2e_bun_4",
+                    "e2e_bag_1", "e2e_bag_2", "e2e_bag_3", "e2e_bag_4",
+                }
+            ),
+        )
         train_res = run_continuous_training(
             prod_model_path=central_model,
             state_dir=tmp_path / "central_state",
@@ -1115,6 +1131,7 @@ class TestAcceptanceE_FailureRecovery:
             model_repo=model_repo,
             dataset_repo=ds_repo,
             api_client=staging,
+            worker_compatibility=compat_e2e,
         )
         assert train_res["promoted"] is True
         assert train_res["publish_info"]["published"] is True
@@ -1350,6 +1367,19 @@ class TestReviewFindingsRegressions:
             ],
             seed_base=50,
         )
+        compat_f56 = WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="qa_test_workstreams",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_finding_5_and_6_specimens",
+            allowed_specimen_ids=frozenset(
+                {
+                    "ss_bun_1", "ss_bun_2", "ss_bag_1", "ss_bag_2",
+                    "al_bun_1", "al_bun_2", "al_bun_3", "al_bun_4",
+                    "al_bag_1", "al_bag_2", "al_bag_3", "al_bag_4",
+                }
+            ),
+        )
         res_empty_bench = run_continuous_training(
             prod_model_path=tmp_path / "m_empty" / "paper_bag_tacnet.npz",
             state_dir=tmp_path / "st_empty",
@@ -1360,6 +1390,7 @@ class TestReviewFindingsRegressions:
             report_md_path=tmp_path / "m_empty" / "REPORT.md",
             enforce_group_dimensions=("physical_specimen_id", "site_id"),
             prefer_torch=False,
+            worker_compatibility=compat_f56,
         )
         assert res_empty_bench["promoted"] is False
         assert res_empty_bench["decision_code"] == "HELD_INSUFFICIENT_DATA"
@@ -1389,6 +1420,7 @@ class TestReviewFindingsRegressions:
             evolution_log_path=tmp_path / "m_al" / "evo.json",
             report_md_path=tmp_path / "m_al" / "REPORT.md",
             prefer_torch=False,
+            worker_compatibility=compat_f56,
         )
         assert r1["promoted"] is True
         assert r1["matrix_report"]["audit"]["specimen_leakage_count"] == 0
@@ -1421,6 +1453,7 @@ class TestReviewFindingsRegressions:
             evolution_log_path=tmp_path / "m_al" / "evo.json",
             report_md_path=tmp_path / "m_al" / "REPORT.md",
             prefer_torch=False,
+            worker_compatibility=compat_f56,
         )
         assert r2["promoted"] is True
         pb_after = json.loads((state_d / "protected_benchmark_split.json").read_text(encoding="utf-8"))
@@ -1495,16 +1528,16 @@ class TestReviewFindingsRegressions:
             ],
             seed_base=77,
         )
-        compat_p = tmp_path / "compat_cli_test.json"
-        compat_p.write_text(
+        compat_cli_path = tmp_path / "compat_cli.json"
+        compat_cli_path.write_text(
             json.dumps(
                 {
                     "schema": WORKER_COMPATIBILITY_CONFIRMATION_SCHEMA,
                     "confirmed": True,
-                    "confirmed_by": "unit_test_reviewer",
+                    "confirmed_by": "qa_test_workstreams",
                     "confirmed_at_utc": "2027-01-01T00:00:00+00:00",
-                    "verification_evidence": "unit_test_cli_empty_benchmark",
-                    "allow_all_in_scope": True,
+                    "verification_evidence": "test_cli_empty_benchmark",
+                    "allowed_specimen_ids": ["cs_bun_1", "cs_bun_2", "cs_bag_1", "cs_bag_2"],
                 }
             ),
             encoding="utf-8",
@@ -1518,7 +1551,7 @@ class TestReviewFindingsRegressions:
             "--evolution-log", str(tmp_path / "m_cli" / "evo.json"),
             "--report-md", str(tmp_path / "m_cli" / "REPORT.md"),
             "--enforce-group-dimensions", "physical_specimen_id,site_id",
-            "--worker-compatibility-confirmation", str(compat_p),
+            "--worker-compatibility-confirmation", str(compat_cli_path),
         ])
         assert rc == 0
         out = capsys.readouterr().out

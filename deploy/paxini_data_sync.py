@@ -133,6 +133,7 @@ _HEAVY_UNUSED_META_KEYS = ("calibrated_wrench_n",)
 _SLIM_META_SCALAR_KEYS: Tuple[str, ...] = (
     "schema",
     "schema_version",
+    "collection_quality_schema_version",
     "recorded_at_utc",
     "episode_id",
     "original_recording_id",
@@ -140,6 +141,10 @@ _SLIM_META_SCALAR_KEYS: Tuple[str, ...] = (
     "specimen_id",
     "sample_id",
     "source_specimen_id",
+    "batch_id",
+    "production_batch_id",
+    "session_id",
+    "shift_id",
     "raw_tactile_sha256",
     "content_sha256",
     "active_contact_tactile_sha256",

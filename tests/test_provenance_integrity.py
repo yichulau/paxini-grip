@@ -23,7 +23,6 @@ Covers:
 """
 from __future__ import annotations
 
-import functools
 import json
 from pathlib import Path
 import zipfile
@@ -32,9 +31,7 @@ import numpy as np
 import pytest
 
 from paxini_grip.batch_collection import BatchCollectionSession
-from paxini_grip.blind_classifier import (
-    merge_and_export_colab_bundle as _merge_and_export_colab_bundle,
-)
+from paxini_grip.blind_classifier import merge_and_export_colab_bundle
 from paxini_grip.cli import build_parser as build_cli_parser
 from paxini_grip.dataset_recorder import (
     VisuoTactileDatasetRecorder,
@@ -64,21 +61,7 @@ from paxini_grip.worker_mode import (
 )
 from scripts.continuous_train import (
     build_parser as build_ct_parser,
-    run_continuous_training as _run_continuous_training,
-)
-
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_provenance_integrity",
-    allow_all_in_scope=True,
-)
-merge_and_export_colab_bundle = functools.partial(
-    _merge_and_export_colab_bundle, worker_compatibility=_TEST_WORKER_COMPAT
-)
-run_continuous_training = functools.partial(
-    _run_continuous_training, worker_compatibility=_TEST_WORKER_COMPAT
+    run_continuous_training,
 )
 
 FINGERS_2 = ("Ring-Tip", "Little-Tip")
@@ -263,6 +246,15 @@ def test_raw_tactile_sha256_invariance_and_zero_specimen_inflation(tmp_path: Pat
         benchmark_split_path=split_json,
         test_fraction=0.33,
         seed=42,
+        worker_compatibility=WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="unit_test_reviewer",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_raw_tactile_sha256_invariance",
+            allowed_specimen_ids=frozenset(
+                {s for _, s, _, _ in base_specs} | {f"B20261225-01-S{i:04d}" for i in range(1, 7)}
+            ),
+        ),
     )
 
     # Zero episode inflation, zero specimen inflation!
@@ -395,7 +387,14 @@ def test_non_physical_and_missing_shift_provenance_hard_blocked_by_default(tmp_p
 
     # Production default (allow_non_physical_provenance=False): ONLY the 2 original_physical episodes enter!
     prod_zip = tmp_path / "prod_merged.zip"
-    prod_summary = merge_and_export_colab_bundle(all_dirs, prod_zip)
+    compat_nonphys = WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="unit_test_reviewer",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence="test_non_physical_blocked",
+        allowed_specimen_ids=frozenset({"PHYS_1", "PHYS_2", "REP_1", "SYN_1", "DER_1", "AUG_1", "MISS_1"}),
+    )
+    prod_summary = merge_and_export_colab_bundle(all_dirs, prod_zip, worker_compatibility=compat_nonphys)
     assert prod_summary["total_episodes"] == 2
     assert prod_summary["unique_physical_specimens"] == 2
     assert prod_summary["skipped_non_physical"] == 5
@@ -412,6 +411,7 @@ def test_non_physical_and_missing_shift_provenance_hard_blocked_by_default(tmp_p
         all_dirs,
         staging_zip,
         allow_non_physical_provenance=True,
+        worker_compatibility=compat_nonphys,
     )
     assert staging_summary["total_episodes"] == 7
     assert staging_summary["skipped_non_physical"] == 0
@@ -559,7 +559,17 @@ def test_corrected_label_preserves_original_physical_provenance_hash_and_specime
         zf.extractall(pre_unpacked)
 
     merged_zip = tmp_path / "merged_corrected.zip"
-    summary = merge_and_export_colab_bundle([pre_unpacked, ds_dir], merged_zip)
+    summary = merge_and_export_colab_bundle(
+        [pre_unpacked, ds_dir],
+        merged_zip,
+        worker_compatibility=WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="unit_test_reviewer",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_corrected_label_preserves_provenance",
+            allowed_specimen_ids=frozenset({"SPEC_CORR_01", "SPEC_CORR_02"}),
+        ),
+    )
     assert summary["total_episodes"] == 2
     assert summary["unique_physical_specimens"] == 2
     assert summary["skipped_duplicates"] == 2
@@ -661,7 +671,19 @@ def test_worker_mode_replay_stamps_recorded_replay_and_blocks_specimen_inflation
     ]
     _write_physical_dataset(seed_raw_dir, base_specs)
     seed_zip = tmp_path / "seed_bundle.zip"
-    merge_and_export_colab_bundle([seed_raw_dir], seed_zip, test_fraction=0.25, seed=42)
+    merge_and_export_colab_bundle(
+        [seed_raw_dir],
+        seed_zip,
+        test_fraction=0.25,
+        seed=42,
+        worker_compatibility=WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="unit_test_reviewer",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_replay_seed_bundle",
+            allowed_specimen_ids=frozenset(s for _, s, _, _ in base_specs),
+        ),
+    )
 
     # 2. Replay 4 base episodes through Worker Mode (both via replay_mode=True and frame.is_replay=True)
     replay_shift_dir = tmp_path / "replay_shift"
@@ -1142,7 +1164,17 @@ def test_finding4_replay_undo_or_correction_cannot_hijack_original_physical_epis
 
     # Merge physical shift + replay shift -> BOTH original_physical episodes MUST survive completely intact!
     merged_zip = tmp_path / "merged_no_hijack.zip"
-    summary = merge_and_export_colab_bundle([phys_dir, replay_dir], merged_zip)
+    summary = merge_and_export_colab_bundle(
+        [phys_dir, replay_dir],
+        merged_zip,
+        worker_compatibility=WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="unit_test_reviewer",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_finding4_replay_no_hijack",
+            allowed_specimen_ids=frozenset({"PHYS_PROTECTED_01", "PHYS_PROTECTED_02"}),
+        ),
+    )
     assert summary["total_episodes"] == 2
     assert summary["unique_physical_specimens"] == 2
     with zipfile.ZipFile(merged_zip, "r") as zf:
@@ -1247,7 +1279,19 @@ def test_nit6_merge_groups_split_by_physical_specimen_id_when_sample_id_differs(
             },
         )
     out_zip = tmp_path / "nit6_merged.zip"
-    summary = merge_and_export_colab_bundle([tmp_path / "ds_nit6"], out_zip, test_fraction=0.33, seed=42)
+    summary = merge_and_export_colab_bundle(
+        [tmp_path / "ds_nit6"],
+        out_zip,
+        test_fraction=0.33,
+        seed=42,
+        worker_compatibility=WorkerCompatibilityConfirmation(
+            confirmed=True,
+            confirmed_by="unit_test_reviewer",
+            confirmed_at_utc="2027-01-01T00:00:00+00:00",
+            verification_evidence="test_nit6_merge_groups",
+            allowed_specimen_ids=frozenset({"PHYS_SHARED_1", "PHYS_SHARED_2", "PHYS_SHARED_3"}),
+        ),
+    )
     assert summary["total_episodes"] == 4
     assert summary["unique_physical_specimens"] == 3
     with zipfile.ZipFile(out_zip, "r") as zf:

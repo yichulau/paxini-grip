@@ -356,8 +356,11 @@ def test_default_batch_tasks_matches_canonical_six_class_vocabulary():
 
 
 def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path: Path):
+    import io as _io
     import zipfile
 
+    from paxini_grip.episode_qc import compute_raw_tactile_sha256
+    from scripts.clp_staging_fixture import synthesize_tactile_episode
     from scripts.clp_studio_worker import build_local_working_manifest_from_archives
 
     shifts_dir = tmp_path / "shifts"
@@ -369,6 +372,8 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
         (
             "ep_none",
             "toko_u-B01-L01-P0001",
+            "croissant|verified_stale",
+            8801,
             {
                 "episode_id": "ep_none",
                 "physical_specimen_id": "toko_u-B01-L01-P0001",
@@ -379,7 +384,6 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
                 "storage_duration_hours": None,
                 "storage_age_known": False,
                 "storage_age_status": "unknown",
-                "raw_tactile_sha256": "a" * 64,
                 "pinch_index": 1,
             },
             None,
@@ -387,13 +391,14 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
         (
             "ep_omitted",
             "toko_u-B01-L01-P0002",
+            "soft_bun|verified_fresh",
+            8802,
             {
                 "episode_id": "ep_omitted",
                 "physical_specimen_id": "toko_u-B01-L01-P0002",
                 "product_identity": "soft_bun",
                 "verified_condition": "verified_fresh",
                 "label_source": "preassigned_task_schedule",
-                "raw_tactile_sha256": "b" * 64,
                 "pinch_index": 1,
             },
             None,
@@ -401,6 +406,8 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
         (
             "ep_zero_known",
             "toko_u-B01-L01-P0003",
+            "white_sandwich_bread|verified_fresh",
+            8803,
             {
                 "episode_id": "ep_zero_known",
                 "physical_specimen_id": "toko_u-B01-L01-P0003",
@@ -409,7 +416,6 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
                 "label_source": "preassigned_task_schedule",
                 "age_hours": 0.0,
                 "storage_age_known": True,
-                "raw_tactile_sha256": "c" * 64,
                 "pinch_index": 1,
             },
             0.0,
@@ -417,6 +423,8 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
         (
             "ep_known_24h",
             "toko_u-B01-L01-P0004",
+            "croissant|verified_stale",
+            8804,
             {
                 "episode_id": "ep_known_24h",
                 "physical_specimen_id": "toko_u-B01-L01-P0004",
@@ -424,7 +432,6 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
                 "verified_condition": "verified_stale",
                 "label_source": "preassigned_task_schedule",
                 "storage_duration_hours": 24.0,
-                "raw_tactile_sha256": "d" * 64,
                 "pinch_index": 1,
             },
             24.0,
@@ -432,9 +439,14 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
     ]
 
     with zipfile.ZipFile(zp, "w") as zf:
-        for ep_id, _sid, meta, _exp in cases:
-            zf.writestr(f"episodes/{ep_id}_meta.json", json.dumps(meta))
-            zf.writestr(f"episodes/{ep_id}.npz", b"")
+        for ep_id, _sid, cls_key, seed, meta, _exp in cases:
+            ts, tax, wr, met = synthesize_tactile_episode(class_key=cls_key, seed=seed)
+            buf = _io.BytesIO()
+            np.savez_compressed(buf, timestamps_s=ts, tactile_taxels=tax, resultant_wrench=wr, contact_metrics=met)
+            ep_meta = dict(meta)
+            ep_meta["raw_tactile_sha256"] = compute_raw_tactile_sha256(tax, wr).lower()
+            zf.writestr(f"episodes/{ep_id}_meta.json", json.dumps(ep_meta))
+            zf.writestr(f"episodes/{ep_id}.npz", buf.getvalue())
 
     out_manifest = tmp_path / "work_manifest.json"
     job_doc = {
@@ -442,7 +454,7 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
         "hf_revision": "rev_test",
         "staging": True,
         "prospective_archives": [rel_arch],
-        "train_specimen_ids": [sid for _, sid, _, _ in cases],
+        "train_specimen_ids": [sid for _, sid, _, _, _, _ in cases],
         "dev_val_specimen_ids": [],
     }
 
@@ -471,8 +483,8 @@ def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path
 
     doc = json.loads(out_manifest.read_text(encoding="utf-8"))
     by_ep = {row["episode_id"]: row for row in doc["admitted_episodes"]}
-    assert set(by_ep.keys()) == {ep_id for ep_id, _, _, _ in cases}
-    for ep_id, _sid, _meta, exp_age in cases:
+    assert set(by_ep.keys()) == {ep_id for ep_id, _, _, _, _, _ in cases}
+    for ep_id, _sid, _cls, _seed, _meta, exp_age in cases:
         assert by_ep[ep_id]["age_hours"] == exp_age
         assert by_ep[ep_id]["storage_duration_hours"] == exp_age
 
@@ -508,6 +520,17 @@ def test_unverified_trust_tier_without_exclusion_flag_remains_ineligible_across_
         "data_quality_status": {"status": "GOLD", "reason_codes": [], "training_eligible": True},
         # Deliberately omit excluded_from_training!
     }
+    # 1. Unwrapped (zero confirmation): UNVERIFIED record MUST strip labels & stay ineligible
+    upgraded_unwrapped = upgrade_legacy_record(raw_unverified)
+    assert upgraded_unwrapped["trust_tier"] == "UNVERIFIED"
+    assert upgraded_unwrapped["product_identity"] is None
+    assert upgraded_unwrapped["freshness"] is None
+    assert upgraded_unwrapped["label_source"] == "unlabelled"
+    for task_name, entry in upgraded_unwrapped["training_eligibility_by_task"].items():
+        assert entry["eligible"] is False
+        assert "trust_tier:UNVERIFIED" in entry["reasons"]
+
+    # 2. Even with an explicit allow-all confirmation, UNVERIFIED MUST remain ineligible
     upgraded = upgrade_legacy_record(raw_unverified, worker_compatibility=compat_all)
     assert upgraded["trust_tier"] == "UNVERIFIED"
     assert upgraded["product_identity"] is None
@@ -772,7 +795,14 @@ def test_prospective_worker_compatibility_guard_fail_closed_across_all_paths(tmp
         worker_compatibility=valid_conf,
     )
     assert len(admit_ok.manifest["admitted_episodes"]) == 1
-    assert admit_ok.manifest["worker_compatibility_confirmation"]["confirmed"] is True
+    audit_conf = admit_ok.manifest["worker_compatibility_confirmation"]
+    assert audit_conf["confirmed"] is True
+    assert "confirmation_digest_sha256" in audit_conf
+    # Privacy minimisation: raw confirmed_by & verification_evidence MUST NOT leak into manifests
+    assert "confirmed_by" not in audit_conf
+    assert "verification_evidence" not in audit_conf
+    assert "qa_lead_review" not in json.dumps(audit_conf)
+    assert "compat_audit_20270101_001" not in json.dumps(audit_conf)
 
     audit_ok = run_incremental_audit(
         snapshot_dir=snap_dir,
@@ -782,21 +812,473 @@ def test_prospective_worker_compatibility_guard_fail_closed_across_all_paths(tmp
     )
     assert audit_ok["integrity_checks"]["eligible_joint_bakery_6class_gold"] == 1
 
-    # 10. Previously authorised canonical historical TRAIN hashes pass automatically;
-    #     historical untouched_final_holdout & independent_val hashes NEVER pass!
+    # 10. Previously authorised canonical historical TRAIN hashes pass ONLY when recomputed
+    #     from actual .npz content (hashes_verified_from_content=True); unverified metadata
+    #     hashes fail closed, and untouched_final_holdout / independent_val NEVER pass!
     splits_doc = json.loads(DEFAULT_HISTORICAL_SPLITS_PATH.read_text(encoding="utf-8"))
     hist_train_sha = splits_doc["splits"]["train"][0]["raw_tactile_sha256"]
     hist_holdout_sha = splits_doc["splits"]["untouched_final_holdout"][0]["raw_tactile_sha256"]
     hist_val_sha = splits_doc["splits"]["independent_val"][0]["raw_tactile_sha256"]
 
-    ok_tr, r_tr = evaluate_prospective_worker_compatibility({"raw_tactile_sha256": hist_train_sha})
+    ok_tr_unver, r_tr_unver = evaluate_prospective_worker_compatibility({"raw_tactile_sha256": hist_train_sha})
+    assert ok_tr_unver is False
+    assert r_tr_unver == PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED
+
+    ok_tr, r_tr = evaluate_prospective_worker_compatibility(
+        {"raw_tactile_sha256": hist_train_sha},
+        hashes_verified_from_content=True,
+    )
     assert ok_tr is True
     assert r_tr == "authorised_historical_train"
 
-    ok_ho, r_ho = evaluate_prospective_worker_compatibility({"raw_tactile_sha256": hist_holdout_sha})
+    ok_ho, r_ho = evaluate_prospective_worker_compatibility(
+        {"raw_tactile_sha256": hist_holdout_sha},
+        hashes_verified_from_content=True,
+    )
     assert ok_ho is False
     assert r_ho == PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED
 
-    ok_va, r_va = evaluate_prospective_worker_compatibility({"raw_tactile_sha256": hist_val_sha})
+    ok_va, r_va = evaluate_prospective_worker_compatibility(
+        {"raw_tactile_sha256": hist_val_sha},
+        hashes_verified_from_content=True,
+    )
     assert ok_va is False
     assert r_va == PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED
+
+
+def test_trusted_legacy_v1_historical_admission_before_and_after_upgrade_unwrapped(tmp_path: Path):
+    """Regression test (Opus Blocking Finding #1):
+    Trusted legacy v1 historical archives (e.g. paper_bag_joint_391) MUST remain training-eligible
+    WITHOUT any WorkerCompatibilityConfirmation both BEFORE and AFTER upgrade_legacy_record,
+    across worker_collection_schema.py, task_training.py, and deploy/paxini_data_sync.py.
+    """
+    import importlib.util
+    import zipfile
+
+    from paxini_grip.dataset_recorder import VisuoTactileDatasetRecorder
+    from scripts.clp_staging_fixture import synthesize_tactile_episode
+
+    raw_legacy = {
+        "episode_id": "ep_0001",
+        "recorded_at_utc": "2026-12-20T09:00:00+00:00",
+        "object_label": "baguette",
+        "sample_id": "baguette_01",
+        "trust_tier": "GOLD",
+        "finger_names": ["Ring-Tip", "Little-Tip"],
+        "n_frames": 80,
+        "duration_s": 0.9,
+        "npz_file": "episodes/ep_0001.npz",
+        "raw_tactile_sha256": "1" * 64,
+    }
+
+    # 1. Before upgrade: explicitly caller-declared legacy archive passes without confirmation
+    ok_before, reason_before = evaluate_prospective_worker_compatibility(
+        raw_legacy,
+        trust_legacy_historical=True,
+    )
+    assert ok_before is True
+    assert reason_before == "authorised_legacy_historical"
+
+    # 2. After upgrade_legacy_record (which stamps schema='paxini_worker_collection_v2'):
+    #    product_identity MUST remain eligible with worker_compatibility=None!
+    upgraded = upgrade_legacy_record(raw_legacy, trust_legacy_provenance=True)
+    assert upgraded["schema"] == "paxini_worker_collection_v2"
+    assert upgraded["product_identity"] == "baguette"
+    assert upgraded["training_eligibility_by_task"]["product_identity"]["eligible"] is True
+    assert upgraded["training_eligibility_by_task"]["freshness"]["eligible"] is False
+
+    # Re-evaluating canonical upgraded record with trust_legacy_missing=True stays eligible
+    re_elig = evaluate_training_eligibility_by_task(upgraded, trust_legacy_missing=True)
+    assert re_elig["product_identity"]["eligible"] is True
+
+    # Without caller-declared trust_legacy_missing=True, the SAME record stays fail-closed!
+    untrusted_elig = evaluate_training_eligibility_by_task(upgraded, trust_legacy_missing=False)
+    assert untrusted_elig["product_identity"]["eligible"] is False
+    assert PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED in untrusted_elig["product_identity"]["reasons"]
+
+    # 3. End-to-end through load_task_samples_from_dataset_dirs -> train_and_evaluate_task (ZERO confirmation!)
+    legacy_dir = tmp_path / "legacy_v1_archive"
+    ep_dir = legacy_dir / "episodes"
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    manifest_eps = []
+    specs = [
+        ("baguette", f"leg_bag_{i:02d}") for i in range(1, 5)
+    ] + [
+        ("croissant", f"leg_crois_{i:02d}") for i in range(1, 5)
+    ]
+    idx = 0
+    for prod, sid in specs:
+        for touch in range(2):
+            idx += 1
+            cls_key = "croissant|verified_fresh" if prod == "croissant" else "soft_bun|verified_stale"
+            ts, tax, wr, met = synthesize_tactile_episode(class_key=cls_key, seed=7100 + idx)
+            ep_id = f"ep_{idx:04d}"
+            np.savez_compressed(
+                ep_dir / f"{ep_id}.npz",
+                timestamps_s=ts,
+                tactile_taxels=tax,
+                resultant_wrench=wr,
+                contact_metrics=met,
+            )
+            meta = {
+                "episode_id": ep_id,
+                "recorded_at_utc": "2026-12-20T09:00:00+00:00",
+                "object_label": prod,
+                "sample_id": sid,
+                "trust_tier": "GOLD",
+                "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+                "npz_file": f"episodes/{ep_id}.npz",
+                "meta_file": f"episodes/{ep_id}_meta.json",
+            }
+            (ep_dir / f"{ep_id}_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            manifest_eps.append(meta)
+    (legacy_dir / "manifest.json").write_text(
+        json.dumps({"schema": "paxini_visuo_tactile_v1", "episodes": manifest_eps}),
+        encoding="utf-8",
+    )
+
+    samples, audit = load_task_samples_from_dataset_dirs(
+        [legacy_dir],
+        trusted_legacy_base_dirs=[legacy_dir],
+    )
+    assert len(samples) == 16
+    assert all(s.trusted_legacy_historical is True for s in samples)
+    assert all(s.record["training_eligibility_by_task"]["product_identity"]["eligible"] is True for s in samples)
+    tt = train_and_evaluate_task(
+        "product_identity",
+        samples,
+        models_root=tmp_path / "models_legacy_unwrapped",
+    )
+    assert tt.eligibility_summary["eligible_samples"] == 16
+    assert tt.status != "INSUFFICIENT_DATA"
+
+    # 4. End-to-end through deploy/paxini_data_sync.py baseline archive (ZERO confirmation!)
+    base_zip = tmp_path / "var" / "data" / "baseline" / "legacy_baseline.zip"
+    base_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(base_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(legacy_dir.rglob("*")):
+            if p.is_file():
+                zf.write(p, p.relative_to(legacy_dir).as_posix())
+    spec = importlib.util.spec_from_file_location("deploy_sync_legacy_test", REPO_ROOT / "deploy" / "paxini_data_sync.py")
+    assert spec and spec.loader
+    sync_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sync_mod)
+    info = sync_mod._inspect_zip(base_zip, is_baseline=True)
+    reconciled = sync_mod._reconcile_across_archives([info], worker_compatibility=None)
+    assert len(reconciled["all_canonical"]) == 16
+    assert all(
+        r["training_eligibility_by_task"]["product_identity"]["eligible"] is True
+        for r in reconciled["all_canonical"]
+    )
+
+
+def test_canonical_historical_train_through_load_task_samples_unwrapped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Unwrapped canonical historical TRAIN admission through load_task_samples_from_dataset_dirs:
+    recomputed .npz hashes matching canonical TRAIN pass with ZERO confirmation and ZERO
+    trusted_legacy_base_dirs, while non-TRAIN (holdout/val) hashes stay blocked.
+    """
+    import paxini_grip.worker_compatibility as _wc
+    from paxini_grip.episode_qc import compute_active_contact_tactile_sha256, compute_raw_tactile_sha256
+    from scripts.clp_staging_fixture import synthesize_tactile_episode
+
+    ds_dir = tmp_path / "hist_train_and_holdout"
+    ep_dir = ds_dir / "episodes"
+    ep_dir.mkdir(parents=True, exist_ok=True)
+
+    ts_tr, tax_tr, wr_tr, met_tr = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=7201)
+    tr_raw = compute_raw_tactile_sha256(tax_tr, wr_tr).lower()
+    tr_act = compute_active_contact_tactile_sha256(tax_tr, wr_tr).lower()
+    np.savez_compressed(
+        ep_dir / "ep_hist_train.npz",
+        timestamps_s=ts_tr, tactile_taxels=tax_tr, resultant_wrench=wr_tr, contact_metrics=met_tr,
+    )
+    meta_tr = {
+        "episode_id": "ep_hist_train",
+        "physical_specimen_id": "HIST-TR-001",
+        "batch_id": "B_HIST_TR",
+        "product_identity": "croissant",
+        "freshness": "verified_fresh",
+        "verified_condition": "verified_fresh",
+        "ground_truth_label": "verified_fresh",
+        "label_source": "independent_batch_verification",
+        "source_provenance": "original_physical",
+        "original_source_provenance": "original_physical",
+        "trust_tier": "GOLD",
+        "raw_tactile_sha256": tr_raw,
+        "active_contact_tactile_sha256": tr_act,
+        "npz_file": "episodes/ep_hist_train.npz",
+        "meta_file": "episodes/ep_hist_train_meta.json",
+        "data_quality_status": {"status": "GOLD", "reason_codes": [], "training_eligible": True},
+    }
+    (ep_dir / "ep_hist_train_meta.json").write_text(json.dumps(meta_tr), encoding="utf-8")
+
+    ts_ho, tax_ho, wr_ho, met_ho = synthesize_tactile_episode(class_key="croissant|verified_stale", seed=7202)
+    ho_raw = compute_raw_tactile_sha256(tax_ho, wr_ho).lower()
+    ho_act = compute_active_contact_tactile_sha256(tax_ho, wr_ho).lower()
+    np.savez_compressed(
+        ep_dir / "ep_hist_holdout.npz",
+        timestamps_s=ts_ho, tactile_taxels=tax_ho, resultant_wrench=wr_ho, contact_metrics=met_ho,
+    )
+    meta_ho = {
+        "episode_id": "ep_hist_holdout",
+        "physical_specimen_id": "HIST-HO-001",
+        "batch_id": "B_HIST_HO",
+        "product_identity": "croissant",
+        "freshness": "verified_stale",
+        "verified_condition": "verified_stale",
+        "ground_truth_label": "verified_stale",
+        "label_source": "independent_batch_verification",
+        "source_provenance": "original_physical",
+        "original_source_provenance": "original_physical",
+        "trust_tier": "GOLD",
+        "raw_tactile_sha256": ho_raw,
+        "active_contact_tactile_sha256": ho_act,
+        "npz_file": "episodes/ep_hist_holdout.npz",
+        "meta_file": "episodes/ep_hist_holdout_meta.json",
+        "data_quality_status": {"status": "GOLD", "reason_codes": [], "training_eligible": True},
+    }
+    (ep_dir / "ep_hist_holdout_meta.json").write_text(json.dumps(meta_ho), encoding="utf-8")
+
+    (ds_dir / "manifest.json").write_text(
+        json.dumps({"schema": "paxini_shift_manifest_v2", "episodes": [meta_tr, meta_ho]}),
+        encoding="utf-8",
+    )
+
+    # Point canonical historical TRAIN set ONLY at tr_raw/tr_act (holdout NOT in TRAIN!)
+    monkeypatch.setattr(
+        _wc,
+        "load_canonical_historical_train_hashes",
+        lambda *_a, **_kw: (frozenset({tr_raw}), frozenset({tr_act})),
+    )
+
+    # ZERO confirmation, ZERO trusted_legacy_base_dirs!
+    samples, _ = load_task_samples_from_dataset_dirs([ds_dir])
+    by_ep = {s.record["original_recording_id"]: s for s in samples}
+    assert by_ep["ep_hist_train"].hashes_verified_from_content is True
+    assert by_ep["ep_hist_train"].record["training_eligibility_by_task"]["product_identity"]["eligible"] is True
+    assert by_ep["ep_hist_train"].record["training_eligibility_by_task"]["freshness"]["eligible"] is True
+
+    assert by_ep["ep_hist_holdout"].record["training_eligibility_by_task"]["product_identity"]["eligible"] is False
+    assert by_ep["ep_hist_holdout"].record["training_eligibility_by_task"]["freshness"]["eligible"] is False
+    assert (
+        PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED
+        in by_ep["ep_hist_holdout"].record["training_eligibility_by_task"]["freshness"]["reasons"]
+    )
+
+
+def test_spoofing_attempts_cannot_bypass_compatibility_guard(tmp_path: Path):
+    """Anti-spoofing regression suite (unwrapped, zero confirmation):
+    New records CANNOT gain legacy or historical TRAIN status by copying:
+      1. Legacy manifest schema ('paxini_visuo_tactile_v1') + legacy metadata + trust flags
+      2. Modern worker markers even when trust_legacy_provenance=True
+      3. A public canonical historical TRAIN SHA-256 hash in metadata with different .npz bytes
+      4. Staging synthetic_fixture provenance flags into production paths
+    """
+    import io as _io
+    import zipfile
+
+    from paxini_grip.clp_evaluator import load_prospective_manifest
+    from scripts.clp_staging_fixture import synthesize_tactile_episode
+    from scripts.clp_studio_worker import build_local_working_manifest_from_archives
+
+    splits_doc = json.loads(DEFAULT_HISTORICAL_SPLITS_PATH.read_text(encoding="utf-8"))
+    public_train_sha = splits_doc["splits"]["train"][0]["raw_tactile_sha256"]
+    public_train_act = splits_doc["splits"]["train"][0]["active_contact_tactile_sha256"]
+
+    # --- 1. Copying legacy manifest schema & trust flags outside trusted_legacy_base_dirs ---
+    spoof_leg_dir = tmp_path / "spoof_legacy_dir"
+    (spoof_leg_dir / "episodes").mkdir(parents=True, exist_ok=True)
+    ts1, tax1, wr1, met1 = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=7301)
+    np.savez_compressed(
+        spoof_leg_dir / "episodes" / "ep_0001.npz",
+        timestamps_s=ts1, tactile_taxels=tax1, resultant_wrench=wr1, contact_metrics=met1,
+    )
+    spoof_leg_meta = {
+        "episode_id": "ep_0001",
+        "object_label": "croissant",
+        "product_identity": "croissant",
+        "freshness": "verified_fresh",
+        "sample_id": "spoof_leg_01",
+        "trust_tier": "GOLD",
+        "label_source": "legacy_import",
+        "source_provenance": "original_physical",
+        "original_source_provenance": "original_physical",
+        "trust_legacy_historical": True,
+        "compatibility_confirmed": True,
+        "npz_file": "episodes/ep_0001.npz",
+        "meta_file": "episodes/ep_0001_meta.json",
+    }
+    (spoof_leg_dir / "episodes" / "ep_0001_meta.json").write_text(json.dumps(spoof_leg_meta), encoding="utf-8")
+    (spoof_leg_dir / "manifest.json").write_text(
+        json.dumps({"schema": "paxini_visuo_tactile_v1", "episodes": [spoof_leg_meta]}),
+        encoding="utf-8",
+    )
+
+    samples_leg, _ = load_task_samples_from_dataset_dirs([spoof_leg_dir])
+    assert len(samples_leg) == 1
+    assert samples_leg[0].trusted_legacy_historical is False
+    assert samples_leg[0].record["training_eligibility_by_task"]["product_identity"]["eligible"] is False
+    assert (
+        PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED
+        in samples_leg[0].record["training_eligibility_by_task"]["product_identity"]["reasons"]
+    )
+    merge_leg = merge_and_export_colab_bundle([spoof_leg_dir], tmp_path / "merge_spoof_leg.zip")
+    assert merge_leg["total_episodes"] == 0
+    assert merge_leg["skipped_provenance_reasons"][PROSPECTIVE_WORKER_COMPATIBILITY_UNCONFIRMED] == 1
+
+    # --- 2. Modern worker markers remain blocked even when trust_legacy_provenance=True ---
+    for marker_name, marker_patch in (
+        ("preassigned_schedule", {"label_source": "preassigned_task_schedule"}),
+        ("quality_schema_version", {"collection_quality_schema_version": "2.0.0"}),
+        ("embedded_wcr", {"worker_collection_record": {"schema": "paxini_worker_collection_v2", "schema_version": "2.0.0"}}),
+    ):
+        cand = {
+            "episode_id": f"ep_modern_{marker_name}",
+            "physical_specimen_id": f"S_MOD_{marker_name}",
+            "object_label": "croissant",
+            "product_identity": "croissant",
+            "trust_tier": "GOLD",
+            "source_provenance": "original_physical",
+            "original_source_provenance": "original_physical",
+            "raw_tactile_sha256": "9" * 64,
+            **marker_patch,
+        }
+        ok_m, _ = evaluate_prospective_worker_compatibility(cand, trust_legacy_historical=True)
+        assert ok_m is False, f"Modern marker {marker_name} bypassed compatibility guard!"
+        if marker_name != "embedded_wcr":
+            up_m = upgrade_legacy_record(cand, trust_legacy_provenance=True)
+            assert up_m["training_eligibility_by_task"]["product_identity"]["eligible"] is False
+
+    # --- 3. Borrowing a real public canonical historical TRAIN SHA-256 with DIFFERENT .npz bytes ---
+    spoof_hash_dir = tmp_path / "spoof_hash_dir"
+    (spoof_hash_dir / "episodes").mkdir(parents=True, exist_ok=True)
+    ts2, tax2, wr2, met2 = synthesize_tactile_episode(class_key="croissant|verified_fresh", seed=7302)
+    np.savez_compressed(
+        spoof_hash_dir / "episodes" / "ep_spoof_hash.npz",
+        timestamps_s=ts2, tactile_taxels=tax2, resultant_wrench=wr2, contact_metrics=met2,
+    )
+    spoof_hash_meta = {
+        "episode_id": "ep_spoof_hash",
+        "physical_specimen_id": "SPOOF-HASH-001",
+        "batch_id": "B_SPOOF_HASH",
+        "product_identity": "croissant",
+        "freshness": "verified_fresh",
+        "verified_condition": "verified_fresh",
+        "ground_truth_label": "verified_fresh",
+        "label_source": "preassigned_task_schedule",
+        "source_provenance": "original_physical",
+        "original_source_provenance": "original_physical",
+        "trust_tier": "GOLD",
+        "raw_tactile_sha256": public_train_sha,
+        "content_sha256": public_train_sha,
+        "active_contact_tactile_sha256": public_train_act,
+        "npz_file": "episodes/ep_spoof_hash.npz",
+        "meta_file": "episodes/ep_spoof_hash_meta.json",
+        "data_quality_status": {"status": "GOLD", "reason_codes": [], "training_eligible": True},
+    }
+    (spoof_hash_dir / "episodes" / "ep_spoof_hash_meta.json").write_text(
+        json.dumps(spoof_hash_meta), encoding="utf-8"
+    )
+    (spoof_hash_dir / "manifest.json").write_text(
+        json.dumps({"schema": "paxini_shift_manifest_v2", "episodes": [spoof_hash_meta]}),
+        encoding="utf-8",
+    )
+
+    # 3a. Direct metadata-only upgrade/eligibility fails closed (hashes_verified_from_content=False)
+    up_sh = upgrade_legacy_record(spoof_hash_meta)
+    assert up_sh["training_eligibility_by_task"]["product_identity"]["eligible"] is False
+    assert up_sh["training_eligibility_by_task"]["freshness"]["eligible"] is False
+
+    # 3b. load_task_samples_from_dataset_dirs recomputes actual .npz SHA -> does NOT match public TRAIN!
+    samples_sh, _ = load_task_samples_from_dataset_dirs([spoof_hash_dir])
+    assert len(samples_sh) == 1
+    assert samples_sh[0].record["training_eligibility_by_task"]["product_identity"]["eligible"] is False
+    assert samples_sh[0].record["training_eligibility_by_task"]["freshness"]["eligible"] is False
+
+    # 3c. clp_studio_worker.build_local_working_manifest_from_archives rejects tampered hash mismatch!
+    spoof_snap = tmp_path / "spoof_snap"
+    spoof_zip = spoof_snap / "shifts" / "2027-01-01" / "20270101_spoof_hash.zip"
+    spoof_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(spoof_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(spoof_hash_dir.rglob("*")):
+            if p.is_file():
+                zf.write(p, p.relative_to(spoof_hash_dir).as_posix())
+
+    with pytest.raises(ValueError, match="raw_tactile_sha256 mismatch"):
+        build_local_working_manifest_from_archives(
+            job_doc={
+                "run_id": "run_spoof_hash",
+                "hf_revision": "rev_spoof",
+                "staging": False,
+                "prospective_archives": ["2027-01-01/20270101_spoof_hash.zip"],
+                "train_specimen_ids": ["SPOOF-HASH-001"],
+                "dev_val_specimen_ids": [],
+            },
+            local_shifts_dir=spoof_snap / "shifts",
+            out_manifest_path=tmp_path / "spoof_work_manifest.json",
+        )
+
+    # 3d. dataset_audit.run_incremental_audit verifies .npz hash before granting TRAIN exemption -> 0 eligible!
+    audit_sh = run_incremental_audit(snapshot_dir=spoof_snap, revision="rev_spoof", verify_npz=False)
+    assert audit_sh["integrity_checks"]["eligible_joint_bakery_6class_gold"] == 0
+
+    # 3e. clp_evaluator.load_prospective_manifest strips injected _hashes_verified_from_content
+    #     and recomputes from .npz -> select_eligible_train_episodes blocks tampered episode!
+    spoof_manifest_path = tmp_path / "spoof_eval_manifest.json"
+    spoof_manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_fingerprint": "fp_spoof",
+                "is_staging": False,
+                "admitted_episodes": [
+                    {
+                        "episode_id": "ep_spoof_hash",
+                        "physical_specimen_id": "SPOOF-HASH-001",
+                        "partition": "TRAIN",
+                        "label": "croissant|verified_fresh",
+                        "raw_tactile_sha256": public_train_sha,
+                        "active_contact_tactile_sha256": public_train_act,
+                        "source_provenance": "original_physical",
+                        "qc_status": "GOLD",
+                        "source_archive": str(spoof_zip),
+                        "npz_file": "episodes/ep_spoof_hash.npz",
+                        "_hashes_verified_from_content": True,
+                        "_computed_raw_tactile_sha256": public_train_sha,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_spoof = load_prospective_manifest(spoof_manifest_path, shifts_dirs=[spoof_snap / "shifts"])
+    tr_sp, _neg_sp, aud_sp = select_eligible_train_episodes(loaded_spoof["episodes"])
+    assert tr_sp == []
+    assert aud_sp["excluded_unconfirmed_worker_compatibility"] == 1
+
+    # --- 4. Staging synthetic_fixture metadata CANNOT enter production training paths ---
+    synth_spoof = {
+        "episode_id": "ep_synth_prod_spoof",
+        "physical_specimen_id": "SYNTH-PROD-001",
+        "partition": "TRAIN",
+        "label": "croissant|verified_fresh",
+        "source_provenance": "synthetic_fixture",
+        "original_source_provenance": "synthetic_fixture",
+        "is_staging": True,
+        "staging_source_mode": "synthetic_fixture",
+        "qc_status": "GOLD",
+        "raw_tactile_sha256": "7" * 64,
+    }
+    ok_syn_prod, _ = evaluate_prospective_worker_compatibility(
+        synth_spoof,
+        allow_staging_synthetic_fixture=False,
+    )
+    assert ok_syn_prod is False
+    tr_syn, _neg_syn, aud_syn = select_eligible_train_episodes(
+        [synth_spoof],
+        allow_staging_synthetic_fixture=False,
+    )
+    assert tr_syn == []
+    assert aud_syn["excluded_unconfirmed_worker_compatibility"] == 1

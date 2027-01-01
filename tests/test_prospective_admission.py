@@ -3,7 +3,6 @@ Deterministic Partition Policy, Per-Recording Ingestion QC & Isolated Staging Fi
 """
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 from pathlib import Path
@@ -41,16 +40,14 @@ from paxini_grip.prospective_admission import (
     ProspectivePartition,
     RevisionValidationError,
     StagingIsolationError,
-    admit_prospective_cohort as _admit_prospective_cohort,
+    admit_prospective_cohort,
     discover_shift_episodes,
     extract_specimen_identity,
     load_historical_split_index,
     load_registry_state,
     validate_manifest_revision,
 )
-from paxini_grip.task_training import (
-    load_task_samples_from_dataset_dirs as _load_task_samples_from_dataset_dirs,
-)
+from paxini_grip.task_training import load_task_samples_from_dataset_dirs
 from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from scripts.clp_staging_fixture import (
     FOUR_SENSOR_FINGERS,
@@ -58,26 +55,25 @@ from scripts.clp_staging_fixture import (
     synthesize_tactile_episode,
 )
 
-# Existing prospective admission tests exercise post-confirmation admission, split locking,
-# QC, lineage, and anti-leakage invariants; fail-closed default quarantine is verified in
-# tests/test_pr42_pipeline_integration_fixes.py.
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_prospective_admission",
-    allow_all_in_scope=True,
-)
-admit_prospective_cohort = functools.partial(
-    _admit_prospective_cohort, worker_compatibility=_TEST_WORKER_COMPAT
-)
-load_task_samples_from_dataset_dirs = functools.partial(
-    _load_task_samples_from_dataset_dirs, worker_compatibility=_TEST_WORKER_COMPAT
-)
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALID_COMMIT_SHA_1 = "1111111111111111111111111111111111111111"
 VALID_COMMIT_SHA_2 = "2222222222222222222222222222222222222222"
+
+
+def _scoped_compat(
+    *,
+    batch_ids: tuple[str, ...] = (),
+    session_ids: tuple[str, ...] = (),
+    evidence: str = "test_prospective_admission_scoped",
+) -> WorkerCompatibilityConfirmation:
+    return WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="qa_test_prospective",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence=evidence,
+        allowed_batch_ids=frozenset(batch_ids),
+        allowed_session_ids=frozenset(session_ids),
+    )
 
 
 def _write_canonical_historical_splits(
@@ -369,6 +365,10 @@ def test_historical_440_holdout_val_quarantine_cannot_enter_prospective_train(
         registry_dir=reg_dir,
         historical_splits=hist_splits_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK1_01", "B_BK2_01", "B_BK3_01", "B_BK1_HIST"),
+            evidence="test_historical_440_holdout",
+        ),
     )
 
     m = res.manifest
@@ -483,6 +483,10 @@ def test_zero_leakage_across_bakery_batch_loaf_ageing_pinches_and_derived(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=tuple(f"B_BK{bk}_{b:02d}" for bk in range(1, 5) for b in (1, 2)),
+            evidence="test_zero_leakage",
+        ),
     )
     m = res.manifest
 
@@ -538,6 +542,10 @@ def test_single_bakery_multi_batch_reserves_unseen_production_batch(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("BATCH_01", "BATCH_02", "BATCH_03", "BATCH_04"),
+            evidence="test_single_bakery_multi_batch",
+        ),
     )
     m = res.manifest
     assert m["partition_policy"]["bread_grouping_granularity"] == "production_batch"
@@ -812,6 +820,10 @@ def test_qc_quarantines_dead_channel_flatline_drift_incomplete_release_pred_gt_a
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK1_01", "B_BK2_01"),
+            evidence="test_qc_quarantines",
+        ),
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
 
@@ -1345,6 +1357,10 @@ def test_g6_f3_historical_id_normalization_loaf_and_ageing_exclusion(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK1_CLEAN", "B_BK6_CLEAN", "B_BK7_CLEAN"),
+            evidence="test_g6_f3_clean_loaves",
+        ),
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
     admitted_ids = {e["episode_id"] for e in res.manifest["admitted_episodes"]}
@@ -1426,12 +1442,17 @@ def test_g6_f4_order_independent_lineage_and_derivative_linkage(
             extra_meta=extra,
         )
 
+    compat_f4 = _scoped_compat(
+        batch_ids=("B_BK1_01", "B_BK2_01", "B_BK3_01", "B_BK4_01", "B_BK9_DERIV"),
+        evidence="test_g6_f4_lineage",
+    )
     res1 = admit_prospective_cohort(
         shifts_dir=shifts_r1,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_f4,
     )
     by_ep1 = {d["episode_id"]: d for d in res1.decisions_this_run}
     admitted1 = {e["episode_id"]: e["partition"] for e in res1.manifest["admitted_episodes"]}
@@ -1485,6 +1506,10 @@ def test_g6_f4_order_independent_lineage_and_derivative_linkage(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=(f"B_{train_bk.upper()}_DERIV",),
+            evidence="test_g6_f4_r2_lineage",
+        ),
     )
     admitted2 = {e["episode_id"] for e in res2.manifest["admitted_episodes"]}
     by_ep2 = {d["episode_id"]: d for d in res2.decisions_this_run}
@@ -1518,12 +1543,17 @@ def test_g6_f5_locked_grouping_level_in_registry_header_and_audit(
             pack_id=f"BKG0{b_i}",
             loaf_id="L01",
         )
+    compat_f5_batch = _scoped_compat(
+        batch_ids=("BATCH_01", "BATCH_02", "BATCH_03", "BATCH_04", "BATCH_BK2_01", "BATCH_BK3_01"),
+        evidence="test_g6_f5_batch",
+    )
     res_b1 = admit_prospective_cohort(
         shifts_dir=shifts_r1,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_batch,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_f5_batch,
     )
     assert res_b1.manifest["partition_policy"]["grouping_level"] == GROUPING_LEVEL_PRODUCTION_BATCH
     assert res_b1.manifest["partition_policy"]["locked_in_registry_header"] is True
@@ -1563,6 +1593,7 @@ def test_g6_f5_locked_grouping_level_in_registry_header_and_audit(
         registry_dir=reg_batch,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_f5_batch,
     )
     assert res_b2.manifest["partition_policy"]["grouping_level"] == GROUPING_LEVEL_PRODUCTION_BATCH
     assert "bread:batch_group_key" in res_b2.manifest["leakage_audit"]["checked_dimensions"]
@@ -1582,12 +1613,17 @@ def test_g6_f5_locked_grouping_level_in_registry_header_and_audit(
             pack_id="BKG01",
             loaf_id="L01",
         )
+    compat_f5_bk = _scoped_compat(
+        batch_ids=("B_BK1_01", "B_BK2_01", "B_BK3_01", "B_BK4_01"),
+        evidence="test_g6_f5_bakery",
+    )
     res_bk = admit_prospective_cohort(
         shifts_dir=shifts_bk,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_bk,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_f5_bk,
     )
     assert res_bk.manifest["partition_policy"]["grouping_level"] == GROUPING_LEVEL_BAKERY
     assert "bread:bakery_id" in res_bk.manifest["leakage_audit"]["checked_dimensions"]
@@ -1813,6 +1849,10 @@ def test_scoped_episode_id_admits_new_worker_specimen_despite_historical_holdout
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK15_01", "B_BK16_01", "B_BK17_01"),
+            evidence="test_scoped_ep_0012",
+        ),
     )
 
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
@@ -1878,12 +1918,17 @@ def test_scoped_episode_id_admits_second_shift_reusing_ep_9001_while_deduping_tr
             extra_meta={"session_id": "sess_shift_01"},
         )
 
+    compat_s9001 = _scoped_compat(
+        session_ids=("sess_shift_01", "sess_shift_02"),
+        evidence="test_scoped_ep_9001",
+    )
     r1 = admit_prospective_cohort(
         shifts_dir=shift1,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_s9001,
     )
     assert r1.manifest["total_admitted_episodes"] == 3
     assert r1.manifest["total_eligible_bread_specimens"] == 3
@@ -1934,6 +1979,7 @@ def test_scoped_episode_id_admits_second_shift_reusing_ep_9001_while_deduping_tr
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_s9001,
     )
     by_ep2 = {d["episode_id"]: d for d in r2.decisions_this_run}
     assert by_ep2["ep_9001"]["decision"] in (
@@ -1964,6 +2010,7 @@ def test_scoped_episode_id_admits_second_shift_reusing_ep_9001_while_deduping_tr
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_s9001,
     )
     assert r3.manifest["dataset_fingerprint"] == r2.manifest["dataset_fingerprint"]
     assert r3.manifest["new_admitted_episodes"] == 0
@@ -2000,12 +2047,17 @@ def test_scoped_lineage_prevents_bare_ep_0012_cross_shift_linking(
         slice_id="P01F",
         extra_meta={"session_id": "sess_lin_01"},
     )
+    compat_lin = _scoped_compat(
+        session_ids=("sess_lin_01", "sess_lin_02", "sess_lin_03"),
+        evidence="test_scoped_lineage",
+    )
     r1 = admit_prospective_cohort(
         shifts_dir=shift1,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_lin,
     )
     assert r1.manifest["total_admitted_episodes"] == 1
 
@@ -2046,6 +2098,7 @@ def test_scoped_lineage_prevents_bare_ep_0012_cross_shift_linking(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_lin,
     )
     by_ep2 = {d["episode_id"]: d for d in r2.decisions_this_run}
     assert by_ep2["ep_0012"]["decision"] in (
@@ -2095,6 +2148,7 @@ def test_scoped_lineage_prevents_bare_ep_0012_cross_shift_linking(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_lin,
     )
     by_ep3 = {d["episode_id"]: d for d in r3.decisions_this_run}
     assert by_ep3["ep_s3_unlinked"]["decision"] == EligibilityDecision.QUARANTINED.value
@@ -2134,12 +2188,17 @@ def test_scoped_episode_id_content_conflict_quarantined_after_folder_reset(
         extra_meta={"session_id": "sess_2027_01_01"},
     )
 
+    compat_conflict = _scoped_compat(
+        session_ids=("sess_2027_01_01",),
+        evidence="test_scoped_content_conflict",
+    )
     r1 = admit_prospective_cohort(
         shifts_dir=shift_dir,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_conflict,
     )
     assert r1.manifest["total_admitted_episodes"] == 1
     assert r1.manifest["total_quarantined_episodes"] == 0
@@ -2151,6 +2210,7 @@ def test_scoped_episode_id_content_conflict_quarantined_after_folder_reset(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_conflict,
     )
     assert len(r2.decisions_this_run) == 1
     assert r2.decisions_this_run[0]["decision"] == EligibilityDecision.DUPLICATE_SKIPPED.value
@@ -2186,6 +2246,7 @@ def test_scoped_episode_id_content_conflict_quarantined_after_folder_reset(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_conflict,
     )
     assert len(r3.decisions_this_run) == 1
     dec_b = r3.decisions_this_run[0]
@@ -2208,6 +2269,7 @@ def test_scoped_episode_id_content_conflict_quarantined_after_folder_reset(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=compat_conflict,
     )
     assert len(r4.decisions_this_run) == 1
     assert r4.decisions_this_run[0]["decision"] == EligibilityDecision.DUPLICATE_SKIPPED.value
@@ -2265,6 +2327,10 @@ def test_p0a_strong_initial_contact_without_pre_contact_buffer_admitted(tmp_path
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK1_01",),
+            evidence="test_p0a_unbuffered_strong_onset",
+        ),
     )
     dec = res.decisions_this_run[0]
     assert dec["decision"] in (
@@ -2332,6 +2398,10 @@ def test_p0a_strong_initial_contact_with_pre_contact_buffer_and_drift_detection(
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK1_01",),
+            evidence="test_p0a_buffered_drift",
+        ),
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
     assert by_ep["ep_p0a_buffered_clean"]["decision"] in (
@@ -2425,6 +2495,10 @@ def test_p0a_preserves_post_release_drift_incomplete_release_dead_and_saturation
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK1_01",),
+            evidence="test_p0a_post_release_and_tare",
+        ),
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
 
@@ -2673,6 +2747,10 @@ def test_p0a_calibrated_wrench_consistency_blocks_spoofing_and_accepts_valid_tar
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK1_01",),
+            evidence="test_p0a_cal_wrench_consistency",
+        ),
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
 
@@ -2773,6 +2851,10 @@ def test_p0a_unbuffered_leading_zero_taxel_drift_and_legacy_pre_contact_baseline
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK1_01",),
+            evidence="test_p0a_unbuffered_zero_taxel",
+        ),
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
 
@@ -2953,6 +3035,10 @@ def test_p0a_buffered_clamp_spoof_rejected_and_genuine_buffered_tare_admitted(tm
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK3_01",),
+            evidence="test_p0a_buffered_clamp_spoof",
+        ),
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
 
@@ -3152,6 +3238,10 @@ def test_p0a_buffered_raw_shift_catches_in_tolerance_clamp_bypass_and_admits_cle
         registry_dir=reg_dir,
         historical_splits=hist_path,
         is_staging=False,
+        worker_compatibility=_scoped_compat(
+            batch_ids=("B_BK4_01",),
+            evidence="test_p0a_buffered_raw_shift",
+        ),
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
 

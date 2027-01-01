@@ -2810,6 +2810,7 @@ def _evaluate_single_episode_qc(
         shift_id=ep_shift_for_compat or None,
         trust_legacy_historical=False,
         allow_staging_synthetic_fixture=bool(is_staging),
+        hashes_verified_from_content=True,
         extra_authorised_historical_train_raw_shas=staging_repack_train_shas,
         confirmation=worker_compatibility,
     )

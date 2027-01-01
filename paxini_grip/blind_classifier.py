@@ -3498,6 +3498,11 @@ def merge_and_export_colab_bundle(
             return False
         return _read_dir_manifest_schema(d) in _LEGACY_V1_ARCHIVE_SCHEMAS
 
+    def _dir_trusts_legacy_for_compat(d: Path) -> bool:
+        # Strictly out-of-band caller-declared legacy base dirs ONLY — NEVER trust a
+        # self-declared manifest.json schema string to bypass prospective worker quarantine!
+        return trusted_resolved is not None and d.resolve() in trusted_resolved
+
     # Load existing locked benchmark split if present
     split_path = Path(benchmark_split_path) if benchmark_split_path is not None else None
     locked_assignments: Dict[str, str] = {}
@@ -3529,6 +3534,7 @@ def merge_and_export_colab_bundle(
     for d in existing_dirs:
         man_ts, pack_ts = _read_dir_timestamps(d)
         trust_legacy = _dir_trusts_legacy_missing(d)
+        trust_legacy_compat = _dir_trusts_legacy_for_compat(d)
         dir_trust_legacy_map[str(d)] = trust_legacy
         for npz_path, _meta_path, meta in _discover_dataset_episodes(d):
             raw_sha = compute_raw_tactile_sha256_from_npz(npz_path)
@@ -3555,6 +3561,7 @@ def merge_and_export_colab_bundle(
                 "active_contact_sha": active_sha,
                 "dup_reason": dup_reason,
                 "trust_legacy_missing": trust_legacy,
+                "trust_legacy_compat": trust_legacy_compat,
                 "manifest_updated_at": man_ts,
                 "archive_packed_at": pack_ts,
                 "order_idx": order_idx,
@@ -3742,22 +3749,6 @@ def merge_and_export_colab_bundle(
             skipped_unverified += 1
             continue
 
-        compat_ok, compat_reason = evaluate_prospective_worker_compatibility(
-            meta,
-            raw_tactile_sha256=digest,
-            active_contact_tactile_sha256=str(winner.get("active_contact_sha") or "") or None,
-            trust_legacy_historical=bool(winner["trust_legacy_missing"]),
-            allow_staging_synthetic_fixture=bool(allow_non_physical_provenance),
-            confirmation=worker_compatibility,
-        )
-        if not compat_ok:
-            skipped_provenance_reasons[compat_reason] = skipped_provenance_reasons.get(compat_reason, 0) + 1
-            if len(occs) > 1:
-                skipped_duplicates += len(occs) - 1
-                _record_dup_reasons(occs, winner)
-            skipped_unverified += 1
-            continue
-
         if _is_ineligible_meta(meta):
             distinct_dirs = {str(o["source_dir"]) for o in occs}
             if len(occs) > 1 and len(distinct_dirs) == 1 and all(_is_ineligible_meta(o["meta"]) for o in occs):
@@ -3767,6 +3758,23 @@ def merge_and_export_colab_bundle(
                     skipped_duplicates += len(occs) - 1
                     _record_dup_reasons(occs, winner)
                 skipped_unverified += 1
+            continue
+
+        compat_ok, compat_reason = evaluate_prospective_worker_compatibility(
+            meta,
+            raw_tactile_sha256=digest,
+            active_contact_tactile_sha256=str(winner.get("active_contact_sha") or "") or None,
+            trust_legacy_historical=bool(winner.get("trust_legacy_compat", False)),
+            allow_staging_synthetic_fixture=bool(allow_non_physical_provenance),
+            hashes_verified_from_content=True,
+            confirmation=worker_compatibility,
+        )
+        if not compat_ok:
+            skipped_provenance_reasons[compat_reason] = skipped_provenance_reasons.get(compat_reason, 0) + 1
+            if len(occs) > 1:
+                skipped_duplicates += len(occs) - 1
+                _record_dup_reasons(occs, winner)
+            skipped_unverified += 1
             continue
 
         if len(occs) > 1:

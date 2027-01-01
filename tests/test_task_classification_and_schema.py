@@ -19,7 +19,6 @@ Covers:
 """
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 from pathlib import Path
@@ -64,7 +63,7 @@ from paxini_grip.task_schema import (
 )
 from paxini_grip.task_training import (
     TaskLabeledSample,
-    train_and_evaluate_task as _train_and_evaluate_task,
+    train_and_evaluate_task,
 )
 from paxini_grip.validation import NoRegressionGateConfig
 from paxini_grip.worker_collection_schema import (
@@ -72,56 +71,40 @@ from paxini_grip.worker_collection_schema import (
     WORKER_COLLECTION_SCHEMA_ID,
     WORKER_COLLECTION_SCHEMA_VERSION,
     PseudonymValidationError,
-    apply_label_correction as _apply_label_correction,
+    apply_label_correction,
     build_calibration_health_snapshot,
-    build_worker_collection_record as _build_worker_collection_record,
-    evaluate_training_eligibility_by_task as _evaluate_training_eligibility_by_task,
-    load_worker_collection_record as _load_worker_collection_record,
+    build_worker_collection_record,
+    evaluate_training_eligibility_by_task,
+    load_worker_collection_record,
     pseudonymize_device,
     pseudonymize_operator,
-    upgrade_legacy_record as _upgrade_legacy_record,
+    upgrade_legacy_record,
     validate_pseudonym,
-    validate_worker_collection_record as _validate_worker_collection_record,
+    validate_worker_collection_record,
 )
 from paxini_grip.worker_compatibility import WorkerCompatibilityConfirmation
 from paxini_grip.worker_mode import WorkerDatasetSink
 from tests.test_worker_mode import Rig
 
-# Existing schema & task-training unit tests verify post-confirmation task isolation,
-# orthogonal labels, corrections, and promotion gates; fail-closed default quarantine is
-# tested in tests/test_pr42_pipeline_integration_fixes.py.
-_TEST_WORKER_COMPAT = WorkerCompatibilityConfirmation(
-    confirmed=True,
-    confirmed_by="unit_test_reviewer",
-    confirmed_at_utc="2027-01-01T00:00:00+00:00",
-    verification_evidence="unit_test_task_classification_and_schema",
-    allow_all_in_scope=True,
-)
-train_and_evaluate_task = functools.partial(
-    _train_and_evaluate_task, worker_compatibility=_TEST_WORKER_COMPAT
-)
-apply_label_correction = functools.partial(
-    _apply_label_correction, worker_compatibility=_TEST_WORKER_COMPAT
-)
-build_worker_collection_record = functools.partial(
-    _build_worker_collection_record, worker_compatibility=_TEST_WORKER_COMPAT
-)
-evaluate_training_eligibility_by_task = functools.partial(
-    _evaluate_training_eligibility_by_task, worker_compatibility=_TEST_WORKER_COMPAT
-)
-load_worker_collection_record = functools.partial(
-    _load_worker_collection_record, worker_compatibility=_TEST_WORKER_COMPAT
-)
-upgrade_legacy_record = functools.partial(
-    _upgrade_legacy_record, worker_compatibility=_TEST_WORKER_COMPAT
-)
-validate_worker_collection_record = functools.partial(
-    _validate_worker_collection_record, worker_compatibility=_TEST_WORKER_COMPAT
-)
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_GEN3_MODEL = REPO_ROOT / LEGACY_GEN3_MODEL_PATH
 REAL_GEN3_META = REPO_ROOT / LEGACY_GEN3_META_PATH
+
+
+def _scoped_compat(
+    *,
+    batch_ids: Tuple[str, ...] = (),
+    specimen_ids: Tuple[str, ...] = (),
+    evidence: str = "unit_test_task_schema",
+) -> WorkerCompatibilityConfirmation:
+    return WorkerCompatibilityConfirmation(
+        confirmed=True,
+        confirmed_by="unit_test_reviewer",
+        confirmed_at_utc="2027-01-01T00:00:00+00:00",
+        verification_evidence=evidence,
+        allowed_batch_ids=frozenset(batch_ids),
+        allowed_specimen_ids=frozenset(specimen_ids),
+    )
 
 
 def _make_tactile_episode(
@@ -196,6 +179,7 @@ def _make_sample(
     batch_id: str = "B20261225-01",
     operator_pseudonym: str = "op_0123456789abcdef",
     device_pseudonym: str = "dev_0123456789abcdef",
+    worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> TaskLabeledSample:
     ep, raw_sha, active_sha = _make_tactile_episode(seed, profile=profile)
     rec = build_worker_collection_record(
@@ -234,6 +218,7 @@ def _make_sample(
             driver_version="paxini_grip_0.1.0",
             calibration_valid=True,
         ),
+        worker_compatibility=worker_compatibility,
     )
     return TaskLabeledSample(record=rec, tensors=ep)
 
@@ -244,6 +229,7 @@ def _make_sample(
 
 
 def test_multi_property_specimen_supports_all_orthogonal_fields_simultaneously():
+    compat = _scoped_compat(specimen_ids=("SPEC_MULTI_001",), evidence="test_multi_property")
     sample = _make_sample(
         1,
         specimen_id="SPEC_MULTI_001",
@@ -259,9 +245,10 @@ def test_multi_property_specimen_supports_all_orthogonal_fields_simultaneously()
             "bake_temp_c": {"value": 205.0, "unit": "C"},
         },
         label_source="qa_supervisor",
+        worker_compatibility=compat,
     )
     rec = sample.record
-    assert validate_worker_collection_record(rec) == []
+    assert validate_worker_collection_record(rec, worker_compatibility=compat) == []
     assert rec["product_identity"] == "flaky_croissant"
     assert rec["freshness"] == "verified_fresh"
     assert rec["proofing_condition"] == "verified_normal_proof"
@@ -432,11 +419,13 @@ def test_task_scoped_training_evaluation_promotion_and_independent_rollback(tmp_
         )
 
     # Train freshness independently (Gen 1)
+    compat = _scoped_compat(batch_ids=("B20261225-01",), evidence="test_task_scoped_training")
     fresh_res1 = train_and_evaluate_task(
         TaskName.FRESHNESS,
         samples,
         models_root=models_root,
         seed=7,
+        worker_compatibility=compat,
     )
     assert fresh_res1.promoted is True
     assert fresh_res1.status == "PROMOTED"
@@ -451,6 +440,7 @@ def test_task_scoped_training_evaluation_promotion_and_independent_rollback(tmp_
         samples,
         models_root=models_root,
         seed=7,
+        worker_compatibility=compat,
     )
     assert prod_res1.promoted is True
     assert prod_res1.generation == 1
@@ -496,8 +486,12 @@ def test_task_scoped_training_evaluation_promotion_and_independent_rollback(tmp_
             )
         )
 
-    fresh_res2 = train_and_evaluate_task(TaskName.FRESHNESS, samples, models_root=models_root, seed=11)
-    prod_res2 = train_and_evaluate_task(TaskName.PRODUCT_IDENTITY, samples, models_root=models_root, seed=11)
+    fresh_res2 = train_and_evaluate_task(
+        TaskName.FRESHNESS, samples, models_root=models_root, seed=11, worker_compatibility=compat
+    )
+    prod_res2 = train_and_evaluate_task(
+        TaskName.PRODUCT_IDENTITY, samples, models_root=models_root, seed=11, worker_compatibility=compat
+    )
     assert fresh_res2.promoted is True and fresh_res2.generation == 2
     assert prod_res2.promoted is True and prod_res2.generation == 2
 
@@ -544,7 +538,10 @@ def test_online_adaptation_strict_per_task_isolation_and_independent_inference(t
                     freshness="verified_stale",
                 )
             )
-    res = train_and_evaluate_task(TaskName.FRESHNESS, samples, models_root=models_root, seed=3)
+    compat = _scoped_compat(batch_ids=("B20261225-01",), evidence="test_online_adaptation")
+    res = train_and_evaluate_task(
+        TaskName.FRESHNESS, samples, models_root=models_root, seed=3, worker_compatibility=compat
+    )
     assert res.promoted is True
 
     # Phase-1 suite: untouched legacy Gen-3 product_identity + independent freshness classifier
@@ -656,7 +653,10 @@ def test_gated_tasks_return_insufficient_data_below_threshold_and_unlock_when_me
                 _make_sample(seed, specimen_id=f"S_{cls_b}_{i}", profile=prof_b, **{field_name: cls_b})
             )
 
-    res_blocked = train_and_evaluate_task(task_name, below_samples, models_root=models_root)
+    compat = _scoped_compat(batch_ids=("B20261225-01",), evidence="test_gated_tasks")
+    res_blocked = train_and_evaluate_task(
+        task_name, below_samples, models_root=models_root, worker_compatibility=compat
+    )
     assert res_blocked.status == "INSUFFICIENT_DATA"
     assert res_blocked.promoted is False
     assert res_blocked.data_gate["passed"] is False
@@ -677,7 +677,9 @@ def test_gated_tasks_return_insufficient_data_below_threshold_and_unlock_when_me
                 _make_sample(seed, specimen_id=f"U_{cls_b}_{i:02d}", profile=prof_b, **{field_name: cls_b})
             )
 
-    res_unlocked = train_and_evaluate_task(task_name, full_samples, models_root=models_root, seed=13)
+    res_unlocked = train_and_evaluate_task(
+        task_name, full_samples, models_root=models_root, seed=13, worker_compatibility=compat
+    )
     assert res_unlocked.data_gate["passed"] is True
     assert res_unlocked.data_gate["status"] == "READY"
     assert res_unlocked.promoted is True
@@ -761,6 +763,10 @@ def test_worker_collection_schema_13_fields_pii_guard_and_append_only_correction
     assert validate_worker_collection_record(roundtripped) == []
 
     # Append-only label corrections preserve history & immutable IDs/hashes
+    compat_c = _scoped_compat(
+        specimen_ids=(str(rec["physical_specimen_id"]),),
+        evidence="test_schema_corrections",
+    )
     c1 = apply_label_correction(
         roundtripped,
         field="freshness",
@@ -768,6 +774,7 @@ def test_worker_collection_schema_13_fields_pii_guard_and_append_only_correction
         reason="Lab moisture test confirmed stale crumb",
         actor_pseudonym=pseudonymize_operator("supervisor_01"),
         label_source="qa_supervisor",
+        worker_compatibility=compat_c,
     )
     c2 = apply_label_correction(
         c1,
@@ -776,8 +783,9 @@ def test_worker_collection_schema_13_fields_pii_guard_and_append_only_correction
         reason="Durometer reading >= 45",
         actor_pseudonym=pseudonymize_operator("supervisor_02"),
         label_source="lab_reference_test",
+        worker_compatibility=compat_c,
     )
-    assert validate_worker_collection_record(c2) == []
+    assert validate_worker_collection_record(c2, worker_compatibility=compat_c) == []
     assert len(c2["label_corrections"]) == 2
     assert c2["label_corrections"][0]["field"] == "freshness"
     assert c2["label_corrections"][0]["old_value"] == "verified_fresh"
@@ -883,8 +891,16 @@ def test_backward_compatible_legacy_v1_loader_never_guesses_unverified_fields():
         "ground_truth_source": "independent_batch_verification",
         "trust_tier": "GOLD",
     }
-    upgraded_cond = upgrade_legacy_record(legacy_cond)
-    assert validate_worker_collection_record(upgraded_cond) == []
+    # Unwrapped: new prospective physical recording stays quarantined fail-closed by default
+    upgraded_cond_unconfirmed = upgrade_legacy_record(legacy_cond)
+    assert validate_worker_collection_record(upgraded_cond_unconfirmed) == []
+    assert upgraded_cond_unconfirmed["freshness"] == "verified_fresh"
+    assert upgraded_cond_unconfirmed["product_identity"] is None
+    assert upgraded_cond_unconfirmed["training_eligibility_by_task"]["freshness"]["eligible"] is False
+    # With explicit narrow confirmation for loaf_09, freshness becomes eligible while product stays None
+    compat_loaf = _scoped_compat(specimen_ids=("loaf_09",), evidence="test_legacy_cond_confirmed")
+    upgraded_cond = upgrade_legacy_record(legacy_cond, worker_compatibility=compat_loaf)
+    assert validate_worker_collection_record(upgraded_cond, worker_compatibility=compat_loaf) == []
     assert upgraded_cond["freshness"] == "verified_fresh"
     assert upgraded_cond["product_identity"] is None
     assert upgraded_cond["training_eligibility_by_task"]["freshness"]["eligible"] is True
@@ -903,11 +919,15 @@ def test_worker_dataset_sink_emits_canonical_13_field_record_and_tracks_undo_and
     meta_path = npz.with_name(f"{npz.stem}_meta.json")
 
     assert sink.last_canonical_record is not None
+    assert validate_worker_collection_record(sink.last_canonical_record) == []
     # WorkerDatasetSink itself never marks new recordings compatible (fail-closed quarantine)
-    assert _validate_worker_collection_record(sink.last_canonical_record) == []
     assert sink.last_canonical_record["training_eligibility_by_task"]["freshness"]["eligible"] is False
-    loaded = load_worker_collection_record(meta_path)
-    assert validate_worker_collection_record(loaded) == []
+    compat_sink = _scoped_compat(
+        specimen_ids=(str(sink.last_canonical_record["physical_specimen_id"]),),
+        evidence="test_worker_dataset_sink",
+    )
+    loaded = load_worker_collection_record(meta_path, worker_compatibility=compat_sink)
+    assert validate_worker_collection_record(loaded, worker_compatibility=compat_sink) == []
     assert loaded["schema_version"] == WORKER_COLLECTION_SCHEMA_VERSION
     assert loaded["product_identity"] == "white_sandwich_bread"
     assert loaded["freshness"] == "verified_fresh"
@@ -924,17 +944,17 @@ def test_worker_dataset_sink_emits_canonical_13_field_record_and_tracks_undo_and
         supervisor_id="sup_01",
         reason="Batch verified stale on audit",
     )
-    after_corr = load_worker_collection_record(meta_path)
-    assert validate_worker_collection_record(after_corr) == []
+    after_corr = load_worker_collection_record(meta_path, worker_compatibility=compat_sink)
+    assert validate_worker_collection_record(after_corr, worker_compatibility=compat_sink) == []
     assert after_corr["freshness"] == "verified_stale"
     assert len(after_corr["label_corrections"]) == 1
     assert after_corr["provenance"]["source_provenance"] == SourceProvenance.CORRECTED_LABEL.value
     assert after_corr["provenance"]["original_source_provenance"] == SourceProvenance.ORIGINAL_PHYSICAL.value
     assert after_corr["training_eligibility_by_task"]["freshness"]["eligible"] is True
 
-    # Undo marks episode ineligible for every task
+    # Undo marks episode ineligible for every task (even with explicit compatibility confirmation)
     rig.c.undo(now=rig.t)
-    after_undo = load_worker_collection_record(meta_path)
+    after_undo = load_worker_collection_record(meta_path, worker_compatibility=compat_sink)
     for task in ("product_identity", "freshness", "proofing_condition", "texture_firmness"):
         assert after_undo["training_eligibility_by_task"][task]["eligible"] is False
 
@@ -1019,8 +1039,17 @@ def test_independent_promotion_gate_holds_unchanged_candidate_and_deduplicates_r
     )
     samples_with_dup = list(samples) + [TaskLabeledSample(record=dup_rec, tensors=dup_ep)]
 
+    compat_dup = _scoped_compat(
+        batch_ids=("B20261225-01", "B_DUP"),
+        evidence="test_independent_promotion_gate",
+    )
     res1 = train_and_evaluate_task(
-        TaskName.FRESHNESS, samples_with_dup, models_root=models_root, val_fraction=0.0, seed=42
+        TaskName.FRESHNESS,
+        samples_with_dup,
+        models_root=models_root,
+        val_fraction=0.0,
+        seed=42,
+        worker_compatibility=compat_dup,
     )
     assert res1.promoted is True
     assert res1.generation == 1
@@ -1029,7 +1058,12 @@ def test_independent_promotion_gate_holds_unchanged_candidate_and_deduplicates_r
 
     # Re-running with exact same data & zero improvement is HELD fail-closed (Gen 1 stays active)
     res2 = train_and_evaluate_task(
-        TaskName.FRESHNESS, samples_with_dup, models_root=models_root, val_fraction=0.0, seed=42
+        TaskName.FRESHNESS,
+        samples_with_dup,
+        models_root=models_root,
+        val_fraction=0.0,
+        seed=42,
+        worker_compatibility=compat_dup,
     )
     assert res2.promoted is False
     assert res2.status == "HELD_NO_IMPROVEMENT"
@@ -1068,7 +1102,7 @@ def test_regression_finding1_worker_sink_on_disk_sync_and_mixed_corrections(tmp_
     assert raw_disk["label_corrections"][0]["field"] == "freshness"
     assert raw_disk["label_corrections"][0]["old_value"] == "verified_fresh"
     assert raw_disk["label_corrections"][0]["new_value"] == "verified_stale"
-    assert _validate_worker_collection_record(raw_disk["worker_collection_record"]) == []
+    assert validate_worker_collection_record(raw_disk["worker_collection_record"]) == []
 
     # 2. Mixed product_identity correction records true prior product ('white_sandwich_bread'), NOT 'verified_stale'
     sink.correct_episode_label(npz, "brioche_bun", supervisor_id="sup_02", reason="Wrong SKU scanned")
@@ -1081,7 +1115,7 @@ def test_regression_finding1_worker_sink_on_disk_sync_and_mixed_corrections(tmp_
     assert raw_disk2["label_corrections"][1]["field"] == "product_identity"
     assert raw_disk2["label_corrections"][1]["old_value"] == "white_sandwich_bread"
     assert raw_disk2["label_corrections"][1]["new_value"] == "brioche_bun"
-    assert _validate_worker_collection_record(raw_disk2["worker_collection_record"]) == []
+    assert validate_worker_collection_record(raw_disk2["worker_collection_record"]) == []
 
     # 3. Prior apply_label_correction entries must NEVER suppress syncing a newer correction_history entry
     wcr_with_extra = apply_label_correction(
@@ -1154,13 +1188,13 @@ def test_regression_finding2_no_bread_fabrication_no_source_laundering_and_stric
     assert sink.last_canonical_record is not None
     assert sink.last_canonical_record["product_identity"] is None
     assert sink.last_canonical_record["freshness"] == "verified_fresh"
-    # WorkerDatasetSink itself never marks new recordings compatible; with explicit confirmation,
-    # freshness is eligible while omitted product_identity stays ineligible.
+    # WorkerDatasetSink stays fail-closed quarantined; narrow confirmation unlocks freshness only
     assert sink.last_canonical_record["training_eligibility_by_task"]["product_identity"]["eligible"] is False
     assert sink.last_canonical_record["training_eligibility_by_task"]["freshness"]["eligible"] is False
-    confirmed_elig = evaluate_training_eligibility_by_task(sink.last_canonical_record)
-    assert confirmed_elig["product_identity"]["eligible"] is False
-    assert confirmed_elig["freshness"]["eligible"] is True
+    compat_f = _scoped_compat(batch_ids=("B_FRESH_ONLY",), evidence="test_finding2_fresh_only")
+    elig_f = evaluate_training_eligibility_by_task(sink.last_canonical_record, worker_compatibility=compat_f)
+    assert elig_f["product_identity"]["eligible"] is False
+    assert elig_f["freshness"]["eligible"] is True
 
     # (b) Explicit ground_truth_source='model_prediction' MUST raise GroundTruthViolationError (never laundered!)
     with pytest.raises(GroundTruthViolationError):
@@ -1236,8 +1270,11 @@ def test_regression_finding3_double_rollback_symmetry_and_post_rollback_training
                 )
 
     # Gen 1: 12 unique specimens (24 episodes)
+    compat_rb = _scoped_compat(batch_ids=("B20261225-01",), evidence="test_finding3_rollback")
     _add_specimen_pair("G1", 6)
-    res1 = train_and_evaluate_task(TaskName.FRESHNESS, samples, models_root=models_root, seed=17)
+    res1 = train_and_evaluate_task(
+        TaskName.FRESHNESS, samples, models_root=models_root, seed=17, worker_compatibility=compat_rb
+    )
     assert res1.promoted is True and res1.generation == 1
 
     store = TaskModelStore(models_root, TaskName.FRESHNESS)
@@ -1245,7 +1282,9 @@ def test_regression_finding3_double_rollback_symmetry_and_post_rollback_training
 
     # Gen 2: 16 unique specimens (32 episodes)
     _add_specimen_pair("G2", 2)
-    res2 = train_and_evaluate_task(TaskName.FRESHNESS, samples, models_root=models_root, seed=19)
+    res2 = train_and_evaluate_task(
+        TaskName.FRESHNESS, samples, models_root=models_root, seed=19, worker_compatibility=compat_rb
+    )
     assert res2.promoted is True and res2.generation == 2
     gen2_sha = store.load_rollback_state()["active"]["artifact_checksum"]
     assert gen1_sha != gen2_sha
@@ -1282,7 +1321,9 @@ def test_regression_finding3_double_rollback_symmetry_and_post_rollback_training
         seed += 1
         samples_14.append(_make_sample(seed, specimen_id="G3_ST_00", profile="hard_stale", freshness="verified_stale"))
 
-    res3 = train_and_evaluate_task(TaskName.FRESHNESS, samples_14, models_root=models_root, seed=23)
+    res3 = train_and_evaluate_task(
+        TaskName.FRESHNESS, samples_14, models_root=models_root, seed=23, worker_compatibility=compat_rb
+    )
     assert res3.promoted is True
     assert res3.generation == 3
     assert res3.registry_entry is not None
@@ -1406,6 +1447,7 @@ def test_regression_finding6_custom_task_only_correction_and_hardened_nits(tmp_p
 
     # Finding 6: custom-task-only record (all 4 built-in fields None) corrected cleanly without crash
     _, raw_sha, active_sha = _make_tactile_episode(1601, profile="soft_fresh")
+    compat_custom = _scoped_compat(batch_ids=("B_CUSTOM",), evidence="test_finding6_custom")
     custom_rec = build_worker_collection_record(
         physical_specimen_id="SPEC_CUSTOM_01",
         original_recording_id="rec_custom_01",
@@ -1418,8 +1460,9 @@ def test_regression_finding6_custom_task_only_correction_and_hardened_nits(tmp_p
         raw_tactile_sha256=raw_sha,
         active_contact_tactile_sha256=active_sha,
         registry=reg,
+        worker_compatibility=compat_custom,
     )
-    assert validate_worker_collection_record(custom_rec, registry=reg) == []
+    assert validate_worker_collection_record(custom_rec, registry=reg, worker_compatibility=compat_custom) == []
     assert custom_rec["training_eligibility_by_task"]["crumb_density"]["eligible"] is True
 
     corrected = apply_label_correction(
@@ -1430,8 +1473,9 @@ def test_regression_finding6_custom_task_only_correction_and_hardened_nits(tmp_p
         actor_pseudonym="op_0123456789abcdef",
         label_source="qa_supervisor",
         registry=reg,
+        worker_compatibility=compat_custom,
     )
-    assert validate_worker_collection_record(corrected, registry=reg) == []
+    assert validate_worker_collection_record(corrected, registry=reg, worker_compatibility=compat_custom) == []
     assert corrected["extra_task_labels"]["crumb_density"] == "open_crumb"
     assert corrected["label_source"] == "qa_supervisor"
     assert corrected["label_corrections"][0]["field"] == "crumb_density"
@@ -1470,7 +1514,13 @@ def test_regression_finding6_custom_task_only_correction_and_hardened_nits(tmp_p
         _make_sample(1800 + i, specimen_id=f"SM_ST_{i}", profile="hard_stale", freshness="verified_stale")
         for i in range(6)
     ]
-    res_small = train_and_evaluate_task(TaskName.FRESHNESS, small_samples, models_root=tmp_path / "models_nit2", seed=3)
+    res_small = train_and_evaluate_task(
+        TaskName.FRESHNESS,
+        small_samples,
+        models_root=tmp_path / "models_nit2",
+        seed=3,
+        worker_compatibility=_scoped_compat(batch_ids=("B20261225-01",), evidence="test_finding6_nit2"),
+    )
     assert res_small.promoted is False
     assert res_small.status == "HELD_INSUFFICIENT_DATA"
 

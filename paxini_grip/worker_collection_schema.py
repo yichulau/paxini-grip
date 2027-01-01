@@ -266,6 +266,7 @@ def evaluate_training_eligibility_by_task(
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
     trust_legacy_missing: bool = False,
     allow_non_physical: bool = False,
+    hashes_verified_from_content: bool = False,
     worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Compute structured per-task training eligibility for every registered task.
@@ -394,12 +395,14 @@ def evaluate_training_eligibility_by_task(
         common_blockers.append("missing_physical_specimen_id")
 
     # 7. Prospective worker compatibility quarantine guard (fail-closed by default;
-    #    previously authorised historical TRAIN and legacy v1 archives pass automatically;
-    #    new prospective worker recordings require explicit out-of-band confirmation).
+    #    previously authorised historical TRAIN (when content hashes verified) and
+    #    caller-declared legacy v1 archives pass automatically; new prospective worker
+    #    recordings require explicit out-of-band confirmation).
     compat_ok, compat_reason = evaluate_prospective_worker_compatibility(
         record,
         trust_legacy_historical=bool(trust_legacy_missing),
         allow_staging_synthetic_fixture=bool(allow_non_physical),
+        hashes_verified_from_content=bool(hashes_verified_from_content),
         confirmation=worker_compatibility,
     )
     if not compat_ok:
@@ -748,6 +751,8 @@ def validate_worker_collection_record(
     *,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
     allow_non_physical: bool = False,
+    trust_legacy_missing: bool = False,
+    hashes_verified_from_content: bool = False,
     worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> List[str]:
     """Validate a canonical v2.0.0 worker collection record; return list of errors (empty == valid)."""
@@ -897,7 +902,9 @@ def validate_worker_collection_record(
         expected_elig = evaluate_training_eligibility_by_task(
             record,
             registry=registry,
+            trust_legacy_missing=trust_legacy_missing,
             allow_non_physical=allow_non_physical,
+            hashes_verified_from_content=hashes_verified_from_content,
             worker_compatibility=worker_compatibility,
         )
         for tname in registry.list_tasks():
@@ -929,6 +936,7 @@ def upgrade_legacy_record(
     default_operator_pseudonym: str = "op_legacy_unknown",
     default_device_pseudonym: str = "dev_legacy_unknown",
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    hashes_verified_from_content: bool = False,
     worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Deterministically upgrade a legacy v1 recording (or pass through v2.0.0) into v2.0.0.
@@ -955,6 +963,7 @@ def upgrade_legacy_record(
             out,
             registry=registry,
             trust_legacy_missing=trust_legacy_provenance,
+            hashes_verified_from_content=hashes_verified_from_content,
             worker_compatibility=worker_compatibility,
         )
         return out
@@ -1041,10 +1050,12 @@ def upgrade_legacy_record(
                 extra_task_labels=dict(out.get("extra_task_labels") or {}),
             )
             out["missing_label_indicators"] = gt_sync.missing_label_indicators()
+        # Embedded worker_collection_record proves this is a modern v2 worker capture, NEVER legacy v1.
         out["training_eligibility_by_task"] = evaluate_training_eligibility_by_task(
             out,
             registry=registry,
-            trust_legacy_missing=trust_legacy_provenance,
+            trust_legacy_missing=False,
+            hashes_verified_from_content=hashes_verified_from_content,
             worker_compatibility=worker_compatibility,
         )
         return out
@@ -1294,6 +1305,7 @@ def upgrade_legacy_record(
         record,
         registry=registry,
         trust_legacy_missing=trust_legacy_provenance,
+        hashes_verified_from_content=hashes_verified_from_content,
         worker_compatibility=worker_compatibility,
     )
     return record
@@ -1304,6 +1316,7 @@ def load_worker_collection_record(
     *,
     trust_legacy_provenance: bool = False,
     registry: TaskRegistry = DEFAULT_TASK_REGISTRY,
+    hashes_verified_from_content: bool = False,
     worker_compatibility: Optional[WorkerCompatibilityConfirmation] = None,
 ) -> Dict[str, Any]:
     """Load an episode ``_meta.json`` (legacy v1 or canonical v2.0.0) as a canonical v2.0.0 record."""
@@ -1315,5 +1328,6 @@ def load_worker_collection_record(
         raw,
         trust_legacy_provenance=trust_legacy_provenance,
         registry=registry,
+        hashes_verified_from_content=hashes_verified_from_content,
         worker_compatibility=worker_compatibility,
     )

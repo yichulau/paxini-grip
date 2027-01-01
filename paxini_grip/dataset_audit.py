@@ -34,13 +34,20 @@ import zipfile
 import numpy as np
 
 from .blind_classifier import _apply_authoritative_correction
+from .episode_qc import (
+    compute_active_contact_tactile_sha256,
+    compute_raw_tactile_sha256,
+)
 from .hf_sync import DEFAULT_PUBLIC_DATASET_REPO
 from .tacnet_v2 import DEFAULT_BAKERY_JOINT_CLASSES
 from .worker_collection_schema import (
     evaluate_training_eligibility_by_task,
     upgrade_legacy_record,
 )
-from .worker_compatibility import WorkerCompatibilityConfirmation
+from .worker_compatibility import (
+    WorkerCompatibilityConfirmation,
+    load_canonical_historical_train_hashes,
+)
 
 AUDIT_STATE_SCHEMA = "paxini_dataset_audit_state_v2"
 AUDIT_REPORT_SCHEMA = "paxini_dataset_audit_report_v1"
@@ -799,96 +806,135 @@ def run_incremental_audit(
     reconciled_records: List[Dict[str, Any]] = []
     conflicting_qc_shas: List[str] = []
     active_sha_groups: Dict[str, List[str]] = defaultdict(list)
+    canon_train_raw_shas, canon_train_act_shas = load_canonical_historical_train_hashes()
+    verified_zip_cache: Dict[str, zipfile.ZipFile] = {}
 
-    for sha, base_winner in sorted(merged_by_sha.items()):
-        winner = dict(base_winner)
-        if len(winner.get("seen_statuses") or []) > 1:
-            conflicting_qc_shas.append(sha)
-
-        # Apply authoritative correction if newer
-        auth_corr = corr_by_sha.get(sha)
-        if auth_corr is not None:
-            corr_ts = str(auth_corr.get("timestamp_utc") or "")
-            mut_ts = max(
-                str(winner.get("corrected_at_utc") or ""),
-                str(winner.get("undone_at_utc") or ""),
-                str(winner.get("invalidated_at_utc") or ""),
-            )
-            if not mut_ts or not corr_ts or corr_ts >= mut_ts:
-                patched = _apply_authoritative_correction(winner, auth_corr)
-                winner["excluded_from_training"] = bool(patched.get("excluded_from_training", False))
-                winner["ground_truth_status"] = str(patched.get("ground_truth_status") or "")
-                winner["was_correction"] = bool(patched.get("was_correction", False))
-
-        # Check canonical schema v2 eligibility (matches train_tacnet_v2.py)
-        synthetic_meta = {
-            "episode_id": winner["episode_id"],
-            "raw_tactile_sha256": sha,
-            "content_sha256": sha,
-            "active_contact_tactile_sha256": winner["active_contact_tactile_sha256"],
-            "physical_specimen_id": winner["physical_specimen_id"],
-            "batch_id": winner["batch_id"],
-            "device_id": winner["device_id"],
-            "operator_id": winner["operator_id"],
-            "product_id": winner["product_id"],
-            "product_identity": winner["product_identity"],
-            "freshness": winner["freshness"],
-            "ground_truth_label": winner["ground_truth_label"],
-            "verified_condition": winner["verified_condition"],
-            "ground_truth_source": winner["label_source"],
-            "label_source": winner["label_source"],
-            "source_provenance": winner["source_provenance"],
-            "original_source_provenance": winner["original_source_provenance"],
-            "excluded_from_training": winner["excluded_from_training"],
-            "ground_truth_status": winner["ground_truth_status"],
-            "trust_tier": winner["trust_tier"],
-            "data_quality_status": {
-                "status": winner["qc_status"],
-                "reason_codes": winner["reason_codes"],
-                "training_eligible": winner["qc_status"] in ("GOLD", "SILVER"),
-            },
-            "recorded_at_utc": winner["recorded_at_utc"],
-            "session_id": winner["session_id"],
-            "source_archive": winner["rel_zip"],
-        }
+    def _verify_historical_train_npz_hash(rec_row: Mapping[str, Any], claimed_raw: str) -> bool:
+        act_c = str(rec_row.get("active_contact_tactile_sha256") or "").strip().lower()
+        if claimed_raw not in canon_train_raw_shas and (not act_c or act_c not in canon_train_act_shas):
+            return False
+        rel_z = str(rec_row.get("rel_zip") or "")
+        npz_m = str(rec_row.get("npz_path") or "")
+        if not rel_z or not npz_m:
+            return False
+        zp = snap / rel_z
+        if not zp.exists() or not zp.is_file():
+            return False
         try:
-            up = upgrade_legacy_record(
-                synthetic_meta,
-                trust_legacy_provenance=False,
-                worker_compatibility=worker_compatibility,
-            )
-            em = evaluate_training_eligibility_by_task(
-                up,
-                trust_legacy_missing=False,
-                allow_non_physical=False,
-                worker_compatibility=worker_compatibility,
-            )
-            elig_prod = bool(em["product_identity"]["eligible"])
-            elig_fresh = bool(em["freshness"]["eligible"])
-            joint_key = f"{up.get('product_identity')}|{up.get('freshness')}"
-            joint_elig = elig_prod and elig_fresh and (joint_key in DEFAULT_BAKERY_JOINT_CLASSES)
+            zf_obj = verified_zip_cache.get(rel_z)
+            if zf_obj is None:
+                zf_obj = zipfile.ZipFile(zp, "r")
+                verified_zip_cache[rel_z] = zf_obj
+            with np.load(io.BytesIO(zf_obj.read(npz_m)), allow_pickle=False) as d_npz:
+                if "tactile_taxels" not in d_npz.files or "resultant_wrench" not in d_npz.files:
+                    return False
+                c_raw = compute_raw_tactile_sha256(d_npz["tactile_taxels"], d_npz["resultant_wrench"]).lower()
+                c_act = compute_active_contact_tactile_sha256(d_npz["tactile_taxels"], d_npz["resultant_wrench"]).lower()
+            if claimed_raw and c_raw != claimed_raw:
+                return False
+            return (c_raw in canon_train_raw_shas) or (bool(c_act) and c_act in canon_train_act_shas)
         except Exception:
-            joint_key = f"{winner['product_identity']}|{winner['freshness']}"
-            joint_elig = False
+            return False
 
-        winner["in_manifest"] = sha in manifest_shas
-        winner["has_correction_record"] = auth_corr is not None
-        winner["canonical_joint_class"] = joint_key
-        assigned_prod = winner.get("product_identity") or winner.get("product_id") or "unknown"
-        assigned_fresh = (
-            winner.get("freshness")
-            or winner.get("verified_condition")
-            or winner.get("ground_truth_label")
-            or "unknown"
-        )
-        winner["assigned_task_class"] = (
-            joint_key if joint_elig else f"{assigned_prod}|{assigned_fresh}"
-        )
-        winner["eligible_joint_bakery_6class"] = joint_elig
-        reconciled_records.append(winner)
+    try:
+        for sha, base_winner in sorted(merged_by_sha.items()):
+            winner = dict(base_winner)
+            if len(winner.get("seen_statuses") or []) > 1:
+                conflicting_qc_shas.append(sha)
 
-        if winner["active_contact_tactile_sha256"]:
-            active_sha_groups[winner["active_contact_tactile_sha256"]].append(sha)
+            # Apply authoritative correction if newer
+            auth_corr = corr_by_sha.get(sha)
+            if auth_corr is not None:
+                corr_ts = str(auth_corr.get("timestamp_utc") or "")
+                mut_ts = max(
+                    str(winner.get("corrected_at_utc") or ""),
+                    str(winner.get("undone_at_utc") or ""),
+                    str(winner.get("invalidated_at_utc") or ""),
+                )
+                if not mut_ts or not corr_ts or corr_ts >= mut_ts:
+                    patched = _apply_authoritative_correction(winner, auth_corr)
+                    winner["excluded_from_training"] = bool(patched.get("excluded_from_training", False))
+                    winner["ground_truth_status"] = str(patched.get("ground_truth_status") or "")
+                    winner["was_correction"] = bool(patched.get("was_correction", False))
+
+            # Check canonical schema v2 eligibility (matches train_tacnet_v2.py)
+            synthetic_meta = {
+                "episode_id": winner["episode_id"],
+                "raw_tactile_sha256": sha,
+                "content_sha256": sha,
+                "active_contact_tactile_sha256": winner["active_contact_tactile_sha256"],
+                "physical_specimen_id": winner["physical_specimen_id"],
+                "batch_id": winner["batch_id"],
+                "device_id": winner["device_id"],
+                "operator_id": winner["operator_id"],
+                "product_id": winner["product_id"],
+                "product_identity": winner["product_identity"],
+                "freshness": winner["freshness"],
+                "ground_truth_label": winner["ground_truth_label"],
+                "verified_condition": winner["verified_condition"],
+                "ground_truth_source": winner["label_source"],
+                "label_source": winner["label_source"],
+                "source_provenance": winner["source_provenance"],
+                "original_source_provenance": winner["original_source_provenance"],
+                "excluded_from_training": winner["excluded_from_training"],
+                "ground_truth_status": winner["ground_truth_status"],
+                "trust_tier": winner["trust_tier"],
+                "data_quality_status": {
+                    "status": winner["qc_status"],
+                    "reason_codes": winner["reason_codes"],
+                    "training_eligible": winner["qc_status"] in ("GOLD", "SILVER"),
+                },
+                "recorded_at_utc": winner["recorded_at_utc"],
+                "session_id": winner["session_id"],
+                "source_archive": winner["rel_zip"],
+            }
+            hashes_verified = _verify_historical_train_npz_hash(winner, sha)
+            try:
+                up = upgrade_legacy_record(
+                    synthetic_meta,
+                    trust_legacy_provenance=False,
+                    hashes_verified_from_content=hashes_verified,
+                    worker_compatibility=worker_compatibility,
+                )
+                em = evaluate_training_eligibility_by_task(
+                    up,
+                    trust_legacy_missing=False,
+                    allow_non_physical=False,
+                    hashes_verified_from_content=hashes_verified,
+                    worker_compatibility=worker_compatibility,
+                )
+                elig_prod = bool(em["product_identity"]["eligible"])
+                elig_fresh = bool(em["freshness"]["eligible"])
+                joint_key = f"{up.get('product_identity')}|{up.get('freshness')}"
+                joint_elig = elig_prod and elig_fresh and (joint_key in DEFAULT_BAKERY_JOINT_CLASSES)
+            except Exception:
+                joint_key = f"{winner['product_identity']}|{winner['freshness']}"
+                joint_elig = False
+
+            winner["in_manifest"] = sha in manifest_shas
+            winner["has_correction_record"] = auth_corr is not None
+            winner["canonical_joint_class"] = joint_key
+            assigned_prod = winner.get("product_identity") or winner.get("product_id") or "unknown"
+            assigned_fresh = (
+                winner.get("freshness")
+                or winner.get("verified_condition")
+                or winner.get("ground_truth_label")
+                or "unknown"
+            )
+            winner["assigned_task_class"] = (
+                joint_key if joint_elig else f"{assigned_prod}|{assigned_fresh}"
+            )
+            winner["eligible_joint_bakery_6class"] = joint_elig
+            reconciled_records.append(winner)
+
+            if winner["active_contact_tactile_sha256"]:
+                active_sha_groups[winner["active_contact_tactile_sha256"]].append(sha)
+    finally:
+        for zf_obj in verified_zip_cache.values():
+            try:
+                zf_obj.close()
+            except Exception:
+                pass
 
     npz_summary: Dict[str, Any] = {"skipped": True}
     if verify_npz:
