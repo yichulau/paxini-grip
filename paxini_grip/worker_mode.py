@@ -229,7 +229,6 @@ class AudioFeedback:
 # ---------------------------------------------------------------------------
 
 WORKER_KEY_ACTIONS: Dict[str, str] = {
-    "s": "scan_prompt",
     "n": "next_task",
     "u": "undo",
     "r": "recalibrate",
@@ -5120,10 +5119,6 @@ def run_worker_mode(
                 for kind, value in events:
                     if kind == "scan":
                         controller.handle_scan(value, now)
-                    elif value == "scan_prompt":
-                        code = keys.read_line_blocking(t("scan_manual_prompt", controller.lang))
-                        if code:
-                            controller.handle_scan(code, now)
                     elif value == "diagnostics":
                         hud.toggle_diagnostics()
                     else:

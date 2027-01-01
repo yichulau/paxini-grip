@@ -297,11 +297,14 @@ def test_default_batch_tasks_matches_canonical_six_class_vocabulary():
     default_path = REPO_ROOT / "packaging" / "windows" / "default_batch_tasks.json"
     doc = json.loads(default_path.read_text(encoding="utf-8"))
     tasks = doc["tasks"]
+    assert len(tasks) == 12
+    assert [t["task_id"] for t in tasks] == [f"T{i}" for i in range(101, 113)]
     resolved_classes = set()
     for task in tasks:
+        prod = task.get("product_identity") or task.get("product")
         dom, lbl, errs = _resolve_domain_and_label(
             {
-                "product_identity": task["product"],
+                "product_identity": prod,
                 "verified_condition": task["verified_condition"],
                 "label_source": "preassigned_task_schedule",
             }
@@ -310,6 +313,5 @@ def test_default_batch_tasks_matches_canonical_six_class_vocabulary():
         assert errs == [], f"Task {task['task_id']} rejected by admission: {errs}"
         assert lbl in BREAD_CLASSES_6
         resolved_classes.add(lbl)
-        if task["verified_condition"] == "verified_stale":
-            assert "storage_duration_hours" not in task or task["storage_duration_hours"] is None
+        assert "storage_duration_hours" not in task or task["storage_duration_hours"] is None
     assert resolved_classes == set(BREAD_CLASSES_6)

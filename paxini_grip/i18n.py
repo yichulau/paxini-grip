@@ -191,7 +191,7 @@ _EN: Dict[str, str] = {
     "batch_select_prompt": "Press 'Next task' to begin.",
     "batch_selected": "Task {batch_id} ready: {product}.",
     "batch_resumed": "Task {batch_id} resumed at sample {index}.",
-    "batch_complete": "Task complete! {target} samples done. Press Next task.",
+    "batch_complete": "Task complete! Press Next task.",
     "batch_invalid_code": "Batch code not recognised. Ask your supervisor.",
     "batch_conflict": "This batch code conflicts with the verified batch record. Ask your supervisor.",
     "batch_not_ready_no_record": "Sample not recorded: press 'Next task' first.",
@@ -245,7 +245,6 @@ _EN: Dict[str, str] = {
     "button_language": "Language",
     "button_confirm": "Confirm",
     "button_changed_bread": "Bread changed",
-    "scan_manual_prompt": "Scan or type the batch code, then press Enter: ",
     # ---- Section 6 Collection-First Pilot Mode banner / experimental feedback ----
     "pilot_banner_title": "🧪 PILOT DATA COLLECTION MODE",
     "pilot_banner_objective": (
@@ -369,7 +368,7 @@ _ZH: Dict[str, str] = {
     "batch_select_prompt": "请按“下一个任务”开始。",
     "batch_selected": "已选择任务 {batch_id}：{product}。",
     "batch_resumed": "任务 {batch_id} 已从第 {index} 个样品继续。",
-    "batch_complete": "任务完成！已记录 {target} 个样品。请按“下一个任务”。",
+    "batch_complete": "任务完成！请按“下一个任务”。",
     "batch_invalid_code": "无法识别批次码。请询问主管。",
     "batch_conflict": "该批次码与已验证的批次记录冲突。请询问主管。",
     "batch_not_ready_no_record": "样本未记录：请先按“下一个任务”。",
@@ -418,7 +417,6 @@ _ZH: Dict[str, str] = {
     "button_language": "语言",
     "button_confirm": "确认",
     "button_changed_bread": "已更换面包",
-    "scan_manual_prompt": "请扫描或输入批次码，然后按回车：",
     "pilot_banner_title": "🧪 试点数据采集模式",
     "pilot_banner_objective": "当前目标：采集干净、经独立标注的真实物理记录。",
     "pilot_banner_disclaimer": "实时模型预测仅为实验性反馈，绝不能用于生产合格/不合格质量判定。",
@@ -557,7 +555,7 @@ _MS: Dict[str, str] = {
     "batch_select_prompt": "Tekan 'Tugasan seterusnya' untuk bermula.",
     "batch_selected": "Tugasan {batch_id} dipilih: {product}.",
     "batch_resumed": "Tugasan {batch_id} disambung semula pada spesimen {index}.",
-    "batch_complete": "Tugasan selesai! {target} spesimen direkodkan. Tekan Tugasan seterusnya.",
+    "batch_complete": "Tugasan selesai! Tekan Tugasan seterusnya.",
     "batch_invalid_code": "Kod kelompok tidak dikenali. Tanya penyelia anda.",
     "batch_conflict": "Kod kelompok ini bercanggah dengan rekod kelompok yang disahkan. Tanya penyelia anda.",
     "batch_not_ready_no_record": "Sampel tidak direkodkan: tekan 'Tugasan seterusnya' dahulu.",
@@ -606,7 +604,6 @@ _MS: Dict[str, str] = {
     "button_language": "Bahasa",
     "button_confirm": "Sahkan",
     "button_changed_bread": "Sudah tukar roti",
-    "scan_manual_prompt": "Imbas atau taip kod kelompok, kemudian tekan Enter: ",
     "pilot_banner_title": "🧪 MOD PENGUMPULAN DATA PERINTIS",
     "pilot_banner_objective": (
         "Objektif: kumpul rakaman fizikal yang bersih dan dilabel secara bebas."
@@ -754,7 +751,7 @@ _ID: Dict[str, str] = {
     "batch_select_prompt": "Tekan 'Tugas berikutnya' untuk mulai.",
     "batch_selected": "Tugas {batch_id} siap: {product}.",
     "batch_resumed": "Tugas {batch_id} dilanjutkan dari sampel {index}.",
-    "batch_complete": "Tugas selesai! {target} sampel. Tekan Tugas berikutnya.",
+    "batch_complete": "Tugas selesai! Tekan Tugas berikutnya.",
     "batch_invalid_code": "Kode batch tidak dikenali. Hubungi supervisor.",
     "batch_conflict": "Kode batch ini tidak cocok dengan catatan batch. Hubungi supervisor.",
     "batch_not_ready_no_record": "Sampel tidak direkam: tekan 'Tugas berikutnya'.",
@@ -808,7 +805,6 @@ _ID: Dict[str, str] = {
     "button_language": "Bahasa",
     "button_confirm": "Konfirmasi",
     "button_changed_bread": "Sudah ganti roti",
-    "scan_manual_prompt": "Pindai atau ketik kode batch, lalu tekan Enter: ",
     # ---- Collection-First Pilot Mode banner / experimental feedback ----
     "pilot_banner_title": "🧪 MODE PENGUMPULAN DATA UJI COBA",
     "pilot_banner_objective": (

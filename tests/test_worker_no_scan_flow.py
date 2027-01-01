@@ -26,7 +26,8 @@ from pathlib import Path
 import pytest
 
 from paxini_grip.batch_collection import BatchCollectionSession, TaskSchedule, load_task_schedule
-from paxini_grip.i18n import SUPPORTED_LANGUAGES, t
+from paxini_grip.i18n import SUPPORTED_LANGUAGES, all_keys, t
+from paxini_grip.prospective_admission import extract_specimen_identity
 from paxini_grip.rerun_ui import format_worker_instruction_markdown, format_worker_status_markdown
 from paxini_grip.sensor_health import (
     SensorHealthConfig,
@@ -36,6 +37,7 @@ from paxini_grip.sensor_health import (
 from paxini_grip.specimen_identity import HierarchicalCollectionStateMachine
 from paxini_grip.worker_hardware import HardwareFrameSample, SafeCalibrationManager
 from paxini_grip.worker_mode import (
+    WORKER_KEY_ACTIONS,
     WorkerDatasetSink,
     WorkerModeController,
     WorkerPhase,
@@ -171,8 +173,8 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
     assert hierarchy.active_identity().slice_id == "P0001"
     snap_open = ctrl.hud_snapshot()
     assert snap_open.awaiting_bread_change is False
-    instr_open = format_worker_instruction_markdown(snap_open)
-    assert "White sandwich bread" in instr_open
+    status_open = format_worker_status_markdown(snap_open)
+    assert "White sandwich bread" in status_open
 
     # 2. 3 pinches on P0001 -> after 3rd pinch, prompt 'Ganti ke roti berikutnya.' + [Sudah ganti roti]
     for idx, peak in enumerate((2.2, 2.35, 2.5), start=1):
@@ -227,16 +229,40 @@ def test_end_to_end_preassigned_flow_with_explicit_bread_change_and_unknown_age(
     assert hierarchy.active_identity().slice_id == "P0001"
     snap_t2 = ctrl.hud_snapshot()
     assert snap_t2.age_hours is None  # NEVER fabricated as 24h or 0h!
-    assert "Brioche bun" in format_worker_instruction_markdown(snap_t2)
-    assert "belum diketahui" in format_worker_status_markdown(snap_t2)
+    status_t2 = format_worker_status_markdown(snap_t2)
+    assert "Brioche bun" in status_t2
+    assert "belum diketahui" in status_t2
 
     # 7. Complete Task 2: 3 pinches -> change-bread prompt -> confirm -> 4th pinch -> 'Semua tugas selesai!'
+    # Verify unknown age stays None / HUNK (NEVER 0.0 / H000) in SpecimenIdentity, hierarchy state,
+    # saved episode metadata, AND prospective admission extraction!
+    ident_t2 = hierarchy.active_identity()
+    assert ident_t2 is not None
+    assert ident_t2.age_hours is None
+    assert ident_t2.storage_duration_hours is None
+    assert ident_t2.age_tag == "HUNK"
+    assert "/H000" not in ident_t2.checkpoint_uid
     for idx, peak in enumerate((2.1, 2.25, 2.4), start=1):
         t = _squeeze(ctrl, t, peak=peak)
         assert sink.last_saved_meta["physical_specimen_id"] == "toko_jkt-B20270101_STALE-L01-P0001"
         assert sink.last_saved_meta["pinch_index"] == idx
         assert sink.last_saved_meta["storage_age_status"] == "unknown"
         assert sink.last_saved_meta["storage_duration_hours"] is None  # NEVER fabricated!
+        assert sink.last_saved_meta["age_hours"] is None
+        assert sink.last_saved_meta["specimen_hierarchy"]["age_hours"] is None
+        assert sink.last_saved_meta["specimen_hierarchy"]["age_tag"] == "HUNK"
+        parsed_adm = extract_specimen_identity(
+            sink.last_saved_meta, episode_id=f"ep_t2_{idx}", recording_domain="bread"
+        )
+        assert parsed_adm.age_hours is None
+
+    # All 3 touches sit under the single HUNK checkpoint (never H000) on P0001
+    hist_t2_p1 = hierarchy.piece_history("toko_jkt-B20270101_STALE-L01-P0001")
+    assert "HUNK" in hist_t2_p1["checkpoints"]
+    assert "H000" not in hist_t2_p1["checkpoints"]
+    assert hist_t2_p1["checkpoints"]["HUNK"]["accepted_touches"] == 3
+    assert hist_t2_p1["checkpoints"]["HUNK"]["age_hours"] is None
+    assert hist_t2_p1["last_age_hours"] is None
 
     assert ctrl.hud_snapshot().awaiting_bread_change is True
     ctrl.handle_action("changed_bread", now=t)
@@ -349,13 +375,16 @@ def test_windows_installer_provisions_and_upgrades_schedule_without_clobbering_p
     worker_home = tmp_path / "worker_home"
     monkeypatch.setenv("COMPUTERNAME", "STATION-01")
 
-    # 1. Fresh install provisions approved schedule automatically
+    # 1. Fresh install provisions approved 12-task schedule (T101..T112) with zero fabricated age
     launcher._ensure_worker_dirs(worker_home)
     launcher._seed_bundled_config(app_root, worker_home)
     dst_tasks = worker_home / "config" / "batch_tasks.json"
     assert dst_tasks.is_file()
     sched = load_task_schedule(dst_tasks)
-    assert len(sched.tasks) >= 2
+    assert len(sched.tasks) == 12
+    assert sched.tasks[0].task_id == "T101"
+    assert sched.tasks[0].batch_id == "B20261229-WHITE-STALE-1"
+    assert all(task.storage_duration_hours is None for task in sched.tasks)
     assert all("__DEV__" not in task.batch_id for task in sched.tasks)
 
     # 2. Simulate existing worker progress + existing custom schedule of same version
@@ -408,6 +437,13 @@ def test_zero_scanning_instructions_in_ordinary_worker_mode_across_all_languages
         low = txt.lower()
         for tok in banned_tokens:
             assert tok not in low, f"{lang}.{key} still mentions scanning ({tok!r}): {txt!r}"
+
+    # Exact batch_complete string parity + zero S-key scan_prompt reachable in Worker Mode
+    assert t("batch_complete", "id") == "Tugas selesai! Tekan Tugas berikutnya."
+    assert t("batch_complete", "en") == "Task complete! Press Next task."
+    assert "s" not in WORKER_KEY_ACTIONS
+    assert "scan_prompt" not in WORKER_KEY_ACTIONS.values()
+    assert "scan_manual_prompt" not in all_keys()
 
 
 def test_optional_bag_scan_still_works_when_explicitly_scanned(tmp_path: Path):

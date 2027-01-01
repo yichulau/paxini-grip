@@ -1,53 +1,90 @@
 {
-  "schema": "paxini_batch_tasks_v1",
-  "schedule_version": 1,
-  "date": "2027-01-01",
-  "site_id": "bakery_default",
+  "site_id": "bakery_line_a",
+  "date": "2026-12-29",
   "tasks": [
     {
-      "task_id": "T001",
-      "product": "white_sandwich_bread",
-      "batch_id": "B20270101-__DEV__-WSB-FRESH",
-      "verified_condition": "verified_fresh",
-      "storage_duration_hours": 0,
-      "target": 30
-    },
-    {
-      "task_id": "T002",
-      "product": "white_sandwich_bread",
-      "batch_id": "B20270101-__DEV__-WSB-STALE",
+      "task_id": "T101",
+      "batch_id": "B20261229-WHITE-STALE-1",
+      "product_identity": "white_sandwich_bread",
       "verified_condition": "verified_stale",
-      "target": 30
+      "target_specimens": 50
     },
     {
-      "task_id": "T003",
-      "product": "soft_bun",
-      "batch_id": "B20270101-__DEV__-SBN-FRESH",
+      "task_id": "T102",
+      "batch_id": "B20261229-CROISSANT-FRESH-1",
+      "product_identity": "croissant",
       "verified_condition": "verified_fresh",
-      "storage_duration_hours": 0,
-      "target": 30
+      "target_specimens": 50
     },
     {
-      "task_id": "T004",
-      "product": "soft_bun",
-      "batch_id": "B20270101-__DEV__-SBN-STALE",
+      "task_id": "T103",
+      "batch_id": "B20261229-CROISSANT-STALE-1",
+      "product_identity": "croissant",
       "verified_condition": "verified_stale",
-      "target": 30
+      "target_specimens": 50
     },
     {
-      "task_id": "T005",
-      "product": "croissant",
-      "batch_id": "B20270101-__DEV__-CRS-FRESH",
+      "task_id": "T104",
+      "batch_id": "B20261229-WHITE-STALE-2",
+      "product_identity": "white_sandwich_bread",
+      "verified_condition": "verified_stale",
+      "target_specimens": 50
+    },
+    {
+      "task_id": "T105",
+      "batch_id": "B20261229-SOFT-FRESH-1",
+      "product_identity": "soft_bun",
       "verified_condition": "verified_fresh",
-      "storage_duration_hours": 0,
-      "target": 30
+      "target_specimens": 50
     },
     {
-      "task_id": "T006",
-      "product": "croissant",
-      "batch_id": "B20270101-__DEV__-CRS-STALE",
+      "task_id": "T106",
+      "batch_id": "B20261229-SOFT-STALE-1",
+      "product_identity": "soft_bun",
       "verified_condition": "verified_stale",
-      "target": 30
+      "target_specimens": 50
+    },
+    {
+      "task_id": "T107",
+      "batch_id": "B20261229-CROISSANT-FRESH-2",
+      "product_identity": "croissant",
+      "verified_condition": "verified_fresh",
+      "target_specimens": 50
+    },
+    {
+      "task_id": "T108",
+      "batch_id": "B20261229-CROISSANT-STALE-2",
+      "product_identity": "croissant",
+      "verified_condition": "verified_stale",
+      "target_specimens": 50
+    },
+    {
+      "task_id": "T109",
+      "batch_id": "B20261229-WHITE-FRESH-1",
+      "product_identity": "white_sandwich_bread",
+      "verified_condition": "verified_fresh",
+      "target_specimens": 50
+    },
+    {
+      "task_id": "T110",
+      "batch_id": "B20261229-WHITE-STALE-3",
+      "product_identity": "white_sandwich_bread",
+      "verified_condition": "verified_stale",
+      "target_specimens": 50
+    },
+    {
+      "task_id": "T111",
+      "batch_id": "B20261229-SOFT-FRESH-2",
+      "product_identity": "soft_bun",
+      "verified_condition": "verified_fresh",
+      "target_specimens": 50
+    },
+    {
+      "task_id": "T112",
+      "batch_id": "B20261229-SOFT-STALE-2",
+      "product_identity": "soft_bun",
+      "verified_condition": "verified_stale",
+      "target_specimens": 50
     }
   ]
 }
