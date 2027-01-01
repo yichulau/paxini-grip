@@ -608,7 +608,8 @@ class _FingerAccumulator:
         self.stuck_baseline: bool = False
         self.stuck_baseline_fz_n: float = 0.0
 
-        # Zero-stuck tracking while peer fingers are loaded
+        # Zero-stuck tracking while peer fingers are loaded (only if channel never responded)
+        self.ever_responded: bool = False
         self.peer_loaded_zero_streak: int = 0
         self.zero_stuck: bool = False
 
@@ -660,6 +661,18 @@ class SensorHealthMonitor:
         for name, acc in self._fingers.items():
             bz = float(baseline_forces_n.get(name, (0.0, 0.0, 0.0))[2])
             acc.reset_calibration(bz)
+
+    def mark_responded(self, finger_names: Iterable[str]) -> None:
+        """Record channels that already produced non-zero readings in probe or session frames."""
+        for raw_name in finger_names:
+            name = str(raw_name)
+            acc = self._fingers.get(name)
+            if acc is None:
+                acc = _FingerAccumulator(name, self.cfg)
+                self._fingers[name] = acc
+            acc.ever_responded = True
+            acc.peer_loaded_zero_streak = 0
+            acc.zero_stuck = False
 
     @property
     def last_report(self) -> Optional[GloveSensorHealthReport]:
@@ -793,18 +806,22 @@ class SensorHealthMonitor:
                     # Still credit any taxel showing non-zero signal variance
                     acc.ever_active_mask |= (np.abs(z_cal) >= 1.0)
 
-            # 4. Zero-stuck detection while peers load
+            # 4. Zero-stuck detection while peers load — treat as fault ONLY if the channel has
+            # never responded in the session or probe frames (an idle working finger after zero-tare
+            # reads exact 0.0 and must be flagged non-blockingly, not faulted).
             all_zero = (
                 abs(rfx) <= 1e-6
                 and abs(rfy) <= 1e-6
                 and abs(rfz) <= 1e-6
                 and (z_raw.size == 0 or float(np.max(np.abs(raw_arr))) <= 1e-6)
             )
-            if any_peer_loaded and all_zero:
+            if finite_ok and not all_zero:
+                acc.ever_responded = True
+            if any_peer_loaded and all_zero and (not acc.ever_responded):
                 acc.peer_loaded_zero_streak += 1
                 if acc.peer_loaded_zero_streak >= self.cfg.zero_stuck_frames:
                     acc.zero_stuck = True
-            elif not all_zero:
+            else:
                 acc.peer_loaded_zero_streak = 0
                 acc.zero_stuck = False
 

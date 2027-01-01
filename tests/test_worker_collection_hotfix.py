@@ -869,13 +869,106 @@ def test_c2_unbroken_hold_at_0p8n_z2_for_15_frames_with_repeated_pulses_emits_on
     assert session.progress().rejected == 1
 
 
-def test_c3_zero_stuck_dead_channel_on_4f_glove_blocked_and_not_training_eligible(tmp_path: Path):
-    """C3: A dead/zero-stuck fingertip channel on a 4-finger glove while peers load must be flagged
-    as hardware_fault/zero_stuck and NEVER marked training_eligible=True."""
+def test_d1_post_release_creep_0p75_to_1p5n_clears_lock_and_saves_later_pinches(tmp_path: Path):
+    """D1 regression: Post-release creep at 0.75, 0.90, 1.00, and 1.50 N (no canonical contact,
+    below severe 2.50 N threshold) must clear the full-release lock, record drift, and save all
+    subsequent pinches; severe >= 2.50 N stays locked."""
     fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
-    ctrl, session, sink, t = _setup_controller(tmp_path, fingers=fingers)
+    for creep_n in (0.75, 0.90, 1.00, 1.50):
+        sub = tmp_path / f"creep_{int(round(creep_n * 100))}"
+        ctrl, session, _sink, t = _setup_controller(sub, fingers=fingers)
+        # Clean pinch #1, then release creeps to creep_n with no canonical contact (0 hot taxels)
+        creep_fz = {f: (creep_n if f == "Ring-Tip" else 0.02) for f in fingers}
+        for _ in range(10):
+            ctrl.process_frame(_mk_frame(t, fingers, {f: 0.01 for f in fingers}), now=t)
+            t += DT
+        for _ in range(35):
+            ctrl.process_frame(_mk_frame(t, fingers, {f: 2.5 for f in fingers}, hot_lsb=12, n_hot=10), now=t)
+            t += DT
+        # Rest stationary at creep_n for ~0.85 s (exceeds default stationary_release_timeout_s=0.60 s)
+        for _ in range(78):
+            ctrl.process_frame(_mk_frame(t, fingers, creep_fz), now=t)
+            t += DT
+        ctrl.tick(t + 0.1)
+        t += 0.12
+        assert session.progress().saved == 1, f"creep={creep_n}: first pinch not saved"
+        assert ctrl._awaiting_full_release is False, f"creep={creep_n}: full-release lock stuck!"
+        assert ctrl.phase == WorkerPhase.READY, f"creep={creep_n}: phase stuck in {ctrl.phase}"
+        assert ctrl._drift is True, f"creep={creep_n}: creep must be recorded as drift"
 
-    # Pre-contact unloaded frames where Ring-Tip is already dead (exact 0)
+        # 3 more real pinches returning to creep_fz -> ALL 3 MUST SAVE (total 4)
+        for peak in (2.0, 2.3, 2.6):
+            for _ in range(35):
+                ctrl.process_frame(
+                    _mk_frame(t, fingers, {f: peak for f in fingers}, hot_lsb=12, n_hot=10),
+                    now=t,
+                )
+                t += DT
+            for _ in range(25):
+                ctrl.process_frame(_mk_frame(t, fingers, creep_fz), now=t)
+                t += DT
+            ctrl.tick(t + 0.1)
+            t += 0.12
+        prog = session.progress()
+        assert prog.saved == 4, f"creep={creep_n}: expected 4 saved, got {prog.saved}"
+        assert prog.accepted == 4, f"creep={creep_n}: expected 4 accepted, got {prog.accepted}"
+
+    # Severe post-release baseline (>= 2.50 N) must STAY locked and prompt release_bread
+    ctrl_sev, _sess_sev, _sink_sev, ts = _setup_controller(tmp_path / "creep_severe", fingers=fingers)
+    for _ in range(10):
+        ctrl_sev.process_frame(_mk_frame(ts, fingers, {f: 0.01 for f in fingers}), now=ts)
+        ts += DT
+    for _ in range(35):
+        ctrl_sev.process_frame(_mk_frame(ts, fingers, {f: 3.0 for f in fingers}, hot_lsb=12, n_hot=10), now=ts)
+        ts += DT
+    for _ in range(90):
+        ctrl_sev.process_frame(
+            _mk_frame(ts, fingers, {f: (2.60 if f == "Ring-Tip" else 0.02) for f in fingers}),
+            now=ts,
+        )
+        ts += DT
+    assert ctrl_sev._awaiting_full_release is True
+    assert ctrl_sev.instruction_key == "release_bread"
+
+
+def test_c3_zero_stuck_dead_channel_on_4f_glove_blocked_and_not_training_eligible(tmp_path: Path):
+    """C3: A truly dead/zero-stuck fingertip channel that has NEVER responded in probe or session
+    frames while peers load must be blocked as hardware_fault/zero_stuck and NEVER training_eligible."""
+    fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
+    session = BatchCollectionSession(tmp_path / "batch", worker_id="op_hotfix")
+    sink = WorkerDatasetSink(tmp_path / "shift", device_id="glove_win_02", site_id="bakery_jkt", run_qc=True)
+    cal = SafeCalibrationManager(min_samples=5, min_duration_s=0.05, drift_window_samples=8)
+    mon = SensorHealthMonitor(fingers, config=SensorHealthConfig(steady_window_frames=8))
+    ctrl = WorkerModeController(
+        session,
+        lang="id",
+        calibration=cal,
+        sensor_health=mon,
+        quality=WorkerQualityConfig(
+            min_pinch_s=0.25,
+            release_debounce_s=0.10,
+            feedback_hold_s=0.05,
+            pre_contact_buffer_frames=10,
+        ),
+        episode_sink=sink,
+        enforce_pre_shift_gate=False,
+    )
+    ctrl.on_glove_connected(fingers, now=0.01)
+    t = 0.05
+    # Calibration + pre-contact frames where Ring-Tip NEVER responds (exact 0.0 from t=0)
+    for _ in range(15):
+        fz_map = {f: (0.0 if f == "Ring-Tip" else 0.01) for f in fingers}
+        ctrl.process_frame(_mk_frame(t, fingers, fz_map), now=t)
+        t += DT
+    ctrl.tick(t + 0.2)
+    t += 0.25
+    assert ctrl.calibration_status == "ready"
+    ctrl.handle_scan(BATCH_QR, now=t)
+    ctrl.tick(t + 0.2)
+    t += 0.25
+    assert ctrl.phase == WorkerPhase.READY
+
+    # Pre-contact unloaded frames where Ring-Tip is still dead (exact 0)
     for _ in range(10):
         fz_map = {f: (0.0 if f == "Ring-Tip" else 0.01) for f in fingers}
         ctrl.process_frame(_mk_frame(t, fingers, fz_map), now=t)
@@ -904,4 +997,123 @@ def test_c3_zero_stuck_dead_channel_on_4f_glove_blocked_and_not_training_eligibl
     assert sink.last_saved_meta is not None
     assert sink.last_saved_meta["training_eligible"] is False
     assert sink.last_saved_meta["excluded_from_training"] is True
+
+
+def test_c3_idle_working_finger_at_exact_zero_after_tare_is_flagged_not_blocked(tmp_path: Path):
+    """D2/C3 regression: A working fingertip that already responded in probe frames or earlier in
+    the session reading exact 0.0 during a 2-of-4 or 3-of-4 pinch (e.g. after hardware zero-tare,
+    or field fixture white_bread_stale_4f.npz after soft_bun_fresh_4f.npz) must be flagged as an
+    idle finger, NOT blocked as hardware_fault / zero_stuck / failed_sensor_communication."""
+    import numpy as np
+
+    fingers = THUMB_FOUR_SENSOR_GLOVE_FINGERS
+
+    # Part 1: Synthetic 2-finger pinch on a 4-finger glove after normal probe/calibration
+    # with idle Middle-Tip & Ring-Tip at exact (0.0, 0.0, 0.0)
+    ctrl, session, sink, t = _setup_controller(tmp_path / "synth_2of4", fingers=fingers)
+    for _ in range(12):
+        ctrl.process_frame(
+            _mk_frame(t, fingers, {"Thumb-Tip": 0.0, "Index-Tip": 0.0, "Middle-Tip": 0.0, "Ring-Tip": 0.0}),
+            now=t,
+        )
+        t += DT
+    for _ in range(35):
+        fz_map = {"Thumb-Tip": 2.2, "Index-Tip": 2.1, "Middle-Tip": 0.0, "Ring-Tip": 0.0}
+        tx_map = {
+            "Thumb-Tip": _pts(12, 10),
+            "Index-Tip": _pts(12, 10),
+            "Middle-Tip": _pts(0, 0),
+            "Ring-Tip": _pts(0, 0),
+        }
+        ctrl.process_frame(_mk_frame(t, fingers, fz_map, per_finger_taxels=tx_map), now=t)
+        t += DT
+    for _ in range(18):
+        ctrl.process_frame(
+            _mk_frame(t, fingers, {"Thumb-Tip": 0.0, "Index-Tip": 0.0, "Middle-Tip": 0.0, "Ring-Tip": 0.0}),
+            now=t,
+        )
+        t += DT
+    ctrl.tick(t + 0.2)
+
+    prog = session.progress()
+    assert prog.saved == 1
+    assert prog.accepted == 1
+    assert prog.rejected == 0
+    assert prog.training_eligible == 1
+    ep = session.episodes()[-1]
+    assert ep.quality_grade == QUALITY_GRADE_GOLD
+    assert ep.training_eligible is True
+    assert "idle_finger" in ep.qc_flags
+    assert "hardware_fault" not in ep.qc_flags
+    assert "zero_stuck" not in ep.qc_flags
+    assert sink.last_saved_meta is not None
+    assert "failed_sensor_communication" not in (sink.last_saved_meta.get("data_quality_status", {}).get("reason_codes") or ())
+
+    # Part 2: Field fixtures soft_bun_fresh_4f.npz (Thumb active) -> white_bread_stale_4f.npz (Thumb exact 0.0)
+    # Use exact-zero calibration & NO probe frames so ONLY soft_bun_fresh_4f.npz proves Thumb-Tip is alive!
+    fixtures_dir = Path(__file__).resolve().parent / "fixtures" / "recorded_tactile"
+    soft_bun = fixtures_dir / "soft_bun_fresh_4f.npz"
+    white_stale = fixtures_dir / "white_bread_stale_4f.npz"
+    assert soft_bun.is_file() and white_stale.is_file()
+
+    session2 = BatchCollectionSession(tmp_path / "field_replay" / "batch", worker_id="op_hotfix")
+    sink2 = WorkerDatasetSink(tmp_path / "field_replay" / "shift", device_id="glove_win_01", site_id="bakery_jkt", run_qc=True)
+    ctrl2 = WorkerModeController(
+        session2,
+        lang="id",
+        calibration=SafeCalibrationManager(min_samples=5, min_duration_s=0.05, drift_window_samples=8),
+        sensor_health=SensorHealthMonitor(fingers, config=SensorHealthConfig(steady_window_frames=8)),
+        quality=WorkerQualityConfig(min_pinch_s=0.25, release_debounce_s=0.10, feedback_hold_s=0.05, pre_contact_buffer_frames=10),
+        episode_sink=sink2,
+        enforce_pre_shift_gate=False,
+    )
+    ctrl2.on_glove_connected(fingers, now=0.01)
+    t2 = 0.05
+    for _ in range(10):
+        ctrl2.process_frame(_mk_frame(t2, fingers, {f: 0.0 for f in fingers}), now=t2)
+        t2 += DT
+    ctrl2.tick(t2 + 0.2)
+    t2 += 0.25
+    assert ctrl2.calibration_status == "ready"
+    ctrl2.handle_scan(BATCH_QR, now=t2)
+    ctrl2.tick(t2 + 0.2)
+    t2 += 0.25
+    for npz_path in (soft_bun, white_stale):
+        d = np.load(npz_path, allow_pickle=True)
+        ts_arr = np.asarray(d["timestamps_s"], dtype=np.float64)
+        wr_arr = np.asarray(d["resultant_wrench"], dtype=np.float64)
+        tx_arr = np.asarray(d["tactile_taxels"], dtype=np.int32)
+        base_t = t2
+        for i in range(len(ts_arr)):
+            dt_i = float(ts_arr[i] - ts_arr[0]) if len(ts_arr) > 0 else i * DT
+            t_cur = base_t + dt_i
+            forces = {
+                fingers[fi]: (float(wr_arr[i, fi, 0]), float(wr_arr[i, fi, 1]), float(wr_arr[i, fi, 2]))
+                for fi in range(len(fingers))
+            }
+            dist = {
+                fingers[fi]: [(int(p[0]), int(p[1]), int(p[2])) for p in tx_arr[i, fi]]
+                for fi in range(len(fingers))
+            }
+            ctrl2.process_frame(HardwareFrameSample(timestamp_s=t_cur, forces_n=forces, distributed_lsb=dist), now=t_cur)
+            t2 = t_cur + DT
+        # Clean unloaded release gap between recordings
+        for _ in range(25):
+            ctrl2.process_frame(_mk_frame(t2, fingers, {f: 0.0 for f in fingers}), now=t2)
+            t2 += DT
+        ctrl2.tick(t2 + 0.2)
+        t2 += 0.25
+
+    prog2 = session2.progress()
+    assert prog2.saved == 2
+    assert prog2.accepted == 2
+    assert prog2.rejected == 0
+    ep_white = session2.episodes()[-1]
+    assert ep_white.quality_grade != QUALITY_GRADE_BLOCKED
+    assert "idle_finger" in ep_white.qc_flags
+    assert "hardware_fault" not in ep_white.qc_flags
+    assert "zero_stuck" not in ep_white.qc_flags
+    assert sink2.last_saved_meta is not None
+    dq_reasons = tuple(sink2.last_saved_meta.get("data_quality_status", {}).get("reason_codes") or ())
+    assert "failed_sensor_communication" not in dq_reasons
 
