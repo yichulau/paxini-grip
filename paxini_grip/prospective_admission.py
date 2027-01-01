@@ -39,7 +39,8 @@ import io
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import zipfile
@@ -111,6 +112,15 @@ PROSPECTIVE_REGISTRY_SCHEMA: str = "paxini_prospective_registry_v1"
 PROSPECTIVE_MANIFEST_SCHEMA: str = "paxini_prospective_manifest_v1"
 REGISTRY_FILENAME: str = "prospective_registry.jsonl"
 
+GROUPING_LEVEL_BAKERY: str = "bakery"
+GROUPING_LEVEL_PRODUCTION_BATCH: str = "production_batch"
+GROUPING_LEVEL_LOAF_PACKAGE: str = "loaf_package"
+VALID_GROUPING_LEVELS: Tuple[str, ...] = (
+    GROUPING_LEVEL_BAKERY,
+    GROUPING_LEVEL_PRODUCTION_BATCH,
+    GROUPING_LEVEL_LOAF_PACKAGE,
+)
+
 # Canonical 6 genuine bread classes (3 SKUs x 2 freshness states)
 BREAD_CLASSES_6: Tuple[str, ...] = tuple(DEFAULT_BAKERY_JOINT_CLASSES)
 BREAD_SKUS_3: Tuple[str, ...] = ("croissant", "soft_bun", "white_sandwich_bread")
@@ -172,6 +182,14 @@ class RevisionValidationError(ProspectiveAdmissionError):
 
 class StagingIsolationError(ProspectiveAdmissionError):
     """Raised when staging fixtures/revisions attempt to mix with a non-staging registry or vice versa."""
+
+
+class HistoricalLockError(ProspectiveAdmissionError):
+    """Raised when the mandatory production historical split lock is missing, invalid, or tampered."""
+
+
+class GroupingInvariantError(ProspectiveAdmissionError):
+    """Raised when the locked registry grouping level is missing, invalid, or mismatched."""
 
 
 class PartitionLeakageError(AssertionError):
@@ -271,16 +289,199 @@ def validate_manifest_revision(hf_revision: str, *, is_staging: bool) -> str:
     return raw
 
 
+def _parse_kv_bag_string(raw: str) -> Dict[str, str]:
+    """Parse QR/KV strings such as ``BAG=BK1-BKG02-L01-P01F|AGE_H=0`` into normalized fields."""
+    text = str(raw or "").strip()
+    if "=" not in text:
+        return {}
+    kv: Dict[str, str] = {}
+    for part in re.split(r"[|;&\n\r]+", text):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        kv[k.strip().lower()] = v.strip()
+    return kv
+
+
+def _canonical_slice_ageing_stem(slice_id: str) -> str:
+    """Strip optional trailing freshness/condition marker (e.g. ``P01F``/``P01S`` -> ``P01``)."""
+    m = re.match(r"^([A-Za-z]+\d+)[FSfs]$", str(slice_id or "").strip())
+    return m.group(1) if m else str(slice_id or "").strip()
+
+
+def _normalize_specimen_and_group_keys(
+    raw_specimen: str = "",
+    *,
+    meta: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Canonical case-insensitive specimen, loaf, and ageing-group normalizer.
+
+    Shared identically by both historical split indexing and incoming episode lookups so
+    uppercase/mixed-case bakeries (``BK1`` vs ``bk1``), QR strings (``BAG=...|AGE_H=...``),
+    5-part slash UIDs, aged re-pinches (``P01F`` vs ``P01S``), and sibling slices
+    (``P01F`` vs ``P02F``) always normalize to matching canonical keys.
+    """
+    spec_keys: Set[str] = set()
+    loaf_keys: Set[str] = set()
+    ageing_keys: Set[str] = set()
+
+    m = meta if isinstance(meta, Mapping) else {}
+    hierarchy = m.get("specimen_hierarchy") if isinstance(m.get("specimen_hierarchy"), Mapping) else {}
+
+    raw_candidates: List[str] = []
+    if raw_specimen and str(raw_specimen).strip():
+        raw_candidates.append(str(raw_specimen).strip())
+    for k in ("physical_specimen_id", "specimen_id", "sample_id", "qr_code"):
+        v = str(m.get(k) or "").strip()
+        if v:
+            raw_candidates.append(v)
+    h_spec = str(hierarchy.get("physical_specimen_id") or "").strip()
+    if h_spec:
+        raw_candidates.append(h_spec)
+
+    kv: Dict[str, str] = {}
+    bag_str = ""
+    for cand in raw_candidates:
+        if "=" in cand:
+            kv.update(_parse_kv_bag_string(cand))
+            b_val = kv.get("bag") or kv.get("physical_specimen_id") or ""
+            if b_val and not bag_str:
+                bag_str = b_val
+        elif cand.count("/") == 4 and not bag_str:
+            parts = cand.split("/")
+            bag_str = parts[2]
+            kv.setdefault("bakery", parts[0])
+            kv.setdefault("batch", parts[1])
+        elif cand.count("-") == 3 and not is_negative_recording_id(cand) and not bag_str:
+            bag_str = cand
+
+    bakery_raw = (
+        kv.get("bakery")
+        or kv.get("bakery_id")
+        or kv.get("toko")
+        or str(m.get("bakery_id") or hierarchy.get("bakery_id") or "").strip()
+    )
+    pack_raw = (
+        kv.get("pack")
+        or kv.get("pack_id")
+        or kv.get("bungkus")
+        or str(m.get("pack_id") or hierarchy.get("pack_id") or "").strip()
+    )
+    loaf_raw = (
+        kv.get("loaf")
+        or kv.get("loaf_id")
+        or str(m.get("loaf_id") or hierarchy.get("loaf_id") or "").strip()
+    )
+    slice_raw = (
+        kv.get("slice")
+        or kv.get("slice_id")
+        or kv.get("potong")
+        or str(m.get("slice_id") or hierarchy.get("slice_id") or "").strip()
+    )
+
+    if bag_str and bag_str.count("-") == 3 and not is_negative_recording_id(bag_str):
+        try:
+            p_bk, p_pk, p_lf, p_sl = parse_physical_bag_id(bag_str)
+            bk = normalize_bakery_id(bakery_raw) if bakery_raw else p_bk
+            pk = normalize_pack_id(pack_raw) if pack_raw else p_pk
+            lf = normalize_loaf_id(loaf_raw) if loaf_raw else p_lf
+            sl = normalize_slice_id(slice_raw) if slice_raw else p_sl
+            phys = format_physical_bag_id(bk, pk, lf, sl)
+            spec_keys.add(phys.lower())
+            lkey = pack_loaf_group_key(pk, lf, bakery_id=bk)
+            loaf_keys.add(lkey.lower())
+            stem = _canonical_slice_ageing_stem(sl)
+            ageing_keys.add(f"ageing:{lkey}/{stem}".lower())
+        except SpecimenIdentityError:
+            pass
+    elif pack_raw and loaf_raw:
+        try:
+            bk = normalize_bakery_id(bakery_raw) if bakery_raw else None
+            pk = normalize_pack_id(pack_raw)
+            lf = normalize_loaf_id(loaf_raw)
+            lkey = pack_loaf_group_key(pk, lf, bakery_id=bk)
+            loaf_keys.add(lkey.lower())
+            if slice_raw:
+                sl = normalize_slice_id(slice_raw)
+                if bk:
+                    spec_keys.add(format_physical_bag_id(bk, pk, lf, sl).lower())
+                stem = _canonical_slice_ageing_stem(sl)
+                ageing_keys.add(f"ageing:{lkey}/{stem}".lower())
+        except SpecimenIdentityError:
+            pass
+
+    # Always index non-KV raw specimen strings case-insensitively (covers legacy IDs like B20261229-...)
+    for cand in raw_candidates:
+        if cand and "=" not in cand:
+            spec_keys.add(cand.lower())
+    if bag_str:
+        spec_keys.add(bag_str.strip().lower())
+
+    # Explicit loaf_group_key field (or composite slash loaf_id)
+    for lk_field in ("loaf_group_key",):
+        lk_val = str(m.get(lk_field) or hierarchy.get(lk_field) or "").strip().lower()
+        if lk_val.startswith("loaf:"):
+            lk_val = lk_val[len("loaf:"):]
+        if lk_val:
+            loaf_keys.add(lk_val)
+    if loaf_raw and "/" in loaf_raw:
+        lk_slash = loaf_raw.strip().lower()
+        if lk_slash.startswith("loaf:"):
+            lk_slash = lk_slash[len("loaf:"):]
+        if lk_slash:
+            loaf_keys.add(lk_slash)
+
+    # Explicit ageing-group identifiers
+    for ak_val in (
+        kv.get("ageing_group"),
+        kv.get("ageing_group_id"),
+        m.get("ageing_group_key"),
+        m.get("ageing_group_id"),
+        m.get("matched_ageing_group"),
+        m.get("ageing_experiment_id"),
+        hierarchy.get("ageing_group_key"),
+        hierarchy.get("ageing_group_id"),
+    ):
+        s_ak = str(ak_val or "").strip().lower()
+        if not s_ak:
+            continue
+        if not s_ak.startswith("ageing:"):
+            s_ak = f"ageing:{s_ak}"
+        ageing_keys.add(s_ak)
+
+    return spec_keys, loaf_keys, ageing_keys
+
+
+def _canonical_specimen_id_lower(raw_specimen: str) -> str:
+    """Return a single canonical lowercase specimen ID using the shared bag/specimen normalizer."""
+    s = str(raw_specimen or "").strip()
+    if not s:
+        return ""
+    spec_keys, _, _ = _normalize_specimen_and_group_keys(s)
+    if not spec_keys:
+        return s.lower()
+    # Prefer canonical 4-part bag ID when present (shortest normalized form without KV/slash wrapper)
+    bag_like = [k for k in spec_keys if k.count("-") == 3 and "/" not in k and "=" not in k]
+    if bag_like:
+        return sorted(bag_like)[0]
+    return sorted(spec_keys)[0]
+
+
 @dataclass(frozen=True)
 class HistoricalSplitIndex:
-    """Immutable lookup index of historical f5e872b4 hashes, episode IDs, and specimen IDs."""
+    """Immutable lookup index of historical f5e872b4 hashes, episode IDs, specimen IDs,
+    loaf IDs, and ageing-group IDs."""
 
     source_path: Optional[str]
     file_sha256: Optional[str]
     matches_canonical_sha256: Optional[bool]
+    matches_expected_counts: Optional[bool] = None
     hash_to_bucket: Dict[str, str] = field(default_factory=dict)
     episode_id_to_bucket: Dict[str, str] = field(default_factory=dict)
     specimen_id_to_bucket: Dict[str, str] = field(default_factory=dict)
+    loaf_id_to_bucket: Dict[str, str] = field(default_factory=dict)
+    ageing_group_to_bucket: Dict[str, str] = field(default_factory=dict)
     bucket_counts: Dict[str, int] = field(default_factory=dict)
 
     def lookup(
@@ -290,6 +491,8 @@ class HistoricalSplitIndex:
         active_contact_tactile_sha256: str = "",
         episode_id: str = "",
         physical_specimen_id: str = "",
+        loaf_group_key: str = "",
+        ageing_group_key: str = "",
     ) -> Optional[Tuple[str, str]]:
         """Return ``(bucket_name, match_kind)`` if any identifier collides with historical data."""
         rsha = str(raw_tactile_sha256 or "").strip().lower()
@@ -298,25 +501,64 @@ class HistoricalSplitIndex:
         asha = str(active_contact_tactile_sha256 or "").strip().lower()
         if asha and asha in self.hash_to_bucket:
             return self.hash_to_bucket[asha], "active_contact_tactile_sha256"
-        eid = str(episode_id or "").strip()
+        eid = str(episode_id or "").strip().lower()
         if eid and eid in self.episode_id_to_bucket:
             return self.episode_id_to_bucket[eid], "episode_id"
-        sid = str(physical_specimen_id or "").strip()
-        if sid and sid in self.specimen_id_to_bucket:
-            return self.specimen_id_to_bucket[sid], "physical_specimen_id"
+
+        if physical_specimen_id:
+            spec_keys, loaf_keys, age_keys = _normalize_specimen_and_group_keys(physical_specimen_id)
+            for sk in sorted(spec_keys):
+                if sk in self.specimen_id_to_bucket:
+                    return self.specimen_id_to_bucket[sk], "physical_specimen_id"
+            for lk in sorted(loaf_keys):
+                if lk in self.loaf_id_to_bucket:
+                    return self.loaf_id_to_bucket[lk], "loaf_group_key"
+            for ak in sorted(age_keys):
+                if ak in self.ageing_group_to_bucket:
+                    return self.ageing_group_to_bucket[ak], "ageing_group_key"
+
+        lkey = str(loaf_group_key or "").strip().lower()
+        if lkey.startswith("loaf:"):
+            lkey = lkey[len("loaf:"):]
+        if lkey and lkey in self.loaf_id_to_bucket:
+            return self.loaf_id_to_bucket[lkey], "loaf_group_key"
+
+        akey = str(ageing_group_key or "").strip().lower()
+        if akey and not akey.startswith("ageing:"):
+            akey = f"ageing:{akey}"
+        if akey and akey in self.ageing_group_to_bucket:
+            return self.ageing_group_to_bucket[akey], "ageing_group_key"
         return None
 
 
 def _normalize_hist_bucket_name(raw_name: str) -> str:
     s = re.sub(r"[^0-9a-zA-Z]+", "_", str(raw_name or "").strip().lower()).strip("_")
-    if s in ("3f_quarantine", "three_finger_quarantine", "quarantine_3f"):
+    if s in (
+        "3f_quarantine",
+        "three_finger_quarantine",
+        "quarantine_3f",
+        "quarantined_3f_hardware_confound",
+    ):
         return "three_finger_quarantine"
-    if s in ("dec28_quarantine", "quarantine_dec28", "dec28"):
+    if s in (
+        "dec28_quarantine",
+        "quarantine_dec28",
+        "dec28",
+        "quarantined_dec28_disputed",
+    ):
         return "dec28_quarantine"
+    if s in (
+        "embargo",
+        "embargo_buffer",
+        "embargo_buffer_excluded",
+    ):
+        return "embargo"
     if s in ("untouched_final_holdout", "final_holdout", "locked_final_holdout", "holdout"):
         return "untouched_final_holdout"
     if s in ("independent_val", "val", "validation", "dev_val"):
         return "independent_val"
+    if s == "train":
+        return "train"
     return s or "reserved"
 
 
@@ -326,32 +568,42 @@ def _ingest_historical_entries(
     hash_map: Dict[str, str],
     ep_map: Dict[str, str],
     spec_map: Dict[str, str],
+    loaf_map: Dict[str, str],
+    ageing_map: Dict[str, str],
 ) -> int:
-    """Recursively index hashes/episode_ids/specimen_ids from flexible historical split JSON structures."""
+    """Recursively index hashes, episode_ids, normalized specimen/loaf/ageing IDs from historical split JSON."""
     count = 0
     bname = _normalize_hist_bucket_name(bucket)
+
+    def _put(target: Dict[str, str], key: str) -> None:
+        if not key:
+            return
+        # Protected buckets always take precedence over 'train' if ever duplicated
+        prev = target.get(key)
+        if prev is None or prev == "train":
+            target[key] = bname
 
     def _record_hash(val: Any) -> None:
         s = str(val or "").strip().lower()
         if _SHA256_RE.match(s):
-            # Protected buckets always take precedence over 'train' if ever duplicated
-            prev = hash_map.get(s)
-            if prev is None or prev == "train":
-                hash_map[s] = bname
+            _put(hash_map, s)
 
     def _record_ep(val: Any) -> None:
-        s = str(val or "").strip()
+        s = str(val or "").strip().lower()
         if s:
-            prev = ep_map.get(s)
-            if prev is None or prev == "train":
-                ep_map[s] = bname
+            _put(ep_map, s)
 
-    def _record_spec(val: Any) -> None:
-        s = str(val or "").strip()
-        if s:
-            prev = spec_map.get(s)
-            if prev is None or prev == "train":
-                spec_map[s] = bname
+    def _record_spec_and_groups(raw_val: Any = "", *, meta: Optional[Mapping[str, Any]] = None) -> None:
+        spec_keys, loaf_keys, age_keys = _normalize_specimen_and_group_keys(
+            str(raw_val or "").strip(),
+            meta=meta,
+        )
+        for sk in spec_keys:
+            _put(spec_map, sk)
+        for lk in loaf_keys:
+            _put(loaf_map, lk)
+        for ak in age_keys:
+            _put(ageing_map, ak)
 
     if isinstance(obj, list):
         for item in obj:
@@ -361,6 +613,9 @@ def _ingest_historical_entries(
                     _record_hash(s)
                 elif s:
                     _record_ep(s)
+                    # Also index as specimen/loaf/ageing if string looks like a specimen/bag ID
+                    if "=" in s or s.count("-") == 3 or s.count("/") == 4:
+                        _record_spec_and_groups(s)
                 count += 1
             elif isinstance(item, Mapping):
                 for hk in (
@@ -376,9 +631,7 @@ def _ingest_historical_entries(
                 for ek in ("episode_id", "original_recording_id"):
                     if item.get(ek):
                         _record_ep(item.get(ek))
-                for sk in ("physical_specimen_id", "specimen_id", "sample_id"):
-                    if item.get(sk):
-                        _record_spec(item.get(sk))
+                _record_spec_and_groups("", meta=item)
                 count += 1
     elif isinstance(obj, Mapping):
         for key in ("hashes", "raw_tactile_sha256s", "sha256s", "content_hashes"):
@@ -394,11 +647,29 @@ def _ingest_historical_entries(
         for key in ("specimen_ids", "physical_specimen_ids"):
             if isinstance(obj.get(key), list):
                 for sp in obj[key]:
-                    _record_spec(sp)
+                    _record_spec_and_groups(sp)
                     count += 1
+        for key in ("loaf_ids", "loaf_group_keys"):
+            if isinstance(obj.get(key), list):
+                for lf in obj[key]:
+                    s_lf = str(lf or "").strip().lower()
+                    if s_lf.startswith("loaf:"):
+                        s_lf = s_lf[len("loaf:"):]
+                    if s_lf:
+                        _put(loaf_map, s_lf)
+        for key in ("ageing_group_ids", "ageing_group_keys"):
+            if isinstance(obj.get(key), list):
+                for ag in obj[key]:
+                    s_ag = str(ag or "").strip().lower()
+                    if s_ag and not s_ag.startswith("ageing:"):
+                        s_ag = f"ageing:{s_ag}"
+                    if s_ag:
+                        _put(ageing_map, s_ag)
         for key in ("episodes", "items", "records"):
             if isinstance(obj.get(key), list):
-                count += _ingest_historical_entries(bname, obj[key], hash_map, ep_map, spec_map)
+                count += _ingest_historical_entries(
+                    bname, obj[key], hash_map, ep_map, spec_map, loaf_map, ageing_map
+                )
         # Map of episode_id -> sha256 or dict
         if count == 0:
             for k, v in obj.items():
@@ -408,50 +679,83 @@ def _ingest_historical_entries(
                     count += 1
                 elif isinstance(v, Mapping):
                     _record_ep(k)
-                    count += _ingest_historical_entries(bname, [v], hash_map, ep_map, spec_map)
+                    count += _ingest_historical_entries(
+                        bname, [v], hash_map, ep_map, spec_map, loaf_map, ageing_map
+                    )
     return count
 
 
 def load_historical_split_index(
     historical_splits_path: Optional[Union[Path, str]],
+    *,
+    require_canonical: bool = False,
 ) -> HistoricalSplitIndex:
-    """Load an immutable index of historical f5e872b4 split partitions for fail-closed exclusion."""
-    if historical_splits_path is None:
+    """Load an immutable index of historical f5e872b4 split partitions for fail-closed exclusion.
+
+    NEVER trusts any self-declared ``split_sha256`` field inside the JSON; always computes
+    the real SHA-256 of the file bytes on disk. When ``require_canonical=True`` (always true
+    for production runs), fails closed unless the actual file SHA-256 matches
+    ``HISTORICAL_SPLIT_SHA256`` AND the loaded bucket counts match
+    ``HISTORICAL_EXPECTED_COUNTS`` (890/475/440/70/228/136).
+    """
+    if historical_splits_path is None or not str(historical_splits_path).strip():
+        if require_canonical:
+            raise HistoricalLockError(
+                "Production admission (is_staging=False) requires historical_splits pointing to the "
+                f"canonical f5e872b4 historical splits JSON (expected SHA-256 {HISTORICAL_SPLIT_SHA256})."
+            )
         return HistoricalSplitIndex(
             source_path=None,
             file_sha256=None,
             matches_canonical_sha256=None,
+            matches_expected_counts=None,
         )
 
     path = Path(historical_splits_path)
     if not path.exists() or not path.is_file():
-        raise FileNotFoundError(f"Historical splits file not found: {path}")
+        raise HistoricalLockError(f"Historical splits file not found: {path}")
 
-    file_sha = _sha256_file(path)
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        file_sha = _sha256_file(path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HistoricalLockError(f"Failed to load historical splits JSON {path}: {exc}") from exc
+
     if not isinstance(raw, Mapping):
-        raise ProspectiveAdmissionError(f"Historical splits JSON must be an object: {path}")
+        raise HistoricalLockError(f"Historical splits JSON must be an object: {path}")
 
     hash_map: Dict[str, str] = {}
     ep_map: Dict[str, str] = {}
     spec_map: Dict[str, str] = {}
+    loaf_map: Dict[str, str] = {}
+    ageing_map: Dict[str, str] = {}
     bucket_counts: Dict[str, int] = {}
 
-    containers: List[Mapping[str, Any]] = [raw]
+    nested_containers: List[Mapping[str, Any]] = []
     for nested_key in ("splits", "partitions", "buckets"):
         if isinstance(raw.get(nested_key), Mapping):
-            containers.append(raw[nested_key])
+            nested_containers.append(raw[nested_key])
+
+    containers: List[Mapping[str, Any]] = nested_containers if nested_containers else [raw]
 
     metadata_keys = {
         "schema",
         "version",
+        "manifest_name",
         "hf_revision",
         "revision",
         "dataset_revision",
         "split_sha256",
         "created_at_utc",
+        "generated_at_utc",
         "counts",
         "summary",
+        "summary_counts",
+        "policy",
+        "disjointness_verification",
+        "per_class_isolation",
+        "included_classes",
+        "excluded_single_batch_classes",
         "splits",
         "partitions",
         "buckets",
@@ -462,30 +766,53 @@ def load_historical_split_index(
             if str(k) in metadata_keys:
                 continue
             if isinstance(v, (list, Mapping)):
-                n = _ingest_historical_entries(str(k), v, hash_map, ep_map, spec_map)
+                n = _ingest_historical_entries(
+                    str(k), v, hash_map, ep_map, spec_map, loaf_map, ageing_map
+                )
                 if n > 0:
                     bname = _normalize_hist_bucket_name(str(k))
                     bucket_counts[bname] = bucket_counts.get(bname, 0) + n
 
     # Also support flat list of episode objects with a `split` / `partition` field
-    if isinstance(raw.get("episodes"), list):
+    if not nested_containers and isinstance(raw.get("episodes"), list):
         for item in raw["episodes"]:
             if isinstance(item, Mapping):
                 b = str(item.get("split") or item.get("partition") or item.get("bucket") or "reserved")
-                n = _ingest_historical_entries(b, [item], hash_map, ep_map, spec_map)
+                n = _ingest_historical_entries(
+                    b, [item], hash_map, ep_map, spec_map, loaf_map, ageing_map
+                )
                 if n > 0:
                     bname = _normalize_hist_bucket_name(b)
                     bucket_counts[bname] = bucket_counts.get(bname, 0) + n
 
-    declared_sha = str(raw.get("split_sha256") or "").strip().lower()
-    matches_canonical = (file_sha == HISTORICAL_SPLIT_SHA256) or (declared_sha == HISTORICAL_SPLIT_SHA256)
+    # NEVER trust any self-declared `split_sha256` field inside the JSON!
+    matches_canonical = file_sha == HISTORICAL_SPLIT_SHA256
+    matches_counts = bucket_counts == HISTORICAL_EXPECTED_COUNTS
+
+    if require_canonical:
+        if not matches_canonical:
+            raise HistoricalLockError(
+                f"Historical splits file SHA-256 mismatch for {path}: "
+                f"actual file SHA-256={file_sha!r}, expected={HISTORICAL_SPLIT_SHA256!r} "
+                "(self-declared split_sha256 inside JSON is never trusted)."
+            )
+        if not matches_counts:
+            raise HistoricalLockError(
+                f"Historical splits bucket counts mismatch for {path}: "
+                f"loaded={dict(sorted(bucket_counts.items()))}, "
+                f"expected={dict(sorted(HISTORICAL_EXPECTED_COUNTS.items()))}."
+            )
+
     return HistoricalSplitIndex(
         source_path=str(path),
         file_sha256=file_sha,
         matches_canonical_sha256=matches_canonical,
+        matches_expected_counts=matches_counts,
         hash_to_bucket=hash_map,
         episode_id_to_bucket=ep_map,
         specimen_id_to_bucket=spec_map,
+        loaf_id_to_bucket=loaf_map,
+        ageing_group_to_bucket=ageing_map,
         bucket_counts=bucket_counts,
     )
 
@@ -546,25 +873,84 @@ class ParsedSpecimenIdentity:
         }
 
 
-def _parse_kv_bag_string(raw: str) -> Dict[str, str]:
-    """Parse QR/KV strings such as ``BAG=BK1-BKG02-L01-P01F|AGE_H=0`` into normalized fields."""
-    text = str(raw or "").strip()
-    if "=" not in text:
-        return {}
-    kv: Dict[str, str] = {}
-    for part in re.split(r"[|;&\n\r]+", text):
-        part = part.strip()
-        if not part or "=" not in part:
-            continue
-        k, v = part.split("=", 1)
-        kv[k.strip().lower()] = v.strip()
-    return kv
+@dataclass(frozen=True)
+class LineageRefs:
+    """Normalized derivative & parent lineage pointers extracted from episode metadata."""
+
+    parent_episode_ids: Tuple[str, ...] = ()
+    explicit_derived_from_ids: Tuple[str, ...] = ()
+    source_raw_hashes: Tuple[str, ...] = ()
+    source_active_hashes: Tuple[str, ...] = ()
+    source_specimen_ids: Tuple[str, ...] = ()
+
+    @property
+    def has_any(self) -> bool:
+        return bool(
+            self.parent_episode_ids
+            or self.explicit_derived_from_ids
+            or self.source_raw_hashes
+            or self.source_active_hashes
+            or self.source_specimen_ids
+        )
 
 
-def _canonical_slice_ageing_stem(slice_id: str) -> str:
-    """Strip optional trailing freshness/condition marker (e.g. ``P01F``/``P01S`` -> ``P01``)."""
-    m = re.match(r"^([A-Za-z]+\d+)[FSfs]$", str(slice_id or "").strip())
-    return m.group(1) if m else str(slice_id or "").strip()
+def _extract_lineage_refs(
+    meta: Mapping[str, Any],
+    *,
+    own_episode_id: str,
+    own_raw_sha: str = "",
+    own_active_sha: str = "",
+    own_specimen_id: str = "",
+) -> LineageRefs:
+    """Extract all parent/derivative lineage references from top-level metadata and provenance block."""
+    prov = meta.get("provenance") if isinstance(meta.get("provenance"), Mapping) else {}
+    sources: Tuple[Mapping[str, Any], ...] = (meta, prov)
+
+    own_ep_l = str(own_episode_id or "").strip().lower()
+    own_raw_l = str(own_raw_sha or "").strip().lower()
+    own_act_l = str(own_active_sha or "").strip().lower()
+    own_spec_l = _canonical_specimen_id_lower(own_specimen_id) if own_specimen_id else ""
+
+    parent_eps: List[str] = []
+    explicit_derived: List[str] = []
+    src_raws: List[str] = []
+    src_acts: List[str] = []
+    src_specs: List[str] = []
+
+    for src in sources:
+        for k in ("parent_episode_id", "derived_from_episode_id", "source_episode_id"):
+            v = str(src.get(k) or "").strip()
+            if v and v.lower() != own_ep_l:
+                parent_eps.append(v)
+                if k == "derived_from_episode_id":
+                    explicit_derived.append(v)
+        for k in ("source_raw_tactile_sha256", "parent_raw_tactile_sha256", "derived_from_raw_tactile_sha256"):
+            v = str(src.get(k) or "").strip().lower()
+            if v and v != own_raw_l:
+                src_raws.append(v)
+        for k in (
+            "source_active_contact_tactile_sha256",
+            "parent_active_contact_tactile_sha256",
+            "derived_from_active_contact_tactile_sha256",
+        ):
+            v = str(src.get(k) or "").strip().lower()
+            if v and v != own_act_l:
+                src_acts.append(v)
+        for k in ("source_specimen_id", "parent_specimen_id", "derived_from_specimen_id"):
+            v = str(src.get(k) or "").strip()
+            if not v:
+                continue
+            norm_v = _canonical_specimen_id_lower(v)
+            if norm_v and norm_v != own_spec_l:
+                src_specs.append(norm_v)
+
+    return LineageRefs(
+        parent_episode_ids=tuple(dict.fromkeys(parent_eps)),
+        explicit_derived_from_ids=tuple(dict.fromkeys(explicit_derived)),
+        source_raw_hashes=tuple(dict.fromkeys(src_raws)),
+        source_active_hashes=tuple(dict.fromkeys(src_acts)),
+        source_specimen_ids=tuple(dict.fromkeys(src_specs)),
+    )
 
 
 def extract_specimen_identity(
@@ -1092,7 +1478,7 @@ def _discover_episodes_from_zip(zip_path: Path) -> List[DiscoveredEpisode]:
 
             raw_sha = compute_raw_tactile_sha256(tax, wr)
             active_sha = compute_active_contact_tactile_sha256(tax, wr) if (tax.ndim == 4 and wr.ndim == 3) else ""
-            ep_id = str(meta.get("episode_id") or Path(npz_name).stem).strip()
+            ep_id = str(meta.get("episode_id") or PurePosixPath(npz_name).stem).strip()
             discovered.append(
                 DiscoveredEpisode(
                     episode_id=ep_id,
@@ -1117,14 +1503,16 @@ def _discover_episodes_from_zip(zip_path: Path) -> List[DiscoveredEpisode]:
                     continue
             except Exception:
                 continue
-            parent = str(Path(mn).parent)
-            prefix = "" if parent == "." else f"{parent}/"
+            parent = posixpath.dirname(mn)
+            prefix = f"{parent}/" if parent else ""
             for ep_entry in man.get("episodes", []):
                 if not isinstance(ep_entry, Mapping):
                     continue
-                npz_rel = prefix + str(ep_entry.get("npz_file") or "")
-                meta_rel = prefix + str(ep_entry.get("meta_file") or "")
-                if not meta_rel or meta_rel == prefix:
+                raw_npz = str(ep_entry.get("npz_file") or "").replace("\\", "/").lstrip("/")
+                raw_meta = str(ep_entry.get("meta_file") or "").replace("\\", "/").lstrip("/")
+                npz_rel = posixpath.normpath(prefix + raw_npz) if raw_npz else ""
+                meta_rel = posixpath.normpath(prefix + raw_meta) if raw_meta else ""
+                if not meta_rel:
                     meta_rel = npz_rel[:-4] + "_meta.json" if npz_rel.endswith(".npz") else ""
                 if npz_rel in names and meta_rel in names:
                     _load_one(npz_rel, meta_rel, man)
@@ -1244,9 +1632,16 @@ class ProspectiveRegistryState:
     registry_path: Path
     initialized: bool = False
     is_staging: Optional[bool] = None
+    grouping_level: Optional[str] = None
     seen_episode_ids: Set[str] = field(default_factory=set)
+    seen_episode_ids_lower: Set[str] = field(default_factory=set)
     seen_raw_hashes: Set[str] = field(default_factory=set)
     seen_active_hashes: Set[str] = field(default_factory=set)
+    seen_specimen_ids: Set[str] = field(default_factory=set)
+    episode_to_partition: Dict[str, str] = field(default_factory=dict)
+    raw_sha_to_partition: Dict[str, str] = field(default_factory=dict)
+    active_sha_to_partition: Dict[str, str] = field(default_factory=dict)
+    specimen_to_partition: Dict[str, str] = field(default_factory=dict)
     admitted_records: List[Dict[str, Any]] = field(default_factory=list)
     quarantined_records: List[Dict[str, Any]] = field(default_factory=list)
     # Immutable dimension -> partition lock maps
@@ -1266,27 +1661,54 @@ class ProspectiveRegistryState:
     )
 
 
-def _identity_lock_keys(ident: ParsedSpecimenIdentity, *, include_bakery: bool, include_batch: bool) -> List[str]:
-    """Return all anti-leakage keys bound to an admitted recording's immutable partition."""
-    if ident.recording_domain == "negative_object":
-        keys = [
-            f"neg_specimen:{ident.physical_specimen_id}",
-            ident.loaf_group_key,
-        ]
-        keys.extend(f"lineage:{lk}" for lk in ident.lineage_keys)
-        return list(dict.fromkeys(k for k in keys if k))
+def _identity_lock_keys(
+    ident: ParsedSpecimenIdentity,
+    *,
+    include_bakery: bool,
+    include_batch: bool,
+    episode_id: str = "",
+    raw_tactile_sha256: str = "",
+    active_contact_tactile_sha256: str = "",
+    lineage_refs: Optional[LineageRefs] = None,
+) -> List[str]:
+    """Return all symmetric anti-leakage keys bound to an admitted recording's immutable partition."""
+    keys: List[str] = []
+    if episode_id:
+        keys.append(f"episode:{episode_id.strip().lower()}")
+    if raw_tactile_sha256:
+        keys.append(f"raw_sha:{raw_tactile_sha256.strip().lower()}")
+    if active_contact_tactile_sha256:
+        keys.append(f"active_sha:{active_contact_tactile_sha256.strip().lower()}")
 
-    keys = [
-        f"specimen:{ident.physical_specimen_id}",
-        f"loaf:{ident.loaf_group_key}",
-    ]
-    if ident.ageing_group_key:
-        keys.append(ident.ageing_group_key)
-    if include_batch and ident.batch_group_key:
-        keys.append(f"batch:{ident.batch_group_key}")
-    if include_bakery and ident.bakery_group_key:
-        keys.append(ident.bakery_group_key)
-    keys.extend(f"lineage:{lk}" for lk in ident.lineage_keys)
+    if ident.recording_domain == "negative_object":
+        keys.extend([
+            f"neg_specimen:{ident.physical_specimen_id.lower()}",
+            f"specimen:{ident.physical_specimen_id.lower()}",
+            ident.loaf_group_key.lower(),
+        ])
+    else:
+        keys.extend([
+            f"specimen:{ident.physical_specimen_id.lower()}",
+            f"loaf:{ident.loaf_group_key.lower()}",
+        ])
+        if ident.ageing_group_key:
+            keys.append(ident.ageing_group_key.lower())
+        if include_batch and ident.batch_group_key:
+            keys.append(f"batch:{ident.batch_group_key.lower()}")
+        if include_bakery and ident.bakery_group_key:
+            keys.append(ident.bakery_group_key.lower())
+
+    if lineage_refs is not None:
+        for pid in lineage_refs.parent_episode_ids:
+            keys.append(f"episode:{pid.strip().lower()}")
+        for sh in lineage_refs.source_raw_hashes:
+            keys.append(f"raw_sha:{sh.strip().lower()}")
+        for sah in lineage_refs.source_active_hashes:
+            keys.append(f"active_sha:{sah.strip().lower()}")
+        for ssp in lineage_refs.source_specimen_ids:
+            keys.append(f"specimen:{ssp.strip().lower()}")
+
+    keys.extend(f"lineage:{lk.lower()}" for lk in ident.lineage_keys)
     return list(dict.fromkeys(k for k in keys if k))
 
 
@@ -1316,6 +1738,8 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
             if rtype == "registry_header":
                 state.initialized = True
                 state.is_staging = bool(rec.get("is_staging", False))
+                gl = rec.get("grouping_level") or rec.get("bread_grouping_granularity")
+                state.grouping_level = str(gl).strip() if gl is not None and str(gl).strip() else None
             elif rtype == "group_assignment":
                 part = str(rec.get("partition") or "")
                 gkey = str(rec.get("group_key") or "")
@@ -1327,7 +1751,7 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                         )
                     state.group_to_partition[gkey] = part
                 for lk in rec.get("bound_keys") or ():
-                    lks = str(lk).strip()
+                    lks = str(lk).strip().lower()
                     if lks and part in ADMITTED_PARTITIONS:
                         state.key_to_partition[lks] = part
             elif rtype == "episode_decision":
@@ -1335,14 +1759,27 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                 ep_id = str(rec.get("episode_id") or "").strip()
                 rsha = str(rec.get("raw_tactile_sha256") or "").strip().lower()
                 asha = str(rec.get("active_contact_tactile_sha256") or "").strip().lower()
+                part = str(rec.get("partition") or "")
+                sid = str(rec.get("physical_specimen_id") or "").strip()
+                norm_sid = _canonical_specimen_id_lower(sid) if sid else ""
                 if decision != EligibilityDecision.DUPLICATE_SKIPPED.value:
                     if ep_id:
                         state.seen_episode_ids.add(ep_id)
+                        state.seen_episode_ids_lower.add(ep_id.lower())
+                        if part:
+                            state.episode_to_partition[ep_id.lower()] = part
                     if rsha:
                         state.seen_raw_hashes.add(rsha)
+                        if part:
+                            state.raw_sha_to_partition[rsha] = part
                     if asha:
                         state.seen_active_hashes.add(asha)
-                part = str(rec.get("partition") or "")
+                        if part:
+                            state.active_sha_to_partition[asha] = part
+                    if norm_sid:
+                        state.seen_specimen_ids.add(norm_sid)
+                        if part:
+                            state.specimen_to_partition[norm_sid] = part
                 if decision in (
                     EligibilityDecision.ADMITTED_TRAIN.value,
                     EligibilityDecision.ADMITTED_DEV_VAL.value,
@@ -1350,7 +1787,6 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                 ):
                     state.admitted_records.append(rec)
                     dom = str(rec.get("recording_domain") or "bread")
-                    sid = str(rec.get("physical_specimen_id") or "").strip()
                     if dom == "negative_object":
                         if sid:
                             state.negative_specimens_by_partition[part].add(sid)
@@ -1363,8 +1799,16 @@ def load_registry_state(registry_dir: Union[Path, str]) -> ProspectiveRegistrySt
                         bt = str(rec.get("batch_group_key") or "").strip()
                         if bt:
                             state.bread_batches_by_partition[part].add(bt)
+                    if ep_id:
+                        state.key_to_partition[f"episode:{ep_id.lower()}"] = part
+                    if rsha:
+                        state.key_to_partition[f"raw_sha:{rsha}"] = part
+                    if asha:
+                        state.key_to_partition[f"active_sha:{asha}"] = part
+                    if norm_sid:
+                        state.key_to_partition[f"specimen:{norm_sid}"] = part
                     for lk in rec.get("bound_keys") or ():
-                        lks = str(lk).strip()
+                        lks = str(lk).strip().lower()
                         if lks:
                             state.key_to_partition[lks] = part
                     gkey = str(rec.get("group_key") or "").strip()
@@ -1655,12 +2099,15 @@ def _evaluate_single_episode_qc(
     except SpecimenIdentityError as exc:
         reasons.append(f"invalid_specimen_identity:{exc}")
 
-    # 5. Historical split exclusion check (NEVER allow historical holdout/val/quarantine/reserved/train)
+    # 5. Historical split exclusion check (NEVER allow historical holdout/val/quarantine/reserved/train
+    #    nor any aged re-pinch / sibling slice of a historical loaf or ageing group)
     hist_hit = historical_index.lookup(
         raw_tactile_sha256=ep.raw_tactile_sha256,
         active_contact_tactile_sha256=ep.active_contact_tactile_sha256,
         episode_id=ep.episode_id,
         physical_specimen_id=parsed_ident.physical_specimen_id if parsed_ident else "",
+        loaf_group_key=parsed_ident.loaf_group_key if parsed_ident else "",
+        ageing_group_key=parsed_ident.ageing_group_key if parsed_ident else "",
     )
     if hist_hit is not None:
         bucket, match_kind = hist_hit
@@ -1737,6 +2184,7 @@ def admit_prospective_cohort(
     out_manifest: Optional[Union[Path, str]] = None,
     historical_splits: Optional[Union[Path, str]] = None,
     is_staging: bool = False,
+    grouping_level: Optional[str] = None,
     qc_config: Optional[QCConfig] = None,
 ) -> AdmissionRunResult:
     """Run idempotent, fail-closed prospective cohort admission and emit a frozen manifest.
@@ -1744,14 +2192,24 @@ def admit_prospective_cohort(
     Guarantees:
       - Never accepts ``"main"`` or floating branch names as revision.
       - Never mixes staging and non-staging registries/payloads.
-      - Never admits historical holdout/val/quarantine/embargo/reserved/train hashes into prospective splits.
-      - Assigns partitions deterministically BEFORE any model evaluation, and locks every group
-        immutably in the append-only ``prospective_registry.jsonl``.
+      - In production (``is_staging=False``), unconditionally requires ``historical_splits``
+        with verified actual file SHA-256 == ``HISTORICAL_SPLIT_SHA256`` and exact expected
+        bucket counts (890/475/440/70/228/136).
+      - Never admits historical holdout/val/quarantine/embargo/reserved/train hashes, IDs,
+        loaves, or ageing groups into prospective splits.
+      - Builds an order-independent two-pass lineage index over the entire batch + registry
+        so derivatives ALWAYS link to their parent regardless of scan order.
+      - Persists and locks ``grouping_level`` in ``prospective_registry.jsonl`` header on
+        creation and unconditionally enforces bakery/batch separation across all runs.
       - Deduplicates exact and active-contact duplicates idempotently (0 new specimens, same fingerprint).
     """
     frozen_rev = validate_manifest_revision(hf_revision, is_staging=bool(is_staging))
+    if grouping_level is not None and grouping_level not in VALID_GROUPING_LEVELS:
+        raise GroupingInvariantError(
+            f"Invalid grouping_level={grouping_level!r}; expected one of {VALID_GROUPING_LEVELS}."
+        )
+
     reg_dir = Path(registry_dir)
-    reg_dir.mkdir(parents=True, exist_ok=True)
     state = load_registry_state(reg_dir)
 
     # Enforce strict staging isolation at the registry boundary
@@ -1761,11 +2219,31 @@ def admit_prospective_cohort(
             f"refusing run with is_staging={bool(is_staging)}."
         )
 
-    historical_index = load_historical_split_index(historical_splits)
+    # Enforce locked grouping level on existing registries fail-closed
+    if state.initialized:
+        if state.grouping_level not in VALID_GROUPING_LEVELS:
+            raise GroupingInvariantError(
+                f"Registry {state.registry_path} header is missing or has invalid 'grouping_level' "
+                f"({state.grouping_level!r}); refusing to proceed without locked grouping invariants."
+            )
+        if grouping_level is not None and grouping_level != state.grouping_level:
+            raise GroupingInvariantError(
+                f"Registry {state.registry_path} is locked to grouping_level={state.grouping_level!r}, "
+                f"refusing run with grouping_level={grouping_level!r}."
+            )
+        if state.admitted_records:
+            audit_zero_prospective_leakage(
+                state.admitted_records,
+                enforce_bakery=(state.grouping_level == GROUPING_LEVEL_BAKERY),
+                enforce_batch=(
+                    state.grouping_level in (GROUPING_LEVEL_BAKERY, GROUPING_LEVEL_PRODUCTION_BATCH)
+                ),
+            )
+
     episodes = discover_shift_episodes(shifts_dir)
     cfg = qc_config or QCConfig()
 
-    # Fail-closed staging payload guard BEFORE mutating the registry
+    # Fail-closed staging payload guard BEFORE requiring historical splits or mutating the registry
     if not is_staging:
         for ep in episodes:
             if _is_staging_payload(ep):
@@ -1774,48 +2252,97 @@ def admit_prospective_cohort(
                     "refusing to mix synthetic staging data into a non-staging registry."
                 )
 
-    now_iso = _utc_now_iso()
-    if not state.initialized:
-        _append_jsonl_durable(
-            state.registry_path,
-            {
-                "schema": PROSPECTIVE_REGISTRY_SCHEMA,
-                "record_type": "registry_header",
-                "created_at_utc": now_iso,
-                "is_staging": bool(is_staging),
-                "historical_hf_revision": HISTORICAL_HF_REVISION,
-                "historical_split_sha256": HISTORICAL_SPLIT_SHA256,
-            },
-        )
-        state.initialized = True
-        state.is_staging = bool(is_staging)
+    # Mandatory production historical lock with actual file SHA-256 & expected counts verification
+    historical_index = load_historical_split_index(
+        historical_splits,
+        require_canonical=(not bool(is_staging)),
+    )
 
-    # Sort deterministically by (source_archive, npz_rel_path, episode_id)
-    episodes.sort(key=lambda e: (e.source_archive, e.npz_rel_path, e.episode_id))
+    now_iso = _utc_now_iso()
+    need_write_header = not state.initialized
 
     # Track baseline specimens BEFORE this run to report exact `new_eligible_specimens`
     prior_bread_specimens: Set[str] = set().union(*state.bread_specimens_by_partition.values())
     prior_neg_specimens: Set[str] = set().union(*state.negative_specimens_by_partition.values())
 
-    # Pass 1: Duplicate detection, derivative lineage check, and per-recording QC
+    # ------------------------------------------------------------------
+    # Pass 0: Order-Independent Batch + Registry Lineage & Derivative Index
+    # ------------------------------------------------------------------
+    # Index EVERY episode in the incoming batch alongside ALL registry records BEFORE
+    # evaluating any single episode so derivatives ALWAYS link to their parent regardless
+    # of scan/alphabetical order and can never shadow their parent or leak into TRAIN.
+    all_known_ep_ids: Set[str] = set(state.seen_episode_ids_lower)
+    all_known_raw_hashes: Set[str] = set(state.seen_raw_hashes)
+    all_known_active_hashes: Set[str] = set(state.seen_active_hashes)
+    all_known_specimen_ids: Set[str] = set(state.seen_specimen_ids)
+
+    ep_lineage_by_key: Dict[Tuple[str, str, str], LineageRefs] = {}
+    ep_is_derivative_candidate: Dict[Tuple[str, str, str], bool] = {}
+
+    for ep in episodes:
+        ep_key = (ep.source_archive, ep.npz_rel_path, ep.episode_id)
+        if ep.episode_id:
+            all_known_ep_ids.add(ep.episode_id.lower())
+        if ep.raw_tactile_sha256:
+            all_known_raw_hashes.add(ep.raw_tactile_sha256.lower())
+        if ep.active_contact_tactile_sha256:
+            all_known_active_hashes.add(ep.active_contact_tactile_sha256.lower())
+
+        ep_spec_keys, _, _ = _normalize_specimen_and_group_keys("", meta=ep.meta)
+        own_spec_canon = ""
+        if ep_spec_keys:
+            all_known_specimen_ids.update(ep_spec_keys)
+            bag_like = [k for k in ep_spec_keys if k.count("-") == 3 and "/" not in k and "=" not in k]
+            own_spec_canon = sorted(bag_like)[0] if bag_like else sorted(ep_spec_keys)[0]
+
+        lrefs = _extract_lineage_refs(
+            ep.meta,
+            own_episode_id=ep.episode_id,
+            own_raw_sha=ep.raw_tactile_sha256,
+            own_active_sha=ep.active_contact_tactile_sha256,
+            own_specimen_id=own_spec_canon,
+        )
+        ep_lineage_by_key[ep_key] = lrefs
+
+        src_prov_norm = normalize_source_provenance(ep.meta.get("source_provenance"))
+        is_deriv = bool(
+            lrefs.has_any
+            or ep.meta.get("derived_view")
+            or ep.meta.get("is_new_specimen") is False
+            or src_prov_norm == SourceProvenance.DERIVED.value
+        )
+        ep_is_derivative_candidate[ep_key] = is_deriv
+
+    # Sort deterministically, evaluating non-derivative parent episodes BEFORE derivative
+    # candidates so a derivative scanned earlier alphabetically can never shadow its parent.
+    episodes.sort(
+        key=lambda e: (
+            1 if ep_is_derivative_candidate[(e.source_archive, e.npz_rel_path, e.episode_id)] else 0,
+            e.source_archive,
+            e.npz_rel_path,
+            e.episode_id,
+        )
+    )
+
+    # Pass 1: Duplicate detection, order-independent derivative lineage check, and per-recording QC
     decisions_this_run: List[Dict[str, Any]] = []
     passing_candidates: List[Dict[str, Any]] = []
 
-    batch_seen_ep_ids: Set[str] = set(state.seen_episode_ids)
+    batch_seen_ep_ids: Set[str] = set(state.seen_episode_ids_lower)
     batch_seen_raw_hashes: Set[str] = set(state.seen_raw_hashes)
     batch_seen_active_hashes: Set[str] = set(state.seen_active_hashes)
 
     for ep in episodes:
-        # 1a. Duplicate check (exact episode_id, raw_tactile_sha256, or active_contact_tactile_sha256)
-        dup_reasons: List[str] = []
-        if ep.episode_id in batch_seen_ep_ids:
-            dup_reasons.append("duplicate_episode_id")
-        if ep.raw_tactile_sha256 and ep.raw_tactile_sha256 in batch_seen_raw_hashes:
-            dup_reasons.append("duplicate_raw_tactile_sha256")
-        if ep.active_contact_tactile_sha256 and ep.active_contact_tactile_sha256 in batch_seen_active_hashes:
-            dup_reasons.append("duplicate_active_contact_tactile_sha256")
+        ep_key = (ep.source_archive, ep.npz_rel_path, ep.episode_id)
+        lrefs = ep_lineage_by_key[ep_key]
 
-        if dup_reasons:
+        # 1a. Exact episode_id re-upload duplicate check (always idempotent DUPLICATE_SKIPPED)
+        if ep.episode_id.lower() in batch_seen_ep_ids:
+            dup_reasons = ["duplicate_episode_id"]
+            if ep.raw_tactile_sha256 and ep.raw_tactile_sha256 in batch_seen_raw_hashes:
+                dup_reasons.append("duplicate_raw_tactile_sha256")
+            if ep.active_contact_tactile_sha256 and ep.active_contact_tactile_sha256 in batch_seen_active_hashes:
+                dup_reasons.append("duplicate_active_contact_tactile_sha256")
             rec = {
                 "schema": PROSPECTIVE_REGISTRY_SCHEMA,
                 "record_type": "episode_decision",
@@ -1835,18 +2362,71 @@ def admit_prospective_cohort(
             decisions_this_run.append(rec)
             continue
 
-        # 1b. Derivative lineage against already-seen raw hashes
+        # 1b. Order-independent derivative lineage check against the FULL Pass-0 index
+        #     (all episodes in batch + all registry records + historical splits)
         deriv_reasons: List[str] = []
-        src_raw_sha = str(ep.meta.get("source_raw_tactile_sha256") or "").strip().lower()
-        if src_raw_sha and (src_raw_sha in batch_seen_raw_hashes or historical_index.lookup(raw_tactile_sha256=src_raw_sha)):
-            deriv_reasons.append("derivative_source_hash_leakage")
-        parent_ep = str(ep.meta.get("parent_episode_id") or ep.meta.get("source_episode_id") or "").strip()
-        if parent_ep and parent_ep != ep.episode_id and (
-            parent_ep in batch_seen_ep_ids or historical_index.lookup(episode_id=parent_ep)
-        ):
-            deriv_reasons.append("derivative_parent_episode_leakage")
+        for pid in lrefs.parent_episode_ids:
+            if historical_index.lookup(episode_id=pid):
+                deriv_reasons.append("historical_derivative_parent_leakage")
+            elif pid.lower() in all_known_ep_ids:
+                deriv_reasons.append("derivative_parent_episode_leakage")
+            elif pid in lrefs.explicit_derived_from_ids:
+                deriv_reasons.append("derivative_episode_blocked")
+            else:
+                deriv_reasons.append("derivative_parent_episode_unlinked_blocked")
 
-        # 1c. Per-recording QC
+        for sh in lrefs.source_raw_hashes:
+            if historical_index.lookup(raw_tactile_sha256=sh):
+                deriv_reasons.append("historical_derivative_source_hash_leakage")
+            elif sh in all_known_raw_hashes:
+                deriv_reasons.append("derivative_source_hash_leakage")
+            else:
+                deriv_reasons.append("derivative_source_hash_blocked")
+
+        for sah in lrefs.source_active_hashes:
+            if historical_index.lookup(active_contact_tactile_sha256=sah):
+                deriv_reasons.append("historical_derivative_active_hash_leakage")
+            elif sah in all_known_active_hashes:
+                deriv_reasons.append("derivative_source_active_hash_leakage")
+            else:
+                deriv_reasons.append("derivative_source_active_hash_blocked")
+
+        for ssp in lrefs.source_specimen_ids:
+            if historical_index.lookup(physical_specimen_id=ssp):
+                deriv_reasons.append("historical_derivative_specimen_leakage")
+            elif ssp in all_known_specimen_ids:
+                deriv_reasons.append("derivative_source_specimen_leakage")
+            else:
+                deriv_reasons.append("derivative_source_specimen_blocked")
+
+        # 1c. Content-hash duplicate check for non-derivative re-uploads
+        if not deriv_reasons and not ep_is_derivative_candidate[ep_key]:
+            dup_reasons = []
+            if ep.raw_tactile_sha256 and ep.raw_tactile_sha256 in batch_seen_raw_hashes:
+                dup_reasons.append("duplicate_raw_tactile_sha256")
+            if ep.active_contact_tactile_sha256 and ep.active_contact_tactile_sha256 in batch_seen_active_hashes:
+                dup_reasons.append("duplicate_active_contact_tactile_sha256")
+            if dup_reasons:
+                rec = {
+                    "schema": PROSPECTIVE_REGISTRY_SCHEMA,
+                    "record_type": "episode_decision",
+                    "timestamp_utc": now_iso,
+                    "hf_revision": frozen_rev,
+                    "is_staging": bool(is_staging),
+                    "episode_id": ep.episode_id,
+                    "decision": EligibilityDecision.DUPLICATE_SKIPPED.value,
+                    "partition": None,
+                    "reason_codes": dup_reasons,
+                    "raw_tactile_sha256": ep.raw_tactile_sha256,
+                    "active_contact_tactile_sha256": ep.active_contact_tactile_sha256,
+                    "source_provenance": normalize_source_provenance(ep.meta.get("source_provenance")),
+                    "source_archive": ep.source_archive,
+                    "npz_file": ep.npz_rel_path,
+                }
+                decisions_this_run.append(rec)
+                continue
+
+        # 1d. Per-recording QC
         domain, canon_label, parsed_ident, qc_reasons, finger_names, diag = _evaluate_single_episode_qc(
             ep,
             is_staging=bool(is_staging),
@@ -1856,7 +2436,7 @@ def admit_prospective_cohort(
         all_reasons = list(dict.fromkeys([*deriv_reasons, *qc_reasons]))
 
         # Mark seen in batch so subsequent identical copies in the same batch are DUPLICATE_SKIPPED
-        batch_seen_ep_ids.add(ep.episode_id)
+        batch_seen_ep_ids.add(ep.episode_id.lower())
         if ep.raw_tactile_sha256:
             batch_seen_raw_hashes.add(ep.raw_tactile_sha256)
         if ep.active_contact_tactile_sha256:
@@ -1896,6 +2476,7 @@ def admit_prospective_cohort(
                 "domain": domain,
                 "canonical_label": canon_label,
                 "ident": parsed_ident,
+                "lineage_refs": lrefs,
                 "finger_names": finger_names,
                 "diag": diag,
             }
@@ -1913,12 +2494,24 @@ def admit_prospective_cohort(
     incoming_batches: Set[str] = {c["ident"].batch_group_key for c in bread_cands}
     all_batches = existing_batches | incoming_batches
 
-    # Determine bread grouping granularity:
-    # - >= 3 bakeries -> bakery-level atomic groups (zero bakery/batch/loaf/specimen leakage)
-    # - else >= 3 batches -> production-batch-level atomic groups
-    # - else -> loaf/package-level atomic groups
-    use_bakery_groups = len(all_bakeries) >= 3
-    use_batch_groups = (not use_bakery_groups) and (len(all_batches) >= 3)
+    # Lock grouping level on registry creation and enforce it across ALL subsequent runs:
+    # - >= 3 bakeries -> "bakery"
+    # - else >= 3 batches -> "production_batch"
+    # - else -> "loaf_package"
+    if state.initialized:
+        assert state.grouping_level in VALID_GROUPING_LEVELS
+        locked_grouping_level = state.grouping_level
+    elif grouping_level is not None:
+        locked_grouping_level = grouping_level
+    elif len(all_bakeries) >= 3:
+        locked_grouping_level = GROUPING_LEVEL_BAKERY
+    elif len(all_batches) >= 3:
+        locked_grouping_level = GROUPING_LEVEL_PRODUCTION_BATCH
+    else:
+        locked_grouping_level = GROUPING_LEVEL_LOAF_PACKAGE
+
+    use_bakery_groups = locked_grouping_level == GROUPING_LEVEL_BAKERY
+    use_batch_groups = locked_grouping_level == GROUPING_LEVEL_PRODUCTION_BATCH
 
     new_group_lock_events: List[Dict[str, Any]] = []
 
@@ -1932,10 +2525,19 @@ def admit_prospective_cohort(
         if not cands:
             return
 
-        # Build connected components across all anti-leakage keys
+        # Build connected components across all symmetric anti-leakage & lineage keys
         keyed_items: List[Tuple[int, List[str]]] = []
         for idx, c in enumerate(cands):
-            keys = _identity_lock_keys(c["ident"], include_bakery=inc_bakery, include_batch=inc_batch)
+            ep_c: DiscoveredEpisode = c["ep"]
+            keys = _identity_lock_keys(
+                c["ident"],
+                include_bakery=inc_bakery,
+                include_batch=inc_batch,
+                episode_id=ep_c.episode_id,
+                raw_tactile_sha256=ep_c.raw_tactile_sha256,
+                active_contact_tactile_sha256=ep_c.active_contact_tactile_sha256,
+                lineage_refs=c["lineage_refs"],
+            )
             c["bound_keys"] = keys
             keyed_items.append((idx, keys))
 
@@ -2170,24 +2772,14 @@ def admit_prospective_cohort(
     )
 
     # Pass 3: Fail-closed zero-leakage assertion BEFORE writing to append-only registry
-    # Enforce bakery-level disjointness whenever no bakery was pre-split prior to reaching >=3 bakeries
-    any_bakery_split_preexisting = False
-    for i in range(len(ADMITTED_PARTITIONS)):
-        for j in range(i + 1, len(ADMITTED_PARTITIONS)):
-            p1, p2 = ADMITTED_PARTITIONS[i], ADMITTED_PARTITIONS[j]
-            if (state.bread_bakeries_by_partition[p1] & state.bread_bakeries_by_partition[p2]):
-                any_bakery_split_preexisting = True
-    any_batch_split_preexisting = False
-    for i in range(len(ADMITTED_PARTITIONS)):
-        for j in range(i + 1, len(ADMITTED_PARTITIONS)):
-            p1, p2 = ADMITTED_PARTITIONS[i], ADMITTED_PARTITIONS[j]
-            if (state.bread_batches_by_partition[p1] & state.bread_batches_by_partition[p2]):
-                any_batch_split_preexisting = True
-
+    # Unconditionally audit bakery separation when locked grouping_level == 'bakery',
+    # and batch separation when locked grouping_level in ('bakery', 'production_batch').
     leakage_audit = audit_zero_prospective_leakage(
         state.admitted_records,
-        enforce_bakery=(use_bakery_groups and not any_bakery_split_preexisting),
-        enforce_batch=((use_bakery_groups or use_batch_groups) and not any_batch_split_preexisting),
+        enforce_bakery=(locked_grouping_level == GROUPING_LEVEL_BAKERY),
+        enforce_batch=(
+            locked_grouping_level in (GROUPING_LEVEL_BAKERY, GROUPING_LEVEL_PRODUCTION_BATCH)
+        ),
     )
 
     # Pass 4: Compute immutable dataset fingerprint & manifest statistics
@@ -2315,7 +2907,26 @@ def admit_prospective_cohort(
         if any(str(rc).startswith("historical_") for rc in (r.get("reason_codes") or ()))
     )
 
-    # Append durable registry records (group locks + episode decisions + cohort summary)
+    # Append durable registry records (header on creation + group locks + episode decisions + cohort summary)
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    if need_write_header:
+        _append_jsonl_durable(
+            state.registry_path,
+            {
+                "schema": PROSPECTIVE_REGISTRY_SCHEMA,
+                "record_type": "registry_header",
+                "created_at_utc": now_iso,
+                "is_staging": bool(is_staging),
+                "grouping_level": locked_grouping_level,
+                "bread_grouping_granularity": locked_grouping_level,
+                "historical_hf_revision": HISTORICAL_HF_REVISION,
+                "historical_split_sha256": HISTORICAL_SPLIT_SHA256,
+            },
+        )
+        state.initialized = True
+        state.is_staging = bool(is_staging)
+        state.grouping_level = locked_grouping_level
+
     for ev in new_group_lock_events:
         _append_jsonl_durable(state.registry_path, ev)
     for dec in decisions_this_run:
@@ -2328,6 +2939,7 @@ def admit_prospective_cohort(
             "timestamp_utc": now_iso,
             "hf_revision": frozen_rev,
             "is_staging": bool(is_staging),
+            "grouping_level": locked_grouping_level,
             "shifts_dir": str(shifts_dir),
             "dataset_fingerprint": dataset_fp,
             "canonical_manifest_filename": canonical_manifest_name,
@@ -2389,6 +3001,8 @@ def admit_prospective_cohort(
             "historical_splits_path": historical_index.source_path,
             "historical_splits_sha256": historical_index.file_sha256,
             "matches_canonical_historical_split_sha256": historical_index.matches_canonical_sha256,
+            "matches_expected_historical_counts": historical_index.matches_expected_counts,
+            "historical_loaded_bucket_counts": dict(sorted(historical_index.bucket_counts.items())),
             "historical_excluded_this_run": historical_excluded_this_run,
             "historical_excluded_cumulative": historical_excluded_cumulative,
         },
@@ -2406,9 +3020,9 @@ def admit_prospective_cohort(
         "total_quarantined_episodes": len(state.quarantined_records),
         "partition_policy": {
             "target_ratios": dict(TARGET_PARTITION_RATIOS),
-            "bread_grouping_granularity": (
-                "bakery" if use_bakery_groups else ("production_batch" if use_batch_groups else "loaf_package")
-            ),
+            "grouping_level": locked_grouping_level,
+            "bread_grouping_granularity": locked_grouping_level,
+            "locked_in_registry_header": True,
             "immutable_once_assigned": True,
             "preassigned_before_model_evaluation": True,
         },

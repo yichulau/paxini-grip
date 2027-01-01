@@ -40,6 +40,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from paxini_grip.prospective_admission import (
+    VALID_GROUPING_LEVELS,
+    PartitionLeakageError,
     ProspectiveAdmissionError,
     admit_prospective_cohort,
 )
@@ -87,7 +89,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--historical-splits",
         type=Path,
         default=None,
-        help="Optional path to historical f5e872b4 split JSON for fail-closed exclusion.",
+        help=(
+            "Path to canonical historical f5e872b4 split JSON for fail-closed exclusion. "
+            "REQUIRED for production runs (when --staging is not set); optional in --staging mode."
+        ),
+    )
+    ap.add_argument(
+        "--grouping-level",
+        type=str,
+        choices=list(VALID_GROUPING_LEVELS),
+        default=None,
+        help=(
+            "Optional bread anti-leakage grouping level locked in prospective_registry.jsonl header "
+            "('bakery', 'production_batch', or 'loaf_package'). Once locked, all subsequent runs enforce it."
+        ),
     )
     ap.add_argument(
         "--staging",
@@ -115,8 +130,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out_manifest=args.out_manifest,
             historical_splits=args.historical_splits,
             is_staging=bool(args.staging),
+            grouping_level=args.grouping_level,
         )
-    except (ProspectiveAdmissionError, FileNotFoundError, ValueError) as exc:
+    except (ProspectiveAdmissionError, PartitionLeakageError, FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 

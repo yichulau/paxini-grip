@@ -22,18 +22,27 @@ from paxini_grip.episode_qc import (
     segment_six_phases,
 )
 from paxini_grip.hf_sync import pack_shift_archive
+import paxini_grip.prospective_admission as pa
 from paxini_grip.prospective_admission import (
     BREAD_CLASSES_6,
+    GROUPING_LEVEL_BAKERY,
+    GROUPING_LEVEL_LOAF_PACKAGE,
+    GROUPING_LEVEL_PRODUCTION_BATCH,
     HISTORICAL_EXPECTED_COUNTS,
     HISTORICAL_HF_REVISION,
     HISTORICAL_SPLIT_SHA256,
     REGISTRY_FILENAME,
     EligibilityDecision,
+    GroupingInvariantError,
+    HistoricalLockError,
+    PartitionLeakageError,
     ProspectivePartition,
     RevisionValidationError,
     StagingIsolationError,
     admit_prospective_cohort,
+    discover_shift_episodes,
     extract_specimen_identity,
+    load_historical_split_index,
     load_registry_state,
     validate_manifest_revision,
 )
@@ -47,6 +56,68 @@ from scripts.clp_staging_fixture import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALID_COMMIT_SHA_1 = "1111111111111111111111111111111111111111"
 VALID_COMMIT_SHA_2 = "2222222222222222222222222222222222222222"
+
+
+def _write_canonical_historical_splits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    filename: str = "partition_6class_conservative_f5e872b4.json",
+    bucket_injections: dict[str, list] | None = None,
+    pin_sha: bool = True,
+) -> tuple[Path, str]:
+    """Create a historical splits JSON matching the real f5e872b4 schema & exact 890/475/440/70/228/136 counts.
+
+    When ``pin_sha=True``, monkeypatches ``pa.HISTORICAL_SPLIT_SHA256`` to the actual file SHA-256
+    so production code exercises its real cryptographic SHA-256 + expected counts checks without
+    any bypass flag.
+    """
+    injections = bucket_injections or {}
+    # Use the real partition_6class_conservative_f5e872b4.json bucket keys
+    real_key_map = {
+        "train": "train",
+        "independent_val": "independent_val",
+        "untouched_final_holdout": "untouched_final_holdout",
+        "embargo": "embargo_buffer",
+        "dec28_quarantine": "quarantined_dec28_disputed",
+        "three_finger_quarantine": "quarantined_3f_hardware_confound",
+    }
+    splits: dict[str, list] = {}
+    for canon_bucket, expected_n in HISTORICAL_EXPECTED_COUNTS.items():
+        items = list(injections.get(canon_bucket, []))
+        assert len(items) <= expected_n
+        idx = 0
+        while len(items) < expected_n:
+            items.append(hashlib.sha256(f"{canon_bucket}_pad_{idx}".encode("utf-8")).hexdigest())
+            idx += 1
+        splits[real_key_map[canon_bucket]] = items
+
+    payload = {
+        "schema": "paxini_ws_b_partition_manifest_v1",
+        "manifest_name": "partition_6class_conservative_f5e872b4",
+        "generated_at_utc": "2026-12-31T17:00:00.000+00:00",
+        "hf_revision": HISTORICAL_HF_REVISION,
+        "policy": {"note": "test canonical historical splits"},
+        "disjointness_verification": {"zero_leakage_verified": True},
+        "summary_counts": {
+            "total_gold_accounted": sum(HISTORICAL_EXPECTED_COUNTS.values()),
+            "train": 890,
+            "independent_val": 475,
+            "untouched_final_holdout": 440,
+            "embargo_buffer_excluded": 70,
+            "quarantined_dec28_disputed": 228,
+            "quarantined_3f_hardware_confound": 136,
+        },
+        "per_class_isolation": {},
+        "splits": splits,
+    }
+    out_path = tmp_path / filename
+    raw_bytes = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    out_path.write_bytes(raw_bytes)
+    real_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if pin_sha:
+        monkeypatch.setattr(pa, "HISTORICAL_SPLIT_SHA256", real_sha)
+    return out_path, real_sha
 
 
 def _write_physical_episode(
@@ -207,7 +278,10 @@ def test_historical_constants_and_revision_validation():
         validate_manifest_revision(VALID_COMMIT_SHA_1, is_staging=True)
 
 
-def test_historical_440_holdout_val_quarantine_cannot_enter_prospective_train(tmp_path: Path):
+def test_historical_440_holdout_val_quarantine_cannot_enter_prospective_train(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     shifts = tmp_path / "shifts"
     reg_dir = tmp_path / "registry"
 
@@ -239,7 +313,7 @@ def test_historical_440_holdout_val_quarantine_cannot_enter_prospective_train(tm
         ("hist_val_ep", "independent_val", hist_val_hashes, 2002),
         ("hist_embargo_ep", "embargo", hist_embargo_hashes, 2003),
         ("hist_dec28_ep", "dec28_quarantine", hist_dec28_hashes, 2004),
-        ("hist_3f_ep", "3f_quarantine", hist_3f_hashes, 2005),
+        ("hist_3f_ep", "three_finger_quarantine", hist_3f_hashes, 2005),
     ]
     for ep_id, _bucket, target_list, seed in colliding_specs:
         _, _, raw_sha, _ = _write_physical_episode(
@@ -255,25 +329,16 @@ def test_historical_440_holdout_val_quarantine_cannot_enter_prospective_train(tm
         )
         target_list.append(raw_sha)
 
-    # Also simulate 440 untouched_final_holdout hashes (1 colliding + 439 additional historical hashes)
-    while len(hist_holdout_hashes) < 440:
-        hist_holdout_hashes.append(hashlib.sha256(f"holdout_{len(hist_holdout_hashes)}".encode()).hexdigest())
-
-    hist_splits_path = tmp_path / "f5e872b4_splits.json"
-    hist_splits_path.write_text(
-        json.dumps(
-            {
-                "hf_revision": HISTORICAL_HF_REVISION,
-                "split_sha256": HISTORICAL_SPLIT_SHA256,
-                "untouched_final_holdout": hist_holdout_hashes,
-                "independent_val": hist_val_hashes,
-                "embargo": hist_embargo_hashes,
-                "dec28_quarantine": hist_dec28_hashes,
-                "3f_quarantine": hist_3f_hashes,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
+    hist_splits_path, _ = _write_canonical_historical_splits(
+        tmp_path,
+        monkeypatch,
+        bucket_injections={
+            "untouched_final_holdout": hist_holdout_hashes,
+            "independent_val": hist_val_hashes,
+            "embargo": hist_embargo_hashes,
+            "dec28_quarantine": hist_dec28_hashes,
+            "three_finger_quarantine": hist_3f_hashes,
+        },
     )
 
     res = admit_prospective_cohort(
@@ -293,6 +358,7 @@ def test_historical_440_holdout_val_quarantine_cannot_enter_prospective_train(tm
     assert m["quarantined_episodes_this_run"] == 5
     assert m["historical_guard"]["historical_excluded_this_run"] == 5
     assert m["historical_guard"]["matches_canonical_historical_split_sha256"] is True
+    assert m["historical_guard"]["matches_expected_historical_counts"] is True
 
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
     assert any(r.startswith("historical_holdout_excluded:untouched_final_holdout") for r in by_ep["hist_holdout_ep"]["reason_codes"])
@@ -337,9 +403,13 @@ def test_bag_qr_specimen_identity_parsing_and_ageing_dedup():
     assert ident_0.ageing_group_key == ident_stale_pair.ageing_group_key
 
 
-def test_zero_leakage_across_bakery_batch_loaf_ageing_pinches_and_derived(tmp_path: Path):
+def test_zero_leakage_across_bakery_batch_loaf_ageing_pinches_and_derived(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     shifts = tmp_path / "shifts"
     reg_dir = tmp_path / "registry"
+    hist_path, _ = _write_canonical_historical_splits(tmp_path, monkeypatch)
 
     # 4 bakeries, each with 2 batches, matched ageing (AGE_H=0 & AGE_H=24), multiple slices in a loaf,
     # and repeated pinches per specimen
@@ -389,6 +459,7 @@ def test_zero_leakage_across_bakery_batch_loaf_ageing_pinches_and_derived(tmp_pa
         shifts_dir=shifts,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_dir,
+        historical_splits=hist_path,
         is_staging=False,
     )
     m = res.manifest
@@ -415,9 +486,13 @@ def test_zero_leakage_across_bakery_batch_loaf_ageing_pinches_and_derived(tmp_pa
         assert not (sets[1] & sets[2])
 
 
-def test_single_bakery_multi_batch_reserves_unseen_production_batch(tmp_path: Path):
+def test_single_bakery_multi_batch_reserves_unseen_production_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     shifts = tmp_path / "shifts"
     reg_dir = tmp_path / "registry"
+    hist_path, _ = _write_canonical_historical_splits(tmp_path, monkeypatch)
 
     seq = 0
     for batch_i in range(1, 5):
@@ -439,6 +514,7 @@ def test_single_bakery_multi_batch_reserves_unseen_production_batch(tmp_path: Pa
         shifts_dir=shifts,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_dir,
+        historical_splits=hist_path,
         is_staging=False,
     )
     m = res.manifest
@@ -609,9 +685,13 @@ def test_duplicate_upload_produces_identical_fingerprint_and_zero_new_specimens(
 # ---------------------------------------------------------------------------
 
 
-def test_qc_quarantines_dead_channel_flatline_drift_incomplete_release_pred_gt_and_bad_layout(tmp_path: Path):
+def test_qc_quarantines_dead_channel_flatline_drift_incomplete_release_pred_gt_and_bad_layout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     shifts = tmp_path / "shifts"
     reg_dir = tmp_path / "registry"
+    hist_path, _ = _write_canonical_historical_splits(tmp_path, monkeypatch)
 
     # 1. Valid 4F episode -> ADMITTED
     _write_physical_episode(
@@ -708,6 +788,7 @@ def test_qc_quarantines_dead_channel_flatline_drift_incomplete_release_pred_gt_a
         shifts_dir=shifts,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=reg_dir,
+        historical_splits=hist_path,
         is_staging=False,
     )
     by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
@@ -753,9 +834,13 @@ def test_qc_quarantines_dead_channel_flatline_drift_incomplete_release_pred_gt_a
 # ---------------------------------------------------------------------------
 
 
-def test_staging_fixture_cannot_mix_into_non_staging_registry(tmp_path: Path):
+def test_staging_fixture_cannot_mix_into_non_staging_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     fx_dir = tmp_path / "staging_fixture"
     generate_staging_fixture(fx_dir, seed=4242)
+    hist_path, _ = _write_canonical_historical_splits(tmp_path, monkeypatch)
 
     # 1. Attempting to ingest staging fixture into non-staging run MUST raise StagingIsolationError
     prod_reg = tmp_path / "prod_registry"
@@ -764,6 +849,7 @@ def test_staging_fixture_cannot_mix_into_non_staging_registry(tmp_path: Path):
             shifts_dir=fx_dir / "shifts",
             hf_revision=VALID_COMMIT_SHA_1,
             registry_dir=prod_reg,
+            historical_splits=hist_path,
             is_staging=False,
         )
     # Registry must remain uncreated / uncontaminated
@@ -776,6 +862,7 @@ def test_staging_fixture_cannot_mix_into_non_staging_registry(tmp_path: Path):
         shifts_dir=real_shifts,
         hf_revision=VALID_COMMIT_SHA_1,
         registry_dir=prod_reg,
+        historical_splits=hist_path,
         is_staging=False,
     )
     with pytest.raises(StagingIsolationError):
@@ -799,6 +886,7 @@ def test_staging_fixture_cannot_mix_into_non_staging_registry(tmp_path: Path):
             shifts_dir=real_shifts,
             hf_revision=VALID_COMMIT_SHA_2,
             registry_dir=stg_reg,
+            historical_splits=hist_path,
             is_staging=False,
         )
 
@@ -949,3 +1037,667 @@ def test_cli_e2e_staging_fixture_admit_dedup_and_trainer_compatibility(tmp_path:
     assert state.initialized is True
     assert state.is_staging is True
     assert len(state.admitted_records) == 120
+
+
+# ---------------------------------------------------------------------------
+# 7. P0 G6 Review Regression Tests (Findings 1 through 6)
+# ---------------------------------------------------------------------------
+
+
+def test_g6_f1_production_historical_splits_mandatory_fail_closed(tmp_path: Path):
+    """Finding 1: Production runs (is_staging=False) MUST fail closed if historical_splits
+    is omitted or missing on disk, without creating or mutating the registry."""
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "prod_registry"
+    _write_physical_episode(shifts, episode_id="prod_ep_001", seed=7101)
+
+    # 1a. Omitted historical_splits -> fails closed with ValueError / HistoricalLockError
+    with pytest.raises((HistoricalLockError, ValueError)):
+        admit_prospective_cohort(
+            shifts_dir=shifts,
+            hf_revision=VALID_COMMIT_SHA_1,
+            registry_dir=reg_dir,
+            historical_splits=None,
+            is_staging=False,
+        )
+    assert not (reg_dir / REGISTRY_FILENAME).exists()
+
+    # 1b. Missing file on disk -> fails closed with ValueError / HistoricalLockError
+    with pytest.raises((HistoricalLockError, ValueError)):
+        admit_prospective_cohort(
+            shifts_dir=shifts,
+            hf_revision=VALID_COMMIT_SHA_1,
+            registry_dir=reg_dir,
+            historical_splits=tmp_path / "nonexistent_f5e872b4_splits.json",
+            is_staging=False,
+        )
+    assert not (reg_dir / REGISTRY_FILENAME).exists()
+
+    # 1c. CLI also fails closed in production when --historical-splits is omitted
+    r_cli = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "clp_admit.py"),
+            "--shifts-dir",
+            str(shifts),
+            "--hf-revision",
+            VALID_COMMIT_SHA_1,
+            "--registry-dir",
+            str(reg_dir),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r_cli.returncode != 0
+    assert "historical_splits" in r_cli.stderr.lower() or "historical" in r_cli.stderr.lower()
+    assert not (reg_dir / REGISTRY_FILENAME).exists()
+
+
+def test_g6_f2_real_file_sha256_and_expected_counts_enforced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Finding 2: NEVER trust a self-declared split_sha256 field inside the JSON.
+    In production, require actual file SHA-256 == HISTORICAL_SPLIT_SHA256 AND exact
+    HISTORICAL_EXPECTED_COUNTS (890/475/440/70/228/136)."""
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "prod_registry"
+    _write_physical_episode(shifts, episode_id="prod_ep_sha_01", seed=7201)
+
+    # 2a. Spoofed self-declared split_sha256 inside JSON with wrong actual file SHA-256 -> REJECTED!
+    spoofed_path = tmp_path / "spoofed_splits.json"
+    spoofed_path.write_text(
+        json.dumps(
+            {
+                "hf_revision": HISTORICAL_HF_REVISION,
+                "split_sha256": HISTORICAL_SPLIT_SHA256,  # Self-declared spoof!
+                "splits": {
+                    "train": [hashlib.sha256(f"t_{i}".encode()).hexdigest() for i in range(890)],
+                    "independent_val": [hashlib.sha256(f"v_{i}".encode()).hexdigest() for i in range(475)],
+                    "untouched_final_holdout": [hashlib.sha256(f"h_{i}".encode()).hexdigest() for i in range(440)],
+                    "embargo_buffer": [hashlib.sha256(f"e_{i}".encode()).hexdigest() for i in range(70)],
+                    "quarantined_dec28_disputed": [hashlib.sha256(f"d_{i}".encode()).hexdigest() for i in range(228)],
+                    "quarantined_3f_hardware_confound": [hashlib.sha256(f"f_{i}".encode()).hexdigest() for i in range(136)],
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # Even in non-canonical load, matches_canonical_sha256 MUST be False (never trust JSON field)
+    idx_non_canon = load_historical_split_index(spoofed_path, require_canonical=False)
+    assert idx_non_canon.file_sha256 != HISTORICAL_SPLIT_SHA256
+    assert idx_non_canon.matches_canonical_sha256 is False
+    assert idx_non_canon.matches_expected_counts is True
+    assert idx_non_canon.bucket_counts == HISTORICAL_EXPECTED_COUNTS
+
+    # Production MUST reject spoofed file SHA-256
+    with pytest.raises(HistoricalLockError, match="SHA-256 mismatch"):
+        admit_prospective_cohort(
+            shifts_dir=shifts,
+            hf_revision=VALID_COMMIT_SHA_1,
+            registry_dir=reg_dir,
+            historical_splits=spoofed_path,
+            is_staging=False,
+        )
+    assert not (reg_dir / REGISTRY_FILENAME).exists()
+
+    # 2b. Even if real file SHA-256 matches, wrong bucket counts (e.g. 439 holdout) MUST fail closed!
+    bad_counts_path = tmp_path / "bad_counts_splits.json"
+    bad_counts_bytes = json.dumps(
+        {
+            "hf_revision": HISTORICAL_HF_REVISION,
+            "splits": {
+                "train": [hashlib.sha256(f"t_{i}".encode()).hexdigest() for i in range(890)],
+                "independent_val": [hashlib.sha256(f"v_{i}".encode()).hexdigest() for i in range(475)],
+                "untouched_final_holdout": [hashlib.sha256(f"h_{i}".encode()).hexdigest() for i in range(439)],
+                "embargo_buffer": [hashlib.sha256(f"e_{i}".encode()).hexdigest() for i in range(70)],
+                "quarantined_dec28_disputed": [hashlib.sha256(f"d_{i}".encode()).hexdigest() for i in range(228)],
+                "quarantined_3f_hardware_confound": [hashlib.sha256(f"f_{i}".encode()).hexdigest() for i in range(136)],
+            },
+        },
+        indent=2,
+    ).encode("utf-8")
+    bad_counts_path.write_bytes(bad_counts_bytes)
+    bad_counts_sha = hashlib.sha256(bad_counts_bytes).hexdigest()
+    monkeypatch.setattr(pa, "HISTORICAL_SPLIT_SHA256", bad_counts_sha)
+
+    with pytest.raises(HistoricalLockError, match="bucket counts mismatch"):
+        admit_prospective_cohort(
+            shifts_dir=shifts,
+            hf_revision=VALID_COMMIT_SHA_1,
+            registry_dir=reg_dir,
+            historical_splits=bad_counts_path,
+            is_staging=False,
+        )
+    assert not (reg_dir / REGISTRY_FILENAME).exists()
+
+
+def test_g6_f3_historical_id_normalization_loaf_and_ageing_exclusion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Finding 3: Normalize historical specimen IDs with the exact same normalizer as incoming IDs
+    (case-insensitive / canonical lowercase bakery), AND extract & exclude historical loaf IDs
+    and ageing-group IDs so aged re-pinches (P01S) or sibling slices (P02F) of any historical
+    holdout/val/quarantined loaf can NEVER enter prospective TRAIN."""
+    shifts = tmp_path / "shifts"
+    reg_dir = tmp_path / "prod_registry"
+
+    # Historical entries using uppercase bakery IDs, QR strings, explicit ageing_group_id, and legacy ID
+    hist_path, _ = _write_canonical_historical_splits(
+        tmp_path,
+        monkeypatch,
+        bucket_injections={
+            "untouched_final_holdout": [
+                {"physical_specimen_id": "BK1-BKG90-L01-P01F", "episode_id": "hist_h_01"},
+                {"physical_specimen_id": "BAG=BK2-BKG91-L02-P01F|AGE_H=0", "episode_id": "hist_h_02"},
+                {
+                    "physical_specimen_id": "B20261229-LAPTOPV2-CROIS-FRESH-R2-S0106",
+                    "episode_id": "hist_h_03",
+                },
+            ],
+            "independent_val": [
+                {
+                    "physical_specimen_id": "BK3-BKG92-L03-P01F",
+                    "ageing_group_id": "AGE_HIST_VAL_99",
+                    "episode_id": "hist_v_01",
+                },
+            ],
+            "dec28_quarantine": [
+                {"physical_specimen_id": "BK4-BKG93-L04-P01F", "episode_id": "hist_q_01"},
+            ],
+        },
+    )
+
+    # 1. Exact specimen with different case (bk1 vs BK1) -> MUST BE BLOCKED
+    _write_physical_episode(
+        shifts,
+        episode_id="inc_case_collision",
+        seed=7301,
+        physical_specimen_id="BAG=bk1-BKG90-L01-P01F|AGE_H=0",
+        bakery_id="bk1",
+        production_batch_id="B_BK1_NEW",
+        pack_id="BKG90",
+        loaf_id="L01",
+        slice_id="P01F",
+    )
+    # 2. Aged re-pinch (P01S at AGE_H=24) of historical holdout loaf L01 -> MUST BE BLOCKED
+    _write_physical_episode(
+        shifts,
+        episode_id="inc_aged_repinch_p01s",
+        class_key="croissant|verified_stale",
+        seed=7302,
+        physical_specimen_id="BAG=BK1-BKG90-L01-P01S|AGE_H=24",
+        bakery_id="BK1",
+        production_batch_id="B_BK1_NEW",
+        pack_id="BKG90",
+        loaf_id="L01",
+        slice_id="P01S",
+        age_hours=24.0,
+    )
+    # 3. Sibling slice (P02F) of historical holdout loaf L01 -> MUST BE BLOCKED
+    _write_physical_episode(
+        shifts,
+        episode_id="inc_sibling_slice_p02f",
+        seed=7303,
+        physical_specimen_id="BAG=BK1-BKG90-L01-P02F|AGE_H=0",
+        bakery_id="BK1",
+        production_batch_id="B_BK1_NEW",
+        pack_id="BKG90",
+        loaf_id="L01",
+        slice_id="P02F",
+    )
+    # 4. Aged re-pinch of QR-encoded historical holdout loaf BK2-BKG91-L02 -> MUST BE BLOCKED
+    _write_physical_episode(
+        shifts,
+        episode_id="inc_qr_aged_repinch",
+        class_key="soft_bun|verified_stale",
+        seed=7304,
+        physical_specimen_id="BAG=bk2-BKG91-L02-P01S|AGE_H=48",
+        bakery_id="bk2",
+        production_batch_id="B_BK2_NEW",
+        pack_id="BKG91",
+        loaf_id="L02",
+        slice_id="P01S",
+        age_hours=48.0,
+    )
+    # 5. Different bag/loaf sharing explicit historical val ageing_group_id (case-insensitive) -> MUST BE BLOCKED
+    _write_physical_episode(
+        shifts,
+        episode_id="inc_explicit_ageing_collision",
+        class_key="soft_bun|verified_stale",
+        seed=7305,
+        physical_specimen_id="BAG=BK9-BKG50-L50-P01S|AGE_H=24",
+        bakery_id="BK9",
+        production_batch_id="B_BK9_NEW",
+        pack_id="BKG50",
+        loaf_id="L50",
+        slice_id="P01S",
+        age_hours=24.0,
+        extra_meta={"ageing_group_id": "age_hist_val_99"},
+    )
+    # 6. Sibling slice of historical dec28 quarantine loaf BK4-BKG93-L04 -> MUST BE BLOCKED
+    _write_physical_episode(
+        shifts,
+        episode_id="inc_quarantine_loaf_sibling",
+        seed=7306,
+        physical_specimen_id="BAG=bk4-BKG93-L04-P02F|AGE_H=0",
+        bakery_id="bk4",
+        production_batch_id="B_BK4_NEW",
+        pack_id="BKG93",
+        loaf_id="L04",
+        slice_id="P02F",
+    )
+    # 7. Lowercase match of legacy non-4-part historical holdout specimen ID -> MUST BE BLOCKED
+    _write_physical_episode(
+        shifts,
+        episode_id="inc_legacy_case_collision",
+        seed=7307,
+        physical_specimen_id="b20261229-laptopv2-crois-fresh-r2-s0106",
+        bakery_id="BK5",
+        production_batch_id="B_BK5_NEW",
+        pack_id="BKG01",
+        loaf_id="L01",
+        slice_id="P01F",
+    )
+    # 8. Unrelated clean loaf from same bakery BK1 (L09 != L01) + two more clean bakeries -> MUST BE ADMITTED
+    for idx, (bk, lf) in enumerate((("BK1", "L09"), ("BK6", "L01"), ("BK7", "L01")), start=1):
+        _write_physical_episode(
+            shifts,
+            episode_id=f"inc_clean_ep_{idx:02d}",
+            class_key=BREAD_CLASSES_6[idx % len(BREAD_CLASSES_6)],
+            seed=7350 + idx,
+            physical_specimen_id=f"BAG={bk}-BKG90-{lf}-P01F|AGE_H=0",
+            bakery_id=bk,
+            production_batch_id=f"B_{bk}_CLEAN",
+            pack_id="BKG90",
+            loaf_id=lf,
+            slice_id="P01F",
+        )
+
+    res = admit_prospective_cohort(
+        shifts_dir=shifts,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep = {d["episode_id"]: d for d in res.decisions_this_run}
+    admitted_ids = {e["episode_id"] for e in res.manifest["admitted_episodes"]}
+
+    blocked = (
+        "inc_case_collision",
+        "inc_aged_repinch_p01s",
+        "inc_sibling_slice_p02f",
+        "inc_qr_aged_repinch",
+        "inc_explicit_ageing_collision",
+        "inc_quarantine_loaf_sibling",
+        "inc_legacy_case_collision",
+    )
+    for ep_id in blocked:
+        assert ep_id not in admitted_ids
+        assert by_ep[ep_id]["decision"] == EligibilityDecision.QUARANTINED.value
+        assert any(r.startswith("historical_") for r in by_ep[ep_id]["reason_codes"]), by_ep[ep_id]
+
+    assert admitted_ids == {"inc_clean_ep_01", "inc_clean_ep_02", "inc_clean_ep_03"}
+
+
+def test_g6_f4_order_independent_lineage_and_derivative_linkage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Finding 4: Two-pass batch + registry lineage index ensures derivatives ALWAYS link to
+    their parent regardless of scan order (alphabetically before OR after parent, and across runs)
+    and NEVER shadow the parent or land in TRAIN when parent is in DEV_VAL/LOCKED_FINAL."""
+    shifts_r1 = tmp_path / "shifts_r1"
+    reg_dir = tmp_path / "prod_registry"
+    hist_path, _ = _write_canonical_historical_splits(tmp_path, monkeypatch)
+
+    # Create 4 clean parent episodes across 4 bakeries with z_-prefixed IDs so derivatives
+    # named a_deriv_* ALWAYS sort alphabetically BEFORE their parents!
+    parent_info: dict[str, tuple[str, str, str]] = {}
+    for idx, bk in enumerate(("BK1", "BK2", "BK3", "BK4"), start=1):
+        ep_id = f"z_parent_ep_{idx:02d}"
+        spec = f"BAG={bk}-BKG01-L01-P01F|AGE_H=0"
+        _, _, raw_sha, active_sha = _write_physical_episode(
+            shifts_r1,
+            episode_id=ep_id,
+            class_key=BREAD_CLASSES_6[idx % len(BREAD_CLASSES_6)],
+            seed=7400 + idx,
+            physical_specimen_id=spec,
+            bakery_id=bk,
+            production_batch_id=f"B_{bk}_01",
+            pack_id="BKG01",
+            loaf_id="L01",
+            slice_id="P01F",
+        )
+        parent_info[ep_id] = (raw_sha, active_sha, f"{bk}-BKG01-L01-P01F")
+
+    # Add 5 derivatives that sort ALPHABETICALLY BEFORE z_parent_ep_*, masquerading with
+    # ORIGINAL_PHYSICAL provenance and a different bakery (BK1) to try to sneak into TRAIN!
+    p1_raw, p1_act, p1_spec = parent_info["z_parent_ep_01"]
+    p2_raw, p2_act, p2_spec = parent_info["z_parent_ep_02"]
+    p3_raw, p3_act, p3_spec = parent_info["z_parent_ep_03"]
+    p4_raw, p4_act, p4_spec = parent_info["z_parent_ep_04"]
+
+    deriv_cases_r1 = [
+        ("a_deriv_by_parent_id", 7451, {"parent_episode_id": "z_parent_ep_01"}, "derivative_parent_episode_leakage"),
+        ("a_deriv_by_derived_from", 7452, {"derived_from_episode_id": "z_parent_ep_02"}, "derivative_parent_episode_leakage"),
+        ("a_deriv_by_source_spec", 7453, {"source_specimen_id": p3_spec}, "derivative_source_specimen_leakage"),
+        ("a_deriv_by_raw_sha", 7454, {"source_raw_tactile_sha256": p4_raw}, "derivative_source_hash_leakage"),
+        ("a_deriv_by_active_sha", 7455, {"source_active_contact_tactile_sha256": p2_act}, "derivative_source_active_hash_leakage"),
+    ]
+    for dep_id, seed, extra, _expected_rc in deriv_cases_r1:
+        _write_physical_episode(
+            shifts_r1,
+            episode_id=dep_id,
+            class_key="croissant|verified_fresh",
+            seed=seed,
+            physical_specimen_id=f"BAG=BK9-BKG88-L{seed}-P01F|AGE_H=0",
+            bakery_id="BK9",
+            production_batch_id="B_BK9_DERIV",
+            pack_id="BKG88",
+            loaf_id=f"L{seed}",
+            slice_id="P01F",
+            extra_meta=extra,
+        )
+
+    res1 = admit_prospective_cohort(
+        shifts_dir=shifts_r1,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    by_ep1 = {d["episode_id"]: d for d in res1.decisions_this_run}
+    admitted1 = {e["episode_id"]: e["partition"] for e in res1.manifest["admitted_episodes"]}
+
+    # All 4 parents MUST be admitted cleanly (never shadowed!) and span TRAIN + non-TRAIN partitions
+    assert set(admitted1.keys()) == set(parent_info.keys())
+    non_train_parents = [
+        ep_id for ep_id, part in admitted1.items()
+        if part in (ProspectivePartition.DEVELOPMENT_VALIDATION.value, ProspectivePartition.LOCKED_FINAL_EVALUATION.value)
+    ]
+    assert len(non_train_parents) >= 2
+
+    # All 5 earlier-scanning derivatives MUST be quarantined with exact lineage reasons (0 in TRAIN)
+    for dep_id, _, _, expected_rc in deriv_cases_r1:
+        assert dep_id not in admitted1
+        assert by_ep1[dep_id]["decision"] == EligibilityDecision.QUARANTINED.value
+        assert expected_rc in by_ep1[dep_id]["reason_codes"], by_ep1[dep_id]
+
+    # Run 2: Submit cross-run derivatives referencing a non-TRAIN parent from Run 1 -> MUST be quarantined!
+    target_parent = non_train_parents[0]
+    tp_raw, tp_act, tp_spec = parent_info[target_parent]
+    train_parent = next(ep_id for ep_id, part in admitted1.items() if part == ProspectivePartition.TRAIN.value)
+    train_bk = next(e["bakery_id"] for e in res1.manifest["admitted_episodes"] if e["episode_id"] == train_parent)
+
+    shifts_r2 = tmp_path / "shifts_r2"
+    cross_run_derivs = [
+        ("r2_deriv_parent_id", 7481, {"parent_episode_id": target_parent}),
+        ("r2_deriv_derived_from", 7482, {"derived_from_episode_id": target_parent}),
+        ("r2_deriv_source_spec", 7483, {"source_specimen_id": tp_spec}),
+        ("r2_deriv_raw_sha", 7484, {"source_raw_tactile_sha256": tp_raw}),
+        ("r2_deriv_active_sha", 7485, {"source_active_contact_tactile_sha256": tp_act}),
+    ]
+    for dep_id, seed, extra in cross_run_derivs:
+        _write_physical_episode(
+            shifts_r2,
+            episode_id=dep_id,
+            class_key="soft_bun|verified_fresh",
+            seed=seed,
+            physical_specimen_id=f"BAG={train_bk.upper()}-BKG77-L{seed}-P01F|AGE_H=0",
+            bakery_id=train_bk.upper(),
+            production_batch_id=f"B_{train_bk.upper()}_DERIV",
+            pack_id="BKG77",
+            loaf_id=f"L{seed}",
+            slice_id="P01F",
+            extra_meta=extra,
+        )
+
+    res2 = admit_prospective_cohort(
+        shifts_dir=shifts_r2,
+        hf_revision=VALID_COMMIT_SHA_2,
+        registry_dir=reg_dir,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    admitted2 = {e["episode_id"] for e in res2.manifest["admitted_episodes"]}
+    by_ep2 = {d["episode_id"]: d for d in res2.decisions_this_run}
+    for dep_id, _, _ in cross_run_derivs:
+        assert dep_id not in admitted2
+        assert by_ep2[dep_id]["decision"] == EligibilityDecision.QUARANTINED.value
+    assert res2.manifest["dataset_fingerprint"] == res1.manifest["dataset_fingerprint"]
+
+
+def test_g6_f5_locked_grouping_level_in_registry_header_and_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Finding 5: Persist chosen grouping level in prospective_registry.jsonl header on creation
+    and enforce it across all subsequent runs (fail closed on mismatch/violation, and ALWAYS
+    audit bakery/batch separation without bypassing preexisting splits)."""
+    hist_path, _ = _write_canonical_historical_splits(tmp_path, monkeypatch)
+
+    # 5a. Run 1 with 1 bakery and 4 batches locks grouping_level == 'production_batch' in header
+    shifts_r1 = tmp_path / "shifts_batch_r1"
+    reg_batch = tmp_path / "reg_batch"
+    for b_i in range(1, 5):
+        _write_physical_episode(
+            shifts_r1,
+            episode_id=f"b_ep_{b_i:02d}",
+            class_key=BREAD_CLASSES_6[b_i % len(BREAD_CLASSES_6)],
+            seed=7500 + b_i,
+            physical_specimen_id=f"BAG=BK1-BKG0{b_i}-L01-P01F|AGE_H=0",
+            bakery_id="BK1",
+            production_batch_id=f"BATCH_0{b_i}",
+            pack_id=f"BKG0{b_i}",
+            loaf_id="L01",
+        )
+    res_b1 = admit_prospective_cohort(
+        shifts_dir=shifts_r1,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_batch,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert res_b1.manifest["partition_policy"]["grouping_level"] == GROUPING_LEVEL_PRODUCTION_BATCH
+    assert res_b1.manifest["partition_policy"]["locked_in_registry_header"] is True
+
+    header_line = json.loads((reg_batch / REGISTRY_FILENAME).read_text(encoding="utf-8").splitlines()[0])
+    assert header_line["record_type"] == "registry_header"
+    assert header_line["grouping_level"] == GROUPING_LEVEL_PRODUCTION_BATCH
+    assert load_registry_state(reg_batch).grouping_level == GROUPING_LEVEL_PRODUCTION_BATCH
+
+    # Run 2 adds 2 new bakeries (now 3 bakeries total): MUST stay locked to 'production_batch',
+    # and explicitly requesting grouping_level='bakery' MUST fail closed!
+    shifts_r2 = tmp_path / "shifts_batch_r2"
+    for idx, bk in enumerate(("BK2", "BK3"), start=1):
+        _write_physical_episode(
+            shifts_r2,
+            episode_id=f"b_r2_ep_{idx:02d}",
+            seed=7520 + idx,
+            physical_specimen_id=f"BAG={bk}-BKG01-L01-P01F|AGE_H=0",
+            bakery_id=bk,
+            production_batch_id=f"BATCH_{bk}_01",
+            pack_id="BKG01",
+            loaf_id="L01",
+        )
+    with pytest.raises(GroupingInvariantError):
+        admit_prospective_cohort(
+            shifts_dir=shifts_r2,
+            hf_revision=VALID_COMMIT_SHA_2,
+            registry_dir=reg_batch,
+            historical_splits=hist_path,
+            is_staging=False,
+            grouping_level=GROUPING_LEVEL_BAKERY,
+        )
+
+    res_b2 = admit_prospective_cohort(
+        shifts_dir=shifts_r2,
+        hf_revision=VALID_COMMIT_SHA_2,
+        registry_dir=reg_batch,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert res_b2.manifest["partition_policy"]["grouping_level"] == GROUPING_LEVEL_PRODUCTION_BATCH
+    assert "bread:batch_group_key" in res_b2.manifest["leakage_audit"]["checked_dimensions"]
+
+    # 5b. Registry locked to 'bakery' MUST fail closed with PartitionLeakageError if any bakery
+    #     is ever split across partitions (proving no silent audit bypass exists!)
+    shifts_bk = tmp_path / "shifts_bakery"
+    reg_bk = tmp_path / "reg_bakery"
+    for idx, bk in enumerate(("BK1", "BK2", "BK3", "BK4"), start=1):
+        _write_physical_episode(
+            shifts_bk,
+            episode_id=f"bk_ep_{idx:02d}",
+            seed=7540 + idx,
+            physical_specimen_id=f"BAG={bk}-BKG01-L01-P01F|AGE_H=0",
+            bakery_id=bk,
+            production_batch_id=f"B_{bk}_01",
+            pack_id="BKG01",
+            loaf_id="L01",
+        )
+    res_bk = admit_prospective_cohort(
+        shifts_dir=shifts_bk,
+        hf_revision=VALID_COMMIT_SHA_1,
+        registry_dir=reg_bk,
+        historical_splits=hist_path,
+        is_staging=False,
+    )
+    assert res_bk.manifest["partition_policy"]["grouping_level"] == GROUPING_LEVEL_BAKERY
+    assert "bread:bakery_id" in res_bk.manifest["leakage_audit"]["checked_dimensions"]
+
+    # Requesting a different grouping level on a 'bakery'-locked registry fails closed
+    with pytest.raises(GroupingInvariantError):
+        admit_prospective_cohort(
+            shifts_dir=shifts_bk,
+            hf_revision=VALID_COMMIT_SHA_2,
+            registry_dir=reg_bk,
+            historical_splits=hist_path,
+            is_staging=False,
+            grouping_level=GROUPING_LEVEL_LOAF_PACKAGE,
+        )
+
+    # Inject a bakery-split tampering record directly into the JSONL registry -> next run MUST fail closed!
+    first_admitted = res_bk.manifest["admitted_episodes"][0]
+    conflicting_part = (
+        ProspectivePartition.LOCKED_FINAL_EVALUATION.value
+        if first_admitted["partition"] != ProspectivePartition.LOCKED_FINAL_EVALUATION.value
+        else ProspectivePartition.TRAIN.value
+    )
+    tampered_rec = {
+        "schema": pa.PROSPECTIVE_REGISTRY_SCHEMA,
+        "record_type": "episode_decision",
+        "timestamp_utc": "2027-01-01T12:00:00.000+00:00",
+        "hf_revision": VALID_COMMIT_SHA_1,
+        "is_staging": False,
+        "episode_id": "tampered_split_ep",
+        "decision": pa.PARTITION_TO_DECISION[conflicting_part],
+        "partition": conflicting_part,
+        "reason_codes": [],
+        "recording_domain": "bread",
+        "canonical_label": "croissant|verified_fresh",
+        "physical_specimen_id": f"{first_admitted['bakery_id']}-BKG99-L99-P01F",
+        "bakery_id": first_admitted["bakery_id"],
+        "production_batch_id": "B_TAMPER",
+        "loaf_group_key": f"{first_admitted['bakery_id']}/BKG99/L99",
+        "batch_group_key": f"{first_admitted['bakery_id']}/B_TAMPER",
+        "ageing_group_key": f"ageing:{first_admitted['bakery_id']}/BKG99/L99/P01",
+        "raw_tactile_sha256": hashlib.sha256(b"tampered_raw").hexdigest(),
+        "active_contact_tactile_sha256": hashlib.sha256(b"tampered_act").hexdigest(),
+    }
+    with (reg_bk / REGISTRY_FILENAME).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(tampered_rec) + "\n")
+
+    with pytest.raises(PartitionLeakageError, match="bread:bakery_id"):
+        admit_prospective_cohort(
+            shifts_dir=shifts_bk,
+            hf_revision=VALID_COMMIT_SHA_2,
+            registry_dir=reg_bk,
+            historical_splits=hist_path,
+            is_staging=False,
+        )
+
+    # 5c. Registry header missing grouping_level MUST fail closed
+    reg_no_gl = tmp_path / "reg_missing_grouping_level"
+    reg_no_gl.mkdir(parents=True, exist_ok=True)
+    (reg_no_gl / REGISTRY_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema": pa.PROSPECTIVE_REGISTRY_SCHEMA,
+                "record_type": "registry_header",
+                "created_at_utc": "2027-01-01T00:00:00.000+00:00",
+                "is_staging": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(GroupingInvariantError, match="grouping_level"):
+        admit_prospective_cohort(
+            shifts_dir=shifts_bk,
+            hf_revision=VALID_COMMIT_SHA_1,
+            registry_dir=reg_no_gl,
+            historical_splits=hist_path,
+            is_staging=False,
+        )
+
+
+def test_g6_f6_windows_nested_zip_manifest_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Finding 6: Nested zip manifests MUST use POSIX path handling (posixpath.dirname)
+    rather than OS-dependent Path(mn).parent so nested zip manifests match zip entries on Windows."""
+    from pathlib import PureWindowsPath
+
+    # Build a raw episode without finger_names in *_meta.json — finger_names lives ONLY in
+    # the nested shift manifest.json, proving manifest-to-entry path matching actually succeeded!
+    stage = tmp_path / "stage_ep"
+    npz1, meta1, _, _ = _write_physical_episode(stage, episode_id="nested_ep_01", seed=7601)
+    npz2, meta2, _, _ = _write_physical_episode(stage, episode_id="nested_ep_02", seed=7602)
+
+    m1_data = json.loads(meta1.read_text(encoding="utf-8"))
+    m2_data = json.loads(meta2.read_text(encoding="utf-8"))
+    del m1_data["finger_names"]
+    del m2_data["finger_names"]
+
+    nested_manifest = {
+        "finger_names": list(FOUR_SENSOR_FINGERS),
+        "is_staging": True,
+        "episodes": [
+            {"npz_file": "episodes/nested_ep_01.npz", "meta_file": "episodes/nested_ep_01_meta.json"},
+            # Also verify Windows backslash relative paths inside manifest.json are normalized cleanly
+            {"npz_file": r"episodes\nested_ep_02.npz", "meta_file": r"episodes\nested_ep_02_meta.json"},
+        ],
+    }
+
+    zp = tmp_path / "nested_windows_shift.zip"
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("shifts/2027-01-01/sub/manifest.json", json.dumps(nested_manifest))
+        zf.writestr("shifts/2027-01-01/sub/episodes/nested_ep_01.npz", npz1.read_bytes())
+        zf.writestr("shifts/2027-01-01/sub/episodes/nested_ep_01_meta.json", json.dumps(m1_data))
+        zf.writestr("shifts/2027-01-01/sub/episodes/nested_ep_02.npz", npz2.read_bytes())
+        zf.writestr("shifts/2027-01-01/sub/episodes/nested_ep_02_meta.json", json.dumps(m2_data))
+
+    # Simulate Windows Path behavior for any accidental Path(mn) usage inside _discover_episodes_from_zip
+    orig_path = pa.Path
+
+    def _windows_trap_path(arg):
+        if isinstance(arg, str) and arg.endswith("manifest.json"):
+            return PureWindowsPath(arg)
+        return orig_path(arg)
+
+    monkeypatch.setattr(pa, "Path", _windows_trap_path)
+
+    eps = discover_shift_episodes(zp)
+    by_id = {e.episode_id: e for e in eps}
+    assert set(by_id.keys()) == {"nested_ep_01", "nested_ep_02"}
+    for ep_id in ("nested_ep_01", "nested_ep_02"):
+        # Finger names and is_staging were inherited from nested shifts/2027-01-01/sub/manifest.json!
+        assert by_id[ep_id].meta["finger_names"] == list(FOUR_SENSOR_FINGERS)
+        assert by_id[ep_id].meta["is_staging"] is True
+        assert by_id[ep_id].manifest_meta["finger_names"] == list(FOUR_SENSOR_FINGERS)
