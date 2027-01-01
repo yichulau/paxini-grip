@@ -37,6 +37,7 @@ from .config import FINGERTIP_AREA_M2, FORCE_LSB_N
 from .features import count_drops, factory_qa_verdict
 from .sensor import detect_paxini_port
 from .voxel_map import is_fingertip_contact
+from .worker_finger_panels import FingerHealth, FingerPanelRenderer, finger_panel_origin
 
 
 def _import_rerun():
@@ -635,8 +636,6 @@ def detect_low_ram_windows(*, threshold_gib: float = 9.0) -> bool:
 
     8 GB integrated-GPU laptops (e.g. Intel UHD 620 with 2021 DX12 drivers) can leak
     tens of MB/s inside DX12 command lists when rendering 4 live 3D dome viewports.
-    Returning True switches Worker Mode to a 100% Rerun-native 2D-lite layout (live Fz
-    curves + banner + status + controls) while keeping 91 Hz tactile recording untouched.
     """
     override = os.environ.get("PAXINI_LITE_UI", "").strip().lower()
     if override in ("1", "true", "yes", "on"):
@@ -1971,7 +1970,7 @@ def worker_mode_layout_spec(
     primary = {
         "instruction": "worker/banner" if banner else "worker/instruction",
         "status": "worker/status",
-        "domes": [f"sensor/{slug}/surface" for _, slug in finger_specs],
+        "fingers": [finger_panel_origin(slug) for _, slug in finger_specs],
         "force_trace": "signals/fz",
         "controls": [f"worker/controls/{k}" for k in control_keys if k not in WORKER_LANGUAGE_CONTROL_KEYS],
         # Persistent native-name direct-select language tiles (own row, never cycles).
@@ -1994,7 +1993,8 @@ def build_worker_mode_blueprint(
     show_diagnostics: bool = False,
     banner: bool = True,
     control_keys: Sequence[str] = (),
-    lite_2d: bool = False,
+    finger_panels: Optional[Sequence[Tuple[str, str]]] = None,
+    finger_bounds: Optional[Dict[str, Tuple[Tuple[float, float], Tuple[float, float]]]] = None,
 ):
     """Simplified Worker Mode blueprint; diagnostics tab ONLY with ``--admin-diagnostics``."""
     from .i18n import t
@@ -2015,27 +2015,30 @@ def build_worker_mode_blueprint(
     else:
         instruction_view = rrb.TextDocumentView(origin=prim["instruction"], name=t("hud_instruction", lang))
     status_view = rrb.TextDocumentView(origin=prim["status"], name=t("app_title", lang))
-    if prim["domes"] and not lite_2d:
-        domes = rrb.Horizontal(
-            *[
-                rrb.Spatial3DView(
-                    origin=origin,
-                    name=name.split("-")[0],
-                    background=(16, 38, 44),
-                    line_grid=rrb.LineGrid3D(visible=False),
-                )
-                for (name, _), origin in zip(finger_specs, prim["domes"])
-            ]
-        )
+    panels = list(finger_panels) if finger_panels is not None else [
+        (name, origin) for (name, _), origin in zip(finger_specs, prim["fingers"])
+    ]
+    if panels:
         tactile = rrb.Vertical(
-            domes,
+            rrb.Horizontal(
+                *[
+                    rrb.Spatial2DView(
+                        origin=origin,
+                        name=name,
+                        background=(16, 38, 44),
+                        visual_bounds=(
+                            rrb.VisualBounds2D(x_range=finger_bounds[origin][0], y_range=finger_bounds[origin][1])
+                            if finger_bounds and origin in finger_bounds
+                            else None
+                        ),
+                    )
+                    for name, origin in panels
+                ]
+            ),
             rrb.TimeSeriesView(origin=prim["force_trace"], name="Fz (N)"),
-            row_shares=[0.74, 0.26],
+            row_shares=[0.68, 0.32],
             name=t("view_tactile", lang),
         )
-    elif prim["domes"]:
-        # 2D-lite mode for 8 GB / integrated-GPU laptops: full-height live Fz curves, zero 3D viewports.
-        tactile = rrb.TimeSeriesView(origin=prim["force_trace"], name="Fz (N)")
     else:
         tactile = rrb.TextDocumentView(origin="worker/instruction", name=t("view_tactile", lang))
     body = rrb.Horizontal(status_view, tactile, column_shares=[0.38, 0.62])
@@ -2227,18 +2230,26 @@ def log_worker_hud(rr, s: WorkerHudSnapshot, *, banner: bool = True, admin_diagn
         rr.log("admin/diagnostics", rr.TextDocument(format_worker_admin_markdown(s), media_type="text/markdown"))
 
 
+WORKER_BLUEPRINT_VERSION = 2
+WORKER_RERUN_APP_ID = f"paxini_worker_mode_v{WORKER_BLUEPRINT_VERSION}"
+
+
+@lru_cache(maxsize=1)
+def _default_dome_coords() -> np.ndarray:
+    return resolve_surface_coords(85)[0][:85]
+
+
 class WorkerRerunHud:
     """Owns the Worker Mode blueprint, HUD logging, and optional clickable Rerun control tiles."""
 
     def __init__(self, rr, *, lang: str = "en", admin_diagnostics: bool = False,
-                 controls: bool = True, banner: bool = True, lite_2d: bool = False) -> None:
+                 controls: bool = True, banner: bool = True) -> None:
         import threading
         from queue import SimpleQueue
 
         self.rr = rr
         self.lang = lang
         self.admin = bool(admin_diagnostics)
-        self.lite_2d = bool(lite_2d)
         self.show_diagnostics = False
         self.banner = bool(banner) and _pil_available()
         self.controls_enabled = bool(controls) and self.banner and hasattr(rr, "Viewer")
@@ -2252,6 +2263,8 @@ class WorkerRerunHud:
         self._closing = threading.Event()
         self._viewer = None
         self.language_selection = False
+        self.expected_fingers: Tuple[str, ...] = ()
+        self.finger_panels = FingerPanelRenderer(rr, lang=lang, default_coords=_default_dome_coords)
 
     # ---- layout -----------------------------------------------------------
     def control_keys(self) -> Tuple[str, ...]:
@@ -2284,15 +2297,25 @@ class WorkerRerunHud:
                 show_diagnostics=self.show_diagnostics,
                 banner=self.banner,
                 control_keys=self.control_keys(),
-                lite_2d=self.lite_2d,
+                finger_panels=self.finger_panels.layout,
+                finger_bounds=self.finger_panels.bounds,
             ),
             make_active=True,
             make_default=True,
         )
 
-    def set_fingers(self, specs: Sequence[Tuple[str, str]], coords_by_name: Optional[Dict[str, np.ndarray]] = None) -> None:
+    def set_fingers(
+        self,
+        specs: Sequence[Tuple[str, str]],
+        coords_by_name: Optional[Dict[str, np.ndarray]] = None,
+        *,
+        expected: Optional[Sequence[str]] = None,
+        n_pts_by_name: Optional[Dict[str, int]] = None,
+    ) -> None:
         rr = self.rr
         self.specs = list(specs)
+        if expected is not None:
+            self.expected_fingers = tuple(str(f) for f in expected)
         palette = [(68, 206, 188), (245, 180, 72), (120, 175, 255), (242, 102, 102)]
         for idx, (name, slug) in enumerate(self.specs):
             col = palette[idx % len(palette)]
@@ -2301,19 +2324,26 @@ class WorkerRerunHud:
             if self.admin:
                 rr.log(f"signals/shear/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.6), static=True)
                 rr.log(f"signals/area/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.6), static=True)
-            if (not self.lite_2d) and coords_by_name and name in coords_by_name:
-                coords = coords_by_name[name]
-                rr.log(
-                    f"sensor/{slug}/surface/shell",
-                    rr.Points3D(positions=coords, colors=[(34, 72, 78)] * len(coords), radii=0.22),
-                    static=True,
-                )
+        self.finger_panels.configure(
+            self.specs, coords_by_name or {}, self.expected_fingers, n_pts_by_name=n_pts_by_name
+        )
         self.send_blueprint()
+
+    def log_fingers(
+        self,
+        forces_n: Dict[str, Tuple[float, float, float]],
+        taxels_lsb: Dict[str, Sequence[Tuple[int, int, int]]],
+        *,
+        drift: Sequence[str] = (),
+        faults: Sequence[str] = (),
+    ) -> Dict[str, FingerHealth]:
+        return self.finger_panels.update(forces_n, taxels_lsb, drift=drift, faults=faults)
 
     def set_language(self, lang: str) -> None:
         if lang != self.lang:
             self.lang = lang
             self._last_controls_key = None
+            self.finger_panels.set_lang(lang)
             self.send_blueprint()
 
     def toggle_diagnostics(self) -> bool:

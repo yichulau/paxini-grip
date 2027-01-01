@@ -399,7 +399,7 @@ def test_layout_spec_and_blueprint_primary_vs_admin():
     specs = [("Thumb-Tip", "thumb_tip"), ("Index-Tip", "index_tip")]
     prim = worker_mode_layout_spec(specs)
     assert prim["diagnostics"] is None
-    assert prim["primary"]["domes"] == ["sensor/thumb_tip/surface", "sensor/index_tip/surface"]
+    assert prim["primary"]["fingers"] == ["worker/fingers/thumb_tip", "worker/fingers/index_tip"]
     assert prim["primary"]["status"] == "worker/status"
     admin = worker_mode_layout_spec(specs, admin_diagnostics=True, control_keys=("undo",))
     assert admin["diagnostics"]["text"] == "admin/diagnostics"
@@ -1438,8 +1438,8 @@ def test_recalibration_triggers_hardware_rezero_for_stationary_drift_only(tmp_pa
     assert len(rezero_calls) == 1
 
 
-def test_low_ram_2d_lite_rerun_hud_skips_3d_domes_and_preserves_controls(monkeypatch):
-    """Low-RAM 2D-lite Rerun mode keeps Fz traces, banner, status, and controls while skipping 3D dome shells."""
+def test_low_ram_2d_lite_rerun_hud_keeps_per_finger_taxel_panels(monkeypatch):
+    """Low-RAM Windows hosts keep one live 2D taxel panel per fingertip instead of dropping them."""
     import numpy as np
     from paxini_grip.rerun_ui import WorkerRerunHud, detect_low_ram_windows
 
@@ -1456,8 +1456,11 @@ def test_low_ram_2d_lite_rerun_hud_skips_3d_domes_and_preserves_controls(monkeyp
         def SeriesLines(self, **kw):
             return ("SeriesLines", kw)
 
-        def Points3D(self, **kw):
-            return ("Points3D", kw)
+        def Points2D(self, **kw):
+            return ("Points2D", kw)
+
+        def Boxes2D(self, **kw):
+            return ("Boxes2D", kw)
 
         def log(self, path, obj, **kw):
             self.logged.append((path, obj))
@@ -1466,7 +1469,7 @@ def test_low_ram_2d_lite_rerun_hud_skips_3d_domes_and_preserves_controls(monkeyp
             self.blueprints.append(bp)
 
     rr = _StubRR()
-    hud = WorkerRerunHud(rr, lang="id", controls=True, lite_2d=True)
+    hud = WorkerRerunHud(rr, lang="id", controls=True)
     specs = [("Index-Tip", "index"), ("Middle-Tip", "middle")]
     coords = {name: np.zeros((85, 3), dtype=np.float32) for name, _ in specs}
     hud.set_fingers(specs, coords)
@@ -1474,5 +1477,8 @@ def test_low_ram_2d_lite_rerun_hud_skips_3d_domes_and_preserves_controls(monkeyp
     logged_paths = [p for p, _ in rr.logged]
     assert "signals/fz/index" in logged_paths
     assert "signals/fz/middle" in logged_paths
+    assert "worker/fingers/index/taxels" in logged_paths
+    assert "worker/fingers/middle/taxels" in logged_paths
     assert not any("/surface/shell" in p for p in logged_paths)
+    assert hud.finger_panels.layout == [("Index-Tip", "worker/fingers/index"), ("Middle-Tip", "worker/fingers/middle")]
     assert rr.blueprints, "2D-lite HUD must still send a valid Rerun blueprint"
