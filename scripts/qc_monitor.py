@@ -53,9 +53,25 @@ DEFAULT_DATA_PROGRAMME_DIR = (
     "/cursor/stores/store-4445c53c-c04b-4d00-8615-6aba2dee145d"
     "/dot-ops/evidence/PAXINI-CES-ML-001/DATA-PROGRAMME"
 )
-DEFAULT_STATE_PATH = f"{DEFAULT_DATA_PROGRAMME_DIR}/qc_monitor_state.json"
+LOCAL_FALLBACK_STATE_DIR = Path.home() / ".cache" / "paxini_qc_monitor"
+
+
+def resolve_default_state_path(
+    programme_dir: Path | str = DEFAULT_DATA_PROGRAMME_DIR,
+    fallback_dir: Path | str = LOCAL_FALLBACK_STATE_DIR,
+) -> str:
+    """Use the DATA-PROGRAMME store path when present, else fall back to a local writable path."""
+    p = Path(programme_dir)
+    if p.exists() and p.is_dir():
+        return str(p / "qc_monitor_state.json")
+    return str(Path(fallback_dir) / "qc_monitor_state.json")
+
+
+DEFAULT_STATE_PATH = resolve_default_state_path()
 DEFAULT_TARGETS_PATH = DEFAULT_DATA_PROGRAMME_DIR
 USER_AGENT = f"paxini-qc-monitor/{SCRIPT_VERSION}"
+COMPACT_METAS_CACHE_SCHEMA_VERSION = 2
+IMMUTABLE_CD_CACHE_SCHEMA_VERSION = 2
 
 # Canonical 6 target bread freshness classes
 CANONICAL_SIX_CLASSES: Tuple[str, ...] = (
@@ -205,9 +221,18 @@ STANDARD_4F_GLOVE_CONFIGS: Tuple[frozenset[str], ...] = (
 _BATCH_DATE_RE = re.compile(r"B(20\d{2})(\d{2})(\d{2})\b")
 _SPECIMEN_SUFFIX_RE = re.compile(r"-S(\d+)$", re.IGNORECASE)
 _IMMUTABLE_SHIFT_ZIP_RE = re.compile(r"_[0-9a-f]{12}\.zip$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _SHIFT_PATH_RE = re.compile(
     r"^shifts/(\d{4}-\d{2}-\d{2})/\d{8}_([A-Za-z0-9_]+?)(?:_[0-9a-f]{12})?\.zip$"
 )
+_NEGATIVE_PATH_RE = re.compile(
+    r"^negatives/(\d{4}-\d{2}-\d{2})/([^/]+?)(?:_[0-9a-f]{12})?\.zip$"
+)
+
+
+def is_commit_sha40(rev: Optional[str]) -> bool:
+    """Return True strictly for 40-hex immutable commit SHAs (never mutable refs like 'main')."""
+    return bool(rev and _HEX40_RE.fullmatch(str(rev).strip()))
 
 
 class MonitorNetworkError(RuntimeError):
@@ -277,12 +302,18 @@ def atomic_write_text(path: Path, text: str) -> None:
 
 
 def atomic_write_json(path: Path, obj: Any) -> None:
-    payload = json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    payload = json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
     atomic_write_text(path, payload)
 
 
 def atomic_write_json_gz(path: Path, obj: Any) -> None:
-    raw = json.dumps(obj, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(
+        obj,
+        separators=(",", ":"),
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
     comp = gzip.compress(raw, compresslevel=6)
     atomic_write_bytes(path, comp)
 
@@ -405,24 +436,35 @@ def resolve_hf_revision(
     api_base = f"https://huggingface.co/api/datasets/{repo}"
 
     if requested_revision:
-        rev_meta_cache = cache_dir / "revisions" / requested_revision / "meta.json"
-        if rev_meta_cache.exists():
-            try:
-                cached = json.loads(rev_meta_cache.read_text(encoding="utf-8"))
-                if cached.get("sha") and isinstance(cached.get("siblings"), list):
-                    return cached
-            except Exception:
-                pass
-        url = f"{api_base}/revision/{urllib.parse.quote(requested_revision, safe='')}"
+        req_rev = str(requested_revision).strip()
+        req_is_sha = is_commit_sha40(req_rev)
+        if req_is_sha:
+            rev_meta_cache = cache_dir / "revisions" / req_rev.lower() / "meta.json"
+            if rev_meta_cache.exists():
+                try:
+                    cached = json.loads(rev_meta_cache.read_text(encoding="utf-8"))
+                    if (
+                        cached.get("sha")
+                        and str(cached.get("sha")).lower() == req_rev.lower()
+                        and cached.get("repo") in (None, repo)
+                        and isinstance(cached.get("siblings"), list)
+                    ):
+                        return cached
+                except Exception:
+                    pass
+        url = f"{api_base}/revision/{urllib.parse.quote(req_rev, safe='')}"
         try:
             _, _, body = http_get_with_retry(url, timeout=timeout)
             payload = json.loads(body.decode("utf-8"))
-            result = _normalize_revision_payload(payload, fallback_sha=requested_revision)
-            atomic_write_json(rev_meta_cache, result)
+            fallback = req_rev.lower() if req_is_sha else None
+            result = _normalize_revision_payload(payload, fallback_sha=fallback, repo=repo)
+            if is_commit_sha40(result["sha"]):
+                rev_meta_cache = cache_dir / "revisions" / result["sha"].lower() / "meta.json"
+                atomic_write_json(rev_meta_cache, result)
             return result
         except Exception as exc:
             raise MonitorNetworkError(
-                f"Unable to fetch HF revision {requested_revision} for {repo}: {exc}"
+                f"Unable to fetch HF revision {req_rev} for {repo}: {exc}"
             ) from exc
 
     # Latest revision lookup
@@ -430,21 +472,27 @@ def resolve_hf_revision(
     try:
         _, _, body = http_get_with_retry(api_base, timeout=timeout)
         payload = json.loads(body.decode("utf-8"))
-        result = _normalize_revision_payload(payload)
-        rev_meta_cache = cache_dir / "revisions" / result["sha"] / "meta.json"
-        atomic_write_json(rev_meta_cache, result)
+        result = _normalize_revision_payload(payload, repo=repo)
+        if is_commit_sha40(result["sha"]):
+            rev_meta_cache = cache_dir / "revisions" / result["sha"].lower() / "meta.json"
+            atomic_write_json(rev_meta_cache, result)
         return result
     except Exception as exc:
         api_err = exc
 
     # Fallback: git ls-remote -> revision endpoint or cached revision meta
     head_sha = git_ls_remote_head(repo, timeout=timeout)
-    if head_sha:
+    if head_sha and is_commit_sha40(head_sha):
+        head_sha = head_sha.lower()
         rev_meta_cache = cache_dir / "revisions" / head_sha / "meta.json"
         if rev_meta_cache.exists():
             try:
                 cached = json.loads(rev_meta_cache.read_text(encoding="utf-8"))
-                if cached.get("sha") == head_sha and isinstance(cached.get("siblings"), list):
+                if (
+                    str(cached.get("sha") or "").lower() == head_sha
+                    and cached.get("repo") in (None, repo)
+                    and isinstance(cached.get("siblings"), list)
+                ):
                     cached["resolved_via"] = "git_ls_remote+cache"
                     return cached
             except Exception:
@@ -453,9 +501,10 @@ def resolve_hf_revision(
             url = f"{api_base}/revision/{head_sha}"
             _, _, body = http_get_with_retry(url, timeout=timeout)
             payload = json.loads(body.decode("utf-8"))
-            result = _normalize_revision_payload(payload, fallback_sha=head_sha)
+            result = _normalize_revision_payload(payload, fallback_sha=head_sha, repo=repo)
             result["resolved_via"] = "git_ls_remote+revision_api"
-            atomic_write_json(rev_meta_cache, result)
+            if is_commit_sha40(result["sha"]):
+                atomic_write_json(rev_meta_cache, result)
             return result
         except Exception as exc2:
             raise MonitorNetworkError(
@@ -471,6 +520,7 @@ def resolve_hf_revision(
 def _normalize_revision_payload(
     payload: Mapping[str, Any],
     fallback_sha: Optional[str] = None,
+    repo: Optional[str] = None,
 ) -> Dict[str, Any]:
     sha = str(payload.get("sha") or fallback_sha or "").strip()
     if not sha:
@@ -484,12 +534,15 @@ def _normalize_revision_payload(
             if isinstance(s, Mapping) and s.get("rfilename")
         }
     )
-    return {
+    out: Dict[str, Any] = {
         "sha": sha,
         "lastModified": last_mod,
         "siblings": siblings,
         "resolved_via": "hf_api",
     }
+    if repo:
+        out["repo"] = repo
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -587,15 +640,20 @@ def scan_remote_zip_cd(
     *,
     timeout: int = 30,
 ) -> Dict[str, Any]:
-    """Read a remote shift zip's Central Directory without downloading .npz payloads."""
+    """Read a remote shift/negative zip's Central Directory without downloading .npz payloads."""
     url = f"https://huggingface.co/datasets/{repo}/resolve/{rev}/{urllib.parse.quote(rel_path, safe='/')}"
+    is_neg_archive = rel_path.startswith("negatives/")
     stream = RemoteRangeZipStream(url, timeout=timeout)
     with zipfile.ZipFile(stream) as zf:
         meta_entries: List[Dict[str, Any]] = []
         npz_count = 0
         for info in zf.infolist():
             fn = info.filename
-            if fn.endswith("_meta.json") and not fn.endswith("shift_meta.json"):
+            if is_neg_archive:
+                is_meta = Path(fn).name.startswith("NEG-") and fn.endswith("_meta.json")
+            else:
+                is_meta = fn.endswith("_meta.json") and not fn.endswith("shift_meta.json")
+            if is_meta:
                 meta_entries.append(
                     {
                         "fn": fn,
@@ -729,6 +787,74 @@ def normalize_freshness(raw: Optional[str]) -> str:
     return s
 
 
+NEGATIVE_SURFACE_ALIASES: Dict[str, str] = {
+    "empty_pinch": "empty_pinch",
+    "air_pinch": "empty_pinch",
+    "no_object": "empty_pinch",
+    "blank_pinch": "empty_pinch",
+    "empty_hand": "empty_pinch",
+    "wooden_table": "wooden_table",
+    "wood_table": "wooden_table",
+    "table": "wooden_table",
+    "table_top": "wooden_table",
+    "wood_block": "wooden_table",
+    "wood": "wooden_table",
+    "plastic_bottle": "plastic_bottle",
+    "water_bottle": "plastic_bottle",
+    "pet_bottle": "plastic_bottle",
+    "bottle": "plastic_bottle",
+    "metal_spoon": "metal_spoon",
+    "steel_spoon": "metal_spoon",
+    "spoon": "metal_spoon",
+    "metal": "metal_spoon",
+    "folded_towel": "folded_towel",
+    "towel": "folded_towel",
+    "fabric": "folded_towel",
+    "cloth": "folded_towel",
+    "rag": "folded_towel",
+    "kitchen_sponge": "kitchen_sponge",
+    "sponge": "kitchen_sponge",
+    "dish_sponge": "kitchen_sponge",
+    "tissue_paper": "tissue_paper",
+    "tissue": "tissue_paper",
+    "napkin": "tissue_paper",
+    "paper_towel": "tissue_paper",
+    "rubber_silicone": "rubber_silicone",
+    "silicone": "rubber_silicone",
+    "rubber": "rubber_silicone",
+    "eraser": "rubber_silicone",
+    "foam": "foam",
+    "fake_foam": "foam",
+    "packaging_foam": "foam",
+    "eva_foam": "foam",
+    "styrofoam": "foam",
+    "empty_paper_bag": "empty_paper_bag",
+    "paper_bag_empty": "empty_paper_bag",
+    "empty_bag": "empty_paper_bag",
+    "paper_bag": "empty_paper_bag",
+}
+
+
+def classify_negative_label(
+    negative_label: Optional[str],
+    surface: Optional[str] = None,
+) -> Optional[str]:
+    """Map an explicit ``negative|<surface>`` label or surface token to a canonical Check-12 category."""
+    for raw in (negative_label, surface):
+        s = str(raw or "").strip().lower()
+        if not s:
+            continue
+        if s.startswith("negative|"):
+            s = s[len("negative|") :].strip()
+        slug = slugify(s)
+        if slug in NEGATIVE_SURFACE_ALIASES:
+            return NEGATIVE_SURFACE_ALIASES[slug]
+        cat = classify_negative_category([slug])
+        if cat:
+            return cat
+    return None
+
+
 def classify_negative_category(text_candidates: Sequence[str]) -> Optional[str]:
     joined = " ".join(slugify(t) for t in text_candidates if t)
     if not joined:
@@ -806,9 +932,21 @@ def extract_compact_episode_meta(meta: Mapping[str, Any]) -> Dict[str, Any]:
     else:
         canonical_class = f"{product_id or 'unknown'}|{freshness or 'unknown'}"
 
-    # Negative-control detection on product/object/notes/batch
-    neg_cat = classify_negative_category(
+    # Negative-control detection on explicit negative_label/surface plus shift metadata
+    negative_label = str(meta.get("negative_label") or "").strip()
+    surface_raw = str(meta.get("surface") or "").strip()
+    neg_rec_id = str(meta.get("negative_recording_id") or "").strip()
+    is_negative_control = bool(
+        meta.get("is_negative_control")
+        or negative_label
+        or neg_rec_id.startswith("NEG-")
+        or str(meta.get("episode_id") or "").startswith("NEG-")
+    )
+    neg_cat = classify_negative_label(negative_label, surface_raw) or classify_negative_category(
         [
+            negative_label,
+            surface_raw,
+            neg_rec_id,
             str(meta.get("product_identity") or ""),
             str(meta.get("product_id") or ""),
             str(meta.get("object_label") or ""),
@@ -821,16 +959,20 @@ def extract_compact_episode_meta(meta: Mapping[str, Any]) -> Dict[str, Any]:
     # QC status & diagnostics
     dqs = meta.get("data_quality_status")
     if isinstance(dqs, Mapping):
-        qc_status = str(dqs.get("status") or meta.get("trust_tier") or "UNKNOWN").upper()
-        reason_codes = sorted({str(r) for r in (dqs.get("reason_codes") or []) if r})
+        qc_status = str(
+            dqs.get("status") or meta.get("qc_status") or meta.get("trust_tier") or "UNKNOWN"
+        ).upper()
+        reason_codes = sorted(
+            {str(r) for r in (dqs.get("reason_codes") or meta.get("qc_reason_codes") or []) if r}
+        )
         retention_bucket = str(dqs.get("retention_bucket") or "")
         training_eligible = bool(dqs.get("training_eligible", qc_status in ("GOLD", "SILVER")))
         diag = dqs.get("diagnostics") if isinstance(dqs.get("diagnostics"), Mapping) else {}
     else:
-        qc_status = str(dqs or meta.get("trust_tier") or "UNKNOWN").upper()
+        qc_status = str(dqs or meta.get("qc_status") or meta.get("trust_tier") or "UNKNOWN").upper()
         reason_codes = sorted({str(r) for r in (meta.get("qc_reason_codes") or []) if r})
         retention_bucket = str(meta.get("retention_bucket") or "")
-        training_eligible = qc_status in ("GOLD", "SILVER")
+        training_eligible = bool(meta.get("training_eligible", qc_status in ("GOLD", "SILVER")))
         diag = {}
 
     # Sensor names (never rely on index externally)
@@ -860,7 +1002,9 @@ def extract_compact_episode_meta(meta: Mapping[str, Any]) -> Dict[str, Any]:
     if isinstance(pf_peak_src, Mapping):
         for fname, val in pf_peak_src.items():
             try:
-                per_finger_peak_fz[str(fname)] = round(float(val), 4)
+                fval = float(val)
+                if math.isfinite(fval):
+                    per_finger_peak_fz[str(fname)] = round(fval, 4)
             except (TypeError, ValueError):
                 pass
 
@@ -891,6 +1035,8 @@ def extract_compact_episode_meta(meta: Mapping[str, Any]) -> Dict[str, Any]:
                 if not isinstance(vec, (list, tuple)) or len(vec) < 3:
                     continue
                 fx, fy, fz = float(vec[0]), float(vec[1]), float(vec[2])
+                if not (math.isfinite(fx) and math.isfinite(fy) and math.isfinite(fz)):
+                    continue
                 fname = finger_names[fi]
                 if fz < -0.25:
                     ep_has_negative_fz = True
@@ -939,23 +1085,33 @@ def extract_compact_episode_meta(meta: Mapping[str, Any]) -> Dict[str, Any]:
         if val is None:
             return None
         try:
-            return round(float(val), 4)
+            fval = float(val)
+            if not math.isfinite(fval):
+                return None
+            return round(fval, 4)
         except (TypeError, ValueError):
             return None
 
     return {
-        "episode_id": str(meta.get("episode_id") or "").strip(),
-        "original_recording_id": str(meta.get("original_recording_id") or "").strip(),
+        "episode_id": str(meta.get("episode_id") or neg_rec_id or "").strip(),
+        "original_recording_id": str(meta.get("original_recording_id") or neg_rec_id or "").strip(),
         "raw_tactile_sha256": raw_sha,
-        "timestamp": str(meta.get("timestamp") or meta.get("recorded_at_utc") or "").strip(),
+        "timestamp": str(
+            meta.get("timestamp") or meta.get("recorded_at_utc") or meta.get("captured_at") or ""
+        ).strip(),
         "session_id": str(meta.get("session_id") or "").strip(),
-        "device_id": str(meta.get("device_id") or meta.get("worker_id") or "").strip(),
+        "device_id": str(
+            meta.get("device_id") or meta.get("glove_id") or meta.get("worker_id") or ""
+        ).strip(),
         "operator_id": str(meta.get("operator_id") or "").strip(),
         "product_id": product_id,
         "freshness": freshness,
         "ground_truth_label": str(meta.get("ground_truth_label") or "").strip(),
         "object_label": str(meta.get("object_label") or "").strip(),
         "canonical_class": canonical_class,
+        "negative_label": negative_label,
+        "surface": surface_raw,
+        "is_negative_control": is_negative_control,
         "negative_category": neg_cat,
         "batch_id": str(meta.get("batch_id") or "").strip(),
         "physical_specimen_id": str(
@@ -1128,6 +1284,145 @@ def parse_shift_path(rel_path: str) -> Tuple[str, str]:
     return date_part, stem
 
 
+def parse_negative_path(rel_path: str) -> Tuple[str, str]:
+    """Return ``(neg_date, archive_stem)`` from ``negatives/<date>/<name>[_<hash>].zip``."""
+    m = _NEGATIVE_PATH_RE.match(rel_path)
+    if m:
+        return m.group(1), m.group(2)
+    parts = rel_path.split("/")
+    date_part = parts[1] if len(parts) >= 2 else "unknown"
+    stem = Path(rel_path).stem
+    return date_part, stem
+
+
+def _populated_field_score(rec: Mapping[str, Any]) -> int:
+    """Count populated semantic metadata fields for deterministic dedup tie-breaking."""
+    score = 0
+    for key in (
+        "episode_id",
+        "original_recording_id",
+        "timestamp",
+        "session_id",
+        "device_id",
+        "operator_id",
+        "product_id",
+        "freshness",
+        "batch_id",
+        "physical_specimen_id",
+        "bakery",
+        "notes",
+        "label_source",
+        "calibration_id",
+        "negative_label",
+        "negative_category",
+    ):
+        val = rec.get(key)
+        if val not in (None, "", "unknown"):
+            score += 1
+    if str(rec.get("qc_status") or "").upper() not in ("", "UNKNOWN"):
+        score += 1
+    for key in ("finger_names", "configured_finger_names", "per_finger_peak_fz_n"):
+        if rec.get(key):
+            score += 1
+    return score
+
+
+def _canonical_episode_rank(rec: Mapping[str, Any]) -> Tuple[str, int, str, str, str]:
+    """Deterministic preference key: latest archive path, then more populated fields."""
+    archives = rec.get("archives") or []
+    latest_archive = max(archives) if archives else str(rec.get("first_archive") or "")
+    return (
+        latest_archive,
+        _populated_field_score(rec),
+        str(rec.get("timestamp") or ""),
+        str(rec.get("first_member") or ""),
+        str(rec.get("cache_key") or ""),
+    )
+
+
+def _assemble_deduplicated_episodes(
+    archive_occurrences: Sequence[Mapping[str, Any]],
+    compact_cache: Mapping[str, Mapping[str, Any]],
+    path_parser: Any,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, List[Dict[str, str]]]]:
+    """Build unique meta records, deduplicated episodes, and SHA occurrence audit map."""
+    episodes_by_sha: Dict[str, Dict[str, Any]] = {}
+    rank_by_sha: Dict[str, Tuple[str, int, str, str, str]] = {}
+    sha_occurrences: Dict[str, List[Dict[str, str]]] = collections.defaultdict(list)
+    meta_key_archives: Dict[str, List[Tuple[str, str]]] = collections.defaultdict(list)
+    for occ in archive_occurrences:
+        meta_key_archives[str(occ["cache_key"])].append((str(occ["archive"]), str(occ["member"])))
+
+    unique_meta_records: List[Dict[str, Any]] = []
+    for ckey in sorted(meta_key_archives.keys()):
+        meta = compact_cache[ckey]
+        archives_list = sorted(meta_key_archives[ckey])
+        first_archive, first_member = archives_list[0]
+        latest_archive = archives_list[-1][0]
+        shift_date, path_glove = path_parser(latest_archive)
+        member_parts = first_member.split("/")
+        finger_dir = member_parts[0] if len(member_parts) > 1 else ""
+
+        rec = dict(meta)
+        rec["cache_key"] = ckey
+        rec["first_archive"] = first_archive
+        rec["first_member"] = first_member
+        rec["latest_archive"] = latest_archive
+        rec["archive_count"] = len(archives_list)
+        rec["archives"] = sorted({a for a, _ in archives_list})
+        rec["shift_date"] = shift_date
+        rec["finger_dir"] = finger_dir
+        if not rec.get("device_id"):
+            rec["device_id"] = path_glove
+        if not rec.get("session_id"):
+            rec["session_id"] = f"{shift_date.replace('-', '')}_{rec['device_id']}"
+        unique_meta_records.append(rec)
+
+        dedup_key = rec["raw_tactile_sha256"] or f"nocontent:{ckey}"
+        sha_occurrences[dedup_key].append(
+            {
+                "cache_key": ckey,
+                "archive": latest_archive,
+                "member": first_member,
+                "session_id": rec["session_id"],
+                "episode_id": rec["episode_id"],
+                "timestamp": rec["timestamp"],
+                "batch_id": rec["batch_id"],
+                "physical_specimen_id": rec["physical_specimen_id"],
+                "canonical_class": rec["canonical_class"],
+            }
+        )
+        rec_rank = _canonical_episode_rank(rec)
+        if dedup_key not in episodes_by_sha:
+            episodes_by_sha[dedup_key] = dict(rec)
+            rank_by_sha[dedup_key] = rec_rank
+        else:
+            existing = episodes_by_sha[dedup_key]
+            combined_count = int(existing["archive_count"]) + int(rec["archive_count"])
+            combined_archives = sorted(set(existing["archives"]) | set(rec["archives"]))
+            if rec_rank > rank_by_sha[dedup_key]:
+                winner = dict(rec)
+                rank_by_sha[dedup_key] = rec_rank
+            else:
+                winner = existing
+            winner["archive_count"] = combined_count
+            winner["archives"] = combined_archives
+            winner["latest_archive"] = combined_archives[-1] if combined_archives else winner.get("latest_archive", "")
+            episodes_by_sha[dedup_key] = winner
+
+    unique_episodes = sorted(
+        episodes_by_sha.values(),
+        key=lambda r: (
+            r.get("timestamp") or "",
+            r.get("session_id") or "",
+            r.get("finger_dir") or "",
+            r.get("episode_id") or "",
+            r.get("raw_tactile_sha256") or r.get("cache_key") or "",
+        ),
+    )
+    return unique_meta_records, unique_episodes, dict(sha_occurrences)
+
+
 def load_dataset_snapshot(
     repo: str,
     rev_info: Mapping[str, Any],
@@ -1136,11 +1431,15 @@ def load_dataset_snapshot(
     workers: int = 12,
     timeout: int = 30,
 ) -> Dict[str, Any]:
-    """Load all shift-archive episode metadata and legacy JSONLs with local caching."""
+    """Load all shift-archive, isolated negative-archive, and legacy JSONL metadata with local caching."""
     rev = str(rev_info["sha"])
+    rev_is_immutable = is_commit_sha40(rev)
     siblings = list(rev_info["siblings"])
-    rev_dir = cache_dir / "revisions" / rev
-    rev_dir.mkdir(parents=True, exist_ok=True)
+    rev_dir: Optional[Path] = (cache_dir / "revisions" / rev.lower()) if rev_is_immutable else None
+    if rev_dir is not None:
+        rev_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
     # Filter protected paths (never read YC's hard-surface session)
     skipped_protected = [p for p in siblings if is_protected_path(p)]
@@ -1148,21 +1447,46 @@ def load_dataset_snapshot(
     shift_zips = sorted(
         p for p in allowed_siblings if p.startswith("shifts/") and p.endswith(".zip")
     )
+    negative_zips = sorted(
+        p for p in allowed_siblings if p.startswith("negatives/") and p.endswith(".zip")
+    )
+    all_archive_zips = sorted(set(shift_zips) | set(negative_zips))
 
-    # 1. Central Directory index for this revision (cached atomically in one .json.gz)
-    # Also share a cross-revision cache for immutable content-hash-suffixed shift zips
+    # 1. Central Directory index for this revision (cached atomically ONLY for 40-hex commit SHAs)
+    # Also share a cross-revision cache scoped by `repo` for immutable content-hash-suffixed zips
     # (*_<12hex>.zip) so incremental runs only fetch CDs for newly added/base zips.
-    cd_cache_path = rev_dir / "cd_index.json.gz"
+    cd_cache_path = (rev_dir / "cd_index.json.gz") if rev_dir is not None else None
     immutable_cd_path = cache_dir / "immutable_zip_cd_cache.json.gz"
-    cd_index: Optional[Dict[str, Any]] = read_json_gz(cd_cache_path)
-    if not isinstance(cd_index, dict) or set(cd_index.keys()) != set(shift_zips):
-        existing_cd = cd_index if isinstance(cd_index, dict) else {}
-        immutable_cd = read_json_gz(immutable_cd_path)
-        if not isinstance(immutable_cd, dict):
-            immutable_cd = {}
+    existing_cd: Dict[str, Any] = {}
+    if cd_cache_path is not None:
+        raw_rev_cd = read_json_gz(cd_cache_path)
+        if (
+            isinstance(raw_rev_cd, dict)
+            and raw_rev_cd.get("schema_version") == IMMUTABLE_CD_CACHE_SCHEMA_VERSION
+            and raw_rev_cd.get("repo") == repo
+            and isinstance(raw_rev_cd.get("entries"), dict)
+        ):
+            existing_cd = dict(raw_rev_cd["entries"])
+
+    if set(existing_cd.keys()) == set(all_archive_zips):
+        cd_index = existing_cd
+    else:
+        raw_imm = read_json_gz(immutable_cd_path)
+        if (
+            isinstance(raw_imm, dict)
+            and raw_imm.get("schema_version") == IMMUTABLE_CD_CACHE_SCHEMA_VERSION
+            and isinstance(raw_imm.get("by_repo"), dict)
+        ):
+            immutable_cd_by_repo: Dict[str, Dict[str, Any]] = {
+                str(k): dict(v) for k, v in raw_imm["by_repo"].items() if isinstance(v, dict)
+            }
+        else:
+            immutable_cd_by_repo = {}
+        immutable_cd = immutable_cd_by_repo.setdefault(repo, {})
+
         new_cd: Dict[str, Any] = {}
         missing_zips: List[str] = []
-        for p in shift_zips:
+        for p in all_archive_zips:
             if p in existing_cd:
                 new_cd[p] = existing_cd[p]
             elif _IMMUTABLE_SHIFT_ZIP_RE.search(p) and p in immutable_cd:
@@ -1183,27 +1507,63 @@ def load_dataset_snapshot(
                     if _IMMUTABLE_SHIFT_ZIP_RE.search(zp):
                         immutable_cd[zp] = info
                         immutable_dirty = True
-        cd_index = {p: new_cd[p] for p in shift_zips}
-        atomic_write_json_gz(cd_cache_path, cd_index)
+        cd_index = {p: new_cd[p] for p in all_archive_zips}
+        if cd_cache_path is not None:
+            atomic_write_json_gz(
+                cd_cache_path,
+                {
+                    "schema": f"paxini_rev_cd_index_v{IMMUTABLE_CD_CACHE_SCHEMA_VERSION}",
+                    "schema_version": IMMUTABLE_CD_CACHE_SCHEMA_VERSION,
+                    "repo": repo,
+                    "entries": cd_index,
+                },
+            )
         if immutable_dirty:
-            atomic_write_json_gz(immutable_cd_path, immutable_cd)
+            atomic_write_json_gz(
+                immutable_cd_path,
+                {
+                    "schema": f"paxini_immutable_zip_cd_cache_v{IMMUTABLE_CD_CACHE_SCHEMA_VERSION}",
+                    "schema_version": IMMUTABLE_CD_CACHE_SCHEMA_VERSION,
+                    "by_repo": immutable_cd_by_repo,
+                },
+            )
 
-    # 2. Global compact metadata cache keyed by (crc32, file_size)
+    # 2. Global compact metadata cache keyed by (crc32, file_size) with explicit schema version
     compact_cache_path = cache_dir / "compact_metas_cache.json.gz"
-    compact_cache: Dict[str, Dict[str, Any]] = read_json_gz(compact_cache_path) or {}
+    raw_compact = read_json_gz(compact_cache_path)
+    if (
+        isinstance(raw_compact, dict)
+        and raw_compact.get("schema_version") == COMPACT_METAS_CACHE_SCHEMA_VERSION
+        and isinstance(raw_compact.get("entries"), dict)
+    ):
+        compact_cache: Dict[str, Dict[str, Any]] = dict(raw_compact["entries"])
+    else:
+        compact_cache = {}
 
-    # Build archive occurrences & find uncached unique (crc, fsz) keys
+    # Build archive occurrences & find uncached unique (crc, fsz) keys across both shifts/ and negatives/
     key_to_zips: Dict[str, List[Tuple[str, Dict[str, Any]]]] = collections.defaultdict(list)
     zip_to_entries: Dict[str, List[Dict[str, Any]]] = {}
     archive_occurrences: List[Dict[str, Any]] = []
+    negative_archive_occurrences: List[Dict[str, Any]] = []
 
-    for zip_path in shift_zips:
+    for zip_path in all_archive_zips:
         zinfo = cd_index[zip_path]
         metas = zinfo.get("metas") or []
-        zip_to_entries[zip_path] = metas
-        for e in metas:
+        is_neg_zip = zip_path.startswith("negatives/")
+        filtered_metas = [
+            e
+            for e in metas
+            if (
+                Path(str(e["fn"])).name.startswith("NEG-") and str(e["fn"]).endswith("_meta.json")
+                if is_neg_zip
+                else str(e["fn"]).endswith("_meta.json") and not str(e["fn"]).endswith("shift_meta.json")
+            )
+        ]
+        zip_to_entries[zip_path] = filtered_metas
+        target_occ = negative_archive_occurrences if is_neg_zip else archive_occurrences
+        for e in filtered_metas:
             ckey = f"{int(e['crc']):08x}_{int(e['fsz'])}"
-            archive_occurrences.append(
+            target_occ.append(
                 {
                     "archive": zip_path,
                     "member": str(e["fn"]),
@@ -1242,70 +1602,22 @@ def load_dataset_snapshot(
                 for ckey, compact in fut.result():
                     compact_cache[ckey] = compact
 
-        atomic_write_json_gz(compact_cache_path, compact_cache)
-
-    # 3. Assemble deduplicated unique shift episodes + full duplicate audit structures
-    episodes_by_sha: Dict[str, Dict[str, Any]] = {}
-    sha_occurrences: Dict[str, List[Dict[str, str]]] = collections.defaultdict(list)
-    meta_key_archives: Dict[str, List[Tuple[str, str]]] = collections.defaultdict(list)
-    for occ in archive_occurrences:
-        meta_key_archives[occ["cache_key"]].append((occ["archive"], occ["member"]))
-
-    # Process unique cache keys in deterministic sorted order
-    unique_meta_records: List[Dict[str, Any]] = []
-    for ckey in sorted(meta_key_archives.keys()):
-        meta = compact_cache[ckey]
-        archives_list = sorted(meta_key_archives[ckey])
-        first_archive, first_member = archives_list[0]
-        shift_date, path_glove = parse_shift_path(first_archive)
-        member_parts = first_member.split("/")
-        finger_dir = member_parts[0] if len(member_parts) > 1 else ""
-
-        rec = dict(meta)
-        rec["cache_key"] = ckey
-        rec["first_archive"] = first_archive
-        rec["first_member"] = first_member
-        rec["archive_count"] = len(archives_list)
-        rec["archives"] = [a for a, _ in archives_list]
-        rec["shift_date"] = shift_date
-        rec["finger_dir"] = finger_dir
-        if not rec.get("device_id"):
-            rec["device_id"] = path_glove
-        if not rec.get("session_id"):
-            rec["session_id"] = f"{shift_date.replace('-', '')}_{rec['device_id']}"
-        unique_meta_records.append(rec)
-
-        dedup_key = rec["raw_tactile_sha256"] or f"nocontent:{ckey}"
-        sha_occurrences[dedup_key].append(
+        atomic_write_json_gz(
+            compact_cache_path,
             {
-                "cache_key": ckey,
-                "archive": first_archive,
-                "member": first_member,
-                "session_id": rec["session_id"],
-                "episode_id": rec["episode_id"],
-                "timestamp": rec["timestamp"],
-                "batch_id": rec["batch_id"],
-                "physical_specimen_id": rec["physical_specimen_id"],
-                "canonical_class": rec["canonical_class"],
-            }
+                "schema": f"paxini_compact_metas_cache_v{COMPACT_METAS_CACHE_SCHEMA_VERSION}",
+                "schema_version": COMPACT_METAS_CACHE_SCHEMA_VERSION,
+                "entries": compact_cache,
+            },
         )
-        if dedup_key not in episodes_by_sha:
-            episodes_by_sha[dedup_key] = rec
-        else:
-            # Prefer deterministic canonical choice: latest archive path, or more populated fields
-            existing = episodes_by_sha[dedup_key]
-            existing["archive_count"] = existing["archive_count"] + rec["archive_count"]
-            existing["archives"] = sorted(set(existing["archives"]) | set(rec["archives"]))
 
-    unique_episodes = sorted(
-        episodes_by_sha.values(),
-        key=lambda r: (
-            r.get("timestamp") or "",
-            r.get("session_id") or "",
-            r.get("finger_dir") or "",
-            r.get("episode_id") or "",
-            r.get("raw_tactile_sha256") or r.get("cache_key") or "",
-        ),
+    # 3. Assemble deduplicated unique shift episodes (strictly isolated from negatives/)
+    unique_meta_records, unique_episodes, sha_occurrences = _assemble_deduplicated_episodes(
+        archive_occurrences, compact_cache, parse_shift_path
+    )
+    # Separately assemble deduplicated isolated negative-control episodes from negatives/<date>/*.zip
+    _, negative_episodes, _ = _assemble_deduplicated_episodes(
+        negative_archive_occurrences, compact_cache, parse_negative_path
     )
 
     # 4. Legacy baseline JSONLs (data/train.jsonl, data/test.jsonl) for negative-control & context counts
@@ -1313,13 +1625,19 @@ def load_dataset_snapshot(
     for jp in ("data/train.jsonl", "data/test.jsonl"):
         if jp not in allowed_siblings:
             continue
-        local_jp = rev_dir / jp.replace("/", "_")
-        if not local_jp.exists():
+        if rev_dir is not None:
+            local_jp = rev_dir / jp.replace("/", "_")
+            if not local_jp.exists():
+                url = f"https://huggingface.co/datasets/{repo}/resolve/{rev}/{jp}"
+                _, _, body = http_get_with_retry(url, timeout=timeout)
+                atomic_write_bytes(local_jp, body)
+            raw_text = local_jp.read_text(encoding="utf-8")
+        else:
             url = f"https://huggingface.co/datasets/{repo}/resolve/{rev}/{jp}"
             _, _, body = http_get_with_retry(url, timeout=timeout)
-            atomic_write_bytes(local_jp, body)
+            raw_text = body.decode("utf-8")
         split_name = "train" if "train" in jp else "test"
-        for line in local_jp.read_text(encoding="utf-8").splitlines():
+        for line in raw_text.splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -1346,10 +1664,12 @@ def load_dataset_snapshot(
         "all_files": allowed_siblings,
         "skipped_protected_files": skipped_protected,
         "shift_zips": shift_zips,
+        "negative_zips": negative_zips,
         "archive_occurrences": archive_occurrences,
         "unique_meta_records": unique_meta_records,
         "unique_episodes": unique_episodes,
-        "sha_occurrences": dict(sha_occurrences),
+        "negative_episodes": negative_episodes,
+        "sha_occurrences": sha_occurrences,
         "legacy_rows": legacy_rows,
     }
 
@@ -1528,20 +1848,23 @@ def compute_specimen_metrics(episodes: Sequence[Mapping[str, Any]]) -> Dict[str,
         if is_auto_inc:
             auto_inc_batches.append(batch_id)
 
-        # Compute time-gap pause clusters per device (60s and 300s thresholds)
+        # Compute time-gap pause clusters per device strictly over GOLD episodes (60s and 300s thresholds)
         clusters_60s = 0
         clusters_300s = 0
-        by_dev_eps: Dict[str, List[datetime]] = collections.defaultdict(list)
-        for e in eps:
+        by_dev_gold_eps: Dict[str, List[datetime]] = collections.defaultdict(list)
+        for e in gold_eps:
             dt = safe_parse_iso(e.get("timestamp"))
             dev = str(e.get("device_id") or "unknown")
             if dt:
-                by_dev_eps[dev].append(dt)
-        if not by_dev_eps:
-            clusters_60s = 1 if eps else 0
-            clusters_300s = 1 if eps else 0
+                by_dev_gold_eps[dev].append(dt)
+        if not gold_eps:
+            clusters_60s = 0
+            clusters_300s = 0
+        elif not by_dev_gold_eps:
+            clusters_60s = 1
+            clusters_300s = 1
         else:
-            for dev, dts in sorted(by_dev_eps.items()):
+            for dev, dts in sorted(by_dev_gold_eps.items()):
                 dts.sort()
                 c60 = 1
                 c300 = 1
@@ -1555,13 +1878,19 @@ def compute_specimen_metrics(episodes: Sequence[Mapping[str, Any]]) -> Dict[str,
                 clusters_300s += c300
 
         if is_auto_inc:
-            # Conservative lower bound: 1 verified physical specimen per independent batch
+            # Conservative lower bound: 1 verified physical specimen per independent batch,
+            # strictly gated on GOLD episodes so zero-GOLD/100%-REJECTED batches credit 0.
             trusted_count = 0
-            conservative_count = 1 if gold_eps or eps else 0
-            p60 = min(clusters_60s, len(specs_all)) if specs_all else clusters_60s
-            p300 = min(clusters_300s, len(specs_all)) if specs_all else clusters_300s
+            conservative_count = 1 if gold_eps else 0
+            if gold_eps:
+                p60 = min(clusters_60s, len(specs_gold)) if specs_gold else clusters_60s
+                p300 = min(clusters_300s, len(specs_gold)) if specs_gold else clusters_300s
+            else:
+                p60 = 0
+                p300 = 0
         else:
-            trusted_count = len(specs_gold) if specs_gold else len(specs_all)
+            # Strictly gate trusted physical specimen count on GOLD episodes/specimen IDs.
+            trusted_count = len(specs_gold)
             conservative_count = trusted_count
             p60 = trusted_count
             p300 = trusted_count
@@ -1593,7 +1922,7 @@ def compute_specimen_metrics(episodes: Sequence[Mapping[str, Any]]) -> Dict[str,
             if is_auto_inc:
                 cs["auto_increment_batches"] += 1
                 cs["is_estimate"] = True
-            else:
+            elif gold_eps:
                 cs["trusted_batches"] += 1
 
     any_estimate = len(auto_inc_batches) > 0
@@ -1722,6 +2051,9 @@ def compute_class_balance(episodes: Sequence[Mapping[str, Any]]) -> Dict[str, An
     min_gold = min(golds_list) if golds_list else 0
     max_gold = max(golds_list) if golds_list else 0
 
+    empty_classes_all = [cls for cls in CANONICAL_SIX_CLASSES if counts[cls]["total"] == 0]
+    empty_classes_gold = [cls for cls in CANONICAL_SIX_CLASSES if counts[cls]["GOLD"] == 0]
+
     for cls in CANONICAL_SIX_CLASSES:
         counts[cls]["share_all_pct"] = pct(counts[cls]["total"], total_six)
         counts[cls]["share_gold_pct"] = pct(counts[cls]["GOLD"], total_gold_six)
@@ -1729,8 +2061,12 @@ def compute_class_balance(episodes: Sequence[Mapping[str, Any]]) -> Dict[str, An
     return {
         "total_in_six_classes": total_six,
         "total_gold_in_six_classes": total_gold_six,
-        "imbalance_ratio_all": round(max_tot / min_tot, 2) if min_tot > 0 else (None if max_tot == 0 else float("inf")),
-        "imbalance_ratio_gold": round(max_gold / min_gold, 2) if min_gold > 0 else (None if max_gold == 0 else float("inf")),
+        "imbalance_ratio_all": round(max_tot / min_tot, 2) if min_tot > 0 else None,
+        "imbalance_ratio_gold": round(max_gold / min_gold, 2) if min_gold > 0 else None,
+        "has_empty_class_all": len(empty_classes_all) > 0,
+        "has_empty_class_gold": len(empty_classes_gold) > 0,
+        "empty_classes_all": empty_classes_all,
+        "empty_classes_gold": empty_classes_gold,
         "classes": counts,
         "other_classes": dict(sorted(other_classes.items())),
     }
@@ -2558,18 +2894,60 @@ def compute_negative_control_metrics(
     episodes: Sequence[Mapping[str, Any]],
     legacy_rows: Sequence[Mapping[str, Any]],
     targets: Mapping[str, Any],
+    negative_episodes: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
-    """Check 12: Negative-control coverage across the 10 target categories (~240 total)."""
-    neg_targets: Dict[str, int] = dict(targets.get("negative_control_targets") or DEFAULT_YC_TARGETS["negative_control_targets"])
+    """Check 12: Negative-control coverage across shifts/*.zip, isolated negatives/<date>/*.zip, and legacy 391."""
+    neg_targets: Dict[str, int] = dict(
+        targets.get("negative_control_targets") or DEFAULT_YC_TARGETS["negative_control_targets"]
+    )
 
     shift_counts: Dict[str, int] = collections.Counter()
     shift_gold_counts: Dict[str, int] = collections.Counter()
+    isolated_counts: Dict[str, int] = collections.Counter()
+    isolated_gold_counts: Dict[str, int] = collections.Counter()
+    unmapped_isolated_labels: Dict[str, int] = collections.Counter()
+    isolated_all_total = 0
+    isolated_all_gold = 0
+    seen_neg_shas: Set[str] = set()
+
     for ep in episodes:
-        cat = ep.get("negative_category")
+        cat = ep.get("negative_category") or classify_negative_label(
+            ep.get("negative_label"), ep.get("surface")
+        )
         if cat in neg_targets:
+            sha = str(ep.get("raw_tactile_sha256") or "").strip()
+            if sha:
+                if sha in seen_neg_shas:
+                    continue
+                seen_neg_shas.add(sha)
             shift_counts[str(cat)] += 1
             if str(ep.get("qc_status") or "").upper() == "GOLD":
                 shift_gold_counts[str(cat)] += 1
+
+    for ep in negative_episodes:
+        sha = str(ep.get("raw_tactile_sha256") or "").strip()
+        if sha:
+            if sha in seen_neg_shas:
+                continue
+            seen_neg_shas.add(sha)
+        is_gold = str(ep.get("qc_status") or "").upper() == "GOLD"
+        isolated_all_total += 1
+        if is_gold:
+            isolated_all_gold += 1
+        cat = ep.get("negative_category") or classify_negative_label(
+            ep.get("negative_label"), ep.get("surface")
+        )
+        if cat in neg_targets:
+            isolated_counts[str(cat)] += 1
+            shift_counts[str(cat)] += 1
+            if is_gold:
+                isolated_gold_counts[str(cat)] += 1
+                shift_gold_counts[str(cat)] += 1
+        else:
+            raw_lbl = str(
+                ep.get("negative_label") or ep.get("surface") or ep.get("episode_id") or "unknown"
+            ).strip()
+            unmapped_isolated_labels[raw_lbl] += 1
 
     legacy_counts: Dict[str, int] = collections.Counter()
     for row in legacy_rows:
@@ -2582,11 +2960,15 @@ def compute_negative_control_metrics(
         tgt = int(neg_targets[cat])
         sc = shift_counts.get(cat, 0)
         sg = shift_gold_counts.get(cat, 0)
+        ic = isolated_counts.get(cat, 0)
+        ig = isolated_gold_counts.get(cat, 0)
         lc = legacy_counts.get(cat, 0)
         categories[cat] = {
             "target": tgt,
             "shift_total": sc,
             "shift_gold": sg,
+            "isolated_total": ic,
+            "isolated_gold": ig,
             "legacy_baseline_391": lc,
             "deficit_shift_programme": max(0, tgt - sg),
             "deficit_including_legacy": max(0, tgt - (sg + lc)),
@@ -2595,12 +2977,19 @@ def compute_negative_control_metrics(
     total_target = sum(int(v) for v in neg_targets.values())
     total_shift = sum(shift_counts.values())
     total_shift_gold = sum(shift_gold_counts.values())
+    total_isolated = sum(isolated_counts.values())
+    total_isolated_gold = sum(isolated_gold_counts.values())
     total_legacy = sum(legacy_counts.values())
 
     return {
         "target_total": total_target,
         "shift_programme_total": total_shift,
         "shift_programme_gold": total_shift_gold,
+        "isolated_negative_total": total_isolated,
+        "isolated_negative_gold": total_isolated_gold,
+        "isolated_negative_all_total": isolated_all_total,
+        "isolated_negative_all_gold": isolated_all_gold,
+        "unmapped_isolated_labels": dict(sorted(unmapped_isolated_labels.items())),
         "legacy_baseline_391_total": total_legacy,
         "deficit_shift_programme_total": sum(c["deficit_shift_programme"] for c in categories.values()),
         "deficit_including_legacy_total": sum(c["deficit_including_legacy"] for c in categories.values()),
@@ -2624,6 +3013,7 @@ def compute_hf_sync_metrics(
 
     all_files = sorted(snapshot.get("all_files") or [])
     shift_zips = sorted(snapshot.get("shift_zips") or [])
+    negative_zips = sorted(snapshot.get("negative_zips") or [])
     sessions = sorted(
         {f"{d}/{g}" for d, g in (parse_shift_path(p) for p in shift_zips)}
     )
@@ -2638,6 +3028,7 @@ def compute_hf_sync_metrics(
             "hours_since_last_upload": hours_since_upload,
             "total_files": len(all_files),
             "shift_zip_count": len(shift_zips),
+            "negative_zip_count": len(negative_zips),
             "sessions": sessions,
             "is_first_run": True,
             "is_new_revision": True,
@@ -2713,6 +3104,7 @@ def compute_hf_sync_metrics(
         "hours_since_last_upload": hours_since_upload,
         "total_files": len(all_files),
         "shift_zip_count": len(shift_zips),
+        "negative_zip_count": len(negative_zips),
         "sessions": sessions,
         "is_first_run": False,
         "is_new_revision": is_new_rev,
@@ -2899,9 +3291,11 @@ def compute_target_gaps_and_recommendations(
                 + "."
             )
 
-    # Flag over-represented class if imbalance is high
+    # Flag over-represented class if imbalance is high (or if any canonical class is empty)
     imb_all = cls_bal.get("imbalance_ratio_all")
-    if isinstance(imb_all, (int, float)) and imb_all >= 1.8:
+    if (isinstance(imb_all, (int, float)) and imb_all >= 1.8) or (
+        cls_bal.get("has_empty_class_all") and cls_bal.get("total_in_six_classes", 0) > 0
+    ):
         top_cls = max(CANONICAL_SIX_CLASSES, key=lambda c: cls_bal["classes"][c]["total"])
         bot_cls = min(CANONICAL_SIX_CLASSES, key=lambda c: cls_bal["classes"][c]["total"])
         en.append(
@@ -2940,18 +3334,58 @@ def compute_target_gaps_and_recommendations(
             g for g in sorted(conf_glv["glove_concentration"].keys())
             if g not in dom_gloves
         ]
+        cls_glv_dom = conf_glv.get("class_glove_dominance") or {}
         if dom_gloves:
-            og_str = ", ".join(other_gloves) if other_gloves else "additional gloves"
+            dom_g = dom_gloves[0]
+            dom_share = conf_glv["glove_concentration"][dom_g]["share_of_dataset_pct"]
+            og_str_en = ", ".join(other_gloves) if other_gloves else "additional gloves"
+            og_str_id = ", ".join(other_gloves) if other_gloves else "sarung tangan tambahan"
+            single_glove_classes = [
+                cls
+                for cls in CANONICAL_SIX_CLASSES
+                if cls_glv_dom.get(cls, {}).get("episodes", 0) > 0
+                and cls_glv_dom.get(cls, {}).get("distinct_gloves") == 1
+                and cls_glv_dom.get(cls, {}).get("dominant_glove") == dom_g
+            ]
+            if single_glove_classes:
+                sg_en = ", ".join(CLASS_DISPLAY_EN.get(c, c) for c in single_glove_classes)
+                sg_id = ", ".join(CLASS_DISPLAY_ID.get(c, c) for c in single_glove_classes)
+                en_single = f" (and 100% of {sg_en})"
+                id_single = f" (dan 100% {sg_id})"
+            else:
+                en_single = ""
+                id_single = ""
             en.append(
-                f"Reduce glove confounding: {dom_gloves[0]} collected "
-                f"{conf_glv['glove_concentration'][dom_gloves[0]]['share_of_dataset_pct']:.1f}% of episodes "
-                f"(and 100% of croissants). Spread all 6 bread classes across {og_str} and record a separate operator_id."
+                f"Reduce glove confounding: {dom_g} collected "
+                f"{dom_share:.1f}% of episodes{en_single}. "
+                f"Spread all 6 bread classes across {og_str_en} and record a separate operator_id."
             )
             id_recs.append(
-                f"Kurangi bias sarung tangan (glove confounding): {dom_gloves[0]} menyumbang "
-                f"{conf_glv['glove_concentration'][dom_gloves[0]]['share_of_dataset_pct']:.1f}% rekaman "
-                f"(dan 100% croissant). Sebarkan keenam kelas roti ke {og_str} dan catat operator_id terpisah."
+                f"Kurangi bias sarung tangan (glove confounding): {dom_g} menyumbang "
+                f"{dom_share:.1f}% rekaman{id_single}. "
+                f"Sebarkan keenam kelas roti ke {og_str_id} dan catat operator_id terpisah."
             )
+        else:
+            sg_items_en: List[str] = []
+            sg_items_id: List[str] = []
+            for cls in CANONICAL_SIX_CLASSES:
+                cinfo = cls_glv_dom.get(cls) or {}
+                if cinfo.get("episodes", 0) >= 10 and cinfo.get("dominant_glove_share_pct", 0.0) >= 90.0:
+                    sg_items_en.append(
+                        f"{CLASS_DISPLAY_EN.get(cls, cls)} ({cinfo['dominant_glove_share_pct']:.0f}% on {cinfo['dominant_glove']})"
+                    )
+                    sg_items_id.append(
+                        f"{CLASS_DISPLAY_ID.get(cls, cls)} ({cinfo['dominant_glove_share_pct']:.0f}% di {cinfo['dominant_glove']})"
+                    )
+            if sg_items_en:
+                en.append(
+                    "Reduce glove confounding: " + "; ".join(sg_items_en)
+                    + ". Spread all 6 bread classes across multiple gloves and record a separate operator_id."
+                )
+                id_recs.append(
+                    "Kurangi bias sarung tangan (glove confounding): " + "; ".join(sg_items_id)
+                    + ". Sebarkan keenam kelas roti ke beberapa sarung tangan dan catat operator_id terpisah."
+                )
 
     # 5. Incomplete release & sensor health
     if inc_rel["flagged_rate_pct"] >= 15.0:
@@ -3073,7 +3507,12 @@ def run_all_checks(
     c9 = compute_operator_glove_confounding(episodes)
     c10 = compute_bakery_batch_confounding(episodes)
     c11 = compute_label_consistency_metrics(episodes)
-    c12 = compute_negative_control_metrics(episodes, snapshot.get("legacy_rows") or [], targets)
+    c12 = compute_negative_control_metrics(
+        episodes,
+        snapshot.get("legacy_rows") or [],
+        targets,
+        negative_episodes=snapshot.get("negative_episodes") or (),
+    )
 
     current_summary = {
         "unique_episodes": len(episodes),
@@ -3224,8 +3663,18 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             f"{gap['specimen_deficit_conservative']} | {gap['pause_cluster_60s_estimate']}{est_mark} |"
         )
     lines.append("")
+    imb_all_str = (
+        f"{c3['imbalance_ratio_all']}x"
+        if c3["imbalance_ratio_all"] is not None
+        else ("undefined (empty class)" if c3.get("has_empty_class_all") else "N/A")
+    )
+    imb_gold_str = (
+        f"{c3['imbalance_ratio_gold']}x"
+        if c3["imbalance_ratio_gold"] is not None
+        else ("undefined (empty class)" if c3.get("has_empty_class_gold") else "N/A")
+    )
     lines.append(
-        f"- Imbalance ratio (max/min across 6 classes): All=`{c3['imbalance_ratio_all']}x`, GOLD=`{c3['imbalance_ratio_gold']}x`."
+        f"- Imbalance ratio (max/min across 6 classes): All=`{imb_all_str}`, GOLD=`{imb_gold_str}`."
     )
     lines.append(f"- Estimation method: {c1['estimation_method']}")
     lines.append("")
@@ -3361,14 +3810,17 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     # Check 12: Negative Controls
     lines.append("## 12. Negative-Control Coverage")
     lines.append(
-        f"- Shift programme negatives: `{c12['shift_programme_gold']}/{c12['target_total']}` GOLD "
-        f"(`{c12['shift_programme_total']}` total); legacy `paper_bag_joint_391` baseline negatives: `{c12['legacy_baseline_391_total']}`."
+        f"- Shift/isolated programme negatives: `{c12['shift_programme_gold']}/{c12['target_total']}` GOLD "
+        f"(`{c12['shift_programme_total']}` total; including `{c12.get('isolated_negative_gold', 0)}` GOLD / "
+        f"`{c12.get('isolated_negative_total', 0)}` total from isolated `negatives/` archives); "
+        f"legacy `paper_bag_joint_391` baseline negatives: `{c12['legacy_baseline_391_total']}`."
     )
-    lines.append("| Category | Target | Shift GOLD | Legacy 391 | Shift Deficit |")
-    lines.append("| :--- | ---: | ---: | ---: | ---: |")
+    lines.append("| Category | Target | Programme GOLD | Isolated GOLD | Legacy 391 | Deficit |")
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: |")
     for cat, nv in c12["categories"].items():
         lines.append(
-            f"| `{cat}` | {nv['target']} | {nv['shift_gold']} | {nv['legacy_baseline_391']} | {nv['deficit_shift_programme']} |"
+            f"| `{cat}` | {nv['target']} | {nv['shift_gold']} | {nv.get('isolated_gold', 0)} | "
+            f"{nv['legacy_baseline_391']} | {nv['deficit_shift_programme']} |"
         )
     lines.append("")
 
@@ -3431,7 +3883,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--repo", default=DEFAULT_REPO, help="Public Hugging Face dataset repo id.")
     p.add_argument("--revision", default=None, help="Optional git revision SHA to analyse (default: latest).")
-    p.add_argument("--state", default=DEFAULT_STATE_PATH, help="Path to persistent monitor state JSON.")
+    p.add_argument(
+        "--state",
+        default=resolve_default_state_path(),
+        help="Path to persistent monitor state JSON.",
+    )
     p.add_argument("--targets", default=DEFAULT_TARGETS_PATH, help="Targets JSON/MD file or DATA-PROGRAMME dir.")
     p.add_argument(
         "--cache-dir",

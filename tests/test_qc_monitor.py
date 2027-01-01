@@ -3,10 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+import zipfile
+import zlib
 
 import pytest
 
@@ -654,4 +657,701 @@ def test_no_write_dry_run_preserves_missing_or_existing_state(
     assert f"rev={'f' * 40}" in out_lines[0]
     assert "session_boundary=YES" in out_lines[0]
     assert "exit=0" in out_lines[0]
+
+
+# ---------------------------------------------------------------------------
+# P1 / P2 G6 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def _build_zip_bytes(files: Dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, payload in files.items():
+            zf.writestr(name, payload)
+    return buf.getvalue()
+
+
+def _install_mock_range_http(
+    monkeypatch: pytest.MonkeyPatch,
+    file_map: Dict[Tuple[str, str, str], bytes],
+) -> List[Tuple[str, str]]:
+    """Patch qm.http_get_with_retry to serve HTTP Range requests from in-memory bytes."""
+    calls: List[Tuple[str, str]] = []
+
+    def _fake_http_get(url: str, *, headers=None, timeout=30, max_retries=4, base_backoff_s=1.0):
+        hdrs = headers or {}
+        rng = str(hdrs.get("Range") or "")
+        calls.append((url, rng))
+        prefix = "https://huggingface.co/datasets/"
+        assert url.startswith(prefix), f"Unexpected URL: {url}"
+        rest = url[len(prefix) :]
+        repo_part, after = rest.split("/resolve/", 1)
+        rev_part, rel_path = after.split("/", 1)
+        key = (repo_part, rev_part, rel_path)
+        if key not in file_map:
+            raise qm.MonitorNetworkError(f"404 not found: {key}")
+        data = file_map[key]
+        total = len(data)
+        if rng.startswith("bytes=-"):
+            tail = int(rng[len("bytes=-") :])
+            start = max(0, total - tail)
+            chunk = data[start:]
+            return 206, {"content-range": f"bytes {start}-{total - 1}/{total}"}, chunk
+        if rng.startswith("bytes="):
+            s_part, e_part = rng[len("bytes=") :].split("-", 1)
+            start = int(s_part)
+            end = min(total - 1, int(e_part))
+            chunk = data[start : end + 1]
+            return 206, {"content-range": f"bytes {start}-{end}/{total}"}, chunk
+        return 200, {}, data
+
+    monkeypatch.setattr(qm, "http_get_with_retry", _fake_http_get)
+    return calls
+
+
+def test_glove_confounding_recommendation_dynamic_no_hardcoded_croissants():
+    now = datetime(2026, 12, 31, 4, 0, tzinfo=timezone.utc)
+
+    # Case A: glove_win_02 collects 90% of episodes (all soft_bun|verified_fresh), ZERO croissants
+    eps_no_croissant = [
+        _make_ep(
+            ep_id=f"ep_sb_{i}",
+            sha=f"sb_{i}",
+            device_id="glove_win_02",
+            operator_id="glove_win_02",
+            product_id="soft_bun",
+            freshness="verified_fresh",
+            batch_id="B20261231-SOFT-FRESH",
+            specimen_id=f"SB_{i // 3}",
+        )
+        for i in range(18)
+    ] + [
+        _make_ep(
+            ep_id=f"ep_wb_{i}",
+            sha=f"wb_{i}",
+            device_id="glove_win_01",
+            operator_id="glove_win_01",
+            product_id="white_sandwich_bread",
+            freshness="verified_fresh",
+            batch_id="B20261231-WHITE-FRESH",
+            specimen_id=f"WB_{i}",
+        )
+        for i in range(2)
+    ]
+    snap_a = {
+        "revision": "1" * 40,
+        "last_modified": "2026-12-31T02:00:00Z",
+        "resolved_via": "hf_api",
+        "all_files": ["shifts/2026-12-31/20261231_glove_win_02.zip"],
+        "skipped_protected_files": [],
+        "shift_zips": ["shifts/2026-12-31/20261231_glove_win_02.zip"],
+        "archive_occurrences": [],
+        "unique_meta_records": eps_no_croissant,
+        "unique_episodes": eps_no_croissant,
+        "sha_occurrences": {e["raw_tactile_sha256"]: [e] for e in eps_no_croissant},
+        "legacy_rows": [],
+    }
+    rep_a = qm.run_all_checks(snap_a, qm.DEFAULT_YC_TARGETS, None, now)
+    glv_rec_en = next(r for r in rep_a["recommendations"]["english"] if "Reduce glove confounding:" in r)
+    glv_rec_id = next(r for r in rep_a["recommendations"]["bahasa_indonesia"] if "Kurangi bias sarung tangan" in r)
+    assert "croissant" not in glv_rec_en.lower()
+    assert "croissant" not in glv_rec_id.lower()
+    assert "(and 100% of fresh soft buns)" in glv_rec_en
+    assert "(dan 100% roti lembut segar (soft bun fresh))" in glv_rec_id
+
+    # Case B: glove_win_02 collects 85% overall, but EVERY present class is shared across 2 gloves
+    eps_shared = [
+        _make_ep(
+            ep_id=f"ep_g2_{i}",
+            sha=f"g2_{i}",
+            device_id="glove_win_02",
+            operator_id="glove_win_02",
+            product_id="soft_bun",
+            freshness="verified_fresh",
+            batch_id="B20261231-SOFT-FRESH",
+            specimen_id=f"SB_{i // 3}",
+        )
+        for i in range(17)
+    ] + [
+        _make_ep(
+            ep_id=f"ep_g1_{i}",
+            sha=f"g1_{i}",
+            device_id="glove_win_01",
+            operator_id="glove_win_01",
+            product_id="soft_bun",
+            freshness="verified_fresh",
+            batch_id="B20261231-SOFT-FRESH",
+            specimen_id=f"SB_G1_{i}",
+        )
+        for i in range(3)
+    ]
+    snap_b = dict(snap_a)
+    snap_b["unique_meta_records"] = eps_shared
+    snap_b["unique_episodes"] = eps_shared
+    snap_b["sha_occurrences"] = {e["raw_tactile_sha256"]: [e] for e in eps_shared}
+    rep_b = qm.run_all_checks(snap_b, qm.DEFAULT_YC_TARGETS, None, now)
+    glv_rec_en_b = next(r for r in rep_b["recommendations"]["english"] if "Reduce glove confounding:" in r)
+    glv_rec_id_b = next(r for r in rep_b["recommendations"]["bahasa_indonesia"] if "Kurangi bias sarung tangan" in r)
+    assert "(and 100% of" not in glv_rec_en_b
+    assert "(dan 100%" not in glv_rec_id_b
+    assert "croissant" not in glv_rec_en_b.lower()
+
+
+def test_check_12_scans_isolated_negatives_archives_without_polluting_bread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = "YiChuLau/paxini-paper-bag-tactile-91hz"
+    rev = "a" * 40
+    bread_meta = {
+        "episode_id": "ep_0001",
+        "timestamp": "2026-12-31T01:00:00+00:00",
+        "device_id": "glove_win_02",
+        "operator_id": "op1",
+        "session_id": "20261231_glove_win_02",
+        "product_id": "soft_bun",
+        "ground_truth_label": "verified_fresh",
+        "batch_id": "B20261231-SOFT-FRESH",
+        "physical_specimen_id": "LOAF_1",
+        "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+        "data_quality_status": {"status": "GOLD", "reason_codes": [], "diagnostics": {"peak_fz_n": 3.0}},
+        "raw_tactile_sha256": "bread_sha_1",
+    }
+    neg_air = {
+        "schema": "paxini_negative_collection_v1",
+        "is_bread": False,
+        "is_negative_control": True,
+        "negative_recording_id": "NEG-air_pinch-s1-0001",
+        "episode_id": "NEG-air_pinch-s1-0001",
+        "negative_label": "negative|air_pinch",
+        "surface": "air_pinch",
+        "captured_at": "2026-12-31T02:00:00+00:00",
+        "glove_id": "glove_win_02",
+        "qc_status": "GOLD",
+        "data_quality_status": {"status": "GOLD", "reason_codes": []},
+        "physical_specimen_id": None,
+        "raw_tactile_sha256": "neg_sha_air",
+    }
+    neg_table = {
+        "schema": "paxini_negative_collection_v1",
+        "is_bread": False,
+        "is_negative_control": True,
+        "negative_recording_id": "NEG-table-s1-0002",
+        "episode_id": "NEG-table-s1-0002",
+        "negative_label": "negative|table",
+        "surface": "table",
+        "captured_at": "2026-12-31T02:01:00+00:00",
+        "glove_id": "glove_win_02",
+        "qc_status": "GOLD",
+        "data_quality_status": {"status": "GOLD", "reason_codes": []},
+        "physical_specimen_id": None,
+        "raw_tactile_sha256": "neg_sha_table",
+    }
+    neg_sponge_review = {
+        "schema": "paxini_negative_collection_v1",
+        "is_bread": False,
+        "is_negative_control": True,
+        "negative_recording_id": "NEG-sponge-s1-0003",
+        "episode_id": "NEG-sponge-s1-0003",
+        "negative_label": "negative|sponge",
+        "surface": "sponge",
+        "captured_at": "2026-12-31T02:02:00+00:00",
+        "glove_id": "glove_win_02",
+        "qc_status": "REVIEW",
+        "data_quality_status": {"status": "REVIEW", "reason_codes": ["incomplete_release"]},
+        "physical_specimen_id": None,
+        "raw_tactile_sha256": "neg_sha_sponge",
+    }
+    neg_laptop = {
+        "schema": "paxini_negative_collection_v1",
+        "is_bread": False,
+        "is_negative_control": True,
+        "negative_recording_id": "NEG-laptop-s1-0004",
+        "episode_id": "NEG-laptop-s1-0004",
+        "negative_label": "negative|laptop",
+        "surface": "laptop",
+        "captured_at": "2026-12-31T02:03:00+00:00",
+        "glove_id": "glove_win_02",
+        "qc_status": "GOLD",
+        "data_quality_status": {"status": "GOLD", "reason_codes": []},
+        "physical_specimen_id": None,
+        "raw_tactile_sha256": "neg_sha_laptop",
+    }
+
+    shift_zip_path = "shifts/2026-12-31/20261231_glove_win_02_111111111111.zip"
+    neg_zip_path = "negatives/2026-12-31/20261231_neg_glove_win_02_222222222222.zip"
+    file_map = {
+        (repo, rev, shift_zip_path): _build_zip_bytes(
+            {
+                "shift_meta.json": b'{"schema":"paxini_factory_shift_v2"}',
+                "episodes/ep_0001_meta.json": json.dumps(bread_meta).encode("utf-8"),
+            }
+        ),
+        (repo, rev, neg_zip_path): _build_zip_bytes(
+            {
+                "negative_shift_meta.json": b'{"schema":"paxini_factory_negatives_v1"}',
+                "negative_manifest.json": b'{"schema":"paxini_negative_manifest_v1"}',
+                "episodes/NEG-air_pinch-s1-0001_meta.json": json.dumps(neg_air).encode("utf-8"),
+                "episodes/NEG-table-s1-0002_meta.json": json.dumps(neg_table).encode("utf-8"),
+                "episodes/NEG-sponge-s1-0003_meta.json": json.dumps(neg_sponge_review).encode("utf-8"),
+                "episodes/NEG-laptop-s1-0004_meta.json": json.dumps(neg_laptop).encode("utf-8"),
+            }
+        ),
+    }
+    _install_mock_range_http(monkeypatch, file_map)
+
+    rev_info = {
+        "sha": rev,
+        "lastModified": "2026-12-31T03:00:00Z",
+        "siblings": [shift_zip_path, neg_zip_path],
+        "resolved_via": "hf_api",
+    }
+    snap = qm.load_dataset_snapshot(repo, rev_info, tmp_path / "cache", workers=2)
+    assert len(snap["unique_episodes"]) == 1
+    assert snap["unique_episodes"][0]["episode_id"] == "ep_0001"
+    assert len(snap["negative_episodes"]) == 4
+
+    rep = qm.run_all_checks(snap, qm.DEFAULT_YC_TARGETS, None, datetime(2026, 12, 31, 4, 0, tzinfo=timezone.utc))
+    assert rep["summary"]["unique_episodes"] == 1
+    c12 = rep["checks"]["check_12_negative_controls"]
+    assert c12["isolated_negative_total"] == 3
+    assert c12["isolated_negative_gold"] == 2
+    assert c12["isolated_negative_all_total"] == 4
+    assert c12["isolated_negative_all_gold"] == 3
+    assert c12["shift_programme_gold"] == 2
+    assert c12["categories"]["empty_pinch"]["shift_gold"] == 1
+    assert c12["categories"]["empty_pinch"]["isolated_gold"] == 1
+    assert c12["categories"]["empty_pinch"]["deficit_shift_programme"] == 29
+    assert c12["categories"]["wooden_table"]["shift_gold"] == 1
+    assert c12["categories"]["wooden_table"]["deficit_shift_programme"] == 19
+    assert c12["categories"]["kitchen_sponge"]["shift_total"] == 1
+    assert c12["categories"]["kitchen_sponge"]["shift_gold"] == 0
+    assert c12["categories"]["kitchen_sponge"]["deficit_shift_programme"] == 30
+    assert c12["unmapped_isolated_labels"] == {"negative|laptop": 1}
+
+
+def test_zero_gold_rejected_batches_do_not_inflate_specimens_or_understate_deficits():
+    # Batch 1: non-auto-increment, 100% REJECTED across 3 distinct specimen IDs
+    rejected_non_auto = [
+        _make_ep(
+            ep_id=f"rej_{sp}_{k}",
+            sha=f"rej_na_{sp}_{k}",
+            ts=f"2026-12-30T06:00:{(sp * 3 + k) * 3:02d}+00:00",
+            batch_id="B20261230-SOFT-FRESH-REJ",
+            specimen_id=f"LOAF_REJ_{sp}",
+            qc_status="REJECTED",
+            reason_codes=["insufficient_contact"],
+        )
+        for sp in range(3)
+        for k in range(2)
+    ]
+    # Batch 2: auto-increment -S0001..-S0010, 100% REJECTED
+    rejected_auto = [
+        _make_ep(
+            ep_id=f"reja_{i:04d}",
+            sha=f"rej_a_{i}",
+            ts=f"2026-12-30T07:00:{i * 3:02d}+00:00",
+            batch_id="B20261230-SOFT-FRESH-REJ-AUTO",
+            specimen_id=f"B20261230-SOFT-FRESH-REJ-AUTO-S{i + 1:04d}",
+            qc_status="REJECTED",
+            reason_codes=["unusable_contact_duration"],
+        )
+        for i in range(10)
+    ]
+    # Batch 3: 100% REVIEW across 2 specimen IDs (zero GOLD)
+    review_only = [
+        _make_ep(
+            ep_id=f"rev_{i}",
+            sha=f"rev_{i}",
+            ts=f"2026-12-30T08:00:{i * 10:02d}+00:00",
+            batch_id="B20261230-SOFT-FRESH-REV",
+            specimen_id=f"LOAF_REV_{i}",
+            qc_status="REVIEW",
+            reason_codes=["incomplete_release"],
+        )
+        for i in range(2)
+    ]
+    eps = rejected_non_auto + rejected_auto + review_only
+    spec = qm.compute_specimen_metrics(eps)
+    assert spec["trusted_physical_specimens"] == 0
+    assert spec["best_estimate_conservative_lower_bound"] == 0
+    assert spec["best_estimate_pause_cluster_60s"] == 0
+    assert spec["best_estimate_pause_cluster_300s"] == 0
+    for bid in (
+        "B20261230-SOFT-FRESH-REJ",
+        "B20261230-SOFT-FRESH-REJ-AUTO",
+        "B20261230-SOFT-FRESH-REV",
+    ):
+        bd = spec["by_batch"][bid]
+        assert bd["trusted_physical_specimens"] == 0
+        assert bd["conservative_physical_specimens"] == 0
+        assert bd["pause_cluster_60s_estimate"] == 0
+        assert bd["pause_cluster_300s_estimate"] == 0
+
+    snap = {
+        "revision": "c" * 40,
+        "last_modified": "2026-12-30T09:00:00Z",
+        "resolved_via": "hf_api",
+        "all_files": ["shifts/2026-12-30/20261230_glove_win_02.zip"],
+        "skipped_protected_files": [],
+        "shift_zips": ["shifts/2026-12-30/20261230_glove_win_02.zip"],
+        "archive_occurrences": [],
+        "unique_meta_records": eps,
+        "unique_episodes": eps,
+        "sha_occurrences": {e["raw_tactile_sha256"]: [e] for e in eps},
+        "legacy_rows": [],
+    }
+    rep = qm.run_all_checks(snap, qm.DEFAULT_YC_TARGETS, None, datetime(2026, 12, 30, 10, 0, tzinfo=timezone.utc))
+    gap = rep["recommendations"]["per_class_gaps"]["soft_bun|verified_fresh"]
+    assert gap["trusted_specimens"] == 0
+    assert gap["conservative_estimate"] == 0
+    assert gap["specimen_deficit_conservative"] == 60
+
+
+def test_load_dataset_snapshot_caches_incremental_revisions_and_schema_invalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo_a = "OrgA/paxini-dataset"
+    repo_b = "OrgB/other-dataset"
+    rev1 = "1" * 40
+    rev2 = "2" * 40
+    cache_dir = tmp_path / "cache"
+
+    ep1_meta = {
+        "episode_id": "ep_0001",
+        "timestamp": "2026-12-30T01:00:00+00:00",
+        "device_id": "glove_win_02",
+        "product_id": "soft_bun",
+        "ground_truth_label": "verified_fresh",
+        "batch_id": "B20261230-SOFT-FRESH",
+        "physical_specimen_id": "LOAF_1",
+        "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip"],
+        "finger_configuration": {"finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"]},
+        "data_quality_status": {"status": "GOLD", "reason_codes": []},
+        "raw_tactile_sha256": "sha_ep1",
+    }
+    ep2_meta = {
+        "episode_id": "ep_0002",
+        "timestamp": "2026-12-31T01:00:00+00:00",
+        "device_id": "glove_win_02",
+        "product_id": "croissant",
+        "ground_truth_label": "verified_fresh",
+        "batch_id": "B20261231-CROIS-FRESH",
+        "physical_specimen_id": "LOAF_2",
+        "finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"],
+        "finger_configuration": {"finger_names": ["Index-Tip", "Middle-Tip", "Ring-Tip", "Little-Tip"]},
+        "data_quality_status": {"status": "GOLD", "reason_codes": []},
+        "raw_tactile_sha256": "sha_ep2",
+    }
+    other_repo_ep = dict(ep1_meta, episode_id="ep_other", raw_tactile_sha256="sha_other_repo")
+
+    z1_path = "shifts/2026-12-30/20261230_glove_win_02_aaaaaaaaaaaa.zip"
+    z2_path = "shifts/2026-12-31/20261231_glove_win_02_bbbbbbbbbbbb.zip"
+    z1_bytes = _build_zip_bytes({"episodes/ep_0001_meta.json": json.dumps(ep1_meta).encode("utf-8")})
+    z2_bytes = _build_zip_bytes(
+        {
+            "episodes/ep_0001_meta.json": json.dumps(ep1_meta).encode("utf-8"),
+            "episodes/ep_0002_meta.json": json.dumps(ep2_meta).encode("utf-8"),
+        }
+    )
+    z1_repo_b_bytes = _build_zip_bytes(
+        {"episodes/ep_other_meta.json": json.dumps(other_repo_ep).encode("utf-8")}
+    )
+
+    file_map = {
+        (repo_a, rev1, z1_path): z1_bytes,
+        (repo_a, rev2, z1_path): z1_bytes,
+        (repo_a, rev2, z2_path): z2_bytes,
+        (repo_b, rev1, z1_path): z1_repo_b_bytes,
+    }
+    calls = _install_mock_range_http(monkeypatch, file_map)
+
+    # 1. Cold run on rev1 populates immutable_zip_cd_cache.json.gz and compact_metas_cache.json.gz
+    snap1 = qm.load_dataset_snapshot(
+        repo_a,
+        {"sha": rev1, "lastModified": "2026-12-30T02:00:00Z", "siblings": [z1_path], "resolved_via": "hf_api"},
+        cache_dir,
+        workers=2,
+    )
+    assert len(snap1["unique_episodes"]) == 1
+    assert snap1["unique_episodes"][0]["configured_finger_names"] == [
+        "Index-Tip",
+        "Middle-Tip",
+        "Ring-Tip",
+        "Little-Tip",
+    ]
+
+    imm_cache = qm.read_json_gz(cache_dir / "immutable_zip_cd_cache.json.gz")
+    assert imm_cache["schema_version"] == qm.IMMUTABLE_CD_CACHE_SCHEMA_VERSION
+    assert z1_path in imm_cache["by_repo"][repo_a]
+
+    compact_cache = qm.read_json_gz(cache_dir / "compact_metas_cache.json.gz")
+    assert compact_cache["schema_version"] == qm.COMPACT_METAS_CACHE_SCHEMA_VERSION
+    assert len(compact_cache["entries"]) == 1
+
+    # 2. Incremental transition to rev2: z1_path CD & ep1 meta MUST be reused from cache (0 HTTP calls for z1_path)
+    calls.clear()
+    snap2 = qm.load_dataset_snapshot(
+        repo_a,
+        {"sha": rev2, "lastModified": "2026-12-31T02:00:00Z", "siblings": [z1_path, z2_path], "resolved_via": "hf_api"},
+        cache_dir,
+        workers=2,
+    )
+    assert len(snap2["unique_episodes"]) == 2
+    assert all(z1_path not in url for url, _ in calls)
+    assert any(z2_path in url for url, _ in calls)
+
+    # 3. Repo scoping on immutable_zip_cd_cache.json.gz: repo_b with same z1_path MUST NOT reuse repo_a's CD
+    calls.clear()
+    snap_b = qm.load_dataset_snapshot(
+        repo_b,
+        {"sha": rev1, "lastModified": "2026-12-30T02:00:00Z", "siblings": [z1_path], "resolved_via": "hf_api"},
+        cache_dir,
+        workers=2,
+    )
+    assert len(snap_b["unique_episodes"]) == 1
+    assert snap_b["unique_episodes"][0]["episode_id"] == "ep_other"
+    assert any(repo_b in url and z1_path in url for url, _ in calls)
+    imm_cache_after = qm.read_json_gz(cache_dir / "immutable_zip_cd_cache.json.gz")
+    assert repo_a in imm_cache_after["by_repo"] and repo_b in imm_cache_after["by_repo"]
+
+    # 4. Schema invalidation: legacy flat compact_metas_cache without schema_version / configured_finger_names
+    legacy_ckey = next(iter(compact_cache["entries"].keys()))
+    legacy_entry = dict(compact_cache["entries"][legacy_ckey])
+    legacy_entry.pop("configured_finger_names", None)
+    qm.atomic_write_json_gz(cache_dir / "compact_metas_cache.json.gz", {legacy_ckey: legacy_entry})
+
+    calls.clear()
+    snap1_reloaded = qm.load_dataset_snapshot(
+        repo_a,
+        {"sha": rev1, "lastModified": "2026-12-30T02:00:00Z", "siblings": [z1_path], "resolved_via": "hf_api"},
+        cache_dir,
+        workers=2,
+    )
+    assert len(calls) > 0  # forced re-fetch of compact metadata after schema invalidation
+    assert snap1_reloaded["unique_episodes"][0]["configured_finger_names"] == [
+        "Index-Tip",
+        "Middle-Tip",
+        "Ring-Tip",
+        "Little-Tip",
+    ]
+    upgraded_cache = qm.read_json_gz(cache_dir / "compact_metas_cache.json.gz")
+    assert upgraded_cache["schema_version"] == qm.COMPACT_METAS_CACHE_SCHEMA_VERSION
+
+
+def test_raw_tactile_sha256_dedup_prefers_latest_archive_and_populated_fields_over_crc_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = "YiChuLau/paxini-paper-bag-tactile-91hz"
+    rev = "d" * 40
+
+    # Construct older vs newer metadata sharing raw_tactile_sha256 where older has SMALLER CRC32 hex
+    base_old = {
+        "episode_id": "ep_0001",
+        "timestamp": "2026-12-29T01:00:00+00:00",
+        "device_id": "glove_win_02",
+        "product_id": "soft_bun",
+        "ground_truth_label": "verified_fresh",
+        "batch_id": "B20261229-SOFT-FRESH",
+        "physical_specimen_id": "LOAF_1",
+        "data_quality_status": {"status": "REVIEW", "reason_codes": ["incomplete_release"]},
+        "raw_tactile_sha256": "shared_sha_latest_test",
+    }
+    base_new = dict(
+        base_old,
+        bakery_name="RotiTerbaru",
+        data_quality_status={"status": "GOLD", "reason_codes": []},
+    )
+    # Find deterministic padding comments/notes so CRC(old) < CRC(new)
+    old_bytes = json.dumps(base_old).encode("utf-8")
+    new_bytes = json.dumps(base_new).encode("utf-8")
+    for salt in range(1000):
+        cand_old = dict(base_old, notes=f"o{salt}")
+        cand_new = dict(base_new, notes=f"n{salt}")
+        b_old = json.dumps(cand_old).encode("utf-8")
+        b_new = json.dumps(cand_new).encode("utf-8")
+        if zlib.crc32(b_old) < zlib.crc32(b_new):
+            old_bytes, new_bytes = b_old, b_new
+            break
+    assert zlib.crc32(old_bytes) < zlib.crc32(new_bytes)
+
+    # Also test same-archive tie: sparse record with SMALLER CRC vs richer record with LARGER CRC
+    sparse_same = {
+        "episode_id": "ep_0002",
+        "timestamp": "2026-12-31T01:00:00+00:00",
+        "product_id": "croissant",
+        "ground_truth_label": "verified_stale",
+        "raw_tactile_sha256": "shared_sha_same_archive",
+    }
+    rich_same = dict(
+        sparse_same,
+        device_id="glove_win_02",
+        operator_id="op_alice",
+        bakery_name="KopiCroissant",
+        batch_id="B20261231-CROIS-STALE",
+        physical_specimen_id="CROIS_1",
+        label_source="independent_batch_verification",
+        data_quality_status={"status": "GOLD", "reason_codes": []},
+    )
+    sparse_bytes = json.dumps(sparse_same).encode("utf-8")
+    rich_bytes = json.dumps(rich_same).encode("utf-8")
+    for salt in range(1000):
+        b_sp = json.dumps(dict(sparse_same, site_id=f"s{salt}")).encode("utf-8")
+        b_ri = json.dumps(dict(rich_same, notes=f"rich_note_{salt}")).encode("utf-8")
+        if zlib.crc32(b_sp) < zlib.crc32(b_ri):
+            sparse_bytes, rich_bytes = b_sp, b_ri
+            break
+    assert zlib.crc32(sparse_bytes) < zlib.crc32(rich_bytes)
+
+    old_zip = "shifts/2026-12-29/20261229_glove_win_02_111111111111.zip"
+    new_zip = "shifts/2026-12-31/20261231_glove_win_02_222222222222.zip"
+    file_map = {
+        (repo, rev, old_zip): _build_zip_bytes({"episodes/ep_0001_meta.json": old_bytes}),
+        (repo, rev, new_zip): _build_zip_bytes(
+            {
+                "episodes/ep_0001_meta.json": new_bytes,
+                "episodes/ep_0002_sparse_meta.json": sparse_bytes,
+                "episodes/ep_0002_rich_meta.json": rich_bytes,
+            }
+        ),
+    }
+    _install_mock_range_http(monkeypatch, file_map)
+
+    snap = qm.load_dataset_snapshot(
+        repo,
+        {"sha": rev, "lastModified": "2026-12-31T02:00:00Z", "siblings": [old_zip, new_zip], "resolved_via": "hf_api"},
+        tmp_path / "cache",
+        workers=2,
+    )
+    by_sha = {e["raw_tactile_sha256"]: e for e in snap["unique_episodes"]}
+    # Newer archive wins over older archive despite smaller CRC on older archive
+    winner_latest = by_sha["shared_sha_latest_test"]
+    assert winner_latest["bakery"] == "RotiTerbaru"
+    assert winner_latest["qc_status"] == "GOLD"
+    assert winner_latest["archives"] == [old_zip, new_zip]
+    assert winner_latest["archive_count"] == 2
+    # More populated record wins within same archive despite smaller CRC on sparse record
+    winner_rich = by_sha["shared_sha_same_archive"]
+    assert winner_rich["bakery"] == "KopiCroissant"
+    assert winner_rich["qc_status"] == "GOLD"
+    assert winner_rich["physical_specimen_id"] == "CROIS_1"
+
+
+def test_json_out_never_emits_infinity_and_enforces_strict_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    json_out = tmp_path / "report.json"
+    md_out = tmp_path / "report.md"
+    ep1 = _make_ep(sha="only_one_class", product_id="soft_bun", freshness="verified_fresh")
+    snap = {
+        "revision": "e" * 40,
+        "last_modified": "2026-12-31T02:00:00Z",
+        "resolved_via": "hf_api",
+        "all_files": ["shifts/2026-12-31/20261231_glove_win_02.zip"],
+        "skipped_protected_files": [],
+        "shift_zips": ["shifts/2026-12-31/20261231_glove_win_02.zip"],
+        "negative_zips": [],
+        "archive_occurrences": [],
+        "unique_meta_records": [ep1],
+        "unique_episodes": [ep1],
+        "negative_episodes": [],
+        "sha_occurrences": {"only_one_class": [ep1]},
+        "legacy_rows": [],
+    }
+    monkeypatch.setattr(
+        qm,
+        "resolve_hf_revision",
+        lambda *a, **k: {
+            "sha": "e" * 40,
+            "lastModified": "2026-12-31T02:00:00Z",
+            "siblings": snap["all_files"],
+            "resolved_via": "hf_api",
+        },
+    )
+    monkeypatch.setattr(qm, "load_dataset_snapshot", lambda *a, **k: snap)
+
+    rc = qm.main([
+        "--state", str(tmp_path / "state.json"),
+        "--cache-dir", str(tmp_path / "cache"),
+        "--json-out", str(json_out),
+        "--report-out", str(md_out),
+        "--no-write",
+        "--quiet",
+    ])
+    assert rc == 0
+    raw_json = json_out.read_text(encoding="utf-8")
+    assert "Infinity" not in raw_json
+    assert "NaN" not in raw_json
+
+    def _forbid_non_finite(val: str):
+        raise ValueError(f"Non-standard JSON constant: {val}")
+
+    parsed = json.loads(raw_json, parse_constant=_forbid_non_finite)
+    c3 = parsed["checks"]["check_03_class_balance"]
+    assert c3["imbalance_ratio_all"] is None
+    assert c3["imbalance_ratio_gold"] is None
+    assert c3["has_empty_class_all"] is True
+    assert c3["has_empty_class_gold"] is True
+    assert len(c3["empty_classes_all"]) == 5
+    assert "undefined (empty class)" in md_out.read_text(encoding="utf-8")
+
+    # Verify allow_nan=False rejects non-finite values
+    with pytest.raises(ValueError):
+        qm.atomic_write_json(tmp_path / "bad.json", {"x": float("inf")})
+
+
+def test_mutable_revision_ref_not_cached_and_default_state_path_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = "YiChuLau/paxini-paper-bag-tactile-91hz"
+    cache_dir = tmp_path / "cache"
+    sha_1 = "1" * 40
+    sha_2 = "2" * 40
+    responses = iter(
+        [
+            {"sha": sha_1, "lastModified": "2026-12-30T01:00:00Z", "siblings": []},
+            {"sha": sha_2, "lastModified": "2026-12-31T01:00:00Z", "siblings": []},
+        ]
+    )
+    http_calls: List[str] = []
+
+    def _fake_http(url: str, **kwargs):
+        http_calls.append(url)
+        payload = next(responses)
+        return 200, {}, json.dumps(payload).encode("utf-8")
+
+    monkeypatch.setattr(qm, "http_get_with_retry", _fake_http)
+
+    # Mutable ref "main" must NEVER be cached under revisions/main
+    r1 = qm.resolve_hf_revision(repo, "main", cache_dir)
+    r2 = qm.resolve_hf_revision(repo, "main", cache_dir)
+    assert r1["sha"] == sha_1
+    assert r2["sha"] == sha_2
+    assert len(http_calls) == 2
+    assert not (cache_dir / "revisions" / "main").exists()
+    assert (cache_dir / "revisions" / sha_1 / "meta.json").exists()
+    assert (cache_dir / "revisions" / sha_2 / "meta.json").exists()
+
+    # Immutable 40-hex SHA IS served directly from cache (0 additional HTTP calls)
+    r1_cached = qm.resolve_hf_revision(repo, sha_1, cache_dir)
+    assert r1_cached["sha"] == sha_1
+    assert len(http_calls) == 2
+
+    # DEFAULT_STATE_PATH fallback when programme dir does not exist vs exists
+    missing_prog = tmp_path / "does_not_exist" / "DATA-PROGRAMME"
+    fallback_dir = tmp_path / "local_fallback"
+    assert qm.resolve_default_state_path(missing_prog, fallback_dir) == str(
+        fallback_dir / "qc_monitor_state.json"
+    )
+    existing_prog = tmp_path / "existing_prog"
+    existing_prog.mkdir()
+    assert qm.resolve_default_state_path(existing_prog, fallback_dir) == str(
+        existing_prog / "qc_monitor_state.json"
+    )
+
 
