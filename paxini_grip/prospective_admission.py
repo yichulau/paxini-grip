@@ -92,6 +92,7 @@ from .task_schema import (
     normalize_slug,
     validate_label_source,
 )
+from .worker_hardware import DEFAULT_UNLOADED_FORCE_THRESHOLD_N
 
 # ---------------------------------------------------------------------------
 # Frozen Historical Lock Constants (NEVER modify or weaken)
@@ -1549,30 +1550,157 @@ def _validate_sensor_layout(
     return names, errors
 
 
+MAX_CALIBRATED_TARE_OFFSET_N: float = float(DEFAULT_UNLOADED_FORCE_THRESHOLD_N) + 0.05
+CALIBRATED_TARE_CONSISTENCY_TOL_N: float = 0.025
+
+
+def _extract_declared_tare_offsets(meta: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return non-empty declared per-finger tare_offset mapping if present in metadata."""
+    cal_health = meta.get("calibration_and_sensor_health")
+    if isinstance(cal_health, Mapping):
+        tare_ch = cal_health.get("tare_offset")
+        if isinstance(tare_ch, Mapping) and len(tare_ch) > 0:
+            return tare_ch
+    tare_top = meta.get("tare_offset")
+    if isinstance(tare_top, Mapping) and len(tare_top) > 0:
+        return tare_top
+    return {}
+
+
+def _parse_declared_finger_tare(entry: Any) -> Optional[Tuple[Optional[float], Optional[float], float]]:
+    """Parse a declared per-finger tare offset as ``(ox, oy, oz)`` or ``(None, None, oz)``."""
+    if isinstance(entry, bool):
+        return None
+    if isinstance(entry, (int, float)):
+        vz = float(entry)
+        return (None, None, vz) if math.isfinite(vz) else None
+    if isinstance(entry, (list, tuple)) and len(entry) == 3:
+        vals: List[float] = []
+        for item in entry:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return None
+            fv = float(item)
+            if not math.isfinite(fv):
+                return None
+            vals.append(fv)
+        return (vals[0], vals[1], vals[2])
+    return None
+
+
 def _resolve_eval_wrench(
     raw_wrench: np.ndarray,
     meta: Mapping[str, Any],
-) -> Tuple[np.ndarray, bool]:
-    """Return ``(eval_wrench, used_calibrated)``, preferring valid ``calibrated_wrench_n`` when present.
+    *,
+    finger_names: Sequence[str] = (),
+) -> Tuple[np.ndarray, bool, List[str]]:
+    """Return ``(eval_wrench, used_calibrated, reason_codes)`` with physical tare verification.
 
-    Matches live worker QC (``WorkerDatasetSink`` passes calibrated wrench as ``qc_wrench_seq``)
-    while leaving ``raw_wrench`` untouched for content hashing and hardware saturation rail checks.
+    Prefers ``calibrated_wrench_n`` ONLY when it is physically consistent per finger with a
+    constant ``SoftwareTare.apply(..., auto_track=False)`` transformation:
+      - ``cal_fx[t] ≈ raw_fx[t] - ox``
+      - ``cal_fy[t] ≈ raw_fy[t] - oy``
+      - ``cal_fz[t] ≈ max(0.0, raw_fz[t] - oz)``
+    where ``|ox|, |oy|, |oz| <= DEFAULT_UNLOADED_FORCE_THRESHOLD_N + 0.05`` (0.40 N), residual
+    constancy error is ``<= CALIBRATED_TARE_CONSISTENCY_TOL_N`` (0.025 N) across all frames
+    (including clamped-at-zero frames), and offsets match ``calibration_and_sensor_health.tare_offset``
+    (or top-level ``tare_offset``) whenever non-empty.
+
+    If ``calibrated_wrench_n`` is present but malformed or physically inconsistent with raw wrench,
+    falls back to ``raw_wrench`` AND returns ``["calibrated_wrench_inconsistent"]`` so spoofed or
+    corrupted calibration metadata is quarantined rather than silently masking raw faults.
     """
     raw_arr = np.asarray(raw_wrench, dtype=np.float64)
     cal_raw = meta.get("calibrated_wrench_n")
-    if cal_raw is not None:
-        try:
-            cal_arr = np.asarray(cal_raw, dtype=np.float64)
-            if (
-                cal_arr.ndim == 3
-                and cal_arr.shape == raw_arr.shape
-                and cal_arr.size > 0
-                and bool(np.all(np.isfinite(cal_arr)))
-            ):
-                return cal_arr, True
-        except Exception:
-            pass
-    return raw_arr, False
+    if cal_raw is None:
+        return raw_arr, False, []
+
+    try:
+        cal_arr = np.asarray(cal_raw, dtype=np.float64)
+    except Exception:
+        return raw_arr, False, ["calibrated_wrench_inconsistent"]
+
+    if (
+        cal_arr.ndim != 3
+        or cal_arr.shape != raw_arr.shape
+        or cal_arr.size == 0
+        or not bool(np.all(np.isfinite(cal_arr)))
+    ):
+        return raw_arr, False, ["calibrated_wrench_inconsistent"]
+
+    if not bool(np.all(np.isfinite(raw_arr))):
+        return raw_arr, False, []
+
+    eff_names: List[str] = [str(n).strip() for n in finger_names] if finger_names else []
+    if not eff_names:
+        fnames_raw = meta.get("finger_names")
+        if not isinstance(fnames_raw, list) or not fnames_raw:
+            fcfg = meta.get("finger_configuration")
+            if isinstance(fcfg, Mapping) and isinstance(fcfg.get("finger_names"), list):
+                fnames_raw = fcfg.get("finger_names")
+        if isinstance(fnames_raw, list):
+            eff_names = [str(n).strip() for n in fnames_raw]
+
+    declared_tare = _extract_declared_tare_offsets(meta)
+    max_off = MAX_CALIBRATED_TARE_OFFSET_N
+    tol = CALIBRATED_TARE_CONSISTENCY_TOL_N
+    n_f = int(raw_arr.shape[1])
+
+    for fi in range(n_f):
+        r_f = raw_arr[:, fi, :]
+        c_f = cal_arr[:, fi, :]
+        fname = eff_names[fi] if fi < len(eff_names) else ""
+
+        decl_vec: Optional[Tuple[Optional[float], Optional[float], float]] = None
+        if declared_tare and fname:
+            if fname in declared_tare:
+                decl_vec = _parse_declared_finger_tare(declared_tare[fname])
+                if decl_vec is None:
+                    return raw_arr, False, ["calibrated_wrench_inconsistent"]
+            else:
+                # Non-empty tare_offset dict omits this finger -> SafeCalibrationManager leaves it untared
+                decl_vec = (0.0, 0.0, 0.0)
+
+        # Exact identity shortcut (uncalibrated reading or zero-tare pass-through)
+        if bool(np.allclose(c_f, r_f, atol=tol)):
+            if decl_vec is None:
+                continue
+            dx_ok = decl_vec[0] is None or abs(decl_vec[0]) <= tol
+            dy_ok = decl_vec[1] is None or abs(decl_vec[1]) <= tol
+            dz_ok = abs(decl_vec[2]) <= tol
+            if dx_ok and dy_ok and dz_ok:
+                continue
+
+        # Estimate or take declared constant offset (ox, oy, oz)
+        ox = decl_vec[0] if (decl_vec is not None and decl_vec[0] is not None) else float(np.median(r_f[:, 0] - c_f[:, 0]))
+        oy = decl_vec[1] if (decl_vec is not None and decl_vec[1] is not None) else float(np.median(r_f[:, 1] - c_f[:, 1]))
+
+        if decl_vec is not None:
+            oz = decl_vec[2]
+        else:
+            unclamped = c_f[:, 2] > 1e-3
+            if bool(np.any(unclamped)):
+                oz = float(np.median(r_f[unclamped, 2] - c_f[unclamped, 2]))
+            else:
+                # All calibrated Fz <= 0 (clamped at 0): require existence of a valid oz <= max_off
+                if bool(np.any(c_f[:, 2] < -tol)):
+                    return raw_arr, False, ["calibrated_wrench_inconsistent"]
+                oz = max(0.0, float(np.max(r_f[:, 2])))
+
+        if abs(ox) > max_off or abs(oy) > max_off or abs(oz) > max_off:
+            return raw_arr, False, ["calibrated_wrench_inconsistent"]
+
+        # Verify exact SoftwareTare.apply(..., auto_track=False) forward model on all frames
+        pred_x = r_f[:, 0] - ox
+        pred_y = r_f[:, 1] - oy
+        pred_z = np.maximum(0.0, r_f[:, 2] - oz)
+        if (
+            float(np.max(np.abs(c_f[:, 0] - pred_x))) > tol
+            or float(np.max(np.abs(c_f[:, 1] - pred_y))) > tol
+            or float(np.max(np.abs(c_f[:, 2] - pred_z))) > tol
+        ):
+            return raw_arr, False, ["calibrated_wrench_inconsistent"]
+
+    return cal_arr, True, []
 
 
 def _extract_pre_contact_frames(meta: Mapping[str, Any]) -> int:
@@ -1649,6 +1777,21 @@ def _check_channel_health(
         else None
     )
 
+    # For unbuffered recordings (pre_contact_frames == 0), detect any contiguous leading
+    # episode-level pre-contact frames where NO finger has genuine contact onset (>= 2 hot
+    # taxels >= 3 LSB). Leading zero-contact frames are safely treated as unloaded baseline
+    # without regressing genuine contact-onset episodes where one finger has broad 1-2 LSB
+    # distributed bread contact while peers have >= 2 hot taxels.
+    ep_leading_unloaded = 0
+    if pre_contact_frames == 0 and t_len >= 10 and taxels.ndim == 4 and taxels.shape[0] == t_len:
+        tax_z_all = np.nan_to_num(np.asarray(taxels[:, :, :, 2], dtype=np.float64), nan=0.0)
+        any_finger_onset = np.any(np.sum(tax_z_all >= 3.0, axis=2) >= 2, axis=1)
+        for is_onset in any_finger_onset:
+            if not bool(is_onset):
+                ep_leading_unloaded += 1
+            else:
+                break
+
     for fi in range(n_f):
         fname = finger_names[fi] if fi < len(finger_names) else f"Finger-{fi}"
         f_rep = (health_report.get("per_finger") or {}).get(fname, {})
@@ -1690,10 +1833,13 @@ def _check_channel_health(
                 elif not is_air_pinch and abs(tail_fz - pre_fz) > 0.40 and tail_fz > 0.35:
                     reasons.append(f"sensor_drift_post_contact_shift:{fname}")
             else:
-                # Unbuffered recording (pre_contact_frames == 0): frame 0 is already in contact
-                # (>= 0.35 N), so NEVER treat head_fz as an unloaded baseline.
-                # Evaluate unloaded baseline from explicit pre-contact metadata (if present)
-                # and/or post-release recovery frames (tail_fz).
+                # Unbuffered recording (pre_contact_frames == 0): frame 0 is normally already in
+                # contact (>= 0.35 N), so NEVER treat genuine contact-onset head_fz as an unloaded
+                # baseline. Evaluate unloaded baseline from:
+                #   1. Explicit pre_contact_baseline_fz_n metadata (if present),
+                #   2. Any leading pre-contact frames where NO finger has contact onset (>= 2 hot
+                #      taxels >= 3 LSB) OR where this finger has zero taxel activity (max_z <= 0),
+                #   3. Post-release recovery frames (tail_fz > 0.45 N).
                 meta_pre_elevated = False
                 if fname in pre_baseline_meta:
                     try:
@@ -1701,7 +1847,24 @@ def _check_channel_health(
                             meta_pre_elevated = True
                     except (TypeError, ValueError):
                         pass
-                if meta_pre_elevated or tail_fz > 0.45:
+
+                lead_unloaded_elevated = False
+                if ep_leading_unloaded > 0:
+                    if float(np.mean(fz_f[:ep_leading_unloaded])) > 0.45:
+                        lead_unloaded_elevated = True
+                if not lead_unloaded_elevated:
+                    # Per-finger leading frames with literally zero taxel signal (max_z <= 0)
+                    f_max_z = np.max(tax_f[:, :, 2], axis=1)
+                    n_zero_tax = 0
+                    for mz in f_max_z:
+                        if float(mz) <= 0.0:
+                            n_zero_tax += 1
+                        else:
+                            break
+                    if n_zero_tax > 0 and float(np.mean(fz_f[:n_zero_tax])) > 0.45:
+                        lead_unloaded_elevated = True
+
+                if meta_pre_elevated or lead_unloaded_elevated or tail_fz > 0.45:
                     reasons.append(f"sensor_drift_elevated_baseline:{fname}")
                 elif not is_air_pinch and (tail_fz - head_fz) > 0.40 and tail_fz > 0.35:
                     # Upward drift only: never misclassify unloading from contact-onset head_fz as drift
@@ -2618,9 +2781,16 @@ def _evaluate_single_episode_qc(
         reasons.extend(layout_errs)
 
         # 7. Standard 11-check episode QC (peak pressure, complete release, saturation, gaps, calibration, etc.)
-        # Use calibrated_wrench_n when present and valid shape (matching live worker QC) while keeping
-        # raw resultant_wrench for content hashing and hardware saturation rail checks.
-        eval_wrench, used_calibrated_wrench = _resolve_eval_wrench(ep.resultant_wrench, meta)
+        # Use calibrated_wrench_n ONLY when physically consistent with constant SoftwareTare offset
+        # (matching live worker QC) while keeping raw resultant_wrench for content hashing and
+        # hardware saturation rail checks. Spoofed/inconsistent calibrated_wrench_n falls back to raw
+        # and appends "calibrated_wrench_inconsistent".
+        eval_wrench, used_calibrated_wrench, cal_wrench_reasons = _resolve_eval_wrench(
+            ep.resultant_wrench,
+            meta,
+            finger_names=finger_names,
+        )
+        reasons.extend(cal_wrench_reasons)
         qc_wrench_arg = eval_wrench if used_calibrated_wrench else None
         cal_health = meta.get("calibration_and_sensor_health")
         cal_valid = bool(cal_health.get("calibration_valid", True)) if isinstance(cal_health, Mapping) else True
@@ -2651,6 +2821,7 @@ def _evaluate_single_episode_qc(
             )
         diag["episode_qc"] = qc_res.to_dict()
         diag["used_calibrated_wrench"] = bool(used_calibrated_wrench)
+        diag["calibrated_wrench_consistent"] = not bool(cal_wrench_reasons)
         diag["pre_contact_frames"] = _extract_pre_contact_frames(meta)
         for rc in qc_res.reason_codes:
             reasons.append(f"qc:{rc}")
