@@ -21,16 +21,31 @@
     },
     {
       "task_id": "T003",
-      "product": "brioche_bun",
-      "batch_id": "B20270101-__DEV__-BRI-FRESH",
+      "product": "soft_bun",
+      "batch_id": "B20270101-__DEV__-SBN-FRESH",
       "verified_condition": "verified_fresh",
       "storage_duration_hours": 0,
       "target": 30
     },
     {
       "task_id": "T004",
-      "product": "brioche_bun",
-      "batch_id": "B20270101-__DEV__-BRI-STALE",
+      "product": "soft_bun",
+      "batch_id": "B20270101-__DEV__-SBN-STALE",
+      "verified_condition": "verified_stale",
+      "target": 30
+    },
+    {
+      "task_id": "T005",
+      "product": "croissant",
+      "batch_id": "B20270101-__DEV__-CRS-FRESH",
+      "verified_condition": "verified_fresh",
+      "storage_duration_hours": 0,
+      "target": 30
+    },
+    {
+      "task_id": "T006",
+      "product": "croissant",
+      "batch_id": "B20270101-__DEV__-CRS-STALE",
       "verified_condition": "verified_stale",
       "target": 30
     }

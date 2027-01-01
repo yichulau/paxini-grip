@@ -1049,13 +1049,18 @@ def upgrade_legacy_record(
         label_source = "unlabelled" if is_unverified else "legacy_import"
 
     # 3-4. Strict validation of explicit orthogonal fields + deterministic routing of flat legacy fields
+    # Preserve verified product_identity & freshness metadata even on QC-degraded recordings
+    # (excluded_from_training=True keeps training_eligibility_by_task[*]["eligible"] == False!).
     product_identity: Optional[str] = None
     freshness: Optional[str] = None
     proofing_condition: Optional[str] = None
     texture_firmness: Optional[str] = None
     physical_properties = validate_physical_properties(m.get("physical_properties"))
 
-    if not is_unverified and label_source != "unlabelled":
+    has_verified_source = label_source != "unlabelled" and (
+        not is_unverified or (raw_src is not None and str(raw_src).strip() != "")
+    )
+    if has_verified_source:
         # (a) Explicit orthogonal fields MUST validate strictly against their own task vocabulary
         #     (NEVER silently copy a cross-task label into another field!).
         if not is_missing_label(m.get("product_identity")):
