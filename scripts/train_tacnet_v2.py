@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
 """Train and export `TacNetV2` (3-branch 85-taxel spatial + temporal + physics) to pure-NumPy `.npz`.
 
-Gen 5 recipe (runs on CUDA GPU or CPU):
-  - Multi-view physical training: combines native 4-finger recordings with real physically
-    cropped 2-finger views (top-2 opposing force tips + secondary 2-finger pair) strictly
-    grouped by `physical_specimen_id` (zero split leakage) so ONE model works cleanly on
-    both 4-finger factory gloves and 2-finger demo gloves.
-  - Mixup + tactile jitter/time-roll + CosineAnnealing + Stochastic Weight Averaging (SWA)
-    with exact post-SWA BatchNorm recalibration.
-  - Unseen-specimen OOD calibration: scales the Mahalanobis OOD radius using the measured
-    held-out unseen-to-train distance ratio (~1-3% false alarm rate on unseen real bread
-    instead of overfit training distances).
-  - Exact BatchNorm folding to pure NumPy (< 1e-5 logit parity) and atomic `.npz` + `_meta.json` save.
+Gen 8+ Showcase-Grade Multi-Task Ensemble Recipe (runs on CUDA GPU or CPU):
+  - Multi-view physical training: combines native 4-finger recordings with physically
+    cropped 2-finger views (top-2 opposing force tips + Index+Middle + secondary 2-finger
+    pair) strictly grouped by specimen so ONE checkpoint works on 4F, 2F, and Index+Middle.
+  - Multi-task supervision directly on the 6-class logits via `logsumexp`:
+    joint 6-class + 3-SKU + blind freshness + SKU-conditioned freshness.
+  - Physical domain randomization: per-sample channel gain jitter, baseline noise,
+    12% taxel spatial dropout, +-5 bin time shifts, spatial/temporal branch dropout,
+    Mixup, CosineAnnealing + SWA with exact post-SWA BatchNorm recalibration.
+  - Backwards-compatible multi-seed ensemble + temporal TTA (`m1__*`, `m2__*` optional keys;
+    member 0 stays in `REQUIRED_V2_WEIGHT_KEYS` for full backwards compatibility).
+  - Robust CV grouping: preserves normal 1-8 touch `physical_specimen_id` groups, and
+    chronologically chunks stuck batch-wide IDs (e.g. `...-L01-P0001` repeating >8x)
+    into contiguous 3-touch chunks so new-glove days split across train/val cleanly.
 """
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import zipfile
 
 import numpy as np
@@ -32,6 +35,7 @@ from paxini_grip.tacnet_v2 import (
     DEFAULT_BAKERY_JOINT_CLASSES,
     DEFAULT_BAKERY_QA_STATUS,
     DEFAULT_BAKERY_SPOKEN_TEMPLATES,
+    ENSEMBLE_MEMBER_WEIGHT_KEYS,
     TACNET_V2_ARCH,
     TACNET_V2_SCHEMA,
     TacNetV2,
@@ -41,6 +45,33 @@ from paxini_grip.tacnet_v2 import (
 )
 from paxini_grip.task_training import load_task_samples_from_dataset_dirs
 from paxini_grip.worker_compatibility import load_worker_compatibility_confirmation
+
+
+def _build_cv_groups(
+    raw_groups: Sequence[str],
+    timestamps: Sequence[str],
+    *,
+    max_per_specimen: int = 8,
+    chunk_size: int = 3,
+) -> np.ndarray:
+    """Build leakage-safe CV group IDs, guarding against stuck batch-wide specimen IDs (e.g. repeated P0001).
+
+    Normal loaves (<= max_per_specimen touches) keep their exact `physical_specimen_id` so every
+    touch of the same loaf stays in one fold. If a broken counter stamps the same ID > max_per_specimen
+    times across an entire batch, episodes are sorted chronologically and grouped into contiguous
+    `chunk_size`-touch chunks so adjacent touches remain together while spreading loaves across folds.
+    """
+    counts = Counter(raw_groups)
+    out = list(raw_groups)
+    by_gid: Dict[str, List[int]] = defaultdict(list)
+    for idx, gid in enumerate(raw_groups):
+        if counts[gid] > max_per_specimen:
+            by_gid[gid].append(idx)
+    for gid, idxs in by_gid.items():
+        idxs_sorted = sorted(idxs, key=lambda i: (timestamps[i], i))
+        for pos, idx in enumerate(idxs_sorted):
+            out[idx] = f"{gid}__chunk{pos // max(1, chunk_size):04d}"
+    return np.asarray(out)
 
 
 def _fit_temperature(logits: np.ndarray, y: np.ndarray) -> float:
@@ -102,6 +133,40 @@ def _fit_mahalanobis_ood(
     return centroids.astype(np.float32), inv_cov.astype(np.float32), max(thr, 3.0)
 
 
+def _multitask_loss(logits, y, cw, *, n_classes: int, label_smoothing: float = 0.06):
+    import torch
+    import torch.nn.functional as F
+
+    l_joint = F.cross_entropy(logits, y, weight=cw, label_smoothing=label_smoothing, reduction="none")
+    if n_classes != 6:
+        return l_joint
+
+    lg_sku = torch.stack(
+        [
+            torch.logsumexp(logits[:, 0:2], dim=1),
+            torch.logsumexp(logits[:, 2:4], dim=1),
+            torch.logsumexp(logits[:, 4:6], dim=1),
+        ],
+        dim=1,
+    )
+    lg_fr = torch.stack(
+        [
+            torch.logsumexp(logits[:, [0, 2, 4]], dim=1),
+            torch.logsumexp(logits[:, [1, 3, 5]], dim=1),
+        ],
+        dim=1,
+    )
+    sku_y = y // 2
+    fr_y = y % 2
+    b_idx = torch.arange(logits.shape[0], device=logits.device)
+    lg_cond_fr = torch.stack([logits[b_idx, 2 * sku_y], logits[b_idx, 2 * sku_y + 1]], dim=1)
+
+    l_sku = F.cross_entropy(lg_sku, sku_y, label_smoothing=0.04, reduction="none")
+    l_fr = F.cross_entropy(lg_fr, fr_y, label_smoothing=0.03, reduction="none")
+    l_cfr = F.cross_entropy(lg_cond_fr, fr_y, label_smoothing=0.03, reduction="none")
+    return l_joint + 0.35 * l_sku + 0.45 * l_fr + 0.40 * l_cfr
+
+
 def train_multiview_swa_tacnet_v2(
     Xp_4f: np.ndarray,
     Xs_4f: np.ndarray,
@@ -114,31 +179,37 @@ def train_multiview_swa_tacnet_v2(
     Xsp_2fb: np.ndarray,
     y_base: np.ndarray,
     *,
+    Xp_im: Optional[np.ndarray] = None,
+    Xs_im: Optional[np.ndarray] = None,
+    Xsp_im: Optional[np.ndarray] = None,
     n_classes: int,
-    epochs: int = 140,
-    swa_start: int = 110,
+    epochs: int = 115,
+    swa_start: int = 88,
     seed: int = 42,
     device_str: Optional[str] = None,
 ):
     import torch
-    import torch.nn.functional as F
 
     device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
     np.random.seed(seed)
 
     n_base = len(y_base)
-    Xp_tr = np.concatenate([Xp_4f, Xp_2f, Xp_2fb], axis=0)
-    Xs_tr = np.concatenate([Xs_4f, Xs_2f, Xs_2fb], axis=0)
-    Xsp_tr = np.concatenate([Xsp_4f, Xsp_2f, Xsp_2fb], axis=0)
-    y_tr = np.concatenate([y_base, y_base, y_base], axis=0)
-    view_w = np.concatenate(
-        [
-            np.full(n_base, 1.0, dtype=np.float32),
-            np.full(n_base, 0.85, dtype=np.float32),
-            np.full(n_base, 0.50, dtype=np.float32),
-        ]
-    )
+    xp_list = [Xp_4f, Xp_2f, Xp_2fb]
+    xs_list = [Xs_4f, Xs_2f, Xs_2fb]
+    xsp_list = [Xsp_4f, Xsp_2f, Xsp_2fb]
+    w_list = [1.0, 0.85, 0.45]
+    if Xp_im is not None and Xs_im is not None and Xsp_im is not None:
+        xp_list.append(Xp_im)
+        xs_list.append(Xs_im)
+        xsp_list.append(Xsp_im)
+        w_list.append(0.85)
+
+    Xp_tr = np.concatenate(xp_list, axis=0)
+    Xs_tr = np.concatenate(xs_list, axis=0)
+    Xsp_tr = np.concatenate(xsp_list, axis=0)
+    y_tr = np.concatenate([y_base for _ in xp_list], axis=0)
+    view_w = np.concatenate([np.full(n_base, w, dtype=np.float32) for w in w_list], axis=0)
 
     pm = Xp_tr.mean(axis=0).astype(np.float32)
     ps = np.maximum(Xp_tr.std(axis=0), 1e-6).astype(np.float32)
@@ -157,13 +228,13 @@ def train_multiview_swa_tacnet_v2(
     cw = torch.from_numpy(cnts.sum() / np.maximum(cnts * n_classes, 1.0)).to(device)
 
     model = build_torch_tacnet_v2(n_classes).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=2.0e-3, weight_decay=2.5e-2)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=1.8e-3, weight_decay=5.5e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=8e-5)
 
     swa_state = None
     swa_n = 0
     n_tot = len(y_tr)
-    bs = 96
+    bs = 192
 
     for ep in range(epochs):
         model.train()
@@ -174,22 +245,34 @@ def train_multiview_swa_tacnet_v2(
                 continue
             bxp, bxs, bxsp, by, bvw = xp[idx], xs[idx], xsp[idx], yt[idx], vw[idx]
             if ep < swa_start:
-                bxp = bxp + 0.04 * torch.randn_like(bxp)
-                bxs = bxs + 0.04 * torch.randn_like(bxs)
-                bxsp = bxsp + 0.04 * torch.randn_like(bxsp)
-                sh = int(np.random.randint(-3, 4))
+                # Physical domain randomization: channel gain + baseline jitter + taxel dropout + branch dropout
+                gain_p = 1.0 + 0.14 * torch.randn(bxp.shape[0], bxp.shape[1], device=device)
+                bxp = bxp * gain_p + 0.08 * torch.randn_like(bxp)
+                gain_s = 1.0 + 0.16 * torch.randn(bxs.shape[0], bxs.shape[1], 1, device=device)
+                bxs = bxs * gain_s + 0.07 * torch.randn_like(bxs)
+                gain_sp = 1.0 + 0.16 * torch.randn(bxsp.shape[0], bxsp.shape[1], 1, device=device)
+                bxsp = bxsp * gain_sp + 0.07 * torch.randn_like(bxsp)
+                tax_mask = (torch.rand(bxsp.shape[0], 1, bxsp.shape[2], device=device) > 0.12).float()
+                bxsp = bxsp * tax_mask
+                sh = int(np.random.randint(-5, 6))
                 if sh != 0:
                     bxs = torch.roll(bxs, shifts=sh, dims=2)
-                if np.random.rand() < 0.35:
-                    lam = float(np.random.beta(0.3, 0.3))
+                r_br = np.random.rand()
+                if r_br < 0.12:
+                    bxsp = torch.zeros_like(bxsp)
+                elif r_br < 0.22:
+                    bxs = torch.zeros_like(bxs)
+
+                if np.random.rand() < 0.45:
+                    lam = float(np.random.beta(0.4, 0.4))
                     p2 = torch.randperm(len(idx), device=device)
                     bxp = lam * bxp + (1.0 - lam) * bxp[p2]
                     bxs = lam * bxs + (1.0 - lam) * bxs[p2]
                     bxsp = lam * bxsp + (1.0 - lam) * bxsp[p2]
                     opt.zero_grad()
                     lg, _ = model(bxp, bxs, bxsp)
-                    l1 = F.cross_entropy(lg, by, weight=cw, label_smoothing=0.04, reduction="none")
-                    l2 = F.cross_entropy(lg, by[p2], weight=cw, label_smoothing=0.04, reduction="none")
+                    l1 = _multitask_loss(lg, by, cw, n_classes=n_classes, label_smoothing=0.06)
+                    l2 = _multitask_loss(lg, by[p2], cw, n_classes=n_classes, label_smoothing=0.06)
                     loss = ((lam * l1 + (1.0 - lam) * l2) * (lam * bvw + (1.0 - lam) * bvw[p2])).mean()
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -197,7 +280,7 @@ def train_multiview_swa_tacnet_v2(
                     continue
             opt.zero_grad()
             lg, _ = model(bxp, bxs, bxsp)
-            loss_vec = F.cross_entropy(lg, by, weight=cw, label_smoothing=0.04, reduction="none")
+            loss_vec = _multitask_loss(lg, by, cw, n_classes=n_classes, label_smoothing=0.06)
             loss = (loss_vec * bvw).mean()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -232,20 +315,56 @@ def train_multiview_swa_tacnet_v2(
     return model, (pm, ps, sm, ss, spm, sps)
 
 
-def _eval_arrays(model, stats, Xp_v: np.ndarray, Xs_v: np.ndarray, Xsp_v: np.ndarray, device):
+def _eval_arrays(
+    model,
+    stats,
+    Xp_v: np.ndarray,
+    Xs_v: np.ndarray,
+    Xsp_v: np.ndarray,
+    device,
+    *,
+    tta_shifts: Sequence[int] = (0,),
+):
     import torch
 
     pm, ps, sm, ss, spm, sps = stats
     xp = torch.from_numpy(np.clip((Xp_v - pm) / ps, -8.0, 8.0).astype(np.float32)).to(device)
-    xs = torch.from_numpy(np.clip((Xs_v - sm[None, :, None]) / ss[None, :, None], -8.0, 8.0).astype(np.float32)).to(device)
+    xs_base = torch.from_numpy(np.clip((Xs_v - sm[None, :, None]) / ss[None, :, None], -8.0, 8.0).astype(np.float32)).to(device)
     xsp = torch.from_numpy(np.clip((Xsp_v - spm[None, :, None]) / sps[None, :, None], -8.0, 8.0).astype(np.float32)).to(device)
+    shifts = tuple(int(s) for s in tta_shifts) if tta_shifts else (0,)
     with torch.no_grad():
-        lg, z = model(xp, xs, xsp)
-    return lg.cpu().numpy(), z.cpu().numpy()
+        lg_acc = None
+        z_acc = None
+        for sh in shifts:
+            xs = torch.roll(xs_base, shifts=sh, dims=2) if sh != 0 else xs_base
+            lg_i, z_i = model(xp, xs, xsp)
+            lg_acc = lg_i.double() if lg_acc is None else (lg_acc + lg_i.double())
+            z_acc = z_i.double() if z_acc is None else (z_acc + z_i.double())
+        inv_s = 1.0 / float(len(shifts))
+        return (lg_acc * inv_s).float().cpu().numpy(), (z_acc * inv_s).float().cpu().numpy()
+
+
+def _eval_ensemble(
+    members: Sequence[Tuple[object, tuple]],
+    Xp_v: np.ndarray,
+    Xs_v: np.ndarray,
+    Xsp_v: np.ndarray,
+    device,
+    *,
+    tta_shifts: Sequence[int] = (0,),
+) -> Tuple[np.ndarray, np.ndarray]:
+    lg_sum = None
+    z_sum = None
+    for m, st in members:
+        lg_m, z_m = _eval_arrays(m, st, Xp_v, Xs_v, Xsp_v, device, tta_shifts=tta_shifts)
+        lg_sum = lg_m.astype(np.float64) if lg_sum is None else (lg_sum + lg_m.astype(np.float64))
+        z_sum = z_m.astype(np.float64) if z_sum is None else (z_sum + z_m.astype(np.float64))
+    inv_m = 1.0 / float(max(1, len(members)))
+    return (lg_sum * inv_m).astype(np.float32), (z_sum * inv_m).astype(np.float32)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train & export Gen 5 Multi-View SWA TacNetV2 to pure-NumPy .npz")
+    parser = argparse.ArgumentParser(description="Train & export Multi-Task Multi-View Ensemble TacNetV2 to pure-NumPy .npz")
     parser.add_argument("--hf-dataset", default="YiChuLau/paxini-paper-bag-tactile-91hz")
     parser.add_argument(
         "--hf-revision",
@@ -264,9 +383,11 @@ def main() -> int:
         help="Optional JSON path to write per-day CV metrics, parity diff, and gate summary.",
     )
     parser.add_argument("--out", type=Path, default=Path("models/bakery_tacnet_v2.npz"))
-    parser.add_argument("--epochs", type=int, default=140)
-    parser.add_argument("--swa-start", type=int, default=110)
-    parser.add_argument("--generation", type=int, default=5)
+    parser.add_argument("--epochs", type=int, default=115)
+    parser.add_argument("--swa-start", type=int, default=88)
+    parser.add_argument("--ensemble-size", type=int, default=3)
+    parser.add_argument("--tta-shifts", default="-2,0,2")
+    parser.add_argument("--generation", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--worker-compatibility-confirmation",
@@ -280,6 +401,9 @@ def main() -> int:
     from huggingface_hub import snapshot_download
     from sklearn.metrics import accuracy_score, f1_score
     from sklearn.model_selection import StratifiedGroupKFold
+
+    tta_shifts = tuple(int(x.strip()) for x in str(args.tta_shifts).split(",") if x.strip()) or (0,)
+    ens_size = max(1, int(args.ensemble_size))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     t0 = time.time()
@@ -363,7 +487,8 @@ def main() -> int:
         Xp_4f, Xs_4f, Xsp_4f = [], [], []
         Xp_2f, Xs_2f, Xsp_2f = [], [], []
         Xp_2fb, Xs_2fb, Xsp_2fb = [], [], []
-        y_list, g_list, date_list = [], [], []
+        Xp_im, Xs_im, Xsp_im = [], [], []
+        y_list, g_list, ts_list, date_list = [], [], [], []
         for s in samples:
             r = s.record
             em = r.get("training_eligibility_by_task") or {}
@@ -397,56 +522,83 @@ def main() -> int:
             if tax.shape[1] >= 3:
                 order = np.argsort(f_peaks)
                 alt2 = sorted([int(order[-1]), int(order[-3])]) if f_peaks[order[-3]] > 0.1 * f_peaks[order[-1]] else [0, 1]
+                im_idx = [1, 2]
             else:
                 alt2 = [0, 1]
+                im_idx = [0, 1]
+
             ep2b = extract_episode_tensors(ts, tax[:, alt2], wr[:, alt2], met[:, alt2] if met is not None and met.ndim == 3 else None)
             Xp_2fb.append(np.concatenate([ep2b.x_phys, ep2b.x_extra_phys], axis=0))
             Xs_2fb.append(ep2b.x_seq)
             Xsp_2fb.append(ep2b.x_spatial)
 
+            ep_im = extract_episode_tensors(ts, tax[:, im_idx], wr[:, im_idx], met[:, im_idx] if met is not None and met.ndim == 3 else None)
+            Xp_im.append(np.concatenate([ep_im.x_phys, ep_im.x_extra_phys], axis=0))
+            Xs_im.append(ep_im.x_seq)
+            Xsp_im.append(ep_im.x_spatial)
+
             y_list.append(classes.index(key))
             g_list.append(str(r.get("physical_specimen_id") or sha))
             rec_ts = str(r.get("recorded_at_utc") or r.get("timestamp_utc") or "")
+            ts_list.append(rec_ts)
             date_list.append(rec_ts[:10] if len(rec_ts) >= 10 else "unknown")
 
-    Xp_4f_a = np.nan_to_num(np.stack(Xp_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xs_4f_a = np.nan_to_num(np.stack(Xs_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xsp_4f_a = np.nan_to_num(np.stack(Xsp_4f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xp_2f_a = np.nan_to_num(np.stack(Xp_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xs_2f_a = np.nan_to_num(np.stack(Xs_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xsp_2f_a = np.nan_to_num(np.stack(Xsp_2f), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xp_2fb_a = np.nan_to_num(np.stack(Xp_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xs_2fb_a = np.nan_to_num(np.stack(Xs_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    Xsp_2fb_a = np.nan_to_num(np.stack(Xsp_2fb), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    def _clean(arr_list):
+        return np.nan_to_num(np.stack(arr_list), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+    Xp_4f_a, Xs_4f_a, Xsp_4f_a = _clean(Xp_4f), _clean(Xs_4f), _clean(Xsp_4f)
+    Xp_2f_a, Xs_2f_a, Xsp_2f_a = _clean(Xp_2f), _clean(Xs_2f), _clean(Xsp_2f)
+    Xp_2fb_a, Xs_2fb_a, Xsp_2fb_a = _clean(Xp_2fb), _clean(Xs_2fb), _clean(Xsp_2fb)
+    Xp_im_a, Xs_im_a, Xsp_im_a = _clean(Xp_im), _clean(Xs_im), _clean(Xsp_im)
     y = np.asarray(y_list, dtype=np.int64)
-    groups = np.asarray(g_list)
-    print(f"Dataset ready: {len(y)} eps ({len(set(g_list))} unique specimens) | counts={dict(Counter(y_list))}")
+    groups = _build_cv_groups(g_list, ts_list)
+    print(
+        f"Dataset ready: {len(y)} eps ({len(set(g_list))} raw specimens -> {len(set(groups.tolist()))} CV groups) | "
+        f"ensemble={ens_size} tta={tta_shifts} | counts={dict(Counter(y_list))}"
+    )
 
     cv = StratifiedGroupKFold(n_splits=5)
     oof_lg_4f = np.zeros((len(y), len(classes)), dtype=np.float32)
     oof_lg_2f = np.zeros((len(y), len(classes)), dtype=np.float32)
+    oof_lg_im = np.zeros((len(y), len(classes)), dtype=np.float32)
     ood_ratios: List[float] = []
     for fold, (tr, va) in enumerate(cv.split(Xp_4f_a, y, groups)):
-        mf, st = train_multiview_swa_tacnet_v2(
-            Xp_4f_a[tr], Xs_4f_a[tr], Xsp_4f_a[tr],
-            Xp_2f_a[tr], Xs_2f_a[tr], Xsp_2f_a[tr],
-            Xp_2fb_a[tr], Xs_2fb_a[tr], Xsp_2fb_a[tr],
-            y[tr], n_classes=len(classes), epochs=args.epochs, swa_start=args.swa_start, seed=args.seed + fold,
-        )
-        lg4, z4 = _eval_arrays(mf, st, Xp_4f_a[va], Xs_4f_a[va], Xsp_4f_a[va], device)
-        lg2, z2 = _eval_arrays(mf, st, Xp_2f_a[va], Xs_2f_a[va], Xsp_2f_a[va], device)
+        tf = time.time()
+        fold_members = []
+        for si in range(ens_size):
+            mf, st = train_multiview_swa_tacnet_v2(
+                Xp_4f_a[tr], Xs_4f_a[tr], Xsp_4f_a[tr],
+                Xp_2f_a[tr], Xs_2f_a[tr], Xsp_2f_a[tr],
+                Xp_2fb_a[tr], Xs_2fb_a[tr], Xsp_2fb_a[tr],
+                y[tr],
+                Xp_im=Xp_im_a[tr], Xs_im=Xs_im_a[tr], Xsp_im=Xsp_im_a[tr],
+                n_classes=len(classes),
+                epochs=args.epochs,
+                swa_start=args.swa_start,
+                seed=args.seed + fold * 10 + si,
+            )
+            fold_members.append((mf, st))
+
+        lg4, z4 = _eval_ensemble(fold_members, Xp_4f_a[va], Xs_4f_a[va], Xsp_4f_a[va], device, tta_shifts=tta_shifts)
+        lg2, z2 = _eval_ensemble(fold_members, Xp_2f_a[va], Xs_2f_a[va], Xsp_2f_a[va], device, tta_shifts=tta_shifts)
+        lgim, _ = _eval_ensemble(fold_members, Xp_im_a[va], Xs_im_a[va], Xsp_im_a[va], device, tta_shifts=tta_shifts)
         oof_lg_4f[va] = lg4
         oof_lg_2f[va] = lg2
+        oof_lg_im[va] = lgim
         if fold == 0:
-            _, ztr4 = _eval_arrays(mf, st, Xp_4f_a[tr], Xs_4f_a[tr], Xsp_4f_a[tr], device)
-            _, ztr2 = _eval_arrays(mf, st, Xp_2f_a[tr], Xs_2f_a[tr], Xsp_2f_a[tr], device)
+            _, ztr4 = _eval_ensemble(fold_members, Xp_4f_a[tr], Xs_4f_a[tr], Xsp_4f_a[tr], device, tta_shifts=tta_shifts)
+            _, ztr2 = _eval_ensemble(fold_members, Xp_2f_a[tr], Xs_2f_a[tr], Xsp_2f_a[tr], device, tta_shifts=tta_shifts)
             c0, ic0, tr_p98 = _fit_mahalanobis_ood(
                 np.concatenate([ztr4, ztr2], axis=0), np.concatenate([y[tr], y[tr]], axis=0), len(classes), percentile=98.0
             )
             va_d = _maha_distances(np.concatenate([z4, z2], axis=0), c0, ic0)
             ood_ratios.append(float(np.percentile(va_d, 98.0)) / max(tr_p98, 1e-6))
+        print(f"Fold {fold + 1}/5 complete in {time.time() - tf:.1f}s")
 
-    temp = _fit_temperature(np.concatenate([oof_lg_4f, oof_lg_2f], axis=0), np.concatenate([y, y], axis=0))
+    temp = _fit_temperature(
+        np.concatenate([oof_lg_4f, oof_lg_2f, oof_lg_im], axis=0),
+        np.concatenate([y, y, y], axis=0),
+    )
     ood_ratio = max(ood_ratios[0], 1.0) if ood_ratios else 2.5
 
     def _metrics(logits: np.ndarray) -> Dict[str, object]:
@@ -473,47 +625,77 @@ def main() -> int:
 
     m4 = _metrics(oof_lg_4f)
     m2 = _metrics(oof_lg_2f)
+    mim = _metrics(oof_lg_im)
     print(f"5-Fold CV 4F: {m4}")
     print(f"5-Fold CV 2F: {m2}")
+    print(f"5-Fold CV IM: {mim}")
 
-    final_m, final_st = train_multiview_swa_tacnet_v2(
-        Xp_4f_a, Xs_4f_a, Xsp_4f_a,
-        Xp_2f_a, Xs_2f_a, Xsp_2f_a,
-        Xp_2fb_a, Xs_2fb_a, Xsp_2fb_a,
-        y, n_classes=len(classes), epochs=args.epochs, swa_start=args.swa_start, seed=args.seed,
-    )
-    lg_a4, z_a4 = _eval_arrays(final_m, final_st, Xp_4f_a, Xs_4f_a, Xsp_4f_a, device)
-    lg_a2, z_a2 = _eval_arrays(final_m, final_st, Xp_2f_a, Xs_2f_a, Xsp_2f_a, device)
+    final_members = []
+    for si in range(ens_size):
+        fm, fst = train_multiview_swa_tacnet_v2(
+            Xp_4f_a, Xs_4f_a, Xsp_4f_a,
+            Xp_2f_a, Xs_2f_a, Xsp_2f_a,
+            Xp_2fb_a, Xs_2fb_a, Xsp_2fb_a,
+            y,
+            Xp_im=Xp_im_a, Xs_im=Xs_im_a, Xsp_im=Xsp_im_a,
+            n_classes=len(classes),
+            epochs=args.epochs,
+            swa_start=args.swa_start,
+            seed=args.seed + 100 + si,
+        )
+        final_members.append((fm, fst))
+
+    lg_a4, z_a4 = _eval_ensemble(final_members, Xp_4f_a, Xs_4f_a, Xsp_4f_a, device, tta_shifts=tta_shifts)
+    lg_a2, z_a2 = _eval_ensemble(final_members, Xp_2f_a, Xs_2f_a, Xsp_2f_a, device, tta_shifts=tta_shifts)
     centroids, inv_cov, tr_p98 = _fit_mahalanobis_ood(
         np.concatenate([z_a4, z_a2], axis=0), np.concatenate([y, y], axis=0), len(classes), percentile=98.0
     )
     ood_thr = float(tr_p98 * ood_ratio)
-    pm, ps, sm, ss, spm, sps = final_st
+
+    fm0, (pm0, ps0, sm0, ss0, spm0, sps0) = final_members[0]
     weights = export_torch_tacnet_v2_weights(
-        final_m,
-        phys_mean=pm, phys_std=ps,
-        seq_mean=sm, seq_std=ss,
-        sp_mean=spm, sp_std=sps,
+        fm0,
+        phys_mean=pm0, phys_std=ps0,
+        seq_mean=sm0, seq_std=ss0,
+        sp_mean=spm0, sp_std=sps0,
         temperature=temp,
         class_centroids=centroids,
         ood_inv_cov=inv_cov,
         ood_threshold=ood_thr,
     )
+    for midx, (fm_k, (pmk, psk, smk, ssk, spmk, spsk)) in enumerate(final_members[1:], start=1):
+        wk = export_torch_tacnet_v2_weights(
+            fm_k,
+            phys_mean=pmk, phys_std=psk,
+            seq_mean=smk, seq_std=ssk,
+            sp_mean=spmk, sp_std=spsk,
+            temperature=temp,
+            class_centroids=centroids,
+            ood_inv_cov=inv_cov,
+            ood_threshold=ood_thr,
+        )
+        for k in ENSEMBLE_MEMBER_WEIGHT_KEYS:
+            weights[f"m{midx}__{k}"] = wk[k]
+
     meta = {
         "schema": TACNET_V2_SCHEMA,
         "architecture": TACNET_V2_ARCH,
         "model_generation": int(args.generation),
+        "ensemble_size": ens_size,
+        "tta_shifts": list(tta_shifts),
         "class_names": classes,
         "display_names": dict(DEFAULT_BAKERY_DISPLAY_NAMES),
         "qa_status_map": dict(DEFAULT_BAKERY_QA_STATUS),
         "spoken_templates": dict(DEFAULT_BAKERY_SPOKEN_TEMPLATES),
         "total_episodes": int(len(y)),
         "unique_specimens": int(len(set(g_list))),
+        "cv_groups": int(len(set(groups.tolist()))),
         "holdout_accuracy": m4["joint_6class_acc"],
-        "training_recipe": "multiview_4f_2f_mixup_swa_unseen_ood_cal",
+        "training_recipe": "multiview_4f_2f_im_multitask_domrand_ens_swa_tta",
         "metrics": {
             **m4,
             "unseen_2f_metrics": m2,
+            "unseen_im_metrics": mim,
             "temperature": round(temp, 4),
             "ood_threshold": round(ood_thr, 4),
             "ood_unseen_to_train_ratio": round(ood_ratio, 4),
@@ -550,8 +732,12 @@ def main() -> int:
             "excluded_dates": sorted(excluded_dates),
             "total_episodes": int(len(y)),
             "unique_specimens": int(len(set(g_list))),
+            "cv_groups": int(len(set(groups.tolist()))),
+            "ensemble_size": ens_size,
+            "tta_shifts": list(tta_shifts),
             "metrics_4f": m4,
             "metrics_2f": m2,
+            "metrics_im": mim,
             "per_day_cv": per_day,
             "parity_max_diff_4f": round(float(diff4), 8),
             "parity_max_diff_2f": round(float(diff2), 8),
