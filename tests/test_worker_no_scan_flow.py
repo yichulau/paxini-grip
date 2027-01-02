@@ -334,16 +334,18 @@ def test_windows_installer_provisions_and_upgrades_schedule_without_clobbering_p
     worker_home = tmp_path / "worker_home"
     monkeypatch.setenv("COMPUTERNAME", "STATION-01")
 
-    # 1. Fresh install provisions approved 18-task 900-bread schedule (T201..T218) with zero fabricated age
+    # 1. Fresh install provisions approved 36-task 1800-bread Pinch+Brush schedule (T301..T336)
     launcher._ensure_worker_dirs(worker_home)
     launcher._seed_bundled_config(app_root, worker_home)
     dst_tasks = worker_home / "config" / "batch_tasks.json"
     assert dst_tasks.is_file()
     sched = load_task_schedule(dst_tasks)
-    assert len(sched.tasks) == 18
-    assert sum(task.target_specimens for task in sched.tasks) == 900
-    assert sched.tasks[0].task_id == "T201"
-    assert sched.tasks[0].batch_id == "B20270102-CROISSANT-FRESH-1"
+    assert len(sched.tasks) == 36
+    assert sum(task.target_specimens for task in sched.tasks) == 1800
+    assert sched.tasks[0].task_id == "T301"
+    assert sched.tasks[0].batch_id == "B20270102-CROISSANT-FRESH-PINCH-1"
+    assert "CUBIT" in sched.tasks[0].notes
+    assert any("-BRUSH-" in task.batch_id and "USAP" in task.notes for task in sched.tasks)
     assert all(task.storage_duration_hours is None for task in sched.tasks)
     assert all("__DEV__" not in task.batch_id for task in sched.tasks)
 
@@ -360,16 +362,34 @@ def test_windows_installer_provisions_and_upgrades_schedule_without_clobbering_p
     assert json.loads(dst_tasks.read_text(encoding="utf-8"))["tasks"][0]["notes"] == "keep_me_on_upgrade"
     assert json.loads(progress_file.read_text(encoding="utf-8"))["accepted"] == 7
 
-    # 2b. Older schedule_version (2026-12-29 v0) auto-upgrades to 900-bread schedule while preserving progress!
+    # 2b. Older schedule_version (v0 or v2) auto-upgrades to 1800-bread Pinch+Brush schedule while preserving progress!
     dst_tasks.write_text(
-        json.dumps({"site_id": "bakery_line_a", "date": "2026-12-29", "tasks": [{"task_id": "T101", "batch_id": "B20261229-WHITE-STALE-1", "product_identity": "white_sandwich_bread", "verified_condition": "verified_stale", "target_specimens": 50}]}),
+        json.dumps({"schedule_version": 2, "site_id": "bakery_line_a", "date": "2027-01-02", "tasks": [{"task_id": "T201", "batch_id": "B20270102-CROISSANT-FRESH-1", "product_identity": "croissant", "verified_condition": "verified_fresh", "target_specimens": 50}]}),
         encoding="utf-8",
     )
     launcher._seed_bundled_config(app_root, worker_home)
     upgraded = load_task_schedule(dst_tasks)
-    assert len(upgraded.tasks) == 18
-    assert sum(task.target_specimens for task in upgraded.tasks) == 900
+    assert len(upgraded.tasks) == 36
+    assert sum(task.target_specimens for task in upgraded.tasks) == 1800
     assert json.loads(progress_file.read_text(encoding="utf-8"))["accepted"] == 7
+
+    # 2c. Worker HUD surfaces active Pinch / Brush task notes in banner + status card
+    from paxini_grip.rerun_ui import WorkerHudSnapshot, format_worker_status_markdown, worker_banner_text
+
+    brush_hud = WorkerHudSnapshot(
+        lang="id",
+        instruction_key="connect_glove",
+        batch_id="B20270102-CROISSANT-FRESH-BRUSH-1",
+        product_name="Croissant",
+        verified_condition="verified_fresh",
+        task_id="T307",
+        task_done=3,
+        task_target=50,
+        task_notes="USAP / SAPU permukaan roti (geser 2-4 jari di kulit roti & lepas)",
+    )
+    _, sub_parts = worker_banner_text(brush_hud)
+    assert any("USAP / SAPU" in p for p in sub_parts)
+    assert "USAP / SAPU" in format_worker_status_markdown(brush_hud)
 
     # 3. Existing install with empty/corrupt schedule -> restored cleanly WITHOUT touching progress!
     dst_tasks.write_text(json.dumps({"tasks": []}), encoding="utf-8")

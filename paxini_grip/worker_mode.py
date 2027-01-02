@@ -3511,6 +3511,7 @@ class WorkerModeController:
             task_id=prog.task_id,
             task_done=prog.accepted,
             task_target=prog.target,
+            task_notes=(self.session.active_task.notes if self.session.active_task is not None else ""),
             next_specimen_id=hud_next_spec,
             piece_id=hier_summary.get("physical_piece_id"),
             age_hours=hier_summary.get("age_hours") if hier_summary.get("physical_piece_id") else None,

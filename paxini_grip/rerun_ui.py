@@ -2202,6 +2202,7 @@ class WorkerHudSnapshot:
     task_id: str = ""
     task_done: int = 0
     task_target: int = 0
+    task_notes: str = ""
     next_specimen_id: Optional[str] = None
     piece_id: Optional[str] = None
     age_hours: Optional[float] = None
@@ -2372,6 +2373,8 @@ def format_worker_status_markdown(s: WorkerHudSnapshot) -> str:
         ("📋", t("hud_task", lang), task),
         ("🔢", t("hud_specimen", lang), f"`{s.next_specimen_id}`" if s.next_specimen_id else none),
     ]
+    if s.task_notes:
+        rows.insert(7, ("✋", t("hud_instruction", lang), s.task_notes))
     if s.piece_id and s.touch_index is not None and s.touches_per_piece > 0:
         if s.age_hours is None:
             piece_val = (
@@ -2657,6 +2660,8 @@ def worker_banner_text(s: WorkerHudSnapshot) -> Tuple[str, List[str]]:
         return t("choose_language", s.lang), [" · ".join(others), t("choose_language_hint", s.lang)]
     headline = t(s.instruction_key, s.lang, **s.instruction_kwargs)
     sub_parts = []
+    if s.task_notes:
+        sub_parts.append(s.task_notes)
     if s.feedback_key:
         sub_parts.append(t(s.feedback_key, s.lang, **s.feedback_kwargs))
     if s.guidance_key:
