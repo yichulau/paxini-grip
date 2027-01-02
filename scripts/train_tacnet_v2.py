@@ -47,6 +47,46 @@ from paxini_grip.task_training import load_task_samples_from_dataset_dirs
 from paxini_grip.worker_compatibility import load_worker_compatibility_confirmation
 
 
+SAFE_REVIEW_QC_CODES = frozenset(
+    {
+        "degraded_finger_layout:degraded_3_finger",
+        "drift_minor",
+        "incomplete_release",
+    }
+)
+
+
+def _is_clean_review_recoverable(record: Dict[str, object]) -> bool:
+    """Return True iff a REVIEW episode is clean physical labeled bread blocked only by safe soft flags.
+
+    Supports both raw manifest records (flat `data_quality_status` string + `qc_reason_codes`) and
+    canonical upgraded records (nested `data_quality_status={'status': 'REVIEW', 'reason_codes': [...]}`
+    + `label_source`). Never recovers REJECTED, non-physical, unlabelled, or hard-fault episodes.
+    """
+    dq = record.get("data_quality_status")
+    if isinstance(dq, dict):
+        status = str(dq.get("status") or "").upper()
+        codes = dq.get("reason_codes")
+    else:
+        status = str(dq or "").upper()
+        codes = record.get("qc_reason_codes")
+    if status != "REVIEW":
+        return False
+    if str(record.get("source_provenance") or "") != "original_physical":
+        return False
+    lbl_src = str(
+        record.get("label_source")
+        or record.get("label_provenance")
+        or record.get("ground_truth_source")
+        or ""
+    )
+    if lbl_src != "preassigned_task_schedule":
+        return False
+    if not isinstance(codes, list) or not codes:
+        return False
+    return all(str(c) in SAFE_REVIEW_QC_CODES for c in codes)
+
+
 def _select_minimal_covering_zips(shift_zips: Sequence[Path]) -> List[Path]:
     """Losslessly skip cumulative backup zips whose episodes are 100% subsets of larger zips.
 
@@ -222,6 +262,10 @@ def train_multiview_swa_tacnet_v2(
     Xp_im: Optional[np.ndarray] = None,
     Xs_im: Optional[np.ndarray] = None,
     Xsp_im: Optional[np.ndarray] = None,
+    Xp_3f: Optional[np.ndarray] = None,
+    Xs_3f: Optional[np.ndarray] = None,
+    Xsp_3f: Optional[np.ndarray] = None,
+    sample_weights: Optional[np.ndarray] = None,
     n_classes: int,
     epochs: int = 100,
     swa_start: int = 76,
@@ -235,6 +279,11 @@ def train_multiview_swa_tacnet_v2(
     np.random.seed(seed)
 
     n_base = len(y_base)
+    base_sw = (
+        np.ones(n_base, dtype=np.float32)
+        if sample_weights is None
+        else np.asarray(sample_weights, dtype=np.float32).reshape(n_base)
+    )
     xp_list = [Xp_4f, Xp_2f, Xp_2fb]
     xs_list = [Xs_4f, Xs_2f, Xs_2fb]
     xsp_list = [Xsp_4f, Xsp_2f, Xsp_2fb]
@@ -244,12 +293,17 @@ def train_multiview_swa_tacnet_v2(
         xs_list.append(Xs_im)
         xsp_list.append(Xsp_im)
         w_list.append(0.85)
+    if Xp_3f is not None and Xs_3f is not None and Xsp_3f is not None:
+        xp_list.append(Xp_3f)
+        xs_list.append(Xs_3f)
+        xsp_list.append(Xsp_3f)
+        w_list.append(0.90)
 
     Xp_tr = np.concatenate(xp_list, axis=0)
     Xs_tr = np.concatenate(xs_list, axis=0)
     Xsp_tr = np.concatenate(xsp_list, axis=0)
     y_tr = np.concatenate([y_base for _ in xp_list], axis=0)
-    view_w = np.concatenate([np.full(n_base, w, dtype=np.float32) for w in w_list], axis=0)
+    view_w = np.concatenate([base_sw * float(w) for w in w_list], axis=0)
 
     pm = Xp_tr.mean(axis=0).astype(np.float32)
     ps = np.maximum(Xp_tr.std(axis=0), 1e-6).astype(np.float32)
@@ -427,7 +481,19 @@ def main() -> int:
     parser.add_argument("--swa-start", type=int, default=76)
     parser.add_argument("--ensemble-size", type=int, default=3)
     parser.add_argument("--tta-shifts", default="-2,0,2")
-    parser.add_argument("--generation", type=int, default=8)
+    parser.add_argument(
+        "--include-clean-review",
+        action="store_true",
+        default=True,
+        help="Include clean physical REVIEW episodes flagged only by safe soft codes (degraded_3_finger, drift_minor, incomplete_release).",
+    )
+    parser.add_argument(
+        "--gold-only",
+        action="store_true",
+        default=False,
+        help="Disable clean REVIEW recovery and train strictly on GOLD-eligible episodes.",
+    )
+    parser.add_argument("--generation", type=int, default=9)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--worker-compatibility-confirmation",
@@ -498,12 +564,16 @@ def main() -> int:
             key=lambda d: (d / "manifest.json").stat().st_size if (d / "manifest.json").exists() else 0,
             reverse=True,
         )
+        use_clean_review = bool(args.include_clean_review) and not bool(args.gold_only)
         needed = set()
         for s in samples:
             r = s.record
             em = r.get("training_eligibility_by_task") or {}
-            if em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible"):
-                key = f"{r.get('product_identity')}|{r.get('freshness')}"
+            is_gold = bool(em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible"))
+            is_clean_rev = (not is_gold) and use_clean_review and _is_clean_review_recoverable(r)
+            if is_gold or is_clean_rev:
+                fr_lbl = r.get("freshness") or r.get("verified_condition")
+                key = f"{r.get('product_identity')}|{fr_lbl}"
                 if key in classes:
                     sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
                     if sha:
@@ -527,16 +597,21 @@ def main() -> int:
                         sha_to_npz[sha] = d / rel
 
         Xp_4f, Xs_4f, Xsp_4f = [], [], []
+        Xp_3f, Xs_3f, Xsp_3f = [], [], []
         Xp_2f, Xs_2f, Xsp_2f = [], [], []
         Xp_2fb, Xs_2fb, Xsp_2fb = [], [], []
         Xp_im, Xs_im, Xsp_im = [], [], []
         y_list, g_list, ts_list, date_list = [], [], [], []
+        is_gold_list, sw_list = [], []
         for s in samples:
             r = s.record
             em = r.get("training_eligibility_by_task") or {}
-            if not (em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible")):
+            is_gold = bool(em.get("product_identity", {}).get("eligible") and em.get("freshness", {}).get("eligible"))
+            is_clean_rev = (not is_gold) and use_clean_review and _is_clean_review_recoverable(r)
+            if not (is_gold or is_clean_rev):
                 continue
-            key = f"{r.get('product_identity')}|{r.get('freshness')}"
+            fr_lbl = r.get("freshness") or r.get("verified_condition")
+            key = f"{r.get('product_identity')}|{fr_lbl}"
             sha = str(r.get("raw_tactile_sha256") or "").strip().lower()
             npz_p = sha_to_npz.get(sha)
             if key not in classes or npz_p is None:
@@ -550,11 +625,24 @@ def main() -> int:
                 continue
 
             sp4, ex4 = extract_spatial_from_taxels(tax, wr)
-            Xp_4f.append(np.concatenate([np.asarray(s.tensors.x_phys, dtype=np.float32), ex4], axis=0))
-            Xs_4f.append(np.asarray(s.tensors.x_seq, dtype=np.float32))
+            xp4_vec = np.concatenate([np.asarray(s.tensors.x_phys, dtype=np.float32), ex4], axis=0)
+            xs4_arr = np.asarray(s.tensors.x_seq, dtype=np.float32)
+            Xp_4f.append(xp4_vec)
+            Xs_4f.append(xs4_arr)
             Xsp_4f.append(sp4)
 
             f_peaks = np.maximum(tax[:, :, :, 2], 0.0).sum(axis=2).max(axis=0)
+            if tax.shape[1] >= 4:
+                top3 = sorted(np.argsort(f_peaks)[-3:].tolist())
+                ep3 = extract_episode_tensors(ts, tax[:, top3], wr[:, top3], met[:, top3] if met is not None and met.ndim == 3 else None)
+                Xp_3f.append(np.concatenate([ep3.x_phys, ep3.x_extra_phys], axis=0))
+                Xs_3f.append(ep3.x_seq)
+                Xsp_3f.append(ep3.x_spatial)
+            else:
+                Xp_3f.append(xp4_vec)
+                Xs_3f.append(xs4_arr)
+                Xsp_3f.append(sp4)
+
             top2 = sorted(np.argsort(f_peaks)[-2:].tolist())
             ep2 = extract_episode_tensors(ts, tax[:, top2], wr[:, top2], met[:, top2] if met is not None and met.ndim == 3 else None)
             Xp_2f.append(np.concatenate([ep2.x_phys, ep2.x_extra_phys], axis=0))
@@ -584,18 +672,24 @@ def main() -> int:
             rec_ts = str(r.get("recorded_at_utc") or r.get("timestamp_utc") or "")
             ts_list.append(rec_ts)
             date_list.append(rec_ts[:10] if len(rec_ts) >= 10 else "unknown")
+            is_gold_list.append(bool(is_gold))
+            sw_list.append(1.0 if is_gold else 0.85)
 
     def _clean(arr_list):
         return np.nan_to_num(np.stack(arr_list), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
     Xp_4f_a, Xs_4f_a, Xsp_4f_a = _clean(Xp_4f), _clean(Xs_4f), _clean(Xsp_4f)
+    Xp_3f_a, Xs_3f_a, Xsp_3f_a = _clean(Xp_3f), _clean(Xs_3f), _clean(Xsp_3f)
     Xp_2f_a, Xs_2f_a, Xsp_2f_a = _clean(Xp_2f), _clean(Xs_2f), _clean(Xsp_2f)
     Xp_2fb_a, Xs_2fb_a, Xsp_2fb_a = _clean(Xp_2fb), _clean(Xs_2fb), _clean(Xsp_2fb)
     Xp_im_a, Xs_im_a, Xsp_im_a = _clean(Xp_im), _clean(Xs_im), _clean(Xsp_im)
     y = np.asarray(y_list, dtype=np.int64)
+    is_gold_arr = np.asarray(is_gold_list, dtype=bool)
+    sw_arr = np.asarray(sw_list, dtype=np.float32)
     groups = _build_cv_groups(g_list, ts_list)
     print(
-        f"Dataset ready: {len(y)} eps ({len(set(g_list))} raw specimens -> {len(set(groups.tolist()))} CV groups) | "
+        f"Dataset ready: {len(y)} eps (gold={int(is_gold_arr.sum())}, clean_review={int((~is_gold_arr).sum())}, "
+        f"{len(set(g_list))} raw specimens -> {len(set(groups.tolist()))} CV groups) | "
         f"ensemble={ens_size} tta={tta_shifts} | counts={dict(Counter(y_list))}"
     )
 
@@ -614,6 +708,8 @@ def main() -> int:
                 Xp_2fb_a[tr], Xs_2fb_a[tr], Xsp_2fb_a[tr],
                 y[tr],
                 Xp_im=Xp_im_a[tr], Xs_im=Xs_im_a[tr], Xsp_im=Xsp_im_a[tr],
+                Xp_3f=Xp_3f_a[tr], Xs_3f=Xs_3f_a[tr], Xsp_3f=Xsp_3f_a[tr],
+                sample_weights=sw_arr[tr],
                 n_classes=len(classes),
                 epochs=args.epochs,
                 swa_start=args.swa_start,
@@ -643,34 +739,42 @@ def main() -> int:
     )
     ood_ratio = max(ood_ratios[0], 1.0) if ood_ratios else 2.5
 
-    def _metrics(logits: np.ndarray) -> Dict[str, object]:
-        s = logits / max(temp, 1e-3)
+    def _metrics(logits: np.ndarray, mask: Optional[np.ndarray] = None) -> Dict[str, object]:
+        lg_use = logits if mask is None else logits[mask]
+        y_use = y if mask is None else y[mask]
+        s = lg_use / max(temp, 1e-3)
         s -= s.max(axis=1, keepdims=True)
         probs = np.exp(s) / np.exp(s).sum(axis=1, keepdims=True)
-        j_acc = float(accuracy_score(y, probs.argmax(1)))
-        j_f1 = float(f1_score(y, probs.argmax(1), average="macro"))
+        j_acc = float(accuracy_score(y_use, probs.argmax(1)))
+        j_f1 = float(f1_score(y_use, probs.argmax(1), average="macro"))
         p_sku = np.stack([probs[:, 0] + probs[:, 1], probs[:, 2] + probs[:, 3], probs[:, 4] + probs[:, 5]], axis=1)
         p_fr = np.stack([probs[:, 0] + probs[:, 2] + probs[:, 4], probs[:, 1] + probs[:, 3] + probs[:, 5]], axis=1)
-        known_fr = np.array([0 if probs[i, 2 * (y[i] // 2)] >= probs[i, 2 * (y[i] // 2) + 1] else 1 for i in range(len(y))])
+        known_fr = np.array([0 if probs[i, 2 * (y_use[i] // 2)] >= probs[i, 2 * (y_use[i] // 2) + 1] else 1 for i in range(len(y_use))])
         per_sku = {
-            sn: round(float(accuracy_score((y % 2)[(y // 2) == si], known_fr[(y // 2) == si])), 4)
+            sn: round(float(accuracy_score((y_use % 2)[(y_use // 2) == si], known_fr[(y_use // 2) == si])), 4)
             for si, sn in enumerate(("croissant", "soft_bun", "white_sandwich_bread"))
+            if np.any((y_use // 2) == si)
         }
         return {
             "joint_6class_acc": round(j_acc, 4),
             "joint_6class_macro_f1": round(j_f1, 4),
-            "marginal_3sku_acc": round(float(accuracy_score(y // 2, p_sku.argmax(1))), 4),
-            "marginal_blind_freshness_acc": round(float(accuracy_score(y % 2, p_fr.argmax(1))), 4),
-            "sku_conditioned_freshness_acc": round(float(accuracy_score(y % 2, known_fr)), 4),
+            "marginal_3sku_acc": round(float(accuracy_score(y_use // 2, p_sku.argmax(1))), 4),
+            "marginal_blind_freshness_acc": round(float(accuracy_score(y_use % 2, p_fr.argmax(1))), 4),
+            "sku_conditioned_freshness_acc": round(float(accuracy_score(y_use % 2, known_fr)), 4),
             "per_sku_freshness_acc": per_sku,
         }
 
     m4 = _metrics(oof_lg_4f)
     m2 = _metrics(oof_lg_2f)
     mim = _metrics(oof_lg_im)
-    print(f"5-Fold CV 4F: {m4}")
-    print(f"5-Fold CV 2F: {m2}")
-    print(f"5-Fold CV IM: {mim}")
+    m4_gold = _metrics(oof_lg_4f, is_gold_arr) if np.any(is_gold_arr) else m4
+    m2_gold = _metrics(oof_lg_2f, is_gold_arr) if np.any(is_gold_arr) else m2
+    print(f"5-Fold CV ALL 4F: {m4}")
+    print(f"5-Fold CV ALL 2F: {m2}")
+    print(f"5-Fold CV ALL IM: {mim}")
+    if not np.all(is_gold_arr):
+        print(f"5-Fold CV GOLD-ONLY 4F: {m4_gold}")
+        print(f"5-Fold CV GOLD-ONLY 2F: {m2_gold}")
 
     final_members = []
     for si in range(ens_size):
@@ -680,6 +784,8 @@ def main() -> int:
             Xp_2fb_a, Xs_2fb_a, Xsp_2fb_a,
             y,
             Xp_im=Xp_im_a, Xs_im=Xs_im_a, Xsp_im=Xsp_im_a,
+            Xp_3f=Xp_3f_a, Xs_3f=Xs_3f_a, Xsp_3f=Xsp_3f_a,
+            sample_weights=sw_arr,
             n_classes=len(classes),
             epochs=args.epochs,
             swa_start=args.swa_start,
@@ -730,14 +836,18 @@ def main() -> int:
         "qa_status_map": dict(DEFAULT_BAKERY_QA_STATUS),
         "spoken_templates": dict(DEFAULT_BAKERY_SPOKEN_TEMPLATES),
         "total_episodes": int(len(y)),
+        "gold_episodes": int(is_gold_arr.sum()),
+        "clean_review_episodes": int((~is_gold_arr).sum()),
         "unique_specimens": int(len(set(g_list))),
         "cv_groups": int(len(set(groups.tolist()))),
         "holdout_accuracy": m4["joint_6class_acc"],
-        "training_recipe": "multiview_4f_2f_im_multitask_domrand_ens_swa_tta",
+        "training_recipe": "multiview_4f_3f_2f_im_multitask_domrand_cleanreview_ens_swa_tta",
         "metrics": {
             **m4,
             "unseen_2f_metrics": m2,
             "unseen_im_metrics": mim,
+            "gold_only_4f_metrics": m4_gold,
+            "gold_only_2f_metrics": m2_gold,
             "temperature": round(temp, 4),
             "ood_threshold": round(ood_thr, 4),
             "ood_unseen_to_train_ratio": round(ood_ratio, 4),
@@ -773,6 +883,8 @@ def main() -> int:
             "hf_revision": args.hf_revision,
             "excluded_dates": sorted(excluded_dates),
             "total_episodes": int(len(y)),
+            "gold_episodes": int(is_gold_arr.sum()),
+            "clean_review_episodes": int((~is_gold_arr).sum()),
             "unique_specimens": int(len(set(g_list))),
             "cv_groups": int(len(set(groups.tolist()))),
             "ensemble_size": ens_size,
@@ -780,6 +892,8 @@ def main() -> int:
             "metrics_4f": m4,
             "metrics_2f": m2,
             "metrics_im": mim,
+            "metrics_gold_only_4f": m4_gold,
+            "metrics_gold_only_2f": m2_gold,
             "per_day_cv": per_day,
             "parity_max_diff_4f": round(float(diff4), 8),
             "parity_max_diff_2f": round(float(diff2), 8),

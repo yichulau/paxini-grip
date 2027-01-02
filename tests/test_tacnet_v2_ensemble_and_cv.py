@@ -157,3 +157,36 @@ def test_select_minimal_covering_zips_skips_redundant_cumulative_snapshots(tmp_p
     selected = mod._select_minimal_covering_zips([z1, z2, z3, z4])
     assert selected == sorted([z2, z4])
 
+
+def test_is_clean_review_recoverable_allows_safe_3f_and_blocks_hard_faults():
+    spec = importlib.util.spec_from_file_location("train_tacnet_v2", REPO_ROOT / "scripts" / "train_tacnet_v2.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    base = {
+        "data_quality_status": "REVIEW",
+        "source_provenance": "original_physical",
+        "label_provenance": "preassigned_task_schedule",
+        "qc_reason_codes": ["degraded_finger_layout:degraded_3_finger", "drift_minor"],
+    }
+    assert mod._is_clean_review_recoverable(base) is True
+    assert mod._is_clean_review_recoverable({**base, "qc_reason_codes": ["degraded_finger_layout:degraded_3_finger", "incomplete_release"]}) is True
+    assert mod._is_clean_review_recoverable({**base, "data_quality_status": "REJECTED"}) is False
+    assert mod._is_clean_review_recoverable({**base, "qc_reason_codes": ["degraded_finger_layout:degraded_3_finger", "quality_one_finger"]}) is False
+    assert mod._is_clean_review_recoverable({**base, "qc_reason_codes": ["drift_moderate"]}) is False
+    assert mod._is_clean_review_recoverable({**base, "source_provenance": "synthetic"}) is False
+    # Canonical nested dict format returned by upgrade_legacy_record / load_task_samples_from_dataset_dirs
+    nested = {
+        "data_quality_status": {
+            "status": "REVIEW",
+            "reason_codes": ["degraded_finger_layout:degraded_3_finger", "drift_minor"],
+        },
+        "source_provenance": "original_physical",
+        "label_source": "preassigned_task_schedule",
+    }
+    assert mod._is_clean_review_recoverable(nested) is True
+    assert mod._is_clean_review_recoverable({**nested, "data_quality_status": {"status": "REVIEW", "reason_codes": ["quality_one_finger"]}}) is False
+
+
+

@@ -395,7 +395,7 @@ class ColabMCPClient:
         rts = res.get("runtimes") or []
         return [dict(r) for r in rts if isinstance(r, Mapping)]
 
-    def pick_gpu_spec(self, preferred_order: Sequence[str] = ("L4", "A100", "T4")) -> Dict[str, str]:
+    def ordered_gpu_specs(self, preferred_order: Sequence[str] = ("L4", "A100", "T4")) -> List[Dict[str, str]]:
         specs = self.list_runtime_specs()
         eligible_gpu: List[Dict[str, str]] = []
         for item in specs:
@@ -413,15 +413,28 @@ class ColabMCPClient:
                     "shape": str(key.get("shape") or "SHAPE_STANDARD").upper(),
                 }
             )
+        ordered: List[Dict[str, str]] = []
+        seen = set()
         for accel in preferred_order:
             accel_u = accel.upper()
             matches = [s for s in eligible_gpu if s["accelerator"] == accel_u]
-            if matches:
-                std = [s for s in matches if s["shape"] == "SHAPE_STANDARD"]
-                return std[0] if std else matches[0]
-        if eligible_gpu:
-            return eligible_gpu[0]
-        return {"variant": "VARIANT_GPU", "accelerator": preferred_order[0].upper(), "shape": "SHAPE_STANDARD"}
+            matches.sort(key=lambda s: 0 if s["shape"] == "SHAPE_STANDARD" else 1)
+            for s in matches:
+                k = (s["accelerator"], s["shape"])
+                if k not in seen:
+                    seen.add(k)
+                    ordered.append(s)
+        for s in eligible_gpu:
+            k = (s["accelerator"], s["shape"])
+            if k not in seen:
+                seen.add(k)
+                ordered.append(s)
+        if not ordered:
+            ordered.append({"variant": "VARIANT_GPU", "accelerator": preferred_order[0].upper(), "shape": "SHAPE_STANDARD"})
+        return ordered
+
+    def pick_gpu_spec(self, preferred_order: Sequence[str] = ("L4", "A100", "T4")) -> Dict[str, str]:
+        return self.ordered_gpu_specs(preferred_order)[0]
 
     def create_runtime(self, runtime_spec: Mapping[str, str]) -> Dict[str, Any]:
         req_id = str(uuid.uuid4())
@@ -860,13 +873,31 @@ def run_pipeline_tick(args: argparse.Namespace) -> int:
     client = ColabMCPClient(oauth_path=oauth_path, gcp_project=args.gcp_project)
     client.initialize()
     gpu_pref = tuple(g.strip().upper() for g in str(args.gpu_order).split(",") if g.strip())
-    spec = client.pick_gpu_spec(gpu_pref)
-    print(f"[colab-pipeline] creating runtime spec={spec} run_id={run_id} rev={hf_rev[:8]}")
+    candidate_specs = (
+        client.ordered_gpu_specs(gpu_pref)
+        if hasattr(client, "ordered_gpu_specs")
+        else [client.pick_gpu_spec(gpu_pref)]
+    )
+    spec = candidate_specs[0]
 
     rt_info: Optional[Dict[str, Any]] = None
     rt_name = ""
     try:
-        rt_info = client.create_runtime(spec)
+        last_create_exc: Optional[Exception] = None
+        for cand_spec in candidate_specs:
+            print(f"[colab-pipeline] creating runtime spec={cand_spec} run_id={run_id} rev={hf_rev[:8]}")
+            try:
+                rt_info = client.create_runtime(cand_spec)
+                spec = cand_spec
+                break
+            except ColabMCPError as exc:
+                last_create_exc = exc
+                if "Precondition" in str(exc) or "FAILED_PRECONDITION" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                    print(f"[colab-pipeline] spec={cand_spec['accelerator']} unavailable ({exc}); trying fallback GPU...")
+                    continue
+                raise
+        if rt_info is None:
+            raise last_create_exc or ColabMCPError("All eligible GPU specs failed create_runtime.")
         rt_name = str(rt_info.get("name") or "")
         print(f"[colab-pipeline] runtime ready: {rt_name}")
 
