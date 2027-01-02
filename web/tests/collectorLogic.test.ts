@@ -198,7 +198,6 @@ describe("Recording size bounds: a normal recording can never become unuploadabl
 
     const res = await flushBufferedShiftsToServer({
       buffer: buf,
-      accessSecret: SECRET,
       workerId: "worker_alice",
       maxArchiveBytes: cap,
       fetchImpl: okFetch(calls),
@@ -228,7 +227,6 @@ describe("Upload client: privacy and actionable failures", () => {
     const calls: Array<{ headers: Record<string, string>; body: Uint8Array }> = [];
     await flushBufferedShiftsToServer({
       buffer: buf,
-      accessSecret: SECRET,
       workerId: "alice.smith",
       fetchImpl: okFetch(calls),
     });
@@ -238,12 +236,10 @@ describe("Upload client: privacy and actionable failures", () => {
     expect(meta.worker_id).toMatch(/^op_[0-9a-f]{16}$/);
     const raw = new TextDecoder().decode(calls[0].body);
     expect(raw).not.toContain("alice.smith");
-    expect(calls[0].headers.Authorization).toBe(`Bearer ${SECRET}`);
+    expect(calls[0].headers.Authorization).toBeUndefined();
   });
 
-  it("classifies wrong secret / not configured / HF upstream / offline and stops early without losing data", async () => {
-    expect(classifyUploadError(new UploadHttpError("bad", 401, "unauthorized")).kind).toBe("auth");
-    // Only 401 + code "unauthorized" counts as a wrong worker access secret!
+  it("classifies not configured / HF upstream / offline and stops early without losing data", async () => {
     expect(classifyUploadError(new UploadHttpError("hf rejected", 502, "hf_hub_error")).kind).toBe("hf_upstream");
     expect(classifyUploadError(new UploadHttpError("hf 401", 401, "hf_hub_error")).kind).toBe("hf_upstream");
     expect(classifyUploadError(new UploadHttpError("hf 403", 403, "hf_hub_error")).kind).toBe("hf_upstream");
@@ -255,7 +251,7 @@ describe("Upload client: privacy and actionable failures", () => {
     expect(classifyUploadError(new UploadHttpError("mock", 400, "mock_blocked")).kind).toBe("rejected");
     expect(classifyUploadError(new TypeError("Failed to fetch")).kind).toBe("network");
 
-    const buf = new PersistentEpisodeBuffer({ dbName: `paxini_test_auth_${Date.now()}` });
+    const buf = new PersistentEpisodeBuffer({ dbName: `paxini_test_upstream_${Date.now()}` });
     const eps = [];
     for (let i = 1; i <= 3; i++) {
       const b = await bundleFor(makeSyntheticCapturedPinch({ stiff: i % 2 === 0, seed: i }), i);
@@ -263,22 +259,22 @@ describe("Upload client: privacy and actionable failures", () => {
       await buf.saveEpisode(b);
     }
     let calls = 0;
-    const unauthorized: typeof fetch = async () => {
+    const hfError: typeof fetch = async () => {
       calls++;
-      return new Response(JSON.stringify({ ok: false, code: "unauthorized", error: "Invalid or missing upload access secret." }), {
-        status: 401,
-      });
+      return new Response(
+        JSON.stringify({ ok: false, code: "hf_hub_error", error: "Upstream dataset storage rejected server credentials." }),
+        { status: 502 },
+      );
     };
     const res = await flushBufferedShiftsToServer({
       buffer: buf,
-      accessSecret: "wrong-secret-value",
       workerId: "worker_alice",
       maxArchiveBytes: eps[0].npzBytes.byteLength + EPISODE_ARCHIVE_OVERHEAD_BYTES + 1000,
-      fetchImpl: unauthorized,
+      fetchImpl: hfError,
     });
-    expect(calls).toBe(1); // stops after the first 401 instead of hammering every part
-    expect(res.failures[0].kind).toBe("auth");
-    expect(res.failures[0].status).toBe(401);
+    expect(calls).toBe(1); // stops after the first 502 instead of hammering every part
+    expect(res.failures[0].kind).toBe("hf_upstream");
+    expect(res.failures[0].status).toBe(502);
     expect(res.remainingPendingCount).toBe(3);
   });
 

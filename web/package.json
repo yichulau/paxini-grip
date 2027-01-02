@@ -7,11 +7,14 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "build:rrd-wasm": "bash scripts/build-rrd-encoder.sh",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "e2e:smoke": "node e2e/smoke.cjs"
   },
   "dependencies": {
+    "@rerun-io/web-viewer": "0.47.0",
     "fflate": "^0.8.2",
     "next": "^15.5.7",
     "react": "^19.0.0",

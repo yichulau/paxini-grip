@@ -45,6 +45,7 @@ describe("IndexedDB persistence, shift chunking, and browser upload client", () 
       episodes: eps,
       shiftId: "20261227_big",
       workerId: "op_test",
+      dateUtc: "2026-12-27",
       maxArchiveBytes: 3_500_000,
     });
     expect(single.length).toBe(1);
@@ -58,6 +59,7 @@ describe("IndexedDB persistence, shift chunking, and browser upload client", () 
       episodes: eps,
       shiftId: "20261227_big",
       workerId: "op_test",
+      dateUtc: "2026-12-27",
       maxArchiveBytes: tightCap,
     });
     expect(chunked.length).toBeGreaterThanOrEqual(2);
@@ -112,7 +114,6 @@ describe("IndexedDB persistence, shift chunking, and browser upload client", () 
     const tightCap = ep1.npzBytes.byteLength * 2 + 22_000;
     const partialRes = await flushBufferedShiftsToServer({
       buffer: buf2,
-      accessSecret: "super-secret-access-token-1234",
       workerId: "op_test",
       maxArchiveBytes: tightCap,
       fetchImpl: partialFetch,
@@ -207,7 +208,6 @@ describe("IndexedDB persistence, shift chunking, and browser upload client", () 
     await expect(
       flushBufferedShiftsToServer({
         buffer: buf,
-        accessSecret: "super-secret-access-token-1234",
         workerId: "op_test",
         fetchImpl: spyFetch,
       }),

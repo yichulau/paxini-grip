@@ -116,11 +116,10 @@ export class MockUploadBlockedError extends Error {
 
 export async function uploadArchivePart(params: {
   archive: PackedShiftArchive;
-  accessSecret?: string;
   endpointUrl?: string;
   fetchImpl?: typeof fetch;
 }): Promise<UploadPartResponse> {
-  const { archive, accessSecret } = params;
+  const { archive } = params;
   const endpoint = params.endpointUrl ?? "/api/upload";
   const doFetch = params.fetchImpl ?? globalThis.fetch.bind(globalThis);
 
@@ -128,21 +127,15 @@ export async function uploadArchivePart(params: {
   const bodyCopy = new Uint8Array(archive.zipBytes.byteLength);
   bodyCopy.set(archive.zipBytes);
 
-  const headers: Record<string, string> = {
-    "Content-Type": "application/zip",
-    "X-Paxini-Shift-Id": archive.shiftId,
-    "X-Paxini-Date-Utc": archive.dateUtc,
-    "X-Paxini-Zip-Sha256": archive.zipSha256,
-    "X-Paxini-Content-Sha256": archive.shiftContentSha256,
-  };
-  const trimmedSecret = accessSecret?.trim();
-  if (trimmedSecret) {
-    headers.Authorization = `Bearer ${trimmedSecret}`;
-  }
-
   const response = await doFetch(endpoint, {
     method: "POST",
-    headers,
+    headers: {
+      "Content-Type": "application/zip",
+      "X-Paxini-Shift-Id": archive.shiftId,
+      "X-Paxini-Date-Utc": archive.dateUtc,
+      "X-Paxini-Zip-Sha256": archive.zipSha256,
+      "X-Paxini-Content-Sha256": archive.shiftContentSha256,
+    },
     body: bodyCopy.buffer,
   });
 
@@ -169,7 +162,6 @@ export async function uploadArchivePart(params: {
  */
 export async function flushBufferedShiftsToServer(params: {
   buffer: PersistentEpisodeBuffer;
-  accessSecret?: string;
   workerId: string;
   endpointUrl?: string;
   maxArchiveBytes?: number;
@@ -183,7 +175,7 @@ export async function flushBufferedShiftsToServer(params: {
     error?: string;
   }) => void;
 }): Promise<ShiftUploadBatchResult> {
-  const { buffer, accessSecret } = params;
+  const { buffer } = params;
   // shift_meta.worker_id is published in the PUBLIC dataset: always pseudonymize it
   // (idempotent for values that are already `op_<hex>` pseudonyms).
   const workerId = await pseudonymizeIdentifier(params.workerId || "web_worker", "op");
@@ -303,7 +295,6 @@ export async function flushBufferedShiftsToServer(params: {
       try {
         const res = await uploadArchivePart({
           archive: part,
-          accessSecret,
           endpointUrl: params.endpointUrl,
           fetchImpl: params.fetchImpl,
         });
