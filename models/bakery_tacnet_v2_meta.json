@@ -1,7 +1,7 @@
 {
   "schema": "paxini_tacnet_v2",
   "architecture": "tacnet_v2_spatial",
-  "model_generation": 8,
+  "model_generation": 9,
   "class_names": [
     "croissant|verified_fresh",
     "croissant|verified_stale",
@@ -34,48 +34,72 @@
     "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 soft rebound, pass.",
     "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 firm stale crumb, reject."
   },
-  "total_episodes": 2260,
-  "holdout_accuracy": 0.75,
+  "total_episodes": 2922,
+  "holdout_accuracy": 0.7218,
   "accuracy_history": [],
   "ablation": {},
   "metrics": {
-    "joint_6class_acc": 0.75,
-    "joint_6class_macro_f1": 0.7474,
-    "marginal_3sku_acc": 0.808,
-    "marginal_blind_freshness_acc": 0.8451,
-    "sku_conditioned_freshness_acc": 0.8938,
+    "joint_6class_acc": 0.7218,
+    "joint_6class_macro_f1": 0.7174,
+    "marginal_3sku_acc": 0.7977,
+    "marginal_blind_freshness_acc": 0.8203,
+    "sku_conditioned_freshness_acc": 0.8703,
     "per_sku_freshness_acc": {
-      "croissant": 0.908,
-      "soft_bun": 0.9108,
-      "white_sandwich_bread": 0.8613
+      "croissant": 0.8887,
+      "soft_bun": 0.8692,
+      "white_sandwich_bread": 0.8503
     },
     "unseen_2f_metrics": {
-      "joint_6class_acc": 0.7155,
-      "joint_6class_macro_f1": 0.7105,
-      "marginal_3sku_acc": 0.7876,
-      "marginal_blind_freshness_acc": 0.8204,
-      "sku_conditioned_freshness_acc": 0.8708,
+      "joint_6class_acc": 0.679,
+      "joint_6class_macro_f1": 0.6722,
+      "marginal_3sku_acc": 0.7748,
+      "marginal_blind_freshness_acc": 0.7899,
+      "sku_conditioned_freshness_acc": 0.8385,
       "per_sku_freshness_acc": {
-        "croissant": 0.8974,
-        "soft_bun": 0.905,
-        "white_sandwich_bread": 0.8077
+        "croissant": 0.8655,
+        "soft_bun": 0.8559,
+        "white_sandwich_bread": 0.7909
       }
     },
     "unseen_im_metrics": {
-      "joint_6class_acc": 0.7093,
-      "joint_6class_macro_f1": 0.7056,
-      "marginal_3sku_acc": 0.7748,
-      "marginal_blind_freshness_acc": 0.819,
-      "sku_conditioned_freshness_acc": 0.8779,
+      "joint_6class_acc": 0.6715,
+      "joint_6class_macro_f1": 0.6644,
+      "marginal_3sku_acc": 0.7467,
+      "marginal_blind_freshness_acc": 0.793,
+      "sku_conditioned_freshness_acc": 0.8484,
       "per_sku_freshness_acc": {
-        "croissant": 0.8868,
-        "soft_bun": 0.9225,
-        "white_sandwich_bread": 0.8255
+        "croissant": 0.8627,
+        "soft_bun": 0.8592,
+        "white_sandwich_bread": 0.8217
       }
     },
-    "temperature": 1.023,
-    "ood_threshold": 14.6527,
-    "ood_unseen_to_train_ratio": 1.9395
+    "gold_only_4f_metrics": {
+      "joint_6class_acc": 0.7518,
+      "joint_6class_macro_f1": 0.748,
+      "marginal_3sku_acc": 0.8084,
+      "marginal_blind_freshness_acc": 0.842,
+      "sku_conditioned_freshness_acc": 0.8951,
+      "per_sku_freshness_acc": {
+        "croissant": 0.9139,
+        "soft_bun": 0.8977,
+        "white_sandwich_bread": 0.8709
+      }
+    },
+    "gold_only_2f_metrics": {
+      "joint_6class_acc": 0.704,
+      "joint_6class_macro_f1": 0.696,
+      "marginal_3sku_acc": 0.7823,
+      "marginal_blind_freshness_acc": 0.8106,
+      "sku_conditioned_freshness_acc": 0.8637,
+      "per_sku_freshness_acc": {
+        "croissant": 0.8915,
+        "soft_bun": 0.8874,
+        "white_sandwich_bread": 0.8091
+      }
+    },
+    "temperature": 1.0279,
+    "ood_threshold": 15.7234,
+    "ood_unseen_to_train_ratio": 2.1105
   },
   "ensemble_size": 3,
   "tta_shifts": [
