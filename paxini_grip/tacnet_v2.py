@@ -115,6 +115,11 @@ REQUIRED_V2_WEIGHT_KEYS: Tuple[str, ...] = (
     "ood_threshold",
 )
 
+ENSEMBLE_MEMBER_WEIGHT_KEYS: Tuple[str, ...] = tuple(
+    k for k in REQUIRED_V2_WEIGHT_KEYS
+    if k not in ("temperature", "class_centroids", "ood_inv_cov", "ood_threshold")
+)
+
 
 def extract_spatial_from_taxels(
     taxels: np.ndarray,
@@ -320,6 +325,40 @@ class TacNetV2:
         n_classes = int(self.head_w.shape[0])
         self._validate_shapes(n_classes)
 
+        # Optional backwards-compatible multi-member ensemble weights (`m1__<key>`, `m2__<key>`, ...)
+        self._extra_members: List[Dict[str, np.ndarray]] = []
+        member_idx = 1
+        while f"m{member_idx}__seq_stem_w" in weights:
+            prefix = f"m{member_idx}__"
+            missing_m = [k for k in ENSEMBLE_MEMBER_WEIGHT_KEYS if f"{prefix}{k}" not in weights]
+            if missing_m:
+                raise ValueError(f"TacNetV2 ensemble member {member_idx} missing keys: {missing_m}")
+            m_dict: Dict[str, np.ndarray] = {}
+            for k in ENSEMBLE_MEMBER_WEIGHT_KEYS:
+                arr = np.asarray(weights[f"{prefix}{k}"], dtype=np.float32)
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError(f"TacNetV2 ensemble member {member_idx} weight '{k}' has NaN/Inf")
+                if k in ("phys_mean", "phys_std"):
+                    arr = arr.reshape(V2_PHYS_DIM)
+                elif k in ("seq_mean", "seq_std"):
+                    arr = arr.reshape(SEQ_CHANNELS)
+                elif k in ("sp_mean", "sp_std"):
+                    arr = arr.reshape(SPATIAL_CHANNELS)
+                expected_shape = getattr(self, k).shape
+                if arr.shape != expected_shape:
+                    raise ValueError(
+                        f"TacNetV2 ensemble member {member_idx} weight '{k}' has shape {arr.shape}, expected {expected_shape}"
+                    )
+                m_dict[k] = arr
+            self._extra_members.append(m_dict)
+            member_idx += 1
+
+        raw_tta = meta.get("tta_shifts")
+        if isinstance(raw_tta, (list, tuple)) and len(raw_tta) > 0:
+            self.tta_shifts: Tuple[int, ...] = tuple(int(s) for s in raw_tta)
+        else:
+            self.tta_shifts = (0,)
+
         self.schema = str(meta.get("schema", TACNET_V2_SCHEMA))
         self.architecture = str(meta.get("architecture", TACNET_V2_ARCH))
         self.model_generation = int(meta.get("model_generation", 4))
@@ -436,6 +475,61 @@ class TacNetV2:
             )
         return np.concatenate([xp, xex], axis=0).astype(np.float32)
 
+    def _forward_single_member(
+        self,
+        w: Dict[str, np.ndarray],
+        xp_full: np.ndarray,
+        x_seq: np.ndarray,
+        x_spatial: Optional[np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        xp = np.clip((xp_full - w["phys_mean"]) / np.maximum(w["phys_std"], 1e-6), -8.0, 8.0).astype(np.float32)
+        xs_raw = np.nan_to_num(np.asarray(x_seq, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        if xs_raw.shape != (SEQ_CHANNELS, SEQ_LEN):
+            raise ValueError(f"Expected x_seq shape {(SEQ_CHANNELS, SEQ_LEN)}, got {xs_raw.shape}")
+        xs_base = np.clip(
+            (xs_raw - w["seq_mean"][:, None]) / np.maximum(w["seq_std"][:, None], 1e-6), -8.0, 8.0
+        ).astype(np.float32)
+        if x_spatial is None:
+            xsp = np.zeros((SPATIAL_CHANNELS, SPATIAL_TAXELS), dtype=np.float32)
+        else:
+            xsp_raw = np.nan_to_num(np.asarray(x_spatial, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+            if xsp_raw.shape != (SPATIAL_CHANNELS, SPATIAL_TAXELS):
+                raise ValueError(f"Expected x_spatial shape {(SPATIAL_CHANNELS, SPATIAL_TAXELS)}, got {xsp_raw.shape}")
+            xsp = np.clip(
+                (xsp_raw - w["sp_mean"][:, None]) / np.maximum(w["sp_std"][:, None], 1e-6), -8.0, 8.0
+            ).astype(np.float32)
+
+        # Physics branch (invariant to temporal TTA shifts)
+        p = _gelu(w["phys_l1_w"] @ xp + w["phys_l1_b"])
+        p = _gelu(w["phys_l2_w"] @ p + w["phys_l2_b"])
+
+        # Spatial 85-taxel branch (invariant to temporal TTA shifts)
+        hs = _gelu(_conv1d_dilated_numpy(xsp, w["sp_stem_w"], w["sp_stem_b"], padding=2, dilation=1))
+        hs = _resblock_1d_numpy(hs, w["sp_b1_c1_w"], w["sp_b1_c1_b"], w["sp_b1_c2_w"], w["sp_b1_c2_b"], dilation=1)
+        hs = _resblock_1d_numpy(hs, w["sp_b2_c1_w"], w["sp_b2_c1_b"], w["sp_b2_c2_w"], w["sp_b2_c2_b"], dilation=2)
+        sp_feat = _attn_pool_1d_numpy(hs, w["sp_attn1_w"], w["sp_attn1_b"], w["sp_attn2_w"], w["sp_attn2_b"])
+
+        logits_acc = np.zeros((w["head_w"].shape[0],), dtype=np.float64)
+        z_acc = np.zeros((V2_EMBED_DIM,), dtype=np.float64)
+        shifts = self.tta_shifts or (0,)
+        for sh in shifts:
+            xs = np.roll(xs_base, shift=int(sh), axis=1) if sh != 0 else xs_base
+            h = _gelu(_conv1d_dilated_numpy(xs, w["seq_stem_w"], w["seq_stem_b"], padding=2, dilation=1))
+            h = _resblock_1d_numpy(h, w["seq_b1_c1_w"], w["seq_b1_c1_b"], w["seq_b1_c2_w"], w["seq_b1_c2_b"], dilation=1)
+            h = _resblock_1d_numpy(h, w["seq_b2_c1_w"], w["seq_b2_c1_b"], w["seq_b2_c2_w"], w["seq_b2_c2_b"], dilation=2)
+            h = _resblock_1d_numpy(h, w["seq_b3_c1_w"], w["seq_b3_c1_b"], w["seq_b3_c2_w"], w["seq_b3_c2_b"], dilation=4)
+            seq_feat = _attn_pool_1d_numpy(h, w["seq_attn1_w"], w["seq_attn1_b"], w["seq_attn2_w"], w["seq_attn2_b"])
+
+            fused = np.concatenate([seq_feat, p, sp_feat], axis=0)
+            f1 = _gelu(w["fuse_l1_w"] @ fused + w["fuse_l1_b"])
+            z_i = _gelu(w["fuse_l2_w"] @ f1 + w["fuse_l2_b"]).astype(np.float32)
+            lg_i = (w["head_w"] @ z_i + w["head_b"]).astype(np.float32)
+            logits_acc += lg_i.astype(np.float64)
+            z_acc += z_i.astype(np.float64)
+
+        inv_s = 1.0 / float(len(shifts))
+        return (logits_acc * inv_s).astype(np.float32), (z_acc * inv_s).astype(np.float32)
+
     def forward(
         self,
         x_phys: np.ndarray,
@@ -443,35 +537,23 @@ class TacNetV2:
         x_spatial: Optional[np.ndarray] = None,
         x_extra_phys: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, bool]:
-        """Run exact pure-NumPy 3-branch forward pass."""
+        """Run exact pure-NumPy 3-branch forward pass (supports optional multi-member ensemble + TTA)."""
         xp_full = self._compose_full_phys(x_phys, x_extra_phys)
-        xp = self.standardize_phys(xp_full)
-        xs = self.standardize_seq(x_seq)
-        xsp = self.standardize_spatial(x_spatial)
+        m0 = {k: getattr(self, k) for k in ENSEMBLE_MEMBER_WEIGHT_KEYS}
+        if not self._extra_members and self.tta_shifts == (0,):
+            logits, z = self._forward_single_member(m0, xp_full, x_seq, x_spatial)
+        else:
+            all_members = [m0, *self._extra_members]
+            lg_sum = np.zeros((self.head_w.shape[0],), dtype=np.float64)
+            z_sum = np.zeros((V2_EMBED_DIM,), dtype=np.float64)
+            for mw in all_members:
+                lg_m, z_m = self._forward_single_member(mw, xp_full, x_seq, x_spatial)
+                lg_sum += lg_m.astype(np.float64)
+                z_sum += z_m.astype(np.float64)
+            inv_m = 1.0 / float(len(all_members))
+            logits = (lg_sum * inv_m).astype(np.float32)
+            z = (z_sum * inv_m).astype(np.float32)
 
-        # Temporal dilated residual branch
-        h = _gelu(_conv1d_dilated_numpy(xs, self.seq_stem_w, self.seq_stem_b, padding=2, dilation=1))
-        h = _resblock_1d_numpy(h, self.seq_b1_c1_w, self.seq_b1_c1_b, self.seq_b1_c2_w, self.seq_b1_c2_b, dilation=1)
-        h = _resblock_1d_numpy(h, self.seq_b2_c1_w, self.seq_b2_c1_b, self.seq_b2_c2_w, self.seq_b2_c2_b, dilation=2)
-        h = _resblock_1d_numpy(h, self.seq_b3_c1_w, self.seq_b3_c1_b, self.seq_b3_c2_w, self.seq_b3_c2_b, dilation=4)
-        seq_feat = _attn_pool_1d_numpy(h, self.seq_attn1_w, self.seq_attn1_b, self.seq_attn2_w, self.seq_attn2_b)
-
-        # Physics branch
-        p = _gelu(self.phys_l1_w @ xp + self.phys_l1_b)
-        p = _gelu(self.phys_l2_w @ p + self.phys_l2_b)
-
-        # Spatial 85-taxel branch
-        hs = _gelu(_conv1d_dilated_numpy(xsp, self.sp_stem_w, self.sp_stem_b, padding=2, dilation=1))
-        hs = _resblock_1d_numpy(hs, self.sp_b1_c1_w, self.sp_b1_c1_b, self.sp_b1_c2_w, self.sp_b1_c2_b, dilation=1)
-        hs = _resblock_1d_numpy(hs, self.sp_b2_c1_w, self.sp_b2_c1_b, self.sp_b2_c2_w, self.sp_b2_c2_b, dilation=2)
-        sp_feat = _attn_pool_1d_numpy(hs, self.sp_attn1_w, self.sp_attn1_b, self.sp_attn2_w, self.sp_attn2_b)
-
-        # Fusion -> 32-dim embedding z -> classification logits
-        fused = np.concatenate([seq_feat, p, sp_feat], axis=0)
-        f1 = _gelu(self.fuse_l1_w @ fused + self.fuse_l1_b)
-        z = _gelu(self.fuse_l2_w @ f1 + self.fuse_l2_b).astype(np.float32)
-
-        logits = (self.head_w @ z + self.head_b).astype(np.float32)
         temp = float(max(self.temperature[0], 1e-3))
         probs = _softmax(logits.astype(np.float64) / temp).astype(np.float32)
 
@@ -565,11 +647,14 @@ class TacNetV2:
 
     def weight_dict(self) -> Dict[str, np.ndarray]:
         out = {k: getattr(self, k) for k in REQUIRED_V2_WEIGHT_KEYS}
+        for idx, m_dict in enumerate(self._extra_members, start=1):
+            for k, arr in m_dict.items():
+                out[f"m{idx}__{k}"] = arr
         out["architecture"] = np.array(TACNET_V2_ARCH)
         return out
 
     def metadata_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "schema": self.schema,
             "architecture": self.architecture,
             "model_generation": self.model_generation,
@@ -583,22 +668,28 @@ class TacNetV2:
             "ablation": dict(self.ablation),
             "metrics": dict(self.metrics),
         }
+        if self._extra_members:
+            out["ensemble_size"] = 1 + len(self._extra_members)
+        if self.tta_shifts != (0,):
+            out["tta_shifts"] = list(self.tta_shifts)
+        return out
 
     def backbone_fingerprint(self) -> str:
         """Deterministic SHA-256 fingerprint covering model type, schema/version, all weights/norm/OOD params, and ordered class names."""
         h = hashlib.sha256()
         h.update(b"paxini_backbone:TacNetV2\x00")
-        header = json.dumps(
-            {
-                "model_type": "TacNetV2",
-                "schema": str(self.schema),
-                "architecture": str(self.architecture),
-                "model_generation": int(self.model_generation),
-                "class_names": list(self.class_names),
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
+        header_obj: Dict[str, Any] = {
+            "model_type": "TacNetV2",
+            "schema": str(self.schema),
+            "architecture": str(self.architecture),
+            "model_generation": int(self.model_generation),
+            "class_names": list(self.class_names),
+        }
+        if self._extra_members:
+            header_obj["ensemble_size"] = 1 + len(self._extra_members)
+        if self.tta_shifts != (0,):
+            header_obj["tta_shifts"] = list(self.tta_shifts)
+        header = json.dumps(header_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
         h.update(f"header:{len(header)}:".encode("ascii"))
         h.update(header)
         for k in REQUIRED_V2_WEIGHT_KEYS:
@@ -607,6 +698,13 @@ class TacNetV2:
             meta_tag = f"\x00{k}:{','.join(str(d) for d in arr.shape)}:{len(raw)}:".encode("utf-8")
             h.update(meta_tag)
             h.update(raw)
+        for idx, m_dict in enumerate(self._extra_members, start=1):
+            for k in ENSEMBLE_MEMBER_WEIGHT_KEYS:
+                arr = np.ascontiguousarray(m_dict[k], dtype="<f4")
+                raw = arr.tobytes()
+                meta_tag = f"\x00m{idx}__{k}:{','.join(str(d) for d in arr.shape)}:{len(raw)}:".encode("utf-8")
+                h.update(meta_tag)
+                h.update(raw)
         return h.hexdigest()
 
     def save(self, npz_path: Path | str, meta_path: Optional[Path | str] = None) -> Tuple[Path, Path]:
@@ -653,7 +751,11 @@ class TacNetV2:
             meta = loaded
         try:
             with np.load(w_path, allow_pickle=False) as data:
-                weights = {k: np.array(data[k]) for k in data.files if k in REQUIRED_V2_WEIGHT_KEYS}
+                weights = {
+                    k: np.array(data[k])
+                    for k in data.files
+                    if k in REQUIRED_V2_WEIGHT_KEYS or (k.startswith("m") and "__" in k)
+                }
         except Exception as exc:
             raise ValueError(f"Invalid or corrupted TacNetV2 checkpoint {w_path}: {exc}") from exc
         return cls(weights=weights, meta=meta)

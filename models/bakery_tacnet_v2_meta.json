@@ -1,7 +1,7 @@
 {
   "schema": "paxini_tacnet_v2",
   "architecture": "tacnet_v2_spatial",
-  "model_generation": 7,
+  "model_generation": 8,
   "class_names": [
     "croissant|verified_fresh",
     "croissant|verified_stale",
@@ -34,35 +34,53 @@
     "white_sandwich_bread|verified_fresh": "Fresh White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 soft rebound, pass.",
     "white_sandwich_bread|verified_stale": "Stale White Sandwich Bread! {confidence_pct:.0f} percent sure \u2014 firm stale crumb, reject."
   },
-  "total_episodes": 2106,
-  "holdout_accuracy": 0.7531,
+  "total_episodes": 2260,
+  "holdout_accuracy": 0.75,
   "accuracy_history": [],
   "ablation": {},
   "metrics": {
-    "joint_6class_acc": 0.7531,
-    "joint_6class_macro_f1": 0.748,
-    "marginal_3sku_acc": 0.8134,
-    "marginal_blind_freshness_acc": 0.8542,
-    "sku_conditioned_freshness_acc": 0.8917,
+    "joint_6class_acc": 0.75,
+    "joint_6class_macro_f1": 0.7474,
+    "marginal_3sku_acc": 0.808,
+    "marginal_blind_freshness_acc": 0.8451,
+    "sku_conditioned_freshness_acc": 0.8938,
     "per_sku_freshness_acc": {
-      "croissant": 0.91,
-      "soft_bun": 0.9138,
-      "white_sandwich_bread": 0.8476
+      "croissant": 0.908,
+      "soft_bun": 0.9108,
+      "white_sandwich_bread": 0.8613
     },
     "unseen_2f_metrics": {
-      "joint_6class_acc": 0.716,
-      "joint_6class_macro_f1": 0.708,
-      "marginal_3sku_acc": 0.7849,
-      "marginal_blind_freshness_acc": 0.831,
-      "sku_conditioned_freshness_acc": 0.8685,
+      "joint_6class_acc": 0.7155,
+      "joint_6class_macro_f1": 0.7105,
+      "marginal_3sku_acc": 0.7876,
+      "marginal_blind_freshness_acc": 0.8204,
+      "sku_conditioned_freshness_acc": 0.8708,
       "per_sku_freshness_acc": {
-        "croissant": 0.8975,
-        "soft_bun": 0.8908,
-        "white_sandwich_bread": 0.811
+        "croissant": 0.8974,
+        "soft_bun": 0.905,
+        "white_sandwich_bread": 0.8077
       }
     },
-    "temperature": 1.1556,
-    "ood_threshold": 23.6433,
-    "ood_unseen_to_train_ratio": 3.0825
-  }
+    "unseen_im_metrics": {
+      "joint_6class_acc": 0.7093,
+      "joint_6class_macro_f1": 0.7056,
+      "marginal_3sku_acc": 0.7748,
+      "marginal_blind_freshness_acc": 0.819,
+      "sku_conditioned_freshness_acc": 0.8779,
+      "per_sku_freshness_acc": {
+        "croissant": 0.8868,
+        "soft_bun": 0.9225,
+        "white_sandwich_bread": 0.8255
+      }
+    },
+    "temperature": 1.023,
+    "ood_threshold": 14.6527,
+    "ood_unseen_to_train_ratio": 1.9395
+  },
+  "ensemble_size": 3,
+  "tta_shifts": [
+    -2,
+    0,
+    2
+  ]
 }
