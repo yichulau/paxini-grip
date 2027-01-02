@@ -4455,7 +4455,7 @@ def run_worker_mode(
     no_sync: bool = False,
     ports: Optional[List[str]] = None,
     baud: int = 921600,
-    audio: bool = True,
+    audio: bool = False,
     spawn: bool = True,
     controls: bool = True,
     duration: Optional[float] = None,
@@ -4463,7 +4463,7 @@ def run_worker_mode(
     sync_interval_s: float = 120.0,
     pilot_collection: bool = True,
     disable_online_learning: bool = False,
-    voice: bool = True,
+    voice: bool = False,
     language_selector: bool = True,
 ) -> int:
     """Launch the dedicated real-hardware Worker Mode in Rerun (blocks until quit / Ctrl+C).
@@ -4531,7 +4531,8 @@ def run_worker_mode(
     lang_code = lang_resolution.language
     for warning in lang_resolution.warnings:
         print(f"[worker] language: {warning}", flush=True)
-    spoken = SpokenGuidance(enabled=bool(audio) and bool(voice))
+    # Voice-over and audio cues are completely disabled in Worker Mode.
+    spoken = SpokenGuidance(enabled=False)
     worker_id = (
         cfg.device_id
         if cfg and cfg.device_id
@@ -4747,7 +4748,7 @@ def run_worker_mode(
         session,
         lang=lang_code,
         calibration=calibration,
-        audio=AudioFeedback(enabled=audio),
+        audio=AudioFeedback(enabled=False),
         voice=spoken,
         language_selection=bool(language_selector) and lang_resolution.first_launch,
         on_language_change=lambda code, source: save_language_preference(paths.root, code, source=source),

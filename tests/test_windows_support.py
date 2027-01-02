@@ -546,6 +546,8 @@ def test_windows_launcher_version_effective_config_and_override_resistance(tmp_p
     assert "--no-pilot-collection" not in prepared
     assert "--pilot-collection" in prepared
     assert "--disable-online-learning" in prepared
+    assert "--no-voice" in prepared
+    assert "--no-audio" in prepared
     assert "--fallback-model" in prepared
     assert "--worker-home" in prepared
 
