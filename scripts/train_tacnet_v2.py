@@ -183,8 +183,8 @@ def train_multiview_swa_tacnet_v2(
     Xs_im: Optional[np.ndarray] = None,
     Xsp_im: Optional[np.ndarray] = None,
     n_classes: int,
-    epochs: int = 115,
-    swa_start: int = 88,
+    epochs: int = 100,
+    swa_start: int = 76,
     seed: int = 42,
     device_str: Optional[str] = None,
 ):
@@ -234,7 +234,7 @@ def train_multiview_swa_tacnet_v2(
     swa_state = None
     swa_n = 0
     n_tot = len(y_tr)
-    bs = 192
+    bs = 256
 
     for ep in range(epochs):
         model.train()
@@ -383,8 +383,8 @@ def main() -> int:
         help="Optional JSON path to write per-day CV metrics, parity diff, and gate summary.",
     )
     parser.add_argument("--out", type=Path, default=Path("models/bakery_tacnet_v2.npz"))
-    parser.add_argument("--epochs", type=int, default=115)
-    parser.add_argument("--swa-start", type=int, default=88)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--swa-start", type=int, default=76)
     parser.add_argument("--ensemble-size", type=int, default=3)
     parser.add_argument("--tta-shifts", default="-2,0,2")
     parser.add_argument("--generation", type=int, default=8)
