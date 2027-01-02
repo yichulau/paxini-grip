@@ -132,3 +132,28 @@ def test_build_cv_groups_preserves_normal_specimens_and_chunks_stuck_p0001():
     assert stuck_chunks[0] == stuck_chunks[1] == stuck_chunks[2]
     assert stuck_chunks[3] == stuck_chunks[4] == stuck_chunks[5]
     assert stuck_chunks[0] != stuck_chunks[3]
+
+
+def test_select_minimal_covering_zips_skips_redundant_cumulative_snapshots(tmp_path: Path):
+    import json
+    import zipfile
+
+    spec = importlib.util.spec_from_file_location("train_tacnet_v2", REPO_ROOT / "scripts" / "train_tacnet_v2.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def _make_zip(name: str, shas):
+        zp = tmp_path / name
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("shift/manifest.json", json.dumps({"episodes": [{"raw_tactile_sha256": s} for s in shas]}))
+        return zp
+
+    z1 = _make_zip("snap1.zip", ["a", "b"])
+    z2 = _make_zip("snap2.zip", ["a", "b", "c", "d"])
+    z3 = _make_zip("snap3.zip", ["a", "b", "c"])
+    z4 = _make_zip("other_worker.zip", ["e", "f"])
+
+    selected = mod._select_minimal_covering_zips([z1, z2, z3, z4])
+    assert selected == sorted([z2, z4])
+

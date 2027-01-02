@@ -47,6 +47,46 @@ from paxini_grip.task_training import load_task_samples_from_dataset_dirs
 from paxini_grip.worker_compatibility import load_worker_compatibility_confirmation
 
 
+def _select_minimal_covering_zips(shift_zips: Sequence[Path]) -> List[Path]:
+    """Losslessly skip cumulative backup zips whose episodes are 100% subsets of larger zips.
+
+    Reads only manifest JSON headers in memory (fast), sorts zips by episode count descending,
+    and keeps every zip that introduces at least one unseen `raw_tactile_sha256` (or has no
+    readable manifest, kept defensively). Reduces 300+ incremental sync zips to ~10-20 with
+    zero unique episodes lost.
+    """
+    scored: List[Tuple[int, Path, set[str]]] = []
+    fallback: List[Path] = []
+    for zp in shift_zips:
+        try:
+            shas: set[str] = set()
+            with zipfile.ZipFile(zp, "r") as zf:
+                mnames = [n for n in zf.namelist() if n.endswith("manifest.json")]
+                if not mnames:
+                    fallback.append(zp)
+                    continue
+                for mn in mnames:
+                    man = json.loads(zf.read(mn).decode("utf-8"))
+                    for ep in man.get("episodes", []):
+                        if isinstance(ep, dict):
+                            sha = str(ep.get("raw_tactile_sha256") or ep.get("content_sha256") or "").strip().lower()
+                            if sha:
+                                shas.add(sha)
+            scored.append((len(shas), zp, shas))
+        except Exception:
+            fallback.append(zp)
+
+    scored.sort(key=lambda t: (t[0], t[1].name), reverse=True)
+    seen: set[str] = set()
+    selected: List[Path] = []
+    for _, zp, shas in scored:
+        if not shas or not shas.issubset(seen):
+            selected.append(zp)
+            seen.update(shas)
+    selected.extend(fallback)
+    return sorted(selected)
+
+
 def _build_cv_groups(
     raw_groups: Sequence[str],
     timestamps: Sequence[str],
@@ -424,9 +464,11 @@ def main() -> int:
         if any((d in rel_str) for d in excluded_dates) or any((cd in zp.name) for cd in compact_excl):
             continue
         shift_zips.append(zp)
+    raw_used_count = len(shift_zips)
+    shift_zips = _select_minimal_covering_zips(shift_zips)
     print(
-        f"Downloaded {len(all_shift_zips)} shift zips (using {len(shift_zips)}, "
-        f"excluded_dates={sorted(excluded_dates)}) in {time.time() - t0:.1f}s"
+        f"Downloaded {len(all_shift_zips)} shift zips (filtered={raw_used_count}, "
+        f"covering={len(shift_zips)}, excluded_dates={sorted(excluded_dates)}) in {time.time() - t0:.1f}s"
     )
 
     classes = list(DEFAULT_BAKERY_JOINT_CLASSES)
