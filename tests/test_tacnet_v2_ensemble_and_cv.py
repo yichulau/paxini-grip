@@ -176,5 +176,17 @@ def test_is_clean_review_recoverable_allows_safe_3f_and_blocks_hard_faults():
     assert mod._is_clean_review_recoverable({**base, "qc_reason_codes": ["degraded_finger_layout:degraded_3_finger", "quality_one_finger"]}) is False
     assert mod._is_clean_review_recoverable({**base, "qc_reason_codes": ["drift_moderate"]}) is False
     assert mod._is_clean_review_recoverable({**base, "source_provenance": "synthetic"}) is False
+    # Canonical nested dict format returned by upgrade_legacy_record / load_task_samples_from_dataset_dirs
+    nested = {
+        "data_quality_status": {
+            "status": "REVIEW",
+            "reason_codes": ["degraded_finger_layout:degraded_3_finger", "drift_minor"],
+        },
+        "source_provenance": "original_physical",
+        "label_source": "preassigned_task_schedule",
+    }
+    assert mod._is_clean_review_recoverable(nested) is True
+    assert mod._is_clean_review_recoverable({**nested, "data_quality_status": {"status": "REVIEW", "reason_codes": ["quality_one_finger"]}}) is False
+
 
 

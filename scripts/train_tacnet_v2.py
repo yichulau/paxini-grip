@@ -59,16 +59,29 @@ SAFE_REVIEW_QC_CODES = frozenset(
 def _is_clean_review_recoverable(record: Dict[str, object]) -> bool:
     """Return True iff a REVIEW episode is clean physical labeled bread blocked only by safe soft flags.
 
-    Never recovers REJECTED episodes, non-physical records, unlabelled records, or episodes with
-    hard sensor/contact faults (e.g. quality_one_finger, drift_moderate/severe, too_short, gaps).
+    Supports both raw manifest records (flat `data_quality_status` string + `qc_reason_codes`) and
+    canonical upgraded records (nested `data_quality_status={'status': 'REVIEW', 'reason_codes': [...]}`
+    + `label_source`). Never recovers REJECTED, non-physical, unlabelled, or hard-fault episodes.
     """
-    if str(record.get("data_quality_status") or "").upper() != "REVIEW":
+    dq = record.get("data_quality_status")
+    if isinstance(dq, dict):
+        status = str(dq.get("status") or "").upper()
+        codes = dq.get("reason_codes")
+    else:
+        status = str(dq or "").upper()
+        codes = record.get("qc_reason_codes")
+    if status != "REVIEW":
         return False
     if str(record.get("source_provenance") or "") != "original_physical":
         return False
-    if str(record.get("label_provenance") or "") != "preassigned_task_schedule":
+    lbl_src = str(
+        record.get("label_source")
+        or record.get("label_provenance")
+        or record.get("ground_truth_source")
+        or ""
+    )
+    if lbl_src != "preassigned_task_schedule":
         return False
-    codes = record.get("qc_reason_codes")
     if not isinstance(codes, list) or not codes:
         return False
     return all(str(c) in SAFE_REVIEW_QC_CODES for c in codes)
@@ -466,7 +479,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=Path("models/bakery_tacnet_v2.npz"))
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--swa-start", type=int, default=76)
-    parser.add_argument("--ensemble-size", type=int, default=5)
+    parser.add_argument("--ensemble-size", type=int, default=3)
     parser.add_argument("--tta-shifts", default="-2,0,2")
     parser.add_argument(
         "--include-clean-review",
