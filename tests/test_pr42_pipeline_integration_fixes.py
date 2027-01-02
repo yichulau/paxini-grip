@@ -334,13 +334,14 @@ def test_silver_and_bronze_never_silently_become_gold_and_degraded_keeps_product
 def test_default_batch_tasks_matches_canonical_six_class_vocabulary():
     default_path = REPO_ROOT / "packaging" / "windows" / "default_batch_tasks.json"
     doc = json.loads(default_path.read_text(encoding="utf-8"))
-    assert int(doc.get("schedule_version", 0)) >= 2
+    assert int(doc.get("schedule_version", 0)) >= 3
     tasks = doc["tasks"]
-    assert len(tasks) == 18
-    assert [t["task_id"] for t in tasks] == [f"T{i}" for i in range(201, 219)]
+    assert len(tasks) == 36
+    assert [t["task_id"] for t in tasks] == [f"T{i}" for i in range(301, 337)]
     resolved_classes = set()
     by_class_target: Dict[str, int] = {}
     by_product_target: Dict[str, int] = {}
+    by_mode_target: Dict[str, int] = {}
     for task in tasks:
         prod = task.get("product_identity") or task.get("product")
         dom, lbl, errs = _resolve_domain_and_label(
@@ -354,17 +355,22 @@ def test_default_batch_tasks_matches_canonical_six_class_vocabulary():
         assert errs == [], f"Task {task['task_id']} rejected by admission: {errs}"
         assert lbl in BREAD_CLASSES_6
         resolved_classes.add(lbl)
-        by_class_target[lbl] = by_class_target.get(lbl, 0) + int(task["target_specimens"])
-        by_product_target[prod] = by_product_target.get(prod, 0) + int(task["target_specimens"])
+        qty = int(task["target_specimens"])
+        by_class_target[lbl] = by_class_target.get(lbl, 0) + qty
+        by_product_target[prod] = by_product_target.get(prod, 0) + qty
+        mode = "BRUSH" if "-BRUSH-" in str(task["batch_id"]) else "PINCH"
+        by_mode_target[mode] = by_mode_target.get(mode, 0) + qty
+        assert str(task.get("notes") or "").strip(), f"Task {task['task_id']} missing pinch/brush instruction note"
         assert "storage_duration_hours" not in task or task["storage_duration_hours"] is None
     assert resolved_classes == set(BREAD_CLASSES_6)
-    assert sum(by_product_target.values()) == 900
+    assert sum(by_product_target.values()) == 1800
     assert by_product_target == {
-        "croissant": 300,
-        "white_sandwich_bread": 300,
-        "soft_bun": 300,
+        "croissant": 600,
+        "white_sandwich_bread": 600,
+        "soft_bun": 600,
     }
-    assert all(count == 150 for count in by_class_target.values())
+    assert by_mode_target == {"PINCH": 900, "BRUSH": 900}
+    assert all(count == 300 for count in by_class_target.values())
 
 
 def test_clp_studio_worker_working_manifest_preserves_unknown_age_hours(tmp_path: Path):
