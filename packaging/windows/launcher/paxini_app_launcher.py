@@ -237,13 +237,18 @@ def _prepare_cli_args(args: List[str], *, app_root: Path, worker_home: Path) -> 
     cmd = args[0]
     rest = list(args[1:])
 
-    # Strip any attempt to relax Collection-Only Pilot mode on standalone worker launches.
+    # Strip any attempt to relax Collection-Only Pilot mode on standalone worker launches,
+    # and keep voice-over / audio cues completely disabled.
     if cmd == "worker":
         rest = [a for a in rest if a != "--no-pilot-collection"]
         if "--pilot-collection" not in rest:
             rest = ["--pilot-collection", *rest]
         if "--disable-online-learning" not in rest:
             rest = ["--disable-online-learning", *rest]
+        if "--no-voice" not in rest:
+            rest = ["--no-voice", *rest]
+        if "--no-audio" not in rest:
+            rest = ["--no-audio", *rest]
 
     bundled_model = app_root / "resources" / "models" / "paper_bag_tacnet.npz"
     model_flag = MODEL_INJECT.get(cmd)

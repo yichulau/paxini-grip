@@ -820,14 +820,14 @@ def cmd_worker(a):
         no_sync=a.no_sync,
         ports=a.port or None,
         baud=a.baud,
-        audio=not a.no_audio,
+        audio=False,
         spawn=not a.connect,
         controls=not a.no_controls,
         duration=a.duration,
         sensor_part=a.sensor_part,
         pilot_collection=a.pilot_collection,
         disable_online_learning=a.disable_online_learning,
-        voice=not a.no_voice,
+        voice=False,
         language_selector=not a.no_language_selector,
     )
     if rc:
